@@ -1,0 +1,622 @@
+/// Pictures of text that troff has typeset. Its output is a text file of commands for a device, whose fonts are
+/// described by files of their own; `trfonts.map` says what TeX calls them.
+namespace metapost
+
+/// Reads numbers from a line. After one that is not there it stays lost.
+struct Cursor { text: Vec<u8>, at: u64 = 0, lost: bool = false }
+
+@inline fn Cursor.peek(c: Cursor) -> u8 { if c.at < c.text.len() { c.text[c.at] } else { 0 } }
+@inline fn is_gap(c: u8) -> bool { c == ' ' || c == '\t' }
+@inline fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn Cursor.skip_gap(mut c: Cursor) { while is_gap(c.peek()) { c.at += 1 } }
+fn Cursor.skip_word(mut c: Cursor) { while c.at < c.text.len() && !is_gap(c.text[c.at]) { c.at += 1 } }
+fn Cursor.rest(c: Cursor) -> str { std.text.from_utf8_lossy(c.text[std.num.min(c.at, c.text.len())..]) }
+
+fn Cursor.sign(mut c: Cursor) -> bool {
+    let minus = false
+    while c.peek() == '-' || is_gap(c.peek()) { if c.peek() == '-' { minus = !minus }; c.at += 1 }
+    minus
+}
+
+fn Cursor.int(mut c: Cursor) -> i64 {
+    if c.lost { return 0 }
+    let minus = c.sign()
+    if !is_digit(c.peek()) { c.lost = true; return 0 }
+    let n: i64 = 0
+    while is_digit(c.peek()) { n = (n * 10 + (c.peek() - '0').to_i64()) & 0xFFFFFFFF; c.at += 1 }
+    if minus { 0 - n } else { n }
+}
+
+/// A number in decimal, or in octal after a `0`, or in hexadecimal after `0x`.
+fn Cursor.code(mut c: Cursor) -> i64 {
+    if c.lost { return 0 }
+    while c.peek() == ' ' || c.peek() >= 9 && c.peek() <= 13 { c.at += 1 }
+    let minus = c.peek() == '-'
+    if minus || c.peek() == '+' { c.at += 1 }
+    if !is_digit(c.peek()) { c.lost = true; return 0 }
+    let base: i64 = 10
+    if c.peek() == '0' {
+        base = 8
+        if c.at + 2 < c.text.len() && c.text[c.at + 1] | 32 == 'x' && hex_digit(c.text[c.at + 2]) < 16 { base = 16; c.at += 2 }
+    }
+    let n: i64 = 0
+    while hex_digit(c.peek()) < base { n = std.num.min(n * base + hex_digit(c.peek()), 0x7FFFFFFF); c.at += 1 }
+    if minus { 0 - n } else { n }
+}
+fn hex_digit(c: u8) -> i64 { if is_digit(c) { (c - '0').to_i64() } else if c | 32 >= 'a' && c | 32 <= 'f' { ((c | 32) - 'a').to_i64() + 10 } else { 99 } }
+
+fn Cursor.float(mut c: Cursor) -> f32 {
+    if c.lost { return 0.0f32 }
+    let minus = c.sign()
+    let (x, y) = (0.0f32, 1.0f32)
+    let any = false
+    while is_digit(c.peek()) { x = std.f32.fma(10.0f32, x, (c.peek() - '0').to_f32()); any = true; c.at += 1 }
+    if c.peek() == '.' {
+        c.at += 1
+        while is_digit(c.peek()) { y /= 10.0f32; x = std.f32.fma(y, (c.peek() - '0').to_f32(), x); any = true; c.at += 1 }
+    }
+    if !any { c.lost = true; return 0.0f32 }
+    if minus { -x } else { x }
+}
+
+struct TroffFont {
+    name: str, tex: Vec<u8>
+    // the number it is mounted under
+    number: i64 = -1
+    chars: Option<Map<str, i64>> = .None, design: f64 = 0.0, metrics: Metric = Metric {}
+    // characters that sit elsewhere than troff thinks, by parts of the size
+    shifts: Vec<(i64, f32, f32)> = []
+    used: bool = false
+}
+
+/// The text that is being collected for one string: its font, where it starts, and where the next character would
+/// have to follow.
+struct TroffText { font: Option<u64> = .None, size: f32 = 0.0f32, from: f32 = 0.0f32, v: f32 = 0.0f32, end: f32 = 0.0f32 }
+
+struct Troff {
+    fonts: Vec<TroffFont> = [], special: Vec<u64> = []
+    font: Option<u64> = .None, size: f32 = 0.0f32, slant: f32 = 0.0f32, height: f32 = 0.0f32
+    /// Whether the fonts are those of `groff`, and by what it scales sizes.
+    groff: bool = false, scale: f32 = 0.0f32
+    /// Points for a unit of the file.
+    unit: f32 = 0.0f32
+    h: i64 = 0, v: i64 = 0, gx: f32 = 0.0f32, gy: f32 = 0.0f32
+    text: TroffText = TroffText {}, any_text: bool = false, any_graphics: bool = false
+    last_code: i64 = 0
+    // the characters that are made by macros, and what those are called
+    macros: Map<str, str> = Map.new()
+}
+
+/// The height of the reference point on the page, in points.
+const TROFF_TOP: f32 = 12.0f32
+/// How thick lines are for the size of the text.
+const TROFF_LINE: f64 = 0.03
+
+/// Has troff typeset the text of the program, by one command or several that read what the one before wrote.
+fn Pictures.make_troff(mut x: Pictures, mut kpse: kpath.Kpse, program: str, banner: str) needs { Io } {
+    let name = temporary_name()
+    let text: Vec<u8> = []
+    let ok = true
+    x.gather(mut text)
+    try { std.sys.Fs.write("$name.i", text)? } catch { _ => { ok = false } }
+    if !ok { x.fatal("File open error for $name.i in mode wb"); return }
+    let (from, to, spare) = ("$name.i", "$name.t", "$name.tmp")
+    let steps = split_at(program, '|')
+    for i in 0..steps.len() {
+        if i > 0 { let last = to.clone(); to = std.mem.replace(mut spare, last.clone()); from = last }
+        let words = split_words(steps[i])
+        if !run_quietly(words, from, to) {
+            rename("$name.i", "mpxerr.i")
+            let command = ""
+            for k in 0..words.len() { if k > 0 { command.push(" ") }; command.push(words[k]) }
+            x.fatal("Command failed: $command; see mpxerr.log")
+            break
+        }
+    }
+    if x.state != FATAL {
+        x.convert_troff(mut kpse, to, banner) catch { w => { x.fatal(w.why) } }
+        if x.state == WRONG {
+            rename(to, "mpxerr.t")
+            rename("$name.i", "mpxerr.i")
+            if !x.debug { remove(x.target) }
+            x.fatal("Troff conversion failed: mpxerr.t ${x.target}\n")
+        }
+    }
+    if !x.debug { remove_all(name) }
+}
+
+fn Pictures.convert_troff(mut x: Pictures, mut kpse: kpath.Kpse, path: str, banner: str) needs { Io } fails { Unusable } {
+    let file = Lines { text: read_file(path) ?? { fail Unusable { why: "File open error for $path in mode r" } } }
+    let t = Troff {}
+    t.read_device(mut kpse)?
+    x.read_font_map(mut t, mut kpse)?
+    if !t.groff { t.read_shifts(mut kpse)? }
+    let why: Option<str> = .None
+    x.troff_pages(mut t, mut kpse, mut file, banner) catch { w => { why = .Some(w.why) } }
+    try { std.sys.Fs.write(x.target, x.out.text)? } catch { _ => () }
+    if why is .Some(w) { fail Unusable { why: w.clone() } }
+}
+
+fn support_file(mut kpse: kpath.Kpse, name: str, kind: kpath.Format) -> Vec<u8> needs { Io } fails { Unusable } {
+    let bad = Unusable { why: "Cannot find $name" }
+    let path = kpse.find(name, kind, true) ?? { fail bad.clone() }
+    read_file(path) ?? { fail bad.clone() }
+}
+
+/// Reads what the device is like, of which only the scale of sizes matters, and whether `groff` wrote it.
+fn Troff.read_device(mut t: Troff, mut kpse: kpath.Kpse) needs { Io } fails { Unusable } {
+    let c = Cursor { text: support_file(mut kpse, "DESC", .TroffFont)? }
+    loop {
+        let word = c.word()
+        if word.is_empty() || word == "charset" { return }
+        if word.starts_with("#") { c.skip_line(); continue }
+        match word {
+            "fonts" => { let n = c.scan() ?? return; for _ in 0..n { if c.word().is_empty() { return } } }
+            "sizes" => loop { let n = c.scan() ?? break; if n == 0 { break } }
+            "styles" | "papersize" => { t.groff = true; c.skip_line() }
+            "sizescale" => { if c.scan() is .Some(n) { t.scale = n.to_f32() }; t.groff = true }
+            "res" | "hor" | "vert" | "unitwidth" | "paperwidth" | "paperlength" | "biggestfont" | "spare2" | "encoding" => { if c.word().is_empty() { return } }
+            "family" | "paperheight" | "postpro" | "prepro" | "print" | "image_generator" | "broken" => { if c.word().is_empty() { return }; t.groff = true }
+            _ => ()
+        }
+    }
+}
+
+@inline fn is_white(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+fn Cursor.skip_line(mut c: Cursor) { while c.at < c.text.len() && c.text[c.at] != '\n' { c.at += 1 }; c.at += 1 }
+/// The next word, which may be on another line.
+fn Cursor.word(mut c: Cursor) -> str {
+    while c.at < c.text.len() && is_white(c.text[c.at]) { c.at += 1 }
+    let from = std.num.min(c.at, c.text.len())
+    while c.at < c.text.len() && !is_white(c.text[c.at]) { c.at += 1 }
+    std.text.from_utf8_lossy(c.text[from..std.num.min(c.at, c.text.len())])
+}
+/// The next number, if one comes next.
+fn Cursor.scan(mut c: Cursor) -> Option<i64> {
+    while c.at < c.text.len() && is_white(c.text[c.at]) { c.at += 1 }
+    let minus = c.peek() == '-'
+    if minus || c.peek() == '+' { c.at += 1 }
+    if !is_digit(c.peek()) { return .None }
+    let n: i64 = 0
+    while is_digit(c.peek()) { n = (n * 10 + (c.peek() - '0').to_i64()) & 0xFFFFFFFF; c.at += 1 }
+    .Some(if minus { 0 - n } else { n })
+}
+
+/// Reads which fonts there are: troff's name, PostScript's, and TeX's if that is another one.
+fn Pictures.read_font_map(mut x: Pictures, mut t: Troff, mut kpse: kpath.Kpse) needs { Io } fails { Unusable } {
+    let l = Lines { text: support_file(mut kpse, "trfonts.map", .Mpsupport)? }
+    while l.next() {
+        x.line += 1
+        let names: Vec<Vec<u8>> = [[]]
+        for c in l.line {
+            let n = names.len() - 1
+            if c != '\t' { names[n].push(c) } else if n == 0 || !names[n].is_empty() { names.push([]) }
+        }
+        if names[0].is_empty() { continue }
+        let tex = if names.len() > 2 && !names[2].is_empty() { names[2].clone() } else { names[0].clone() }
+        t.fonts.push(TroffFont { name: std.text.from_utf8_lossy(names[0]), tex })
+    }
+}
+
+fn Troff.font_named(t: Troff, name: str) -> Option<u64> { for f in 0..t.fonts.len() { if t.fonts[f].name == name { return .Some(f) } }; .None }
+
+/// Reads which characters have to be shifted.
+fn Troff.read_shifts(mut t: Troff, mut kpse: kpath.Kpse) needs { Io } fails { Unusable } {
+    let data = support_file(mut kpse, "trchars.adj", .Mpsupport)?
+    let font: Option<u64> = .None
+    for line in lines_of(data) {
+        if !is_gap(if line.is_empty() { 0 } else { line[0] }) {
+            let name = std.text.from_utf8_lossy(line)
+            font = t.font_named(name)
+            if font is .None { fail Unusable { why: "trchars.adj refers to unknown font $name" } }
+            continue
+        }
+        let c = Cursor { text: line.clone() }
+        let (code, h, v) = (c.int(), c.float(), c.float())
+        if c.lost { fail Unusable { why: "Bad shift entry : \"${std.text.from_utf8_lossy(line)}\n\"" } }
+        if font is .Some(f) { t.fonts[f].shifts.push((code, h, -v)) }
+    }
+}
+
+fn lines_of(data: Vec<u8>) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < data.len() {
+        let end = std.bytes.find_byte(data, from, data.len(), '\n')
+        all.push(data[from..end].to_vec())
+        from = end + 1
+    }
+    all
+}
+
+/// Mounts the font `name` as number `n`, and reads what it is like if that is not known yet.
+fn Troff.mount(mut t: Troff, mut x: Pictures, mut kpse: kpath.Kpse, n: i64, name: str) needs { Io } fails { Unusable } {
+    let f = t.font_named(name) ?? { fail Unusable { why: "Font $name was not in map file" } }
+    if t.fonts[f].chars is .None {
+        t.read_font(mut kpse, f)?
+        let tex = std.text.from_utf8_lossy(t.fonts[f].tex)
+        let path = kpse.find(tex, .Tfm, true) ?? { fail Unusable { why: "No TFM file found for  $tex" } }
+        let data = read_file(path) ?? []
+        t.fonts[f].metrics = read_tfm(data, false) ?? { fail Unusable { why: "Bad TFM file for  $tex" } }
+        if big(data, 2, 2) > 1 { t.fonts[f].design = big(data, 28, 4).to_f64() / 1048576.0 }
+    }
+    for g in 0..t.fonts.len() { if t.fonts[g].number == n { t.fonts[g].number = -1 } }
+    t.fonts[f].number = n
+    t.fonts[f].used = false
+}
+
+fn Troff.read_font(mut t: Troff, mut kpse: kpath.Kpse, f: u64) needs { Io } fails { Unusable } {
+    let name = t.fonts[f].name.clone()
+    if t.unit == 0.0f32 { fail Unusable { why: "Resolution is not set soon enough" } }
+    let lines = lines_of(support_file(mut kpse, name, .TroffFont)?)
+    let k: u64 = 0
+    loop {
+        if k == lines.len() { fail Unusable { why: "Description file for $name ends unexpectedly" } }
+        let line = std.text.from_utf8_lossy(lines[k])
+        k += 1
+        if line.starts_with("special") { t.special.push(f) }
+        if line.starts_with("charset") { break }
+    }
+    let chars: Map<str, i64> = Map.new()
+    for line in lines[k..] {
+        let c = Cursor { text: line.clone() }
+        c.skip_word()
+        let char = std.text.from_utf8_lossy(line[..c.at])
+        if c.at == 0 && !line.is_empty() { continue }
+        c.skip_gap()
+        // a character is as the one before, or it has a width, what sticks out, and a number
+        if c.peek() != '"' {
+            while c.at < line.len() && is_white(line[c.at]) { c.at += 1 }
+            while c.at < line.len() && !is_white(line[c.at]) { c.at += 1 }
+            c.int()
+            t.last_code = c.code()
+            if c.lost { fail Unusable { why: "$name has a bad line in its description file: ${std.text.from_utf8_lossy(line)}\n" } }
+        }
+        if t.last_code < 256 && !chars.contains(char) { chars.insert(char, t.last_code) }
+    }
+    t.fonts[f].chars = .Some(move chars)
+}
+
+fn Pictures.troff_pages(mut x: Pictures, mut t: Troff, mut kpse: kpath.Kpse, mut file: Lines, banner: str) needs { Io } fails { Unusable } {
+    x.out.say("$banner\n")
+    let more = x.troff_page(mut t, mut kpse, mut file)?
+    while more {
+        t.slant = 0.0f32
+        t.height = 0.0f32
+        t.any_text = false
+        t.any_graphics = false
+        t.text = TroffText {}
+        x.out.say("begingroup save _C,_D,_p,_r,_s,_n; picture _p; _p=nullpicture;\n")
+        more = x.troff_page(mut t, mut kpse, mut file)?
+        x.finish_troff(mut t)
+        x.out.say("_p endgroup\nmpxbreak\n")
+    }
+}
+
+/// Does what the file says up to the next page. Whether there is one.
+fn Pictures.troff_page(mut x: Pictures, mut t: Troff, mut kpse: kpath.Kpse, mut file: Lines) -> bool needs { Io } fails { Unusable } {
+    t.h = 0
+    t.v = 0
+    while file.next() {
+        x.line += 2
+        let c = Cursor { text: file.line.clone() }
+        while c.at < c.text.len() {
+            let o = c.text[c.at]
+            c.at += 1
+            match o {
+                ' ' | '\t' | 'w' => ()
+                's' => { t.size = c.float(); t.size = t.scaled(t.size) }
+                'f' => {
+                    let n = c.int()
+                    t.font = .None
+                    for f in 0..t.fonts.len() { if t.fonts[f].number == n { t.font = .Some(f); break } }
+                    if t.font is .None { fail Unusable { why: "Bad font setting" } }
+                }
+                'c' => { if c.at == c.text.len() { fail Unusable { why: "Bad c command in troff output" } }; x.troff_char(mut t, mut kpse, c.take(1))? }
+                'C' => { let from = c.at; c.skip_word(); let n = c.at - from; c.at = from; x.troff_char(mut t, mut kpse, c.take(n))? }
+                'N' => { let n = c.int(); x.troff_code(mut t, t.current()?, n) }
+                'H' => t.h = c.int()
+                'V' => t.v = c.int()
+                'h' => t.h += c.int()
+                'v' => t.v += c.int()
+                'p' => return true
+                'n' => { c.int(); c.int() }
+                'D' => { x.troff_graphic(mut t, mut c)?; break }
+                'x' => { if !x.troff_control(mut t, mut kpse, mut c)? { return false }; break }
+                '#' | 'F' | 'm' => break
+                'u' => fail Unusable { why: "Bad command in troff output\nchange the DESC file for your GROFF PostScript device, remove tcommand" }
+                't' => { let from = c.at; c.skip_word(); x.troff_word(mut t, c.text[from..c.at].to_vec())? }
+                _ => {
+                    if !is_digit(o) { fail Unusable { why: "Bad command in troff output" } }
+                    if !is_digit(c.peek()) || c.at + 1 >= c.text.len() { fail Unusable { why: "Bad nnc command in troff output" } }
+                    t.h += (10 * (o - '0') + c.peek() - '0').to_i64()
+                    c.at += 1
+                    x.troff_char(mut t, mut kpse, c.take(1))?
+                }
+            }
+            if c.lost { fail Unusable { why: "Bad command in troff output" } }
+        }
+    }
+    false
+}
+
+fn Cursor.take(mut c: Cursor, n: u64) -> str { let from = c.at; c.at += n; std.text.from_utf8_lossy(c.text[from..c.at]) }
+fn Troff.current(t: Troff) -> u64 fails { Unusable } { t.font ?? { fail Unusable { why: "Bad font setting" } } }
+/// Sizes of `groff` are in other units.
+fn Troff.scaled(t: Troff, n: f32) -> f32 { if t.scale == 0.0f32 { n } else if t.unit != 0.0f32 { n * t.unit } else { n / t.scale } }
+
+/// A command for the device: false if it is to stop.
+fn Pictures.troff_control(mut x: Pictures, mut t: Troff, mut kpse: kpath.Kpse, mut c: Cursor) -> bool needs { Io } fails { Unusable } {
+    let all = c.rest()
+    c.skip_gap()
+    let o = c.peek()
+    if o == 's' { return false }
+    if o != 'r' && o != 'f' && o != 'H' && o != 'S' { return true }
+    c.at += 1
+    c.skip_word()
+    match o {
+        'r' => {
+            if t.unit != 0.0f32 { fail Unusable { why: "Attempt to reset resolution" } }
+            let n = c.float()
+            if n <= 0.0f32 { fail Unusable { why: "Bad resolution: x $all" } }
+            t.unit = 72.0f32 / n
+        }
+        'f' => {
+            let n = c.int()
+            if c.lost { fail Unusable { why: "Bad font def: x $all" } }
+            c.skip_gap()
+            t.mount(mut x, mut kpse, n, c.rest())?
+        }
+        'H' => { t.height = t.scaled(c.float()); if t.height == t.size { t.height = 0.0f32 } }
+        _ => {
+            let angle = c.float() * (3.14159265358979323846f32 / 180.0f32)
+            let (sin, cos) = (0.0f64, 0.0f64)
+            Math.sin_cos(angle.to_f64(), mut sin, mut cos)
+            if cos.to_f32().abs().to_f64() < 1e-4 { fail Unusable { why: "Excessive slant" } }
+            t.slant = sin.to_f32() / cos.to_f32()
+        }
+    }
+    true
+}
+
+fn Troff.width(t: Troff, f: u64, c: i64) -> f32 {
+    let i = c - t.fonts[f].metrics.first
+    if i >= 0 && i.to_u64() < t.fonts[f].metrics.widths.len() { t.fonts[f].metrics.widths[i.to_u64()].to_f32() } else { 0.0f32 }
+}
+
+/// What comes before the first text on a page, and before the first in a font.
+fn Pictures.troff_font(mut x: Pictures, mut t: Troff, f: u64) needs { Io } {
+    if !t.any_text {
+        t.any_text = true
+        for g in 0..t.fonts.len() { t.fonts[g].used = false }
+        x.out.say(PLACE_TEXT)
+    }
+    if !t.fonts[f].used { t.fonts[f].used = true; x.out.font(f, t.fonts[f].tex) }
+}
+
+/// Sets the character with number `c` in the font `f`.
+fn Pictures.troff_code(mut x: Pictures, mut t: Troff, f: u64, c: i64) needs { Io } {
+    let (h, v) = (t.h.to_f32(), t.v.to_f32())
+    for (code, right, down) in t.fonts[f].shifts {
+        if code != c { continue }
+        h = std.f32.fma(t.size / t.unit, right, h)
+        v = std.f32.fma(t.size / t.unit, down, v)
+        break
+    }
+    if (h - t.text.end).abs() >= 1.0f32 || (v - t.text.v).abs() >= 1.0f32 || t.text.font != .Some(f) || t.size != t.text.size {
+        x.finish_troff(mut t)
+        x.troff_font(mut t, f)
+        x.out.say("_s((")
+        x.out.column = 3
+        t.text = TroffText { font: .Some(f), size: t.size, from: h, v }
+    }
+    x.out.char((c & 255).to_u8())
+    t.text.end = h + t.width(f, c)
+}
+
+/// Sets a word of `groff`.
+fn Pictures.troff_word(mut x: Pictures, mut t: Troff, word: Vec<u8>) needs { Io } fails { Unusable } {
+    if word.is_empty() { return }
+    let f = t.current()?
+    let h = t.h.to_f32()
+    for i in 0..word.len() {
+        let c = word[i].to_i64()
+        if i == 0 { x.troff_code(mut t, f, c) } else { x.out.char(word[i]) }
+        h += t.width(f, c)
+    }
+    t.h = std.f64.floor(h.to_f64() + 0.5).to_i64()
+    x.finish_troff(mut t)
+}
+
+/// Sets the character that troff calls `name`, which may be in one of the special fonts, or made by a macro.
+fn Pictures.troff_char(mut x: Pictures, mut t: Troff, mut kpse: kpath.Kpse, name: str) needs { Io } fails { Unusable } {
+    if name.is_empty() || is_gap(name.byte(0)) { return }
+    let found: Option<(u64, i64)> = .None
+    if t.font is .Some(f) && t.fonts[f].chars is .Some(chars) && chars.get_cloned(name) is .Some(c) { found = .Some((f, c)) }
+    if found is .None { for f in t.special { if t.fonts[f].chars is .Some(chars) && chars.get_cloned(name) is .Some(c) { found = .Some((f, c)); break } } }
+    let (f, c) = found ?? { fail Unusable { why: "There is no character $name" } }
+    if t.groff || c > 2 { x.troff_code(mut t, f, c); return }
+    x.finish_troff(mut t)
+    x.troff_font(mut t, f)
+    if t.macros.get_cloned(name) is .None { t.macros.insert(name.clone(), x.troff_macro(mut kpse, name)?) }
+    let called = t.macros.get_cloned(name) ?? ""
+    x.out.say("_s($called(_n$f),")
+    x.out.num((t.size.to_f64() / t.fonts[f].design) * 1.00375, 5)
+    x.out.say(",")
+    x.out.num((t.h.to_f32() * t.unit).to_f64() / 100.0, 4)
+    x.out.say(",")
+    x.out.num(TROFF_TOP.to_f64() - (t.v.to_f32() * t.unit).to_f64(), 4)
+    x.out.say(")")
+    x.troff_transform(t)
+}
+
+/// Copies the macro for a character to the file, and gives back what it is called.
+fn Pictures.troff_macro(mut x: Pictures, mut kpse: kpath.Kpse, name: str) -> str needs { Io } fails { Unusable } {
+    // names that a file system without cases would mix up have another one
+    let file = match name { "ao" => "ao.x", "lh" => "lh.x", "~=" => "twiddle", _ => name.clone() }
+    let path = kpse.find(file, .Mpsupport, true) ?? kpse.find("charlib/$file", .Mpsupport, true) ?? { fail Unusable { why: "No vardef in charlib/$name" } }
+    let text = std.text.from_utf8_lossy(read_file(path) ?? [])
+    let at = text.find("vardef ") ?? { fail Unusable { why: "No vardef in charlib/$name" } }
+    let end = std.bytes.find_byte(text, at, text.len(), '(')
+    if end == text.len() { fail Unusable { why: "vardef in charlib/$name has no arguments" } }
+    x.out.say(text)
+    text[at + 7..end].clone()
+}
+
+fn Pictures.finish_troff(mut x: Pictures, mut t: Troff) needs { Io } {
+    let f = t.text.font ?? return
+    let size = t.text.size.to_f64() / t.fonts[f].design
+    let across = (t.text.from * t.unit).to_f64()
+    let up = TROFF_TOP.to_f64() - (t.text.v * t.unit).to_f64()
+    if across.abs() >= 4096.0 || up.abs() >= 4096.0 || size >= 4096.0 || size < 0.0 {
+        x.warn("text out of range ignored")
+        x.out.end_string(67)
+    } else { x.out.end_string(47) }
+    x.out.say("), _n$f,")
+    x.out.num(size * 1.00375, 5)
+    x.out.say(",")
+    x.out.num(across / 100.0, 4)
+    x.out.say(",")
+    x.out.num(up, 4)
+    x.out.say(")")
+    x.troff_transform(t)
+    t.text.font = .None
+}
+
+fn Pictures.troff_transform(mut x: Pictures, t: Troff) {
+    x.out.say("(")
+    if t.slant != 0.0f32 { x.out.say(" slanted"); x.out.num(t.slant.to_f64(), 5) }
+    if t.height != t.size && t.height != 0.0f32 && t.size != 0.0f32 { x.out.say(" yscaled"); x.out.num((t.height / t.size).to_f64(), 4) }
+    x.out.say(");\n")
+}
+
+// Drawings.
+
+fn Pictures.troff_point(mut x: Pictures, t: Troff, h: f64, v: f64) { x.out.say("("); x.out.num(h * t.unit.to_f64(), 3); x.out.say(","); x.out.num(v * t.unit.to_f64(), 3); x.out.say(")") }
+/// Where the pen is.
+fn Pictures.troff_here(mut x: Pictures, t: Troff) { x.out.say("("); x.out.num((t.gx * t.unit).to_f64(), 3); x.out.say(","); x.out.num((t.gy * t.unit).to_f64(), 3); x.out.say(")") }
+
+fn Pictures.troff_graphic(mut x: Pictures, mut t: Troff, mut c: Cursor) needs { Io } fails { Unusable } {
+    let all = c.text[c.at - 1..].to_vec()
+    let bad = Unusable { why: "Bad argument in ${std.text.from_utf8_lossy(all)}" }
+    x.finish_troff(mut t)
+    // sets a color to fill with
+    if all.len() > 2 && all[1] == 'F' && all[2] == 'd' { return }
+    t.gx = t.h.to_f32()
+    t.gy = TROFF_TOP / t.unit - t.v.to_f32()
+    if !t.any_graphics {
+        t.any_graphics = true
+        x.out.say("vardef _D(expr _d)expr _q =\n addto _p doublepath _q withpen pencircle scaled _d; enddef;\n")
+    }
+    x.out.say("_D(")
+    x.out.num(TROFF_LINE * t.size.to_f64(), 4)
+    x.out.say(") ")
+    let o = c.peek()
+    c.at += 1
+    match o {
+        'c' | 'e' => {
+            let a = c.float()
+            let b = if o == 'c' { a } else { c.float() }
+            if c.lost { fail bad }
+            x.out.say("makepath(pencircle xscaled ")
+            x.out.num((a * t.unit).to_f64(), 3)
+            x.out.say("\n yscaled ")
+            x.out.num((b * t.unit).to_f64(), 3)
+            x.out.say(" shifted (")
+            x.out.num((t.gx.to_f64() + 0.5 * a.to_f64()) * t.unit.to_f64(), 3)
+            x.out.say(",")
+            x.out.num((t.gy * t.unit).to_f64(), 3)
+            x.out.say("));\n")
+            t.gx += a
+        }
+        'a' | 'A' => {
+            if o == 'A' { x.out.say("reverse ") }
+            let (h1, v1, h2, v2) = (c.float(), c.float(), c.float(), c.float())
+            if c.lost { fail bad }
+            x.troff_arc(mut t, [t.gx + h1, t.gy - v1], [-h1, v1], [h2, -v2])
+        }
+        'l' | 'p' => {
+            loop {
+                x.troff_here(t)
+                let (h, v) = (c.float(), c.float())
+                if c.lost { break }
+                t.gx += h
+                t.gy -= v
+                x.out.say("--\n")
+            }
+            x.out.say(";\n")
+        }
+        'q' | '~' => {
+            if o == '~' { x.troff_here(t); x.out.say("--") }
+            while x.troff_spline(mut t, mut c)? {}
+            if o == '~' { x.out.say("--"); x.troff_here(t) }
+            x.out.say(";\n")
+        }
+        _ => fail Unusable { why: "Unknown drawing function ${std.text.from_utf8_lossy(all)}" }
+    }
+    t.h = std.f64.floor(t.gx.to_f64() + 0.5).to_i64()
+    t.v = std.f64.floor(TROFF_TOP.to_f64() / t.unit.to_f64() + 0.5 - t.gy.to_f64()).to_i64()
+}
+
+/// Draws a piece of a quadratic spline, between the middles of two steps. Whether another one follows.
+fn Pictures.troff_spline(mut x: Pictures, mut t: Troff, mut c: Cursor) -> bool fails { Unusable } {
+    let (h, v) = (c.float(), c.float())
+    if c.lost { fail Unusable { why: "Missing spline increments" } }
+    x.troff_point(t, t.gx.to_f64() + 0.5 * h.to_f64(), t.gy.to_f64() - 0.5 * v.to_f64())
+    t.gx += h
+    t.gy -= v
+    let next = c.at
+    let (h2, v2) = (c.float(), c.float())
+    if c.lost { return false }
+    c.at = next
+    x.out.say("..\ncontrols ")
+    x.troff_point(t, t.gx.to_f64() - h.to_f64() / 6.0, t.gy.to_f64() + v.to_f64() / 6.0)
+    x.out.say(" and ")
+    x.troff_point(t, t.gx.to_f64() + h2.to_f64() / 6.0, t.gy.to_f64() - v2.to_f64() / 6.0)
+    x.out.say("..\n")
+    true
+}
+
+/// Draws an arc about `center`, counterclockwise from one radius to the other.
+fn Pictures.troff_arc(mut x: Pictures, mut t: Troff, center: [f32; 2], a: [f32; 2], b: [f32; 2]) needs { Io } {
+    let from = circle_time(Math.atan2(a[1].to_f64(), a[0].to_f64()).to_f32())
+    let to = circle_time(Math.atan2(b[1].to_f64(), b[0].to_f64()).to_f32())
+    if to < from { to += 8.0f32 }
+    x.out.say("subpath (")
+    x.out.num(from.to_f64(), 5)
+    x.out.say(",")
+    x.out.num(to.to_f64(), 5)
+    x.out.say(") of\n makepath(pencircle scaled ")
+    x.out.num(2.0 * std.f64.sqrt(std.f32.fma(a[0], a[0], a[1] * a[1]).to_f64()) * t.unit.to_f64(), 3)
+    x.out.say(" shifted (")
+    x.out.num((center[0] * t.unit).to_f64(), 3)
+    x.out.say(",")
+    x.out.num((center[1] * t.unit).to_f64(), 3)
+    x.out.say("));\n")
+    t.gx = center[0] + b[0]
+    t.gy = center[1] + b[1]
+}
+
+/// The angle that one step of time on `makepath pencircle` covers.
+const EIGHTH: f32 = 0.785398163397448309616f32
+
+/// The time at which `makepath pencircle` is nearest to the angle `a`.
+fn circle_time(a: f32) -> f32 needs { Math } {
+    let t = a / EIGHTH
+    for _ in 0..2 { t += (a - circle_angle(t)) / EIGHTH }
+    t
+}
+
+/// The direction of the point at time `t`, by the control points of the first eighth of the circle.
+fn circle_angle(t: f32) -> f32 needs { Math } {
+    let whole = std.f64.floor(t.to_f64()).to_f32()
+    let y = cubic([0.0f32, 0.2652164899f32, 0.5195704026f32, 0.7071067812f32], t - whole)
+    let x = cubic([1.0f32, 1.0f32, 0.8946431597f32, 0.7071067812f32], t - whole)
+    std.f32.fma(whole, EIGHTH, Math.atan((y / x).to_f64()).to_f32())
+}
+
+fn cubic(given: [f32; 4], t: f32) -> f32 {
+    let z = given
+    for n in 0u64..3 { for k in 0u64..3 - n { z[k] = std.f32.fma(t, z[k + 1] - z[k], z[k]) } }
+    z[0]
+}

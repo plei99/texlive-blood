@@ -2,9 +2,20 @@
 import os
 import re
 import mf
+import troff
 from run import ROOT
 
 CLOCK = {'SOURCE_DATE_EPOCH': '1700000000', 'FORCE_SOURCE_DATE': '1', 'TZ': 'UTC', 'TEX': os.path.join(ROOT, 'texlive-release/bin/universal-darwin/tex')}
+
+
+INTERVALS = r'''
+def ends(expr x) = show interval_get_left_endpoint x, interval_get_right_endpoint x; enddef; def span = interval_set enddef;
+for x = 1/3, span(1,2), span(-1,1), span(-3,-2), span(0,1), span(-4,0), 0, .1, 7.5, -2.25: ends(x); ends(abs x); ends(floor x); ends(sqrt x); ends(mexp x); ends(mlog x); ends(sind x); ends(cosd x); ends(sind (90x)); ends(cosd (90x)); ends(round x); show odd x;
+for y = 1/3, span(1,2), span(-1,1), span(-3,-2), span(0,1), span(-4,0), 5, .1: show x, y; ends(x + y); ends(x - y); ends(x * y); if not (y = 0): ends(x / y); ends(x mod y); ends(y div 2); fi ends(x ++ y); ends(y +-+ x); ends(angle(x, y)); show x < y, x = y, x <= y, x > y, x >= y, x <> y; ends(max(x, y)); ends(.3[x, y]); endfor endfor
+path p[]; p1 = (0,0)..(20,40)..(60,30); p2 = (0,0){up}..{right}(40,40); p3 = (0,0){dir 100}..{dir 3}(3,17); p4 = (0,0)..tension 1.3..(5,6)..tension atleast 2..(8,4)..controls (1,2) and (3,3)..(4,5)..cycle; p5 = (0,0){curl 3}..(5,9)..{curl .2}(20,1); p6 = (span(0,1),0)..(10,span(9,10))..cycle;
+for i = 1 upto 6: show p[i]; for t = 0 upto 2: ends(xpart postcontrol t of p[i]); ends(ypart precontrol t of p[i]); endfor show arclength p[i], directiontime (1,1) of p[i]; show p[i] intersectiontimes p1; endfor
+x = span(1,2) * y; 3 = y; ends(x); 3a + b = span(6,7); showdependencies; b = 2; ends(a); numberprecision := 10; ends(1/3); ends(sqrt 2); ends(2 ++ 3); show 1/3; numberprecision := 200; ends(1/3); ends(mexp 300); show sind 30;
+'''
 
 
 def mask(data):
@@ -12,6 +23,7 @@ def mask(data):
     address = b'\n?'.join(re.escape(bytes([c])) for c in b'CAPSULE0x')
     data = re.sub(address + rb'(\n?[0-9a-f]){9}', lambda m: b'CAPSULE' + b'\n' * m.group().count(b'\n'), data)
     data = data.replace(os.path.join(ROOT, 'texlive-release/bin/universal-darwin').encode(), b'BIN')
+    data = re.sub(rb'(?<=\n)( ?)D\(', rb'\1_D(', data)
     return re.sub(rb'mp[0-9A-Za-z]{6}(?=\.(tex|log|dvi))', b'mpXXXXXX', data)
 
 
@@ -73,7 +85,7 @@ beginfig(2) drawoptions(withcolor (.2,.9,1.4,0)); draw (-10,-20)--(30,40); draw 
 clip currentpicture to unitsquare scaled 10; setbounds currentpicture to unitsquare scaled 50; draw (1,1) withcolor (0,.5,1,1); fill unitsquare withgreyscale .3; endfig; beginfig(3) endfig;
 linejoin := 0; linecap := 0; miterlimit := 4; beginfig(4) draw (0,0)--(3,3)--(0,1); draw btex x etex withprescript "a" withpostscript "b"; fill unitsquare withcolor .3 withprescript "a" withpostscript "b"; endfig;
 '''
-SYSTEMS = ('double', 'decimal', 'binary')
+SYSTEMS = ('double', 'decimal', 'binary', 'interval')
 NUMBERS = r'''
 show 1e5, 1.5e-3, 2E+2, 3e, 4.e1, .5e1, 1e400, 1e-400, 1e300*1e10, 5000000000000000000, 100000/3, 1/3, 2/3, 1e-7, 123456789012345678;
 show uniformdeviate 1, uniformdeviate 10, uniformdeviate -3, normaldeviate, normaldeviate, uniformdeviate 1e10; randomseed := 77; show uniformdeviate 1, normaldeviate, uniformdeviate 0;
@@ -142,15 +154,18 @@ def cases():
         yield run('svg pens %d' % p, svg + PENS + 'end\n')
         for f in ('cmr10', 'ptmr8r', 'ptmri8r', 'ecrm1000', 'pplri8t', 'nofont'):
             yield run('svg font %s %d' % (f, p), svg + 'beginfig(1) for i = %s: draw char i infont "%s" shifted (10i,0); endfor endfig; end\n' % ('33 upto 126' if p == 3 and f[:3] == 'ptm' else '0 upto 255', f))      # a glyph that is not there ends the release
+    yield run('interval ends', INTERVALS + 'end\n', ['-numbersystem=interval', '-interaction=scrollmode'])
     for system in SYSTEMS:
         for name, body in (('errors', mf.ERRORS), ('equations', mf.EQUATIONS), ('paths', mf.PATHS), ('transforms', mf.TRANSFORMS), ('drawing', DRAWING), ('parts', PARTS), ('numbers', NUMBERS)):
             trace = 'randomseed := 5; tracingall; tracingonline := 0; '
-            if system in ('decimal', 'binary'):
+            if system != 'double':
                 # The release aborts on the envelope of a pen with corners in `decimal`, and on tracingspecs in
                 # `binary`; with fewer than eight digits its times of intersections go wrong. In `binary` the points of
                 # a path can have a thousand digits, when their memory was first used by plain.mp.
-                body = ';'.join(x for x in body.split(';') if not any(w in x for w in ('envelope', 'pensquare', 'makepen', 'penrazor') + (('evenly',) if system == 'binary' else ()))).replace('numberprecision := 5;', 'numberprecision := 12;')
+                body = ';'.join(x for x in body.split(';') if not any(w in x for w in ('envelope', 'pensquare', 'makepen', 'penrazor') + (('evenly',) if system in ('binary', 'interval') else ()))).replace('numberprecision := 5;', 'numberprecision := 12;')
                 trace += 'tracingspecs := 0; '
+            if system == 'interval':        # it is computed, and then something else is given back
+                body = re.sub(r'uniformdeviate', 'floor', body)
             yield run('%s %s' % (system, name), 'randomseed := 5;' + body + 'end\n', ['-numbersystem=' + system, '-interaction=scrollmode'])
             yield run('%s %s figure' % (system, name), trace + 'beginfig(1)' + body + 'endfig; end\n', ['-numbersystem=' + system, '-interaction=scrollmode'])
     for i, (name, body) in enumerate(STOPS):
@@ -165,3 +180,5 @@ def cases():
         yield run('kerns %s %s' % v, mf.KERNS % v + 'end\n')
     for font in ('cmr10', 'cmex10', 'cmti10', 'cmsy7', 'logo10', 'manfnt', 'msam10', 'rsfs10'):
         yield ('mfplain ' + font, {}, ['-mem=mfplain', '\\mode := proof; prologues := 1; batchmode; input ' + font], CLOCK)
+    for name, files, args, env in troff.cases():
+        yield (name, files, args, dict(CLOCK, **env))

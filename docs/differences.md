@@ -26,7 +26,7 @@ these groups.
 | `dviconcat`, `dviselect` | A special of nearly 2^32 bytes makes them write a file of 1 GB. |
 | `dvilj*` | Characters above 255 index past the end of a font's table; missing Japanese fonts print uninitialised memory. |
 | `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
-| `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. |
+| `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. With `-numbersystem=interval`, `uniformdeviate` gives back something that was never computed. For troff, calls the macro for lines `D` though it defines `_D`, takes the absolute value where it means to round down (so arcs with negative angles come out wrong), and crashes on characters made by a macro of `charlib`. |
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. |
 | `dvips` | A message about a missing figure cuts its name off after 500 characters. |
 | `xdvipdfmx` | Fixed limits on the DVI and PostScript stacks, Type 1 stems and charstrings, ligatures, long names; vertical text in some fonts writes uninitialised memory; `-M` without a file crashes; a failed converter leaves temporary files and is not reported as one. |
@@ -60,7 +60,7 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 
 ## Not there yet
 
-- `mpost`: PNG output, `-numbersystem=interval`, labels set by troff.
+- `mpost`: PNG output.
 - `mf`: the window that shows characters on the screen (`mf-nowin` is complete).
 - `xdvipsk`: Lua callbacks, OpenType and CID fonts, PNG, JPEG and TIFF images.
 - `ttf2pk`: hinted glyphs may differ by single pixels.
