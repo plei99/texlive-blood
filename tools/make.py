@@ -27,7 +27,7 @@ NAMES = {
     'webtools': '''afm2pl ctangle ctie ctwill ctwill-refsort ctwill-twinx cweave mag odvicopy odvitype ofm2opl omfonts
                  opl2ofm otangle otp2ocp outocp ovf2ovp ovp2ovf patgen pktest pooltype tie twill wofm2opl wopl2ofm
                  wovf2ovp'''.split(),
-    'texttools': '''autosp axohelp bg5conv bibtex8 cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
+    'texttools': '''autosp axohelp bg5conv bibtex8 bibtexu cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
                   msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc upmendex vlna xml2pmx'''.split(),
     'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp

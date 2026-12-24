@@ -14,6 +14,8 @@ these groups.
 
 | Program | What the original does |
 |---|---|
+| `bibtex` | An error in the line of a style that holds `read` shows a piece of the database in place of the line; `int.to.str$` garbles -2147483648. |
+| `bibtexu` | `change.case$` loses or repeats the end of a string when a letter's other case has another number of bytes, and prints `Error in icu_toUChars` for an accented letter after a colon. Bytes that are not UTF-8 make it print debugging lines. |
 | `ttf2pk` | The release's arm64 binary leaves glyphs blank (`%` and `&` of Gentium at 100 dpi). The same source built locally draws them, and so does ours. |
 | `ttf2pk` | Prints glyph numbers from uninitialised memory for fonts without glyph names. |
 | `ttf2tfm` | Reads past a table of 257 entries, and may list glyphs above 256 or not. |
@@ -51,7 +53,7 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 
 ## Versions
 
-- `upmendex` sorts with the system's ICU, so its log names another version of ICU. The index is the same.
+- `upmendex` and `bibtexu` sort with the system's ICU, so their logs name another version of ICU. The output is the same.
 
 ## Not there yet
 
@@ -62,3 +64,4 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 - `xdvipdfmx`: `--kpathsea-debug` does nothing.
 - `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` always finishes a cycle, and count and line hooks may run a few times more or less.
+- `bibtex8`, `bibtexu`: `--trace` and most of `--debug` do nothing.

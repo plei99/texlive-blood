@@ -1,5 +1,6 @@
 """Upmendex parity suite: upstream tests (upmendex, icu, pprec, nest), multi-script collation, options, and errors."""
 import os
+import re
 from run import ROOT
 
 TESTS = os.path.join(ROOT, 'vendor/texlive-20260301-source/texk/upmendex/tests')
@@ -110,3 +111,8 @@ def cases():
     yield 'opt-p-odd', {'a.idx': MULTI_IDX, 'a.log': '[1] [14]'}, ['-p', 'odd', 'a.idx'], {}
     yield 'err-missing-idx', {}, ['nonexistent.idx'], {}
     yield 'err-missing-sty', {'a.idx': MULTI_IDX}, ['-s', 'nonexistent.ist', 'a.idx'], {}
+
+
+def mask(b):
+    """The version of ICU: the system's here, TeX Live's in the reference."""
+    return re.sub(rb"ICU( version)? [0-9.]+", b"ICU", b)
