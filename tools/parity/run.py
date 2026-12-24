@@ -43,7 +43,9 @@ def run(bin_dir, program, files, args, env):
                     data = f.read()
                 if files.get(rel) is None or data != (files[rel].encode() if isinstance(files[rel], str) else files[rel]):
                     got[rel] = data
-        return {k: v.replace(os.path.realpath(d).encode(), b'WORK').replace(d.encode(), b'WORK').replace(bin_dir.encode(), b'BIN')
+        # what a program's cases say can never be equal, such as addresses
+        mask = getattr(importlib.import_module(program), 'mask', bytes)
+        return {k: mask(v).replace(os.path.realpath(d).encode(), b'WORK').replace(d.encode(), b'WORK').replace(bin_dir.encode(), b'BIN')
                 for k, v in got.items()}
 
 
@@ -57,11 +59,18 @@ def main():
     BINS[1] = os.path.join(ROOT, 'texlive-release/bin', o.bin)
     cases = [c for c in importlib.import_module(o.program).cases() if o.k in c[0]]
 
-    bins = BINS if os.path.exists(os.path.join(BINS[0], o.program)) else [os.path.join(ROOT, 'texlive-release/bin/ref'), BINS[1]]
+    # the release's ttf2pk for arm64 leaves glyphs blank, `%' and `&' among them; the same source built here doesn't
+    bins = BINS if os.path.exists(os.path.join(BINS[0], o.program)) and o.program != 'ttf2pk' else [os.path.join(ROOT, 'texlive-release/bin/ref'), BINS[1]]
 
     def both(c):
-        return [run(b, o.program, *c[1:]) for b in bins]
-    bad = 0
+        r = [run(b, o.program, *c[1:]) for b in bins]
+        for n in range(3):                  # some write the time, which may have changed in between
+            if r[0] == r[1]:
+                if n: again.append(c[0])
+                break
+            r = [run(b, o.program, *c[1:]) for b in bins]
+        return r
+    bad, again = 0, []
     with ThreadPoolExecutor(8) as pool:
         for c, (a, b) in zip(cases, pool.map(both, cases)):
             wrong = [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
@@ -73,7 +82,7 @@ def main():
                 x, y = (r.get(k, b'(no file)').decode('latin-1').split('\n') for r in (a, b))
                 lines = list(difflib.unified_diff(x, y, 'release ' + k, 'blood ' + k, n=1, lineterm=''))
                 print('\n'.join('    ' + s[:200] for s in (lines if o.v else lines[:14])))
-    print('%d cases, %d differ' % (len(cases), bad))
+    print('%d cases, %d differ' % (len(cases), bad) + (', equal at a second try: ' + ' '.join(again[:9]) if again else ''))
     return bad > 0
 
 

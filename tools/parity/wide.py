@@ -19,15 +19,37 @@ RUNS = {
     'otfinfo': ('sfnt', ['-s F', '-f F', '-u F', '-g F', '-i F', '-z F', '-t F', '-p F']),
     'otftotfm': ('sfnt', ['-e E --no-updmap --no-type1 --pl F']),
     'ttf2tfm': ('ttf', ['F O', '-q -u F O']), 'mmpfb': ('pfb', ['-w 500 F']),
-    'dv2dt': ('dvi', ['F O']), 'dt2dv': ('dt', ['F O']), 'dvitype': ('dvi', ['F']), 'odvitype': ('dvi', ['F']), 'bbox': ('eps', ['F']),
-    'odvicopy': ('dvi', ['F O']), 'dvitodvi': ('dvi', ['-q 2:0(5cm,1cm),1(3cm,2cm) F O', '-q 0 F O']), 'dvibook': ('dvi', ['F O']),
-    'dviselect': ('dvi', ['-i F -o O 1:3']), 'dviconcat': ('dvi', ['-o O F F']), 'dvispc': ('dvi', ['-a F', '-s F', '-c F O', '-d F']),
-    'dvi2tty': ('dvi', ['-q F', '-w100 -q F']), 'dvipos': ('dvi', ['F']), 'disdvi': ('dvi', ['F']), 'chkdvifont': ('dvi', ['F']),
-    'dvilj': ('dvi', ['-eO -q F']), 'dvilj4': ('dvi', ['-eO -q F']), 'dvilj2p': ('dvi', ['-eO -q F']), 'dvidvi': ('dvi', ['F O', '-m 2:0,1 F O']),
+    'dv2dt': ('dvi', ['F O']), 'dt2dv': ('dt', ['F O']),
+    'dvitype': ('dvi', ['F', '-output-level=2 -max-pages=3 F']), 'odvitype': ('dvi', ['F']),
+    'bbox': ('img', ['F', '-l F', '-r 300 F']),
+    'epsffit': ('eps', ['0 0 500 700 F O', '-c -a 10 10 400 600 F O', '-r -m 0 0 300 400 F O']),
+    'odvicopy': ('dvi', ['F O']),
+    'dvitodvi': ('dvi', ['-q 2:0(5cm,1cm),1(3cm,2cm) F O', '-q 0 F O']),
+    'dvibook': ('dvi', ['F O', '-s4 -q F O', '-r -q F O']),
+    'dviselect': ('dvi', ['-i F -o O 1:3', '-s -i F -o O =1:2']),
+    'dviconcat': ('dvi', ['-o O F F']),
+    'dvispc': ('dvi', ['-a F', '-s F', '-c F O', '-d F']),
+    'dvi2tty': ('dvi', ['-q F', '-w100 -q F', '-b -q F']),
+    'dvipos': ('dvi', ['F', '-b -o O F']),
+    'disdvi': ('dvi', ['F']),
+    'chkdvifont': ('dvi', ['F', '-c F', '-s F']),
+    'dvilj': ('dvi', ['-eO -q F', '-r -eO -q F']),
+    'dvilj4': ('dvi', ['-eO -q F', '-r -eO -q F']),
+    'dvilj2p': ('dvi', ['-eO -q F', '-r -eO -q F']),
+    'dvilj4l': ('dvi', ['-eO -q F', '-r -eO -q F']),
+    'dvidvi': ('dvi', ['F O', '-m 2:0,1 F O']),
     'detex': ('tex', ['F', '-l F', '-w F', '-n F', '-1 F']), 'chktex': ('tex', ['-q F', '-v0 F']), 'lacheck': ('tex', ['F']),
-    'vlna': ('texcopy', ['F']), 'psselect': ('ps', ['-r F O', '-p1,2 F O']), 'psbook': ('ps', ['F O', '-s4 F O']),
-    'psnup': ('ps', ['-2 F O', '-4 F O']), 'pstops': ('ps', ['2:0L@.7(21cm,0)+1L@.7(21cm,14.85cm) F O']),
-    'psresize': ('ps', ['-pa4 -Pletter F O']),
+    'vlna': ('texcopy', ['F']),
+    'psselect': ('ps', ['-r F O', '-p1,2 F O', '-e F O', '-o F O']),
+    'psbook': ('ps', ['F O', '-s4 F O']),
+    'psnup': ('ps', ['-2 F O', '-4 F O', '-q -2 -d F O']),
+    'pstops': ('ps', ['2:0L@.7(21cm,0)+1L@.7(21cm,14.85cm) F O', '-q 4:0@.7(0,14.85cm)+1@.7(10.5cm,14.85cm)+2@.7(0,0)+3@.7(10.5cm,0) F O']),
+    'psresize': ('ps', ['-pa4 -Pletter F O', '-q -pa5 -Pa4 F O']),
+    'ps2pk': ('pfb', ['-X300 F O', '-X600 F O']),
+    'gsftopk': ('tfm', ['-t S', 'S 600']),
+    'mf-nowin': ('mf', ['-interaction=nonstopmode \\mode:=ljfour;input F', '-interaction=nonstopmode \\mode:=proof;mag:=2;input F']),
+    'mpost': ('mp', ['-interaction=nonstopmode F', '-interaction=nonstopmode -s prologues=3 F']),
+    'pk2bm': ('pk', ['-c 65 F', '-b -c 65 F', '-h -c 97 F', '-W80 -H80 -c 65 F']),
 }
 
 
@@ -62,14 +84,18 @@ def tool(p):
 
 def prepare(d, needed=None):
     """Input files of each kind."""
-    want = set(needed) if needed is not None else {'pfb', 'otf', 'ttf', 'sfnt', 'tex', 'texcopy', 'eps', 'dvi', 'pfa', 't1', 'mac', 'dt', 'ps'}
+    want = set(needed) if needed is not None else {'pfb', 'otf', 'ttf', 'sfnt', 'tex', 'texcopy', 'eps', 'img', 'tfm', 'pk', 'dvi', 'pfa', 't1', 'mac', 'dt', 'ps'}
     k = {}
-    if want & {'pfb', 'pfa', 't1', 'mac'}: k['pfb'] = find('.pfb')
+    if want & {'pfb', 'pfa', 't1', 'mac', 'pk'}: k['pfb'] = find('.pfb')
     if want & {'otf', 'sfnt'}: k['otf'] = find('.otf')
     if want & {'ttf', 'sfnt'}: k['ttf'] = find('.ttf')
     if 'sfnt' in want: k['sfnt'] = k['otf'] + k['ttf']
     if want & {'tex', 'texcopy'}: k['tex'] = find('.tex', '.sty', '.ltx'); k['texcopy'] = k['tex']
-    if 'eps' in want: k['eps'] = find('.eps')
+    if want & {'eps', 'img'}: k['eps'] = find('.eps')
+    if 'img' in want: k['img'] = k['eps'] + find('.pbm', '.ppm')
+    if 'mf' in want: k['mf'] = find('.mf')
+    if 'mp' in want: k['mp'] = find('.mp')
+    if 'tfm' in want: k['tfm'] = find('.tfm')
     if want & {'dvi', 'dt', 'ps'}: k['dvi'] = dvis()
     def convert(src, prog, args, suffix):
         out = []
@@ -85,14 +111,21 @@ def prepare(d, needed=None):
     if 'mac' in want: k['mac'] = convert(k['pfb'][:300], 't1mac', ['F', 'O'], '.mac')
     if 'dt' in want: k['dt'] = convert(k['dvi'], 'dv2dt', ['F', 'O'], '.dt')
     if 'ps' in want: k['ps'] = convert(k['dvi'][:120], 'dvips', ['-q', 'F', '-o', 'O'], '.ps')
+    if 'pk' in want:
+        pks = []
+        for top in ('texlive-release/texmf-var', 'vendor/texlive-20260301-source/texk'):
+            for dp, _, fs in os.walk(os.path.join(ROOT, top)):
+                pks += [os.path.join(dp, f) for f in fs if f.endswith('pk') and '.' in f and not f.endswith('config.pk')]
+        k['pk'] = sorted(pks) + convert(k['pfb'][:40], 'ps2pk', ['-X300', 'F', 'O'], '.pk')
     return k
 
 
 def one(exe, args, src):
     with tempfile.TemporaryDirectory(prefix='wide') as w:
         name = os.path.basename(src)
+        stem = os.path.splitext(name)[0]
         shutil.copy(src, os.path.join(w, name))
-        a = [name if x == 'F' else 'out' if x == 'O' else x.replace('O', 'out') if x == '-eO' else ENC if x == 'E' else x for x in args.split(' ')]
+        a = [name if x == 'F' else stem if x == 'S' else 'out' if x == 'O' else x.replace('O', 'out') if x == '-eO' else ENC if x == 'E' else x for x in args.split(' ')]
         bdir = os.path.dirname(exe).encode()
         try:
             p = subprocess.run([exe] + a, cwd=w, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
@@ -117,6 +150,7 @@ def main(argv):
         elif a == '-j': jobs = int(next(it))
         else: names.append(a)
     names = names or list(RUNS)
+    os.environ['TEX'] = os.path.join(BIN, 'universal-darwin/tex')      # what mpost has its labels set with
     with tempfile.TemporaryDirectory(prefix='wide-in') as d, cf.ThreadPoolExecutor(jobs) as pool:
         kinds = prepare(d, [RUNS[p][0] for p in names])
         for p in names:
@@ -128,7 +162,7 @@ def main(argv):
             def pair(x):
                 for _ in range(4):      # some write the time into their output
                     o, m = one(tool(p), x[1], x[0]), one(os.path.join(BIN, 'new', p), x[1], x[0])
-                    if o == m:
+                    if o == m or o[0] == 'timeout' or o[0] < 0:
                         break
                 return o, m
             old, new = zip(*pool.map(pair, work))

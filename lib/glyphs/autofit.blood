@@ -1,0 +1,3114 @@
+/// Clean Blood port of FreeType's auto-hinter (`src/autofit/`):
+/// - `afhints`: outline reload (orientation, near-point grouping, direction,
+///   quadrant & flat-corner weak tagging), edge/strong/weak (IUP) point alignment
+/// - `aflatin`: Latin script standard widths, blue zones, x-height vertical scale
+///   adjustment, segment/edge detection, blue edges, stem width snapping, edge
+///   hinting, and Latin diacritic vertical separation & tilde adjustments
+/// - `afcjk`: CJK script standard widths, CJK blue zones, CJK segment/link/edge
+///   detection (serif disambiguation), stem hinting, and edge hinting
+/// - `afdummy`: fallback scaling for uncovered scripts without blue zones
+/// - `afloader`: glyph loading, horizontal bearing/advance adjustment (`pp1`/`pp2`),
+///   and vertical bearing computation matching `FT_LOAD_FORCE_AUTOHINT` in
+///   `FT_RENDER_MODE_NORMAL`.
+///
+/// Other non-Latin/non-CJK scripts (Arabic, Indic, Thai, Hebrew, etc.) and
+/// HarfBuzz OpenType feature coverages are not implemented and fall back cleanly
+/// to FreeType's fallback / dummy behavior.
+namespace glyphs
+
+// ============================================================
+// Constants & Flags (exact FreeType `afhints.h` / `aflatin.h` / `afcjk.h`)
+// ============================================================
+
+const AF_STYLE_NONE: u16 = 0
+const AF_STYLE_LATN: u16 = 1
+const AF_STYLE_HANI: u16 = 2
+const AF_STYLE_UNASSIGNED: u16 = 0xFF
+const AF_STYLE_MASK: u16 = 0xFF
+const AF_NONBASE: u16 = 0x100
+const AF_DIGIT: u16 = 0x200
+
+const AF_DIR_NONE: i8 = 0
+const AF_DIR_RIGHT: i8 = 1
+const AF_DIR_LEFT: i8 = -1
+const AF_DIR_UP: i8 = 2
+const AF_DIR_DOWN: i8 = -2
+
+const AF_FLAG_NONE: u16 = 0
+const AF_FLAG_CONIC: u16 = 1
+const AF_FLAG_CUBIC: u16 = 2
+const AF_FLAG_CONTROL: u16 = 3
+const AF_FLAG_TOUCH_X: u16 = 8
+const AF_FLAG_TOUCH_Y: u16 = 16
+const AF_FLAG_WEAK_INTERP: u16 = 32
+const AF_FLAG_IGNORE: u16 = 64
+
+const AF_EDGE_NORMAL: u32 = 0
+const AF_EDGE_ROUND: u32 = 1
+const AF_EDGE_SERIF: u32 = 2
+const AF_EDGE_DONE: u32 = 4
+const AF_EDGE_NEUTRAL: u32 = 8
+const AF_EDGE_NO_BLUE: u32 = 16
+
+const AF_LATIN_BLUE_ACTIVE: u32 = 1
+const AF_LATIN_BLUE_TOP: u32 = 2
+const AF_LATIN_BLUE_SUB_TOP: u32 = 4
+const AF_LATIN_BLUE_NEUTRAL: u32 = 8
+const AF_LATIN_BLUE_ADJUSTMENT: u32 = 16
+const AF_LATIN_BLUE_BOTTOM: u32 = 32
+const AF_LATIN_BLUE_BOTTOM_SMALL: u32 = 64
+
+const AF_CJK_BLUE_ACTIVE: u32 = 1
+const AF_CJK_BLUE_TOP: u32 = 2
+
+// Adjustment database flags (`afadjust.h`)
+const AF_ADJ_NONE: u32 = 0
+const AF_ADJ_UP: u32 = 1
+const AF_ADJ_DOWN: u32 = 2
+const AF_ADJ_UP2: u32 = 4
+const AF_ADJ_DOWN2: u32 = 8
+const AF_ADJ_TILDE_TOP: u32 = 16
+const AF_ADJ_TILDE_BOTTOM: u32 = 32
+const AF_ADJ_IGN_CAP_TOP: u32 = 64
+const AF_ADJ_IGN_CAP_BOT: u32 = 128
+const AF_ADJ_IGN_SM_TOP: u32 = 256
+const AF_ADJ_IGN_SM_BOT: u32 = 512
+const AF_ADJ_NO_H_CHK: u32 = 1024
+const AF_ADJ_TILDE_TOP2: u32 = 2048
+const AF_ADJ_TILDE_BOT2: u32 = 4096
+
+const AF_LONG_MAX: i64 = 0x7FFFFFFFi64
+const AF_LONG_MIN: i64 = -0x7FFFFFFFi64
+
+// ============================================================
+// Math Helpers (exact FreeType macros)
+// ============================================================
+
+fn af_abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
+fn af_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn af_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn af_pix_floor(x: i64) -> i64 { x & (~63) }
+fn af_pix_round(x: i64) -> i64 { (x + 32) & (~63) }
+fn af_pix_ceil(x: i64) -> i64 { (x + 63) & (~63) }
+
+fn af_hypot(x_in: i64, y_in: i64) -> i64 {
+    let x = af_abs(x_in)
+    let y = af_abs(y_in)
+    if x > y { x + ((3 * y) >> 3) } else { y + ((3 * x) >> 3) }
+}
+
+fn af_corner_is_flat(in_x: i64, in_y: i64, out_x: i64, out_y: i64) -> bool {
+    let ax = in_x + out_x
+    let ay = in_y + out_y
+    let d_in = af_hypot(in_x, in_y)
+    let d_out = af_hypot(out_x, out_y)
+    let d_hypot = af_hypot(ax, ay)
+    (d_in + d_out - d_hypot) < (d_hypot >> 4)
+}
+
+fn af_direction_compute(dx: i64, dy: i64) -> i8 {
+    let ll: i64 = 0
+    let ss: i64 = 0
+    let dir: i8 = AF_DIR_NONE
+    if dy >= dx {
+        if dy >= -dx { dir = AF_DIR_UP; ll = dy; ss = dx }
+        else { dir = AF_DIR_LEFT; ll = -dx; ss = dy }
+    } else {
+        if dy >= -dx { dir = AF_DIR_RIGHT; ll = dx; ss = dy }
+        else { dir = AF_DIR_DOWN; ll = -dy; ss = dx }
+    }
+    if ll <= 14 * af_abs(ss) { dir = AF_DIR_NONE }
+    dir
+}
+
+/// Exact `FT_Outline_Get_Orientation`: returns `true` for TrueType (CW / area > 0),
+/// `false` for PostScript (CCW / area < 0). Empty/zero-area returns `true`.
+fn af_outline_is_truetype_orient(outl: TtfOutline) -> bool {
+    if outl.x.len() == 0 || outl.contours.len() == 0 { return true }
+    let cb = outl.cbox()
+    let xshift = af_msb(af_max(af_abs(cb.xmax), af_abs(cb.xmin))) - 14
+    if xshift < 0 { xshift = 0 }
+    let yshift = af_msb(af_max(af_abs(cb.ymax), af_abs(cb.ymin))) - 14
+    if yshift < 0 { yshift = 0 }
+    let area: i64 = 0
+    let first: u64 = 0
+    for last in outl.contours {
+        if last >= outl.x.len() || last < first { first = last + 1; continue }
+        let px = outl.x[last] >> xshift
+        let py = outl.y[last] >> yshift
+        let n = first
+        while n <= last {
+            let cx = outl.x[n] >> xshift
+            let cy = outl.y[n] >> yshift
+            area += (py + cy) * (cx - px)
+            px = cx; py = cy
+            n += 1
+        }
+        first = last + 1
+    }
+    area >= 0
+}
+
+fn af_msb(v_in: i64) -> i64 {
+    if v_in <= 0 { return 0 }
+    let v = v_in
+    let r: i64 = 0
+    while v > 1 { v = v >> 1; r += 1 }
+    r
+}
+
+fn af_sort_pos(mut arr: Vec<i64>) {
+    let n = arr.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && arr[j] < arr[j - 1] {
+            let t = arr[j]; arr[j] = arr[j - 1]; arr[j - 1] = t
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+// ============================================================
+// Width, Blue, Point, Segment, Edge, Hints Data Structures
+// ============================================================
+
+@derive(Copy)
+struct AfWidth {
+    org: i64
+    cur: i64
+    fit: i64
+}
+
+@derive(Copy)
+struct AfLatinBlue {
+    ref_w: AfWidth
+    shoot_w: AfWidth
+    ascender: i64
+    descender: i64
+    flags: u32
+}
+
+@derive(Copy)
+struct AfCjkBlue {
+    ref_w: AfWidth
+    shoot_w: AfWidth
+    flags: u32
+}
+
+struct AfLatinAxis {
+    scale: i64
+    delta: i64
+    org_scale: i64
+    org_delta: i64
+    widths: Vec<AfWidth>
+    edge_dist_thresh: i64
+    standard_width: i64
+    extra_light: bool
+    blues: Vec<AfLatinBlue>
+}
+
+fn AfLatinAxis.new() -> AfLatinAxis {
+    AfLatinAxis {
+        scale: 0, delta: 0, org_scale: 0, org_delta: 0,
+        widths: [], edge_dist_thresh: 0, standard_width: 0, extra_light: false, blues: [],
+    }
+}
+
+struct AfLatinMetrics {
+    units_per_em: i64
+    initialized: bool
+    valid: bool
+    digits_same_width: bool
+    horz: AfLatinAxis
+    vert: AfLatinAxis
+}
+
+fn AfLatinMetrics.new(upem: i64) -> AfLatinMetrics {
+    AfLatinMetrics {
+        units_per_em: upem, initialized: false, valid: true, digits_same_width: true,
+        horz: AfLatinAxis.new(), vert: AfLatinAxis.new(),
+    }
+}
+
+struct AfCjkAxis {
+    scale: i64
+    delta: i64
+    org_scale: i64
+    org_delta: i64
+    widths: Vec<AfWidth>
+    edge_dist_thresh: i64
+    standard_width: i64
+    extra_light: bool
+    blues: Vec<AfCjkBlue>
+}
+
+fn AfCjkAxis.new() -> AfCjkAxis {
+    AfCjkAxis {
+        scale: 0, delta: 0, org_scale: 0, org_delta: 0,
+        widths: [], edge_dist_thresh: 0, standard_width: 0, extra_light: false, blues: [],
+    }
+}
+
+struct AfCjkMetrics {
+    units_per_em: i64
+    initialized: bool
+    digits_same_width: bool
+    horz: AfCjkAxis
+    vert: AfCjkAxis
+}
+
+fn AfCjkMetrics.new(upem: i64) -> AfCjkMetrics {
+    AfCjkMetrics {
+        units_per_em: upem, initialized: false, digits_same_width: true,
+        horz: AfCjkAxis.new(), vert: AfCjkAxis.new(),
+    }
+}
+
+@derive(Copy)
+struct AfPoint {
+    flags: u16
+    in_dir: i8
+    out_dir: i8
+    fx: i64
+    fy: i64
+    ox: i64
+    oy: i64
+    x: i64
+    y: i64
+    u: i64
+    v: i64
+    next: i64 // index into hints.points
+    prev: i64
+}
+
+@derive(Copy)
+struct AfSegment {
+    flags: u32
+    dir: i8
+    pos: i64
+    delta: i64
+    min_coord: i64
+    max_coord: i64
+    height: i64
+    score: i64
+    len: i64
+    first: i64     // point index
+    last: i64      // point index
+    link: i64      // segment index (-1 = none)
+    serif: i64     // segment index (-1 = none)
+    edge: i64      // edge index (-1 = none)
+    edge_next: i64 // circular list of segments in same edge
+}
+
+@derive(Copy)
+struct AfEdge {
+    fpos: i64
+    opos: i64
+    pos: i64
+    flags: u32
+    dir: i8
+    scale: i64
+    blue_valid: bool
+    blue_fit: i64
+    link: i64  // edge index (-1 = none)
+    serif: i64 // edge index (-1 = none)
+    first: i64 // segment index (-1 = none)
+    last: i64  // segment index (-1 = none)
+}
+
+struct AfAxisHints {
+    major_dir: i8
+    segments: Vec<AfSegment>
+    edges: Vec<AfEdge>
+}
+
+fn AfAxisHints.new() -> AfAxisHints {
+    AfAxisHints { major_dir: AF_DIR_NONE, segments: [], edges: [] }
+}
+
+struct AfGlyphHints {
+    x_scale: i64
+    x_delta: i64
+    y_scale: i64
+    y_delta: i64
+    do_horz: bool
+    do_vert: bool
+    do_blues: bool
+    do_advance: bool
+    do_stem_adjust: bool
+    do_horz_snap: bool
+    do_vert_snap: bool
+    do_mono: bool
+    points: Vec<AfPoint>
+    contours: Vec<i64> // start point index of each contour
+    contour_ymin: Vec<i64>
+    contour_ymax: Vec<i64>
+    horz: AfAxisHints
+    vert: AfAxisHints
+}
+
+fn AfGlyphHints.new() -> AfGlyphHints {
+    AfGlyphHints {
+        x_scale: 0x10000, x_delta: 0, y_scale: 0x10000, y_delta: 0,
+        do_horz: true, do_vert: true, do_blues: true, do_advance: true,
+        do_stem_adjust: true, do_horz_snap: false, do_vert_snap: false, do_mono: false,
+        points: [], contours: [], contour_ymin: [], contour_ymax: [],
+        horz: AfAxisHints.new(), vert: AfAxisHints.new(),
+    }
+}
+
+fn af_sort_and_quantize_widths(mut widths: Vec<AfWidth>, threshold: i64) {
+    let count = widths.len()
+    if count <= 1 { return }
+    let i: u64 = 1
+    while i < count {
+        let j = i
+        while j > 0 && widths[j].org < widths[j - 1].org {
+            let t = widths[j]; widths[j] = widths[j - 1]; widths[j - 1] = t
+            j -= 1
+        }
+        i += 1
+    }
+    let cur_idx: u64 = 0
+    let cur_val = widths[0].org
+    i = 1
+    while i < count {
+        if widths[i].org - cur_val > threshold || i == count - 1 {
+            let sum: i64 = 0
+            if widths[i].org - cur_val <= threshold && i == count - 1 {
+                i += 1
+            }
+            let j = cur_idx
+            while j < i {
+                sum += widths[j].org
+                widths[j].org = 0
+                j += 1
+            }
+            // Exact FreeType afhints.c:105 (`sum / j`)
+            widths[cur_idx].org = sum / j.to_i64()
+            if i + 1 < count {
+                cur_idx = i + 1
+                cur_val = widths[cur_idx].org
+            }
+        }
+        i += 1
+    }
+    let out_len: u64 = 1
+    i = 1
+    while i < count {
+        if widths[i].org != 0 {
+            widths[out_len] = widths[i]
+            out_len += 1
+        }
+        i += 1
+    }
+    while widths.len() > out_len { let _ = widths.pop() ?? AfWidth { org: 0, cur: 0, fit: 0 } }
+}
+
+// ============================================================
+// `afhints` Core: Reload, Save, Edge/Strong/Weak Alignment
+// ============================================================
+
+fn AfGlyphHints.reload(mut h: AfGlyphHints, outl: TtfOutline, upem: i64) {
+    h.points.clear()
+    h.contours.clear()
+    h.horz.segments.clear(); h.horz.edges.clear()
+    h.vert.segments.clear(); h.vert.edges.clear()
+
+    let is_tt = af_outline_is_truetype_orient(outl)
+    if is_tt {
+        h.horz.major_dir = AF_DIR_UP
+        h.vert.major_dir = AF_DIR_LEFT
+    } else {
+        h.horz.major_dir = AF_DIR_DOWN
+        h.vert.major_dir = AF_DIR_RIGHT
+    }
+
+    let n_pts = outl.x.len()
+    if n_pts == 0 || outl.contours.len() == 0 { return }
+
+    let i: u64 = 0
+    while i < n_pts {
+        let fx = outl.x[i]
+        let fy = outl.y[i]
+        let ox = ft_mul_fix(fx, h.x_scale) + h.x_delta
+        let oy = ft_mul_fix(fy, h.y_scale) + h.y_delta
+        let tag = outl.tags[i] & 3
+        let fl: u16 = if tag == CURVE_TAG_OFF_CONIC { AF_FLAG_CONIC }
+            else if tag == CURVE_TAG_OFF_CUBIC { AF_FLAG_CUBIC }
+            else { AF_FLAG_NONE }
+        h.points.push(AfPoint {
+            flags: fl, in_dir: AF_DIR_NONE, out_dir: AF_DIR_NONE,
+            fx, fy, ox, oy, x: ox, y: oy, u: 0, v: 0, next: 0, prev: 0,
+        })
+        i += 1
+    }
+
+    // Link contour circular prev/next pointers (matching af_glyph_hints_reload)
+    let first: i64 = 0
+    for c_end_u in outl.contours {
+        let last = c_end_u.to_i64()
+        if last < first || last.to_u64() >= n_pts { first = last + 1; continue }
+        h.contours.push(first)
+        let p = first
+        while p <= last {
+            let pu = p.to_u64()
+            h.points[pu].prev = if p == first { last } else { p - 1 }
+            h.points[pu].next = if p == last { first } else { p + 1 }
+            p += 1
+        }
+        first = last + 1
+    }
+
+    // Near-point grouping and in/out direction computation (`afhints.c:1080-1280`)
+    let near_limit: i64 = (20 * upem) / 2048
+    let near_limit2: i64 = 2 * near_limit - 1
+
+    let ci: u64 = 0
+    while ci < h.contours.len() {
+        let first_pt = h.contours[ci]
+        let pt = first_pt
+        let prev = h.points[first_pt.to_u64()].prev
+        while prev != first_pt {
+            let out_x = h.points[pt.to_u64()].fx - h.points[prev.to_u64()].fx
+            let out_y = h.points[pt.to_u64()].fy - h.points[prev.to_u64()].fy
+            if af_abs(out_x) + af_abs(out_y) >= near_limit2 { break }
+            pt = prev
+            prev = h.points[prev.to_u64()].prev
+        }
+        let start = pt
+        let curr = start
+        h.points[curr.to_u64()].u = start - curr
+        h.points[start.to_u64()].v = -(start - curr)
+
+        let out_x: i64 = 0
+        let out_y: i64 = 0
+        let next = start
+        loop {
+            let p_cur = next
+            next = h.points[p_cur.to_u64()].next
+            out_x += h.points[next.to_u64()].fx - h.points[p_cur.to_u64()].fx
+            out_y += h.points[next.to_u64()].fy - h.points[p_cur.to_u64()].fy
+            if af_abs(out_x) + af_abs(out_y) < near_limit {
+                h.points[next.to_u64()].flags = h.points[next.to_u64()].flags | AF_FLAG_WEAK_INTERP
+            } else {
+                h.points[curr.to_u64()].u = next - curr
+                h.points[next.to_u64()].v = -(next - curr)
+                let od = af_direction_compute(out_x, out_y)
+                h.points[curr.to_u64()].out_dir = od
+                curr = h.points[curr.to_u64()].next
+                while curr != next {
+                    h.points[curr.to_u64()].in_dir = od
+                    h.points[curr.to_u64()].out_dir = od
+                    curr = h.points[curr.to_u64()].next
+                }
+                h.points[next.to_u64()].in_dir = od
+                h.points[curr.to_u64()].u = start - curr
+                h.points[start.to_u64()].v = -(start - curr)
+                out_x = 0; out_y = 0
+            }
+            if next == start { break }
+        }
+        ci += 1
+    }
+
+    // Simplify same-quadrant non-HV points as weak
+    let pi: u64 = 0
+    while pi < n_pts {
+        if (h.points[pi].flags & AF_FLAG_WEAK_INTERP) == 0 {
+            if h.points[pi].in_dir == AF_DIR_NONE && h.points[pi].out_dir == AF_DIR_NONE {
+                let nu = (pi.to_i64() + h.points[pi].u).to_u64()
+                let pv = (pi.to_i64() + h.points[pi].v).to_u64()
+                let ix = h.points[pi].fx - h.points[pv].fx
+                let iy = h.points[pi].fy - h.points[pv].fy
+                let ox = h.points[nu].fx - h.points[pi].fx
+                let oy = h.points[nu].fy - h.points[pi].fy
+                if (ix ^ ox) >= 0 && (iy ^ oy) >= 0 {
+                    h.points[pi].flags = h.points[pi].flags | AF_FLAG_WEAK_INTERP
+                    h.points[pv].u = nu.to_i64() - pv.to_i64()
+                    h.points[nu].v = -(nu.to_i64() - pv.to_i64())
+                }
+            }
+        }
+        pi += 1
+    }
+
+    // Final weak point tagging: control points, collinear HV, flat corners, spikes
+    pi = 0
+    while pi < n_pts {
+        if (h.points[pi].flags & AF_FLAG_WEAK_INTERP) == 0 {
+            if (h.points[pi].flags & AF_FLAG_CONTROL) != 0 {
+                h.points[pi].flags = h.points[pi].flags | AF_FLAG_WEAK_INTERP
+            } else if h.points[pi].out_dir == h.points[pi].in_dir {
+                if h.points[pi].out_dir != AF_DIR_NONE {
+                    h.points[pi].flags = h.points[pi].flags | AF_FLAG_WEAK_INTERP
+                } else {
+                    let nu = (pi.to_i64() + h.points[pi].u).to_u64()
+                    let pv = (pi.to_i64() + h.points[pi].v).to_u64()
+                    if af_corner_is_flat(
+                        h.points[pi].fx - h.points[pv].fx,
+                        h.points[pi].fy - h.points[pv].fy,
+                        h.points[nu].fx - h.points[pi].fx,
+                        h.points[nu].fy - h.points[pi].fy,
+                    ) {
+                        h.points[pv].u = nu.to_i64() - pv.to_i64()
+                        h.points[nu].v = -(nu.to_i64() - pv.to_i64())
+                        h.points[pi].flags = h.points[pi].flags | AF_FLAG_WEAK_INTERP
+                    }
+                }
+            } else if h.points[pi].in_dir == -h.points[pi].out_dir {
+                h.points[pi].flags = h.points[pi].flags | AF_FLAG_WEAK_INTERP
+            }
+        }
+        pi += 1
+    }
+}
+
+fn AfGlyphHints.save(h: AfGlyphHints, mut outl: TtfOutline) {
+    let i: u64 = 0
+    while i < h.points.len() && i < outl.x.len() {
+        outl.x[i] = h.points[i].x
+        outl.y[i] = h.points[i].y
+        if (h.points[i].flags & AF_FLAG_CONIC) != 0 { outl.tags[i] = CURVE_TAG_OFF_CONIC }
+        else if (h.points[i].flags & AF_FLAG_CUBIC) != 0 { outl.tags[i] = CURVE_TAG_OFF_CUBIC }
+        else { outl.tags[i] = CURVE_TAG_ON }
+        i += 1
+    }
+}
+
+fn af_align_edge_points_ax(mut pts: Vec<AfPoint>, ax: AfAxisHints, is_vert: bool) {
+    let si: u64 = 0
+    while si < ax.segments.len() {
+        let ei = ax.segments[si].edge
+        if ei >= 0 {
+            let epos = ax.edges[ei.to_u64()].pos
+            let p = ax.segments[si].first
+            let last = ax.segments[si].last
+            loop {
+                let pu = p.to_u64()
+                if is_vert {
+                    pts[pu].y = epos
+                    pts[pu].flags = pts[pu].flags | AF_FLAG_TOUCH_Y
+                } else {
+                    pts[pu].x = epos
+                    pts[pu].flags = pts[pu].flags | AF_FLAG_TOUCH_X
+                }
+                if p == last { break }
+                p = pts[pu].next
+            }
+        }
+        si += 1
+    }
+}
+
+fn AfGlyphHints.align_edge_points(mut h: AfGlyphHints, is_vert: bool) {
+    if is_vert { af_align_edge_points_ax(mut h.points, h.vert, true) }
+    else { af_align_edge_points_ax(mut h.points, h.horz, false) }
+}
+
+fn af_align_strong_points_ax(mut pts: Vec<AfPoint>, mut edges: Vec<AfEdge>, is_vert: bool) {
+    let ne = edges.len()
+    if ne == 0 { return }
+    let touch_flag = if is_vert { AF_FLAG_TOUCH_Y } else { AF_FLAG_TOUCH_X }
+    let pi: u64 = 0
+    while pi < pts.len() {
+        let fl = pts[pi].flags
+        if (fl & touch_flag) != 0 || (fl & AF_FLAG_WEAK_INTERP) != 0 { pi += 1; continue }
+        let u = if is_vert { pts[pi].fy } else { pts[pi].fx }
+        let ou = if is_vert { pts[pi].oy } else { pts[pi].ox }
+        let fu = u
+        let res: i64 = 0
+        if edges[0].fpos - u >= 0 {
+            res = edges[0].pos - (edges[0].opos - ou)
+        } else if u - edges[ne - 1].fpos >= 0 {
+            res = edges[ne - 1].pos + (ou - edges[ne - 1].opos)
+        } else {
+            let min_i: u64 = 0
+            let max_i: u64 = ne
+            let exact = false
+            if ne <= 8 {
+                let nn: u64 = 0
+                while nn < ne {
+                    if edges[nn].fpos >= u { break }
+                    nn += 1
+                }
+                if nn < ne && edges[nn].fpos == u {
+                    res = edges[nn].pos; exact = true
+                }
+                min_i = nn
+            } else {
+                while min_i < max_i {
+                    let mid = (min_i + max_i) >> 1
+                    let fp = edges[mid].fpos
+                    if u < fp { max_i = mid }
+                    else if u > fp { min_i = mid + 1 }
+                    else { res = edges[mid].pos; exact = true; break }
+                }
+            }
+            if !exact {
+                let b_idx = min_i - 1
+                let a_idx = min_i
+                let sc = edges[b_idx].scale
+                if sc == 0 {
+                    sc = ft_div_fix(edges[a_idx].pos - edges[b_idx].pos, edges[a_idx].fpos - edges[b_idx].fpos)
+                    edges[b_idx].scale = sc
+                }
+                res = edges[b_idx].pos + ft_mul_fix(fu - edges[b_idx].fpos, sc)
+            }
+        }
+        if is_vert { pts[pi].y = res } else { pts[pi].x = res }
+        pts[pi].flags = pts[pi].flags | touch_flag
+        pi += 1
+    }
+}
+
+fn AfGlyphHints.align_strong_points(mut h: AfGlyphHints, is_vert: bool) {
+    if is_vert { af_align_strong_points_ax(mut h.points, mut h.vert.edges, true) }
+    else { af_align_strong_points_ax(mut h.points, mut h.horz.edges, false) }
+}
+
+fn af_iup_shift(mut pts: Vec<AfPoint>, p1: i64, p2: i64, ref_i: i64) {
+    let delta = pts[ref_i.to_u64()].u - pts[ref_i.to_u64()].v
+    if delta == 0 { return }
+    let p = p1
+    while p < ref_i { pts[p.to_u64()].u = pts[p.to_u64()].v + delta; p += 1 }
+    p = ref_i + 1
+    while p <= p2 { pts[p.to_u64()].u = pts[p.to_u64()].v + delta; p += 1 }
+}
+
+fn af_iup_interp(mut pts: Vec<AfPoint>, p1: i64, p2: i64, r1_in: i64, r2_in: i64) {
+    if p1 > p2 { return }
+    let r1 = r1_in; let r2 = r2_in
+    if pts[r1.to_u64()].v > pts[r2.to_u64()].v { let t = r1; r1 = r2; r2 = t }
+    let v1 = pts[r1.to_u64()].v; let v2 = pts[r2.to_u64()].v
+    let u1 = pts[r1.to_u64()].u; let u2 = pts[r2.to_u64()].u
+    let d1 = u1 - v1; let d2 = u2 - v2
+    if u1 == u2 || v1 == v2 {
+        let p = p1
+        while p <= p2 {
+            let u = pts[p.to_u64()].v
+            if u <= v1 { u += d1 } else if u >= v2 { u += d2 } else { u = u1 }
+            pts[p.to_u64()].u = u
+            p += 1
+        }
+    } else {
+        let sc = ft_div_fix(u2 - u1, v2 - v1)
+        let p = p1
+        while p <= p2 {
+            let u = pts[p.to_u64()].v
+            if u <= v1 { u += d1 }
+            else if u >= v2 { u += d2 }
+            else { u = u1 + ft_mul_fix(u - v1, sc) }
+            pts[p.to_u64()].u = u
+            p += 1
+        }
+    }
+}
+
+fn AfGlyphHints.align_weak_points(mut h: AfGlyphHints, is_vert: bool) {
+    let touch_flag = if is_vert { AF_FLAG_TOUCH_Y } else { AF_FLAG_TOUCH_X }
+    let pi: u64 = 0
+    while pi < h.points.len() {
+        if is_vert { h.points[pi].u = h.points[pi].y; h.points[pi].v = h.points[pi].oy }
+        else { h.points[pi].u = h.points[pi].x; h.points[pi].v = h.points[pi].ox }
+        pi += 1
+    }
+    let ci: u64 = 0
+    while ci < h.contours.len() {
+        let first_pt = h.contours[ci]
+        let end_pt = h.points[first_pt.to_u64()].prev
+        let p = first_pt
+        while p <= end_pt && (h.points[p.to_u64()].flags & touch_flag) == 0 { p += 1 }
+        if p <= end_pt {
+            let first_touched = p
+            let last_touched = p
+            loop {
+                while p < end_pt && (h.points[(p + 1).to_u64()].flags & touch_flag) != 0 { p += 1 }
+                last_touched = p
+                p += 1
+                while p <= end_pt && (h.points[p.to_u64()].flags & touch_flag) == 0 { p += 1 }
+                if p > end_pt { break }
+                af_iup_interp(mut h.points, last_touched + 1, p - 1, last_touched, p)
+            }
+            if last_touched == first_touched {
+                af_iup_shift(mut h.points, first_pt, end_pt, first_touched)
+            } else {
+                if last_touched < end_pt {
+                    af_iup_interp(mut h.points, last_touched + 1, end_pt, last_touched, first_touched)
+                }
+                if first_touched > first_pt {
+                    af_iup_interp(mut h.points, first_pt, first_touched - 1, last_touched, first_touched)
+                }
+            }
+        }
+        ci += 1
+    }
+    pi = 0
+    while pi < h.points.len() {
+        if is_vert { h.points[pi].y = h.points[pi].u } else { h.points[pi].x = h.points[pi].u }
+        pi += 1
+    }
+}
+
+// ============================================================
+// Edge Insertion Helper (sorted by fpos ascending)
+// ============================================================
+
+fn af_axis_insert_edge(mut edges: Vec<AfEdge>, fpos: i64, dir: i8) -> u64 {
+    let n = edges.len()
+    edges.push(AfEdge {
+        fpos, opos: 0, pos: 0, flags: 0, dir, scale: 0,
+        blue_valid: false, blue_fit: 0, link: -1, serif: -1, first: -1, last: -1,
+    })
+    let i = n
+    while i > 0 {
+        let prev = edges[i - 1]
+        if prev.fpos < fpos { break }
+        if prev.fpos == fpos && prev.dir == dir {
+            // Note: callers only insert when no existing matching edge found,
+            // but preserve exact afhints.c order (stop when prev.fpos < fpos)
+            break
+        }
+        edges[i] = prev
+        i -= 1
+    }
+    edges[i] = AfEdge {
+        fpos, opos: 0, pos: 0, flags: 0, dir, scale: 0,
+        blue_valid: false, blue_fit: 0, link: -1, serif: -1, first: -1, last: -1,
+    }
+    i
+}
+
+// ============================================================
+// Latin Segment Detection, Linking, Edge Computation
+// ============================================================
+
+fn af_latin_compute_segments(mut h: AfGlyphHints, is_vert: bool, upem: i64) {
+    let flat_thresh = upem / 14
+    let major_dir = if is_vert { af_abs(h.vert.major_dir.to_i64()).to_i8() }
+        else { af_abs(h.horz.major_dir.to_i64()).to_i8() }
+    let seg_dir = major_dir
+    let segs: Vec<AfSegment> = []
+
+    let pi: u64 = 0
+    while pi < h.points.len() {
+        if is_vert { h.points[pi].u = h.points[pi].fy; h.points[pi].v = h.points[pi].fx }
+        else { h.points[pi].u = h.points[pi].fx; h.points[pi].v = h.points[pi].fy }
+        pi += 1
+    }
+
+    let ci: u64 = 0
+    while ci < h.contours.len() {
+        let pt = h.contours[ci]
+        let last_p = h.points[pt.to_u64()].prev
+        if (h.points[pt.to_u64()].flags & AF_FLAG_IGNORE) == 0
+            && af_abs(h.points[last_p.to_u64()].out_dir.to_i64()).to_i8() == major_dir
+            && af_abs(h.points[pt.to_u64()].out_dir.to_i64()).to_i8() == major_dir
+        {
+            last_p = pt
+            loop {
+                pt = h.points[pt.to_u64()].prev
+                if af_abs(h.points[pt.to_u64()].out_dir.to_i64()).to_i8() != major_dir {
+                    pt = h.points[pt.to_u64()].next
+                    break
+                }
+                if pt == last_p { break }
+            }
+        }
+
+        let start_pt = pt
+        let passed = false
+        let on_edge = false
+        let cur_seg: i64 = -1
+        let prev_seg: i64 = -1
+
+        let min_pos: i64 = 32000; let max_pos: i64 = -32000
+        let min_coord: i64 = 32000; let max_coord: i64 = -32000
+        let min_flags: u16 = 0; let max_flags: u16 = 0
+        let min_on: i64 = 32000; let max_on: i64 = -32000
+
+        let p_min_pos: i64 = 32000; let p_max_pos: i64 = -32000
+        let p_min_coord: i64 = 32000; let p_max_coord: i64 = -32000
+        let p_min_flags: u16 = 0; let p_max_flags: u16 = 0
+        let p_min_on: i64 = 32000; let p_max_on: i64 = -32000
+
+        loop {
+            let pu = pt.to_u64()
+            if on_edge {
+                let u = h.points[pu].u
+                let v = h.points[pu].v
+                if u < min_pos { min_pos = u }
+                if u > max_pos { max_pos = u }
+                if v < min_coord { min_coord = v; min_flags = h.points[pu].flags }
+                if v > max_coord { max_coord = v; max_flags = h.points[pu].flags }
+                if (h.points[pu].flags & AF_FLAG_CONTROL) == 0 {
+                    if v < min_on { min_on = v }
+                    if v > max_on { max_on = v }
+                }
+
+                if (h.points[pu].flags & AF_FLAG_IGNORE) != 0
+                    || h.points[pu].out_dir != seg_dir
+                    || pt == start_pt
+                {
+                    let csu = cur_seg.to_u64()
+                    if (h.points[pu].flags & AF_FLAG_IGNORE) != 0
+                        || prev_seg < 0
+                        || segs[csu].first != segs[prev_seg.to_u64()].last
+                    {
+                        segs[csu].last = pt
+                        segs[csu].pos = (min_pos + max_pos) >> 1
+                        segs[csu].delta = (max_pos - min_pos) >> 1
+                        if ((min_flags | max_flags) & AF_FLAG_CONTROL) != 0 && (max_on - min_on) < flat_thresh {
+                            segs[csu].flags = segs[csu].flags | AF_EDGE_ROUND
+                        }
+                        segs[csu].min_coord = min_coord
+                        segs[csu].max_coord = max_coord
+                        segs[csu].height = max_coord - min_coord
+                        prev_seg = cur_seg
+                        p_min_pos = min_pos; p_max_pos = max_pos
+                        p_min_coord = min_coord; p_max_coord = max_coord
+                        p_min_flags = min_flags; p_max_flags = max_flags
+                        p_min_on = min_on; p_max_on = max_on
+                    } else {
+                        let psu = prev_seg.to_u64()
+                        if h.points[segs[psu].last.to_u64()].in_dir == h.points[pu].in_dir {
+                            if p_min_pos < min_pos { min_pos = p_min_pos }
+                            if p_max_pos > max_pos { max_pos = p_max_pos }
+                            if p_min_coord < min_coord { min_coord = p_min_coord; min_flags = p_min_flags }
+                            if p_max_coord > max_coord { max_coord = p_max_coord; max_flags = p_max_flags }
+                            if p_min_on < min_on { min_on = p_min_on }
+                            if p_max_on > max_on { max_on = p_max_on }
+                            segs[psu].last = pt
+                            segs[psu].pos = (min_pos + max_pos) >> 1
+                            segs[psu].delta = (max_pos - min_pos) >> 1
+                            if ((min_flags | max_flags) & AF_FLAG_CONTROL) != 0 && (max_on - min_on) < flat_thresh {
+                                segs[psu].flags = segs[psu].flags | AF_EDGE_ROUND
+                            } else {
+                                segs[psu].flags = segs[psu].flags & (~AF_EDGE_ROUND)
+                            }
+                            segs[psu].min_coord = min_coord
+                            segs[psu].max_coord = max_coord
+                            segs[psu].height = max_coord - min_coord
+                        } else if af_abs(p_max_coord - p_min_coord) > af_abs(max_coord - min_coord) {
+                            if min_pos < p_min_pos { p_min_pos = min_pos }
+                            if max_pos > p_max_pos { p_max_pos = max_pos }
+                            segs[psu].last = pt
+                            segs[psu].pos = (p_min_pos + p_max_pos) >> 1
+                            segs[psu].delta = (p_max_pos - p_min_pos) >> 1
+                        } else {
+                            if p_min_pos < min_pos { min_pos = p_min_pos }
+                            if p_max_pos > max_pos { max_pos = p_max_pos }
+                            segs[csu].last = pt
+                            segs[csu].pos = (min_pos + max_pos) >> 1
+                            segs[csu].delta = (max_pos - min_pos) >> 1
+                            if ((min_flags | max_flags) & AF_FLAG_CONTROL) != 0 && (max_on - min_on) < flat_thresh {
+                                segs[csu].flags = segs[csu].flags | AF_EDGE_ROUND
+                            }
+                            segs[csu].min_coord = min_coord
+                            segs[csu].max_coord = max_coord
+                            segs[csu].height = max_coord - min_coord
+                            segs[psu] = segs[csu]
+                            p_min_pos = min_pos; p_max_pos = max_pos
+                            p_min_coord = min_coord; p_max_coord = max_coord
+                            p_min_flags = min_flags; p_max_flags = max_flags
+                            p_min_on = min_on; p_max_on = max_on
+                        }
+                        let _ = segs.pop() ?? segs[0]
+                    }
+                    on_edge = false
+                    cur_seg = -1
+                }
+            }
+
+            if pt == start_pt {
+                if passed { break }
+                passed = true
+            }
+
+            if (h.points[pu].flags & AF_FLAG_IGNORE) == 0
+                && !on_edge
+                && (af_abs(h.points[pu].out_dir.to_i64()).to_i8() == major_dir || pt == h.points[pu].prev)
+            {
+                if segs.len() > 1000 {
+                    segs.clear()
+                    if is_vert { h.vert.segments = segs } else { h.horz.segments = segs }
+                    return
+                }
+                seg_dir = h.points[pu].out_dir
+                cur_seg = segs.len().to_i64()
+                segs.push(AfSegment {
+                    flags: AF_EDGE_NORMAL, dir: seg_dir, pos: 0, delta: 0,
+                    min_coord: 0, max_coord: 0, height: 0, score: 32000, len: 0,
+                    first: pt, last: pt, link: -1, serif: -1, edge: -1, edge_next: -1,
+                })
+                min_pos = h.points[pu].u; max_pos = min_pos
+                min_coord = h.points[pu].v; max_coord = min_coord
+                min_flags = h.points[pu].flags; max_flags = min_flags
+                if (h.points[pu].flags & AF_FLAG_CONTROL) != 0 {
+                    min_on = 32000; max_on = -32000
+                } else {
+                    min_on = min_coord; max_on = min_coord
+                }
+                on_edge = true
+                if pt == h.points[pu].prev {
+                    let csu = cur_seg.to_u64()
+                    segs[csu].pos = min_pos
+                    if (h.points[pu].flags & AF_FLAG_CONTROL) != 0 { segs[csu].flags = segs[csu].flags | AF_EDGE_ROUND }
+                    segs[csu].min_coord = min_coord; segs[csu].max_coord = min_coord
+                    segs[csu].height = 0
+                    on_edge = false; cur_seg = -1
+                }
+            }
+
+            pt = h.points[pu].next
+        }
+        ci += 1
+    }
+
+    // Slightly increase segment height to better detect serifs
+    let si: u64 = 0
+    while si < segs.len() {
+        let f_pt = segs[si].first.to_u64()
+        let l_pt = segs[si].last.to_u64()
+        let fv = h.points[f_pt].v
+        let lv = h.points[l_pt].v
+        if fv < lv {
+            let p1 = h.points[f_pt].prev.to_u64()
+            if h.points[p1].v < fv { segs[si].height += (fv - h.points[p1].v) >> 1 }
+            let p2 = h.points[l_pt].next.to_u64()
+            if h.points[p2].v > lv { segs[si].height += (h.points[p2].v - lv) >> 1 }
+        } else {
+            let p1 = h.points[f_pt].prev.to_u64()
+            if h.points[p1].v > fv { segs[si].height += (h.points[p1].v - fv) >> 1 }
+            let p2 = h.points[l_pt].next.to_u64()
+            if h.points[p2].v < lv { segs[si].height += (lv - h.points[p2].v) >> 1 }
+        }
+        si += 1
+    }
+
+    if is_vert { h.vert.segments = segs } else { h.horz.segments = segs }
+}
+
+fn af_latin_link_segments_ax(mut ax: AfAxisHints, widths: [AfWidth], upem: i64) {
+    let major_dir = ax.major_dir
+    let ns = ax.segments.len()
+    let max_width = if widths.len > 0 { widths[widths.len - 1].org } else { 0 }
+    let len_thresh = (8 * upem) / 2048
+    if len_thresh == 0 { len_thresh = 1 }
+    let len_score = (6000 * upem) / 2048
+    let dist_score: i64 = 3000
+
+    let i: u64 = 0
+    while i < ns {
+        if ax.segments[i].dir != major_dir { i += 1; continue }
+        let pos1 = ax.segments[i].pos
+        let j: u64 = 0
+        while j < ns {
+            let pos2 = ax.segments[j].pos
+            if ax.segments[i].dir + ax.segments[j].dir == 0 && pos2 > pos1 {
+                let mn = af_max(ax.segments[i].min_coord, ax.segments[j].min_coord)
+                let mx = af_min(ax.segments[i].max_coord, ax.segments[j].max_coord)
+                let ln = mx - mn
+                if ln >= len_thresh {
+                    let dist = pos2 - pos1
+                    let dist_dem: i64 = 0
+                    if max_width > 0 {
+                        let delta = (dist << 10) / max_width - (1 << 10)
+                        if delta > 10000 { dist_dem = 32000 }
+                        else if delta > 0 { dist_dem = (delta * delta) / dist_score }
+                    } else {
+                        dist_dem = dist
+                    }
+                    let score = dist_dem + len_score / ln
+                    if score < ax.segments[i].score { ax.segments[i].score = score; ax.segments[i].link = j.to_i64() }
+                    if score < ax.segments[j].score { ax.segments[j].score = score; ax.segments[j].link = i.to_i64() }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < ns {
+        let l2 = ax.segments[i].link
+        if l2 >= 0 {
+            if ax.segments[l2.to_u64()].link != i.to_i64() {
+                ax.segments[i].link = -1
+                ax.segments[i].serif = ax.segments[l2.to_u64()].link
+            }
+        }
+        i += 1
+    }
+}
+
+fn af_latin_link_segments(mut h: AfGlyphHints, widths: [AfWidth], is_vert: bool, upem: i64) {
+    if is_vert { af_latin_link_segments_ax(mut h.vert, widths, upem) }
+    else { af_latin_link_segments_ax(mut h.horz, widths, upem) }
+}
+
+fn af_latin_compute_edges_ax(mut ax: AfAxisHints, is_vert: bool, scale: i64, y_scale: i64, laxis_edt: i64) {
+    let seg_len_thresh = if !is_vert { ft_div_fix(64, y_scale) } else { 0 }
+    let seg_wid_thresh = ft_div_fix(32, scale)
+    let edt = ft_mul_fix(laxis_edt, scale)
+    if edt > 16 { edt = 16 }
+    edt = ft_div_fix(edt, scale)
+
+    ax.edges.clear()
+    let ns = ax.segments.len()
+    let si: u64 = 0
+    while si < ns {
+        if ax.segments[si].height < seg_len_thresh || ax.segments[si].delta > seg_wid_thresh || ax.segments[si].dir == AF_DIR_NONE {
+            si += 1; continue
+        }
+        if ax.segments[si].serif >= 0 && 2 * ax.segments[si].height < 3 * seg_len_thresh {
+            si += 1; continue
+        }
+        let found: i64 = -1
+        let ee: u64 = 0
+        while ee < ax.edges.len() {
+            if af_abs(ax.segments[si].pos - ax.edges[ee].fpos) < edt && ax.edges[ee].dir == ax.segments[si].dir {
+                found = ee.to_i64(); break
+            }
+            ee += 1
+        }
+        if found < 0 {
+            let idx = af_axis_insert_edge(mut ax.edges, ax.segments[si].pos, ax.segments[si].dir)
+            ax.edges[idx].first = si.to_i64()
+            ax.edges[idx].last = si.to_i64()
+            ax.edges[idx].dir = ax.segments[si].dir
+            ax.edges[idx].fpos = ax.segments[si].pos
+            ax.edges[idx].opos = ft_mul_fix(ax.segments[si].pos, scale)
+            ax.edges[idx].pos = ax.edges[idx].opos
+            ax.segments[si].edge_next = si.to_i64()
+        } else {
+            let fu = found.to_u64()
+            ax.segments[si].edge_next = ax.edges[fu].first
+            ax.segments[ax.edges[fu].last.to_u64()].edge_next = si.to_i64()
+            ax.edges[fu].last = si.to_i64()
+        }
+        si += 1
+    }
+
+    // One-point segments without direction
+    si = 0
+    while si < ns {
+        if ax.segments[si].dir != AF_DIR_NONE { si += 1; continue }
+        let found: i64 = -1
+        let ee: u64 = 0
+        while ee < ax.edges.len() {
+            if af_abs(ax.segments[si].pos - ax.edges[ee].fpos) < edt { found = ee.to_i64(); break }
+            ee += 1
+        }
+        if found >= 0 {
+            let fu = found.to_u64()
+            ax.segments[si].edge_next = ax.edges[fu].first
+            ax.segments[ax.edges[fu].last.to_u64()].edge_next = si.to_i64()
+            ax.edges[fu].last = si.to_i64()
+        }
+        si += 1
+    }
+
+    // Populate seg.edge
+    let ne = ax.edges.len()
+    let ei: u64 = 0
+    while ei < ne {
+        let s = ax.edges[ei].first
+        if s >= 0 {
+            loop {
+                ax.segments[s.to_u64()].edge = ei.to_i64()
+                s = ax.segments[s.to_u64()].edge_next
+                if s == ax.edges[ei].first { break }
+            }
+        }
+        ei += 1
+    }
+
+    // Compute edge properties (roundness, link, serif)
+    ei = 0
+    while ei < ne {
+        let is_round: i64 = 0
+        let is_straight: i64 = 0
+        let s = ax.edges[ei].first
+        if s >= 0 {
+            loop {
+                let su = s.to_u64()
+                if (ax.segments[su].flags & AF_EDGE_ROUND) != 0 { is_round += 1 } else { is_straight += 1 }
+                let s_ser = ax.segments[su].serif
+                let is_serif = s_ser >= 0 && ax.segments[s_ser.to_u64()].edge >= 0 && ax.segments[s_ser.to_u64()].edge != ei.to_i64()
+                let s_lnk = ax.segments[su].link
+                if (s_lnk >= 0 && ax.segments[s_lnk.to_u64()].edge >= 0) || is_serif {
+                    let s2 = if is_serif { s_ser } else { s_lnk }
+                    let e2 = if is_serif { ax.edges[ei].serif } else { ax.edges[ei].link }
+                    if e2 >= 0 {
+                        let ed = af_abs(ax.edges[ei].fpos - ax.edges[e2.to_u64()].fpos)
+                        let sd = af_abs(ax.segments[su].pos - ax.segments[s2.to_u64()].pos)
+                        if sd < ed { e2 = ax.segments[s2.to_u64()].edge }
+                    } else {
+                        e2 = ax.segments[s2.to_u64()].edge
+                    }
+                    if is_serif {
+                        ax.edges[ei].serif = e2
+                        if e2 >= 0 { ax.edges[e2.to_u64()].flags = ax.edges[e2.to_u64()].flags | AF_EDGE_SERIF }
+                    } else {
+                        ax.edges[ei].link = e2
+                    }
+                }
+                s = ax.segments[su].edge_next
+                if s == ax.edges[ei].first { break }
+            }
+        }
+        ax.edges[ei].flags = AF_EDGE_NORMAL
+        if is_round > 0 && is_round >= is_straight { ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_ROUND }
+        if ax.edges[ei].serif >= 0 && ax.edges[ei].link >= 0 { ax.edges[ei].serif = -1 }
+        ei += 1
+    }
+}
+
+fn af_latin_compute_edges(mut h: AfGlyphHints, is_vert: bool, laxis_edt: i64) {
+    if is_vert { af_latin_compute_edges_ax(mut h.vert, true, h.y_scale, h.y_scale, laxis_edt) }
+    else { af_latin_compute_edges_ax(mut h.horz, false, h.x_scale, h.y_scale, laxis_edt) }
+}
+
+// ============================================================
+// Latin Blue Edges, Stem Width, Edge Hinting, Diacritic Adjustments
+// ============================================================
+
+fn af_latin_compute_blue_edges(mut h: AfGlyphHints, lm: AfLatinMetrics) {
+    let scale = lm.vert.scale
+    let major_dir = h.vert.major_dir
+    let base_dist = ft_mul_fix(lm.units_per_em / 40, scale)
+    if base_dist > 32 { base_dist = 32 }
+
+    let ei: u64 = 0
+    while ei < h.vert.edges.len() {
+        if (h.vert.edges[ei].flags & AF_EDGE_NO_BLUE) != 0 { ei += 1; continue }
+        let best_dist = base_dist
+        let best_valid = false
+        let best_fit: i64 = 0
+        let best_neutral = false
+        let e_fpos = h.vert.edges[ei].fpos
+        let e_dir = h.vert.edges[ei].dir
+        let e_round = (h.vert.edges[ei].flags & AF_EDGE_ROUND) != 0
+
+        let bi: u64 = 0
+        while bi < lm.vert.blues.len() {
+            let b = lm.vert.blues[bi]
+            if (b.flags & AF_LATIN_BLUE_ACTIVE) == 0 { bi += 1; continue }
+            let is_top = (b.flags & (AF_LATIN_BLUE_TOP | AF_LATIN_BLUE_SUB_TOP)) != 0
+            let is_neut = (b.flags & AF_LATIN_BLUE_NEUTRAL) != 0
+            let is_maj = e_dir == major_dir
+            if (is_top != is_maj) || is_neut {
+                let dist = ft_mul_fix(af_abs(e_fpos - b.ref_w.org), scale)
+                if dist < best_dist {
+                    best_dist = dist; best_valid = true; best_fit = b.ref_w.fit; best_neutral = is_neut
+                }
+                if e_round && dist != 0 && !is_neut {
+                    let under_ref = e_fpos < b.ref_w.org
+                    if is_top != under_ref {
+                        let d2 = ft_mul_fix(af_abs(e_fpos - b.shoot_w.org), scale)
+                        if d2 < best_dist {
+                            best_dist = d2; best_valid = true; best_fit = b.shoot_w.fit; best_neutral = is_neut
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+        if best_valid {
+            h.vert.edges[ei].blue_valid = true
+            h.vert.edges[ei].blue_fit = best_fit
+            if best_neutral { h.vert.edges[ei].flags = h.vert.edges[ei].flags | AF_EDGE_NEUTRAL }
+        }
+        ei += 1
+    }
+}
+
+fn af_latin_compute_stem_width(
+    do_stem_adjust: bool, lm: AfLatinMetrics, ppem: i64, is_vert: bool,
+    width: i64, base_delta: i64, base_flags: u32, stem_flags: u32,
+) -> i64 {
+    let extra_light = if is_vert { lm.vert.extra_light } else { lm.horz.extra_light }
+    if !do_stem_adjust || extra_light { return width }
+    let sign = width < 0
+    let dist = if sign { -width } else { width }
+    let widths = if is_vert { lm.vert.widths } else { lm.horz.widths }
+
+    // FT_RENDER_MODE_NORMAL uses smooth hinting (do_horz_snap = false, do_vert_snap = false)
+    if (stem_flags & AF_EDGE_SERIF) != 0 && is_vert && dist < 192 {
+        return if sign { -dist } else { dist }
+    } else if (base_flags & AF_EDGE_ROUND) != 0 {
+        if dist < 80 { dist = 64 }
+    } else if dist < 56 {
+        dist = 56
+    }
+
+    if widths.len() > 0 {
+        let std_cur = widths[0].cur
+        if af_abs(dist - std_cur) < 40 {
+            dist = if std_cur < 48 { 48 } else { std_cur }
+            return if sign { -dist } else { dist }
+        }
+        if dist < 192 {
+            let delta = dist & 63
+            dist = dist & (~63)
+            if delta < 10 { dist += delta }
+            else if delta < 32 { dist += 10 }
+            else if delta < 54 { dist += 54 }
+            else { dist += delta }
+        } else {
+            let bdelta: i64 = 0
+            if (width > 0 && base_delta > 0) || (width < 0 && base_delta < 0) {
+                if ppem < 10 { bdelta = base_delta }
+                else if ppem < 30 { bdelta = (base_delta * (30 - ppem)) / 20 }
+                if bdelta < 0 { bdelta = -bdelta }
+            }
+            dist = (dist - bdelta + 32) & (~63)
+        }
+    }
+    if sign { -dist } else { dist }
+}
+
+fn af_latin_hint_edges_ax(pts: [AfPoint], mut ax: AfAxisHints, lm: AfLatinMetrics, ppem: i64, is_vert: bool, do_blues: bool, do_stem_adjust: bool) {
+    let ne = ax.edges.len()
+    let anchor: i64 = -1
+    let has_non_stem = false
+
+    // 1. Align stems relative to blue zones (vertical dimension only)
+    if is_vert && do_blues {
+        let ei: u64 = 0
+        while ei < ne {
+            if (ax.edges[ei].flags & AF_EDGE_DONE) != 0 { ei += 1; continue }
+            let e1: i64 = -1
+            let e2 = ax.edges[ei].link
+            if ax.edges[ei].blue_valid && e2 >= 0 && ax.edges[e2.to_u64()].blue_valid {
+                if (ax.edges[e2.to_u64()].flags & AF_EDGE_NEUTRAL) != 0 {
+                    ax.edges[e2.to_u64()].blue_valid = false
+                    ax.edges[e2.to_u64()].flags = ax.edges[e2.to_u64()].flags & (~AF_EDGE_NEUTRAL)
+                } else if (ax.edges[ei].flags & AF_EDGE_NEUTRAL) != 0 {
+                    ax.edges[ei].blue_valid = false
+                    ax.edges[ei].flags = ax.edges[ei].flags & (~AF_EDGE_NEUTRAL)
+                }
+            }
+            if ax.edges[ei].blue_valid {
+                e1 = ei.to_i64()
+            } else if e2 >= 0 && ax.edges[e2.to_u64()].blue_valid {
+                e1 = e2; e2 = ei.to_i64()
+            }
+            if e1 < 0 { ei += 1; continue }
+
+            let e1u = e1.to_u64()
+            ax.edges[e1u].pos = ax.edges[e1u].blue_fit
+            ax.edges[e1u].flags = ax.edges[e1u].flags | AF_EDGE_DONE
+            if e2 >= 0 && !ax.edges[e2.to_u64()].blue_valid {
+                let e2u = e2.to_u64()
+                let dist = ax.edges[e2u].opos - ax.edges[e1u].opos
+                let bdelta = ax.edges[e1u].pos - ax.edges[e1u].opos
+                let fw = af_latin_compute_stem_width(do_stem_adjust, lm, ppem, is_vert, dist, bdelta, ax.edges[e1u].flags, ax.edges[e2u].flags)
+                ax.edges[e2u].pos = ax.edges[e1u].pos + fw
+                ax.edges[e2u].flags = ax.edges[e2u].flags | AF_EDGE_DONE
+            }
+            if anchor < 0 { anchor = ei.to_i64() }
+            ei += 1
+        }
+    }
+
+    // 2. Align all other stem edges
+    let ei: u64 = 0
+    while ei < ne {
+        if (ax.edges[ei].flags & AF_EDGE_DONE) != 0 { ei += 1; continue }
+        let e2 = ax.edges[ei].link
+        if e2 < 0 { has_non_stem = true; ei += 1; continue }
+        let e2u = e2.to_u64()
+        if ax.edges[e2u].blue_valid {
+            let dist = ax.edges[ei].opos - ax.edges[e2u].opos
+            let bdelta = ax.edges[e2u].pos - ax.edges[e2u].opos
+            let fw = af_latin_compute_stem_width(do_stem_adjust, lm, ppem, is_vert, dist, bdelta, ax.edges[e2u].flags, ax.edges[ei].flags)
+            ax.edges[ei].pos = ax.edges[e2u].pos + fw
+            ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+            ei += 1; continue
+        }
+
+        if anchor < 0 {
+            let org_len = ax.edges[e2u].opos - ax.edges[ei].opos
+            let cur_len = af_latin_compute_stem_width(do_stem_adjust, lm, ppem, is_vert, org_len, 0, ax.edges[ei].flags, ax.edges[e2u].flags)
+            let u_off: i64 = if cur_len <= 64 { 32 } else { 38 }
+            let d_off: i64 = if cur_len <= 64 { 32 } else { 26 }
+            if cur_len < 96 {
+                let org_center = ax.edges[ei].opos + (org_len >> 1)
+                let cur_pos1 = af_pix_round(org_center)
+                let err1 = af_abs(org_center - (cur_pos1 - u_off))
+                let err2 = af_abs(org_center - (cur_pos1 + d_off))
+                if err1 < err2 { cur_pos1 -= u_off } else { cur_pos1 += d_off }
+                ax.edges[ei].pos = cur_pos1 - cur_len / 2
+                ax.edges[e2u].pos = ax.edges[ei].pos + cur_len
+            } else {
+                ax.edges[ei].pos = af_pix_round(ax.edges[ei].opos)
+            }
+            anchor = ei.to_i64()
+            ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+            let dist = ax.edges[e2u].opos - ax.edges[ei].opos
+            let bdelta = ax.edges[ei].pos - ax.edges[ei].opos
+            let fw = af_latin_compute_stem_width(do_stem_adjust, lm, ppem, is_vert, dist, bdelta, ax.edges[ei].flags, ax.edges[e2u].flags)
+            ax.edges[e2u].pos = ax.edges[ei].pos + fw
+        } else {
+            let au = anchor.to_u64()
+            let org_pos = ax.edges[au].pos + (ax.edges[ei].opos - ax.edges[au].opos)
+            let org_len = ax.edges[e2u].opos - ax.edges[ei].opos
+            let org_center = org_pos + (org_len >> 1)
+            let cur_len = af_latin_compute_stem_width(do_stem_adjust, lm, ppem, is_vert, org_len, 0, ax.edges[ei].flags, ax.edges[e2u].flags)
+            if (ax.edges[e2u].flags & AF_EDGE_DONE) != 0 {
+                ax.edges[ei].pos = ax.edges[e2u].pos - cur_len
+            } else if cur_len < 96 {
+                let cur_pos1 = af_pix_round(org_center)
+                let u_off: i64 = if cur_len <= 64 { 32 } else { 38 }
+                let d_off: i64 = if cur_len <= 64 { 32 } else { 26 }
+                let d1 = af_abs(org_center - (cur_pos1 - u_off))
+                let d2 = af_abs(org_center - (cur_pos1 + d_off))
+                if d1 < d2 { cur_pos1 -= u_off } else { cur_pos1 += d_off }
+                ax.edges[ei].pos = cur_pos1 - cur_len / 2
+                ax.edges[e2u].pos = cur_pos1 + cur_len / 2
+            } else {
+                let cp1 = af_pix_round(org_pos)
+                let d1 = af_abs(cp1 + (cur_len >> 1) - org_center)
+                let cp2 = af_pix_round(org_pos + org_len) - cur_len
+                let d2 = af_abs(cp2 + (cur_len >> 1) - org_center)
+                ax.edges[ei].pos = if d1 < d2 { cp1 } else { cp2 }
+                ax.edges[e2u].pos = ax.edges[ei].pos + cur_len
+            }
+            ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+            ax.edges[e2u].flags = ax.edges[e2u].flags | AF_EDGE_DONE
+            if ei > 0 && ax.edges[ei].pos < ax.edges[ei - 1].pos {
+                if ax.edges[ei].link >= 0 && af_abs(ax.edges[ax.edges[ei].link.to_u64()].pos - ax.edges[ei - 1].pos) > 16 {
+                    ax.edges[ei].pos = ax.edges[ei - 1].pos
+                }
+            }
+        }
+        ei += 1
+    }
+
+    // 3. Lowercase 'm' symmetry preservation
+    if !is_vert && (ne == 6 || ne == 12) {
+        let i1: u64 = if ne == 6 { 0 } else { 1 }
+        let i2: u64 = if ne == 6 { 2 } else { 5 }
+        let i3: u64 = if ne == 6 { 4 } else { 9 }
+        let span = af_abs((ax.edges[i2].opos - ax.edges[i1].opos) - (ax.edges[i3].opos - ax.edges[i2].opos))
+        if span < 8 {
+            let delta = ax.edges[i3].pos - (2 * ax.edges[i2].pos - ax.edges[i1].pos)
+            ax.edges[i3].pos -= delta
+            if ax.edges[i3].link >= 0 { ax.edges[ax.edges[i3].link.to_u64()].pos -= delta }
+            if ne == 12 {
+                ax.edges[8].pos -= delta
+                ax.edges[11].pos -= delta
+            }
+            ax.edges[i3].flags = ax.edges[i3].flags | AF_EDGE_DONE
+            if ax.edges[i3].link >= 0 { ax.edges[ax.edges[i3].link.to_u64()].flags = ax.edges[ax.edges[i3].link.to_u64()].flags | AF_EDGE_DONE }
+        }
+    }
+
+    // 4. Hint remaining edges (serifs and single edges)
+    if has_non_stem || anchor < 0 {
+        ei = 0
+        while ei < ne {
+            if (ax.edges[ei].flags & AF_EDGE_DONE) != 0 { ei += 1; continue }
+            let delta: i64 = 1000
+            let ser = ax.edges[ei].serif
+            if ser >= 0 {
+                let su = ser.to_u64()
+                delta = ax.edges[su].opos - ax.edges[ei].opos
+                let top_i: u64 = 0; let bot_i: u64 = 0
+                if delta < 0 { delta = -delta; top_i = ei; bot_i = su }
+                else { top_i = su; bot_i = ei }
+                if delta < 96 {
+                    let tf = ax.edges[top_i].first.to_u64(); let tl = ax.edges[top_i].last.to_u64()
+                    let bf = ax.edges[bot_i].first.to_u64(); let bl = ax.edges[bot_i].last.to_u64()
+                    let min_p = af_min(
+                        af_min(af_min(pts[ax.segments[tf].first.to_u64()].v, pts[ax.segments[tf].last.to_u64()].v),
+                               af_min(pts[ax.segments[tl].first.to_u64()].v, pts[ax.segments[tl].last.to_u64()].v)),
+                        af_min(af_min(pts[ax.segments[bf].first.to_u64()].v, pts[ax.segments[bf].last.to_u64()].v),
+                               af_min(pts[ax.segments[bl].first.to_u64()].v, pts[ax.segments[bl].last.to_u64()].v)))
+                    let max_p = af_max(
+                        af_max(af_max(pts[ax.segments[tf].first.to_u64()].v, pts[ax.segments[tf].last.to_u64()].v),
+                               af_max(pts[ax.segments[tl].first.to_u64()].v, pts[ax.segments[tl].last.to_u64()].v)),
+                        af_max(af_max(pts[ax.segments[bf].first.to_u64()].v, pts[ax.segments[bf].last.to_u64()].v),
+                               af_max(pts[ax.segments[bl].first.to_u64()].v, pts[ax.segments[bl].last.to_u64()].v)))
+                    let k = bot_i + 1
+                    while k < top_i {
+                        let kf = ax.edges[k].first.to_u64(); let kl = ax.edges[k].last.to_u64()
+                        let e_min = af_min(
+                            af_min(pts[ax.segments[kf].first.to_u64()].v, pts[ax.segments[kf].last.to_u64()].v),
+                            af_min(pts[ax.segments[kl].first.to_u64()].v, pts[ax.segments[kl].last.to_u64()].v))
+                        let e_max = af_max(
+                            af_max(pts[ax.segments[kf].first.to_u64()].v, pts[ax.segments[kf].last.to_u64()].v),
+                            af_max(pts[ax.segments[kl].first.to_u64()].v, pts[ax.segments[kl].last.to_u64()].v))
+                        if !((e_min < min_p && e_max < min_p) || (e_min > max_p && e_max > max_p)) {
+                            delta = 1000; break
+                        }
+                        k += 1
+                    }
+                    if delta == 1000 { ei += 1; continue }
+                }
+            }
+            if delta < 80 {
+                let su = ser.to_u64()
+                ax.edges[ei].pos = ax.edges[su].pos + (ax.edges[ei].opos - ax.edges[su].opos)
+            } else if anchor < 0 {
+                ax.edges[ei].pos = af_pix_round(ax.edges[ei].opos)
+                anchor = ei.to_i64()
+            } else {
+                let bef: i64 = ei.to_i64() - 1
+                while bef >= 0 && (ax.edges[bef.to_u64()].flags & AF_EDGE_DONE) == 0 { bef -= 1 }
+                let aft = ei + 1
+                while aft < ne && (ax.edges[aft].flags & AF_EDGE_DONE) == 0 { aft += 1 }
+                if bef >= 0 && aft < ne {
+                    let bu = bef.to_u64()
+                    if ax.edges[aft].opos == ax.edges[bu].opos { ax.edges[ei].pos = ax.edges[bu].pos }
+                    else {
+                        ax.edges[ei].pos = ax.edges[bu].pos + ft_mul_div(ax.edges[ei].opos - ax.edges[bu].opos,
+                            ax.edges[aft].pos - ax.edges[bu].pos, ax.edges[aft].opos - ax.edges[bu].opos)
+                    }
+                } else {
+                    let au = anchor.to_u64()
+                    ax.edges[ei].pos = ax.edges[au].pos + ((ax.edges[ei].opos - ax.edges[au].opos + 16) & (~31))
+                }
+            }
+            ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+            if ei > 0 && ax.edges[ei].pos < ax.edges[ei - 1].pos {
+                if ax.edges[ei].link >= 0 && af_abs(ax.edges[ax.edges[ei].link.to_u64()].pos - ax.edges[ei - 1].pos) > 16 {
+                    ax.edges[ei].pos = ax.edges[ei - 1].pos
+                }
+            }
+            if ei + 1 < ne && (ax.edges[ei + 1].flags & AF_EDGE_DONE) != 0 && ax.edges[ei].pos > ax.edges[ei + 1].pos {
+                if ax.edges[ei].link >= 0 && ei > 0 && af_abs(ax.edges[ax.edges[ei].link.to_u64()].pos - ax.edges[ei - 1].pos) > 16 {
+                    ax.edges[ei].pos = ax.edges[ei + 1].pos
+                }
+            }
+            ei += 1
+        }
+    }
+}
+
+fn af_latin_hint_edges(mut h: AfGlyphHints, lm: AfLatinMetrics, ppem: i64, is_vert: bool) {
+    if is_vert { af_latin_hint_edges_ax(h.points, mut h.vert, lm, ppem, true, h.do_blues, h.do_stem_adjust) }
+    else { af_latin_hint_edges_ax(h.points, mut h.horz, lm, ppem, false, h.do_blues, h.do_stem_adjust) }
+}
+
+// ============================================================
+// Latin Diacritic Adjustment Database & Vertical Separation
+// ============================================================
+
+fn af_adjustment_lookup(cp: u32) -> u32 {
+    // Match FreeType afadjust.c:55-58 (0x51 precedes 0x3F so binary search misses 0x3F)
+    if cp == 0x21 || cp == 0xA6 || cp == 0x1C3 { return AF_ADJ_UP | AF_ADJ_NO_H_CHK }
+    if cp == 0x51 || cp == 0xC7 || cp == 0x104 || cp == 0x118 || cp == 0x12E || cp == 0x15E || cp == 0x162 || cp == 0x172 || cp == 0x1AE || cp == 0x1EA || cp == 0x228 {
+        return AF_ADJ_IGN_CAP_BOT
+    }
+    if cp == 0xE7 || cp == 0x105 || cp == 0x119 || cp == 0x15F || cp == 0x163 || cp == 0x173 || cp == 0x1AB || cp == 0x1EB || cp == 0x225 || cp == 0x229 {
+        return AF_ADJ_IGN_SM_BOT
+    }
+    if cp == 0xD8 { return AF_ADJ_IGN_CAP_TOP | AF_ADJ_IGN_CAP_BOT }
+    if cp == 0xF8 { return AF_ADJ_IGN_SM_TOP | AF_ADJ_IGN_SM_BOT }
+    if cp == 0x12F || cp == 0x1ED { return AF_ADJ_UP | AF_ADJ_IGN_SM_BOT }
+    if cp == 0x1EC { return AF_ADJ_UP | AF_ADJ_IGN_CAP_BOT }
+    if cp == 0xC3 || cp == 0xD1 || cp == 0xD5 || cp == 0xE3 || cp == 0xF1 || cp == 0xF5 || cp == 0x128 || cp == 0x129 || cp == 0x168 || cp == 0x169 {
+        return AF_ADJ_UP | AF_ADJ_TILDE_TOP
+    }
+    if cp == 0x122 || cp == 0x136 || cp == 0x137 || cp == 0x13B || cp == 0x13C || cp == 0x145 || cp == 0x146 || cp == 0x156 || cp == 0x157 || cp == 0x218 || cp == 0x219 || cp == 0x21A || cp == 0x21B {
+        return AF_ADJ_DOWN
+    }
+    if cp == 0x69 || cp == 0x6A || cp == 0xA1 || cp == 0xAA || cp == 0xBA || cp == 0xBF { return AF_ADJ_UP }
+    if (cp >= 0xC0 && cp <= 0xC5) || (cp >= 0xC8 && cp <= 0xCF) || (cp >= 0xD2 && cp <= 0xD6) || (cp >= 0xD9 && cp <= 0xDD)
+        || (cp >= 0xE0 && cp <= 0xE5) || (cp >= 0xE8 && cp <= 0xEF) || (cp >= 0xF2 && cp <= 0xF6) || (cp >= 0xF9 && cp <= 0xFD) || cp == 0xFF
+    {
+        return AF_ADJ_UP
+    }
+    if (cp >= 0x100 && cp <= 0x10E) || (cp >= 0x112 && cp <= 0x121) || cp == 0x123 || cp == 0x124 || cp == 0x125
+        || (cp >= 0x12A && cp <= 0x12D) || cp == 0x130 || (cp >= 0x133 && cp <= 0x135) || cp == 0x139 || cp == 0x13A
+        || cp == 0x143 || cp == 0x144 || (cp >= 0x147 && cp <= 0x151) || cp == 0x154 || cp == 0x155 || (cp >= 0x158 && cp <= 0x15D)
+        || cp == 0x160 || cp == 0x161 || cp == 0x164 || (cp >= 0x16A && cp <= 0x171) || (cp >= 0x174 && cp <= 0x17E)
+    {
+        return AF_ADJ_UP
+    }
+    if cp == 0x187 || cp == 0x1A0 || cp == 0x1AF { return AF_ADJ_IGN_CAP_TOP }
+    if cp == 0x188 || cp == 0x1A1 || cp == 0x1A5 || cp == 0x1B0 || cp == 0x1B4 { return AF_ADJ_IGN_SM_TOP }
+    if cp == 0x224 { return AF_ADJ_IGN_CAP_BOT }
+    if (cp >= 0x1D5 && cp <= 0x1E1) || cp == 0x1FA || cp == 0x1FB || (cp >= 0x22A && cp <= 0x22D) { return AF_ADJ_UP2 }
+    if cp == 0x1C4 || (cp >= 0x1CC && cp <= 0x1D4) || cp == 0x1E2 || cp == 0x1E3 || (cp >= 0x1E6 && cp <= 0x1E9)
+        || cp == 0x1EE || cp == 0x1EF || cp == 0x1F0 || cp == 0x1F4 || cp == 0x1F5 || cp == 0x1F8 || cp == 0x1F9
+        || (cp >= 0x1FC && cp <= 0x217) || cp == 0x21E || cp == 0x21F || cp == 0x226 || cp == 0x227 || cp == 0x22E
+    {
+        return AF_ADJ_UP
+    }
+    AF_ADJ_NONE
+}
+
+fn AfGlyphHints.compute_vert_extrema(mut h: AfGlyphHints) {
+    h.contour_ymin.clear()
+    h.contour_ymax.clear()
+    let ci: u64 = 0
+    while ci < h.contours.len() {
+        let min_y = AF_LONG_MAX
+        let max_y = AF_LONG_MIN
+        let fp = h.contours[ci]
+        let n1 = h.points[fp.to_u64()].next
+        let n2 = h.points[n1.to_u64()].next
+        if n2 != fp {
+            let p = fp
+            loop {
+                let py = h.points[p.to_u64()].y
+                if py < min_y { min_y = py }
+                if py > max_y { max_y = py }
+                p = h.points[p.to_u64()].next
+                if p == fp { break }
+            }
+        }
+        h.contour_ymin.push(min_y)
+        h.contour_ymax.push(max_y)
+        ci += 1
+    }
+}
+
+fn AfGlyphHints.move_contour_y(mut h: AfGlyphHints, ci: u64, delta: i64) {
+    let fp = h.contours[ci]
+    let p = fp
+    loop {
+        h.points[p.to_u64()].y += delta
+        p = h.points[p.to_u64()].next
+        if p == fp { break }
+    }
+}
+
+fn AfGlyphHints.find_highest_contour(h: AfGlyphHints) -> u64 {
+    let best: u64 = 0
+    let b_min = AF_LONG_MAX; let b_max = AF_LONG_MIN
+    let c: u64 = 0
+    while c < h.contours.len() {
+        let mn = h.contour_ymin[c]; let mx = h.contour_ymax[c]
+        if mx > b_max || (mx == b_max && mn > b_min) {
+            b_min = mn; b_max = mx; best = c
+        }
+        c += 1
+    }
+    best
+}
+
+fn AfGlyphHints.find_lowest_contour(h: AfGlyphHints) -> u64 {
+    let best: u64 = 0
+    let b_min = AF_LONG_MAX; let b_max = AF_LONG_MIN
+    let c: u64 = 0
+    while c < h.contours.len() {
+        let mn = h.contour_ymin[c]; let mx = h.contour_ymax[c]
+        if mn < b_min || (mn == b_min && mx < b_max) {
+            b_min = mn; b_max = mx; best = c
+        }
+        c += 1
+    }
+    best
+}
+
+fn AfGlyphHints.check_horiz_overlap(h: AfGlyphHints, target: u64) -> bool {
+    let c_min = AF_LONG_MAX; let c_max = AF_LONG_MIN
+    let o_min = AF_LONG_MAX; let o_max = AF_LONG_MIN
+    let c: u64 = 0
+    while c < h.contours.len() {
+        let fp = h.contours[c]
+        let n1 = h.points[fp.to_u64()].next
+        if h.points[n1.to_u64()].next == fp { c += 1; continue }
+        let p = fp
+        loop {
+            p = h.points[p.to_u64()].next
+            let px = h.points[p.to_u64()].x
+            if c == target {
+                if px < c_min { c_min = px }
+                if px > c_max { c_max = px }
+            } else {
+                if px < o_min { o_min = px }
+                if px > o_max { o_max = px }
+            }
+            if p == fp { break }
+        }
+        c += 1
+    }
+    (o_min <= c_max && c_max <= o_max) || (o_min <= c_min && c_min <= o_max) || (c_max >= o_max && c_min <= o_min)
+}
+
+fn AfGlyphHints.touch_top_contours(mut h: AfGlyphHints, limit_c: u64) {
+    let lim = h.contour_ymin[limit_c]
+    let c: u64 = 0
+    while c < h.contours.len() {
+        if h.contour_ymin[c] < h.contour_ymax[c] && h.contour_ymin[c] >= lim {
+            let fp = h.contours[c]
+            let p = fp
+            loop {
+                p = h.points[p.to_u64()].next
+                h.points[p.to_u64()].flags = h.points[p.to_u64()].flags | AF_FLAG_IGNORE
+                if (h.points[p.to_u64()].flags & AF_FLAG_CONTROL) == 0 {
+                    h.points[p.to_u64()].flags = h.points[p.to_u64()].flags | AF_FLAG_TOUCH_Y
+                }
+                if p == fp { break }
+            }
+        }
+        c += 1
+    }
+}
+
+fn AfGlyphHints.stretch_and_align_top_tilde(mut h: AfGlyphHints, tc: u64) {
+    let min_y = h.contour_ymin[tc]
+    let max_y = h.contour_ymax[tc]
+    if min_y < max_y {
+        let height = max_y - min_y
+        let ext_thresh = height / 8
+        let min_meas = AF_LONG_MAX
+        let taken = false
+        let fp = h.contours[tc]
+        let p = fp
+        loop {
+            p = h.points[p.to_u64()].next
+            let pu = p.to_u64()
+            let pv = h.points[pu].prev.to_u64()
+            let nx = h.points[pu].next.to_u64()
+            if (h.points[pu].flags & AF_FLAG_CONTROL) == 0
+                && h.points[pv].y == h.points[pu].y && h.points[nx].y == h.points[pu].y
+                && h.points[pu].y != min_y && h.points[pu].y != max_y
+                && (h.points[pv].flags & AF_FLAG_CONTROL) != 0
+                && (h.points[nx].flags & AF_FLAG_CONTROL) != 0
+            {
+                let po = pv
+                while (h.points[po].flags & AF_FLAG_CONTROL) != 0 { po = h.points[po].prev.to_u64() }
+                let no = nx
+                while (h.points[no].flags & AF_FLAG_CONTROL) != 0 { no = h.points[no].next.to_u64() }
+                let m: i64 = -1
+                if h.points[no].y > h.points[pu].y && h.points[po].y > h.points[pu].y { m = h.points[pu].y - min_y }
+                else if h.points[no].y < h.points[pu].y && h.points[po].y < h.points[pu].y { m = max_y - h.points[pu].y }
+                if m >= ext_thresh && (!taken || m < min_meas) { taken = true; min_meas = m }
+            }
+            if p == fp { break }
+        }
+        if !taken { min_meas = 0 }
+        h.touch_top_contours(tc)
+        let target_h = min_meas + 64
+        if height < target_h {
+            p = fp
+            loop {
+                p = h.points[p.to_u64()].next
+                let py = h.points[p.to_u64()].y
+                h.points[p.to_u64()].y = ((py - min_y) * target_h) / height + min_y
+                if p == fp { break }
+            }
+        }
+    }
+    // Align top tilde
+    let fp = h.contours[tc]
+    let mn = h.points[fp.to_u64()].y
+    let mx = mn
+    let p = fp
+    loop {
+        p = h.points[p.to_u64()].next
+        let py = h.points[p.to_u64()].y
+        if py < mn { mn = py }
+        if py > mx { mx = py }
+        if p == fp { break }
+    }
+    let delta = af_pix_round(mn) - mn
+    let hh = mx - mn
+    if hh < 192 { delta += (af_pix_round(hh) - hh) / 2 }
+    h.move_contour_y(tc, delta)
+}
+
+fn af_latin_get_base_blues(lm: AfLatinMetrics, is_cap: bool) -> (bool, i64, i64) {
+    let tf = (if is_cap { AF_LATIN_BLUE_TOP } else { AF_LATIN_BLUE_ADJUSTMENT }) | AF_LATIN_BLUE_ACTIVE
+    let bf = (if is_cap { AF_LATIN_BLUE_BOTTOM } else { AF_LATIN_BLUE_BOTTOM_SMALL }) | AF_LATIN_BLUE_ACTIVE
+    let top_found = false; let top_shoot: i64 = 0
+    let bot_found = false; let bot_shoot: i64 = 0
+    let i: u64 = 0
+    while i < lm.vert.blues.len() {
+        if !top_found && (lm.vert.blues[i].flags & tf) == tf { top_found = true; top_shoot = lm.vert.blues[i].shoot_w.cur }
+        if !bot_found && (lm.vert.blues[i].flags & bf) == bf { bot_found = true; bot_shoot = lm.vert.blues[i].shoot_w.cur }
+        i += 1
+    }
+    (top_found && bot_found, top_shoot, bot_shoot)
+}
+
+fn af_latin_apply_vert_sep(mut h: AfGlyphHints, adj: u32, accent_h_limit: i64) {
+    let adj_top = (adj & AF_ADJ_UP) != 0
+    let adj_bot = (adj & AF_ADJ_DOWN) != 0
+    if (!adj_top && !adj_bot) || h.contours.len() < 2 { return }
+    h.compute_vert_extrema()
+
+    if adj_top {
+        let hc = h.find_highest_contour()
+        if !h.check_horiz_overlap(hc) { return }
+        let h_min = h.contour_ymin[hc]; let h_max = h.contour_ymax[hc]
+        let h_h = h_max - h_min
+        if h_h > accent_h_limit { return }
+        let min_dist: i64 = 64
+        let c: u64 = 0
+        while c < h.contours.len() {
+            if c != hc {
+                let d = h_min - h.contour_ymax[c]
+                if d < 64 && d < min_dist && h.contour_ymin[c] < h_min { min_dist = d }
+            }
+            c += 1
+        }
+        let adj_amt = 64 - min_dist
+        let center_adj: i64 = 0
+        let is_tt = (adj & AF_ADJ_TILDE_TOP) != 0
+        if is_tt {
+            let pos = h_min + adj_amt
+            if pos % 64 == 0 && h_h < 192 {
+                center_adj = (af_pix_round(h_h) - h_h) / 2
+            }
+        }
+        let calc = if is_tt { adj_amt + center_adj } else { adj_amt }
+        if calc != 0 && calc >= -2 && (calc <= 66 || adj_amt <= 66) {
+            let lim = h_min - h_h / 8
+            let k: u64 = 0
+            while k < h.contours.len() {
+                if h.contour_ymin[k] < h.contour_ymax[k] && h.contour_ymin[k] > lim {
+                    h.move_contour_y(k, adj_amt)
+                }
+                k += 1
+            }
+        }
+    }
+    if adj_bot {
+        let lc = h.find_lowest_contour()
+        if !h.check_horiz_overlap(lc) { return }
+        let l_min = h.contour_ymin[lc]; let l_max = h.contour_ymax[lc]
+        let l_h = l_max - l_min
+        if l_h > accent_h_limit { return }
+        let min_dist: i64 = 64
+        let c: u64 = 0
+        while c < h.contours.len() {
+            if c != lc {
+                let d = h.contour_ymin[c] - l_max
+                if d < 64 && d < min_dist && h.contour_ymax[c] > l_max { min_dist = d }
+            }
+            c += 1
+        }
+        let adj_amt = 64 - min_dist
+        if adj_amt != 0 && adj_amt >= -2 && adj_amt <= 66 {
+            let lim = l_max + l_h / 8
+            let k: u64 = 0
+            while k < h.contours.len() {
+                if h.contour_ymin[k] < h.contour_ymax[k] && h.contour_ymax[k] < lim {
+                    h.move_contour_y(k, -adj_amt)
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+// ============================================================
+// CJK Segment, Link, Edge, Blue, Stem, Hinting
+// ============================================================
+
+fn af_cjk_mark_round_segs(pts: [AfPoint], mut segs: Vec<AfSegment>) {
+    let si: u64 = 0
+    while si < segs.len() {
+        let pt = segs[si].first
+        let last = segs[si].last
+        let f0 = pts[pt.to_u64()].flags & AF_FLAG_CONTROL
+        segs[si].flags = segs[si].flags & (~AF_EDGE_ROUND)
+        while pt != last {
+            pt = pts[pt.to_u64()].next
+            let f1 = pts[pt.to_u64()].flags & AF_FLAG_CONTROL
+            if f0 == 0 && f1 == 0 { break }
+            if pt == last { segs[si].flags = segs[si].flags | AF_EDGE_ROUND }
+            f0 = f1
+        }
+        si += 1
+    }
+}
+
+fn af_cjk_compute_segments(mut h: AfGlyphHints, is_vert: bool, upem: i64) {
+    af_latin_compute_segments(mut h, is_vert, upem)
+    if is_vert { af_cjk_mark_round_segs(h.points, mut h.vert.segments) }
+    else { af_cjk_mark_round_segs(h.points, mut h.horz.segments) }
+}
+
+fn af_cjk_link_segments_ax(mut ax: AfAxisHints, scale: i64, upem: i64) {
+    let major_dir = ax.major_dir
+    let len_thresh = (8 * upem) / 2048
+    let dist_thresh = ft_div_fix(192, scale)
+    let ns = ax.segments.len()
+
+    let i: u64 = 0
+    while i < ns {
+        if ax.segments[i].dir != major_dir { i += 1; continue }
+        let j: u64 = 0
+        while j < ns {
+            if j != i && ax.segments[i].dir + ax.segments[j].dir == 0 {
+                let dist = ax.segments[j].pos - ax.segments[i].pos
+                if dist >= 0 {
+                    let mn = af_max(ax.segments[i].min_coord, ax.segments[j].min_coord)
+                    let mx = af_min(ax.segments[i].max_coord, ax.segments[j].max_coord)
+                    let ln = mx - mn
+                    if ln >= len_thresh {
+                        if dist * 8 < ax.segments[i].score * 9 && (dist * 8 < ax.segments[i].score * 7 || ax.segments[i].len < ln) {
+                            ax.segments[i].score = dist; ax.segments[i].len = ln; ax.segments[i].link = j.to_i64()
+                        }
+                        if dist * 8 < ax.segments[j].score * 9 && (dist * 8 < ax.segments[j].score * 7 || ax.segments[j].len < ln) {
+                            ax.segments[j].score = dist; ax.segments[j].len = ln; ax.segments[j].link = i.to_i64()
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // Hanzi serif disambiguation (`afcjk.c:910-965`)
+    i = 0
+    while i < ns {
+        let l1 = ax.segments[i].link
+        if l1 < 0 || ax.segments[l1.to_u64()].link != i.to_i64() || ax.segments[l1.to_u64()].pos <= ax.segments[i].pos || ax.segments[i].score >= dist_thresh {
+            i += 1; continue
+        }
+        let j: u64 = 0
+        while j < ns {
+            if ax.segments[j].pos > ax.segments[i].pos || i == j { j += 1; continue }
+            let l2 = ax.segments[j].link
+            if l2 < 0 || ax.segments[l2.to_u64()].link != j.to_i64() || ax.segments[l2.to_u64()].pos < ax.segments[l1.to_u64()].pos { j += 1; continue }
+            if ax.segments[i].pos == ax.segments[j].pos && ax.segments[l1.to_u64()].pos == ax.segments[l2.to_u64()].pos { j += 1; continue }
+            if ax.segments[j].score <= ax.segments[i].score || ax.segments[i].score * 4 <= ax.segments[j].score { j += 1; continue }
+            if ax.segments[i].len >= ax.segments[j].len * 3 {
+                let k: u64 = 0
+                while k < ns {
+                    if ax.segments[k].link == j.to_i64() { ax.segments[k].link = -1; ax.segments[k].serif = l1 }
+                    else if ax.segments[k].link == l2 { ax.segments[k].link = -1; ax.segments[k].serif = i.to_i64() }
+                    k += 1
+                }
+            } else {
+                ax.segments[i].link = -1
+                ax.segments[l1.to_u64()].link = -1
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < ns {
+        let l2 = ax.segments[i].link
+        if l2 >= 0 && ax.segments[l2.to_u64()].link != i.to_i64() {
+            ax.segments[i].link = -1
+            if ax.segments[l2.to_u64()].score < dist_thresh || ax.segments[i].score < ax.segments[l2.to_u64()].score * 4 {
+                ax.segments[i].serif = ax.segments[l2.to_u64()].link
+            }
+        }
+        i += 1
+    }
+}
+
+fn af_cjk_link_segments(mut h: AfGlyphHints, is_vert: bool, upem: i64) {
+    if is_vert { af_cjk_link_segments_ax(mut h.vert, h.y_scale, upem) }
+    else { af_cjk_link_segments_ax(mut h.horz, h.x_scale, upem) }
+}
+
+fn af_cjk_compute_edges_ax(mut ax: AfAxisHints, scale: i64, cjk_edt: i64) {
+    let edt = ft_mul_fix(cjk_edt, scale)
+    edt = if edt > 16 { ft_div_fix(16, scale) } else { cjk_edt }
+
+    ax.edges.clear()
+    let ns = ax.segments.len()
+    let si: u64 = 0
+    while si < ns {
+        let found: i64 = -1
+        let best: i64 = 0xFFFF
+        let ee: u64 = 0
+        while ee < ax.edges.len() {
+            if ax.edges[ee].dir == ax.segments[si].dir {
+                let dist = af_abs(ax.segments[si].pos - ax.edges[ee].fpos)
+                if dist < edt && dist < best {
+                    let ok = true
+                    let lnk = ax.segments[si].link
+                    if lnk >= 0 {
+                        let s1 = ax.edges[ee].first
+                        loop {
+                            let l1 = ax.segments[s1.to_u64()].link
+                            if l1 >= 0 && af_abs(ax.segments[lnk.to_u64()].pos - ax.segments[l1.to_u64()].pos) >= edt {
+                                ok = false; break
+                            }
+                            s1 = ax.segments[s1.to_u64()].edge_next
+                            if s1 == ax.edges[ee].first { break }
+                        }
+                    }
+                    if ok { best = dist; found = ee.to_i64() }
+                }
+            }
+            ee += 1
+        }
+        if found < 0 {
+            let idx = af_axis_insert_edge(mut ax.edges, ax.segments[si].pos, ax.segments[si].dir)
+            ax.edges[idx].first = si.to_i64()
+            ax.edges[idx].last = si.to_i64()
+            ax.edges[idx].dir = ax.segments[si].dir
+            ax.edges[idx].fpos = ax.segments[si].pos
+            ax.edges[idx].opos = ft_mul_fix(ax.segments[si].pos, scale)
+            ax.edges[idx].pos = ax.edges[idx].opos
+            ax.segments[si].edge_next = si.to_i64()
+        } else {
+            let fu = found.to_u64()
+            ax.segments[si].edge_next = ax.edges[fu].first
+            ax.segments[ax.edges[fu].last.to_u64()].edge_next = si.to_i64()
+            ax.edges[fu].last = si.to_i64()
+        }
+        si += 1
+    }
+
+    let ne = ax.edges.len()
+    let ei: u64 = 0
+    while ei < ne {
+        let s = ax.edges[ei].first
+        if s >= 0 {
+            loop {
+                ax.segments[s.to_u64()].edge = ei.to_i64()
+                s = ax.segments[s.to_u64()].edge_next
+                if s == ax.edges[ei].first { break }
+            }
+        }
+        ei += 1
+    }
+
+    ei = 0
+    while ei < ne {
+        let is_round: i64 = 0; let is_straight: i64 = 0
+        let s = ax.edges[ei].first
+        if s >= 0 {
+            loop {
+                let su = s.to_u64()
+                if (ax.segments[su].flags & AF_EDGE_ROUND) != 0 { is_round += 1 } else { is_straight += 1 }
+                let s_ser = ax.segments[su].serif
+                let is_serif = s_ser >= 0 && ax.segments[s_ser.to_u64()].edge != ei.to_i64()
+                let s_lnk = ax.segments[su].link
+                if s_lnk >= 0 || is_serif {
+                    let s2 = if is_serif { s_ser } else { s_lnk }
+                    let e2 = if is_serif { ax.edges[ei].serif } else { ax.edges[ei].link }
+                    if e2 >= 0 {
+                        let ed = af_abs(ax.edges[ei].fpos - ax.edges[e2.to_u64()].fpos)
+                        let sd = af_abs(ax.segments[su].pos - ax.segments[s2.to_u64()].pos)
+                        if sd < ed { e2 = ax.segments[s2.to_u64()].edge }
+                    } else {
+                        e2 = ax.segments[s2.to_u64()].edge
+                    }
+                    if is_serif {
+                        ax.edges[ei].serif = e2
+                        if e2 >= 0 { ax.edges[e2.to_u64()].flags = ax.edges[e2.to_u64()].flags | AF_EDGE_SERIF }
+                    } else {
+                        ax.edges[ei].link = e2
+                    }
+                }
+                s = ax.segments[su].edge_next
+                if s == ax.edges[ei].first { break }
+            }
+        }
+        ax.edges[ei].flags = AF_EDGE_NORMAL
+        if is_round > 0 && is_round >= is_straight { ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_ROUND }
+        if ax.edges[ei].serif >= 0 && ax.edges[ei].link >= 0 { ax.edges[ei].serif = -1 }
+        ei += 1
+    }
+}
+
+fn af_cjk_compute_edges(mut h: AfGlyphHints, is_vert: bool, cjk_edt: i64) {
+    if is_vert { af_cjk_compute_edges_ax(mut h.vert, h.y_scale, cjk_edt) }
+    else { af_cjk_compute_edges_ax(mut h.horz, h.x_scale, cjk_edt) }
+}
+
+fn af_cjk_compute_blue_edges_ax(mut ax: AfAxisHints, cm: AfCjkMetrics, is_vert: bool) {
+    let blues = if is_vert { cm.vert.blues } else { cm.horz.blues }
+    if blues.len() == 0 { return }
+    let scale = if is_vert { cm.vert.scale } else { cm.horz.scale }
+    let major_dir = ax.major_dir
+    let best_dist0 = ft_mul_fix(cm.units_per_em / 40, scale)
+    if best_dist0 > 32 { best_dist0 = 32 }
+
+    let ei: u64 = 0
+    while ei < ax.edges.len() {
+        let best_dist = best_dist0
+        let best_valid = false; let best_fit: i64 = 0
+        let bi: u64 = 0
+        while bi < blues.len() {
+            let b = blues[bi]
+            if (b.flags & AF_CJK_BLUE_ACTIVE) == 0 { bi += 1; continue }
+            let is_top = (b.flags & AF_CJK_BLUE_TOP) != 0
+            let is_maj = ax.edges[ei].dir == major_dir
+            if is_top != is_maj {
+                let cmp = if af_abs(ax.edges[ei].fpos - b.ref_w.org) > af_abs(ax.edges[ei].fpos - b.shoot_w.org) {
+                    b.shoot_w
+                } else { b.ref_w }
+                let dist = ft_mul_fix(af_abs(ax.edges[ei].fpos - cmp.org), scale)
+                if dist < best_dist { best_dist = dist; best_valid = true; best_fit = cmp.fit }
+            }
+            bi += 1
+        }
+        if best_valid {
+            ax.edges[ei].blue_valid = true; ax.edges[ei].blue_fit = best_fit
+        }
+        ei += 1
+    }
+}
+
+fn af_cjk_compute_blue_edges(mut h: AfGlyphHints, cm: AfCjkMetrics, is_vert: bool) {
+    if is_vert { af_cjk_compute_blue_edges_ax(mut h.vert, cm, true) }
+    else { af_cjk_compute_blue_edges_ax(mut h.horz, cm, false) }
+}
+
+fn af_cjk_compute_stem_width(cm: AfCjkMetrics, is_vert: bool, width: i64) -> i64 {
+    let sign = width < 0
+    let dist = if sign { -width } else { width }
+    let widths = if is_vert { cm.vert.widths } else { cm.horz.widths }
+    if widths.len() > 0 && af_abs(dist - widths[0].cur) < 40 {
+        dist = if widths[0].cur < 48 { 48 } else { widths[0].cur }
+        return if sign { -dist } else { dist }
+    }
+    if dist < 54 {
+        dist += (54 - dist) / 2
+    } else if dist < 192 {
+        let delta = dist & 63
+        dist = dist & (~63)
+        if delta < 10 { dist += delta }
+        else if delta < 22 { dist += 10 }
+        else if delta < 42 { dist += delta }
+        else if delta < 54 { dist += 54 }
+        else { dist += delta }
+    }
+    if sign { -dist } else { dist }
+}
+
+fn af_cjk_hint_normal_stem(cm: AfCjkMetrics, is_vert: bool, e1_opos: i64, e2_opos: i64, anchor: i64) -> (i64, i64, i64) {
+    let org_len = e2_opos - e1_opos
+    let cur_len = af_cjk_compute_stem_width(cm, is_vert, org_len)
+    let org_center = (e1_opos + e2_opos) / 2 + anchor
+    let cur_pos1 = org_center - cur_len / 2
+    let cur_pos2 = cur_pos1 + cur_len
+    let d_off1 = cur_pos1 - af_pix_floor(cur_pos1)
+    let d_off2 = cur_pos2 - af_pix_floor(cur_pos2)
+    let u_off1 = 64 - d_off1
+    let u_off2 = 64 - d_off2
+    let delta: i64 = 0
+    if d_off1 != 0 && d_off2 != 0 {
+        if cur_len <= 64 {
+            if d_off2 < cur_len { delta = if u_off1 <= d_off2 { u_off1 } else { -d_off2 } }
+        } else {
+            let offset = cur_len & 63
+            let go = true
+            if offset < 32 {
+                if u_off1 <= offset || d_off2 <= offset { go = false }
+            } else {
+                offset = 0
+            }
+            if go {
+                let nd1 = 64 - u_off1; let nu1 = u_off1 - offset
+                let nu2 = 64 - d_off2; let nd2 = d_off2 - offset
+                let a = if nd1 <= nu1 { -nd1 } else { nu1 }
+                let b = if nd2 <= nu2 { -nd2 } else { nu2 }
+                delta = if af_abs(a) <= af_abs(b) { a } else { b }
+            }
+        }
+    }
+    cur_pos1 += delta
+    if e1_opos < e2_opos { (delta, cur_pos1, cur_pos1 + cur_len) }
+    else { (delta, cur_pos1 + cur_len, cur_pos1) }
+}
+
+fn af_cjk_hint_edges_ax(mut ax: AfAxisHints, cm: AfCjkMetrics, is_vert: bool, do_blues: bool) {
+    let ne = ax.edges.len()
+    let anchor: i64 = -1
+    let delta: i64 = 0
+    let skipped: i64 = 0
+    let has_last_stem = false
+    let last_stem_pos: i64 = 0
+
+    // 1. Blue zones
+    if do_blues {
+        let ei: u64 = 0
+        while ei < ne {
+            if (ax.edges[ei].flags & AF_EDGE_DONE) != 0 { ei += 1; continue }
+            let e1: i64 = -1
+            let e2 = ax.edges[ei].link
+            if ax.edges[ei].blue_valid { e1 = ei.to_i64() }
+            else if e2 >= 0 && ax.edges[e2.to_u64()].blue_valid { e1 = e2; e2 = ei.to_i64() }
+            if e1 < 0 { ei += 1; continue }
+            let e1u = e1.to_u64()
+            ax.edges[e1u].pos = ax.edges[e1u].blue_fit
+            ax.edges[e1u].flags = ax.edges[e1u].flags | AF_EDGE_DONE
+            if e2 >= 0 && !ax.edges[e2.to_u64()].blue_valid {
+                let e2u = e2.to_u64()
+                let fw = af_cjk_compute_stem_width(cm, is_vert, ax.edges[e2u].opos - ax.edges[e1u].opos)
+                ax.edges[e2u].pos = ax.edges[e1u].pos + fw
+                ax.edges[e2u].flags = ax.edges[e2u].flags | AF_EDGE_DONE
+            }
+            if anchor < 0 { anchor = ei.to_i64() }
+            ei += 1
+        }
+    }
+
+    // 2. Stems
+    let ei: u64 = 0
+    while ei < ne {
+        if (ax.edges[ei].flags & AF_EDGE_DONE) != 0 { ei += 1; continue }
+        let e2 = ax.edges[ei].link
+        if e2 < 0 { skipped += 1; ei += 1; continue }
+        let e2u = e2.to_u64()
+        if has_last_stem && (ax.edges[ei].pos < last_stem_pos + 64 || ax.edges[e2u].pos < last_stem_pos + 64) {
+            skipped += 1; ei += 1; continue
+        }
+        if ax.edges[e2u].blue_valid {
+            let fw = af_cjk_compute_stem_width(cm, is_vert, ax.edges[ei].opos - ax.edges[e2u].opos)
+            ax.edges[ei].pos = ax.edges[e2u].pos + fw
+            ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+            ei += 1; continue
+        }
+        if e2 < ei.to_i64() {
+            let fw = af_cjk_compute_stem_width(cm, is_vert, ax.edges[ei].opos - ax.edges[e2u].opos)
+            ax.edges[ei].pos = ax.edges[e2u].pos + fw
+            ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+            has_last_stem = true; last_stem_pos = ax.edges[ei].pos
+            ei += 1; continue
+        }
+        if !is_vert && anchor < 0 {
+            let (d, p1, p2) = af_cjk_hint_normal_stem(cm, false, ax.edges[ei].opos, ax.edges[e2u].opos, 0)
+            delta = d; ax.edges[ei].pos = p1; ax.edges[e2u].pos = p2
+        } else {
+            let (_, p1, p2) = af_cjk_hint_normal_stem(cm, is_vert, ax.edges[ei].opos, ax.edges[e2u].opos, delta)
+            ax.edges[ei].pos = p1; ax.edges[e2u].pos = p2
+        }
+        anchor = ei.to_i64()
+        ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+        ax.edges[e2u].flags = ax.edges[e2u].flags | AF_EDGE_DONE
+        has_last_stem = true; last_stem_pos = ax.edges[e2u].pos
+        ei += 1
+    }
+
+    // 3. Symmetry for 6/12 vertical edges
+    if !is_vert && (ne == 6 || ne == 12) {
+        let i1: u64 = if ne == 6 { 0 } else { 1 }
+        let i2: u64 = if ne == 6 { 2 } else { 5 }
+        let i3: u64 = if ne == 6 { 4 } else { 9 }
+        let span = af_abs((ax.edges[i2].opos - ax.edges[i1].opos) - (ax.edges[i3].opos - ax.edges[i2].opos))
+        if ax.edges[i1].link == (i1 + 1).to_i64() && ax.edges[i2].link == (i2 + 1).to_i64()
+            && ax.edges[i3].link == (i3 + 1).to_i64() && span < 8
+        {
+            let d = ax.edges[i3].pos - (2 * ax.edges[i2].pos - ax.edges[i1].pos)
+            ax.edges[i3].pos -= d
+            if ax.edges[i3].link >= 0 { ax.edges[ax.edges[i3].link.to_u64()].pos -= d }
+            if ne == 12 { ax.edges[8].pos -= d; ax.edges[11].pos -= d }
+            ax.edges[i3].flags = ax.edges[i3].flags | AF_EDGE_DONE
+            if ax.edges[i3].link >= 0 { ax.edges[ax.edges[i3].link.to_u64()].flags = ax.edges[ax.edges[i3].link.to_u64()].flags | AF_EDGE_DONE }
+        }
+    }
+
+    // 4. Serifs & skipped edges
+    if skipped > 0 {
+        ei = 0
+        while ei < ne {
+            if (ax.edges[ei].flags & AF_EDGE_DONE) == 0 && ax.edges[ei].serif >= 0 {
+                let su = ax.edges[ei].serif.to_u64()
+                ax.edges[ei].pos = ax.edges[su].pos + (ax.edges[ei].opos - ax.edges[su].opos)
+                ax.edges[ei].flags = ax.edges[ei].flags | AF_EDGE_DONE
+                skipped -= 1
+            }
+            ei += 1
+        }
+    }
+    if skipped > 0 {
+        ei = 0
+        while ei < ne {
+            if (ax.edges[ei].flags & AF_EDGE_DONE) == 0 {
+                let bef: i64 = ei.to_i64() - 1
+                while bef >= 0 && (ax.edges[bef.to_u64()].flags & AF_EDGE_DONE) == 0 { bef -= 1 }
+                let aft = ei + 1
+                while aft < ne && (ax.edges[aft].flags & AF_EDGE_DONE) == 0 { aft += 1 }
+                if bef >= 0 || aft < ne {
+                    if bef < 0 {
+                        ax.edges[ei].pos = ax.edges[aft].pos + (ax.edges[ei].opos - ax.edges[aft].opos)
+                    } else if aft >= ne {
+                        let bu = bef.to_u64()
+                        ax.edges[ei].pos = ax.edges[bu].pos + (ax.edges[ei].opos - ax.edges[bu].opos)
+                    } else {
+                        let bu = bef.to_u64()
+                        if ax.edges[aft].fpos == ax.edges[bu].fpos { ax.edges[ei].pos = ax.edges[bu].pos }
+                        else {
+                            ax.edges[ei].pos = ax.edges[bu].pos + ft_mul_div(ax.edges[ei].fpos - ax.edges[bu].fpos,
+                                ax.edges[aft].pos - ax.edges[bu].pos, ax.edges[aft].fpos - ax.edges[bu].fpos)
+                        }
+                    }
+                }
+            }
+            ei += 1
+        }
+    }
+}
+
+fn af_cjk_hint_edges(mut h: AfGlyphHints, cm: AfCjkMetrics, is_vert: bool) {
+    if is_vert { af_cjk_hint_edges_ax(mut h.vert, cm, true, h.do_blues) }
+    else { af_cjk_hint_edges_ax(mut h.horz, cm, false, h.do_blues) }
+}
+
+fn af_cjk_align_edge_points_ax(mut pts: Vec<AfPoint>, ax: AfAxisHints, is_vert: bool) {
+    let ei: u64 = 0
+    while ei < ax.edges.len() {
+        let delta = ax.edges[ei].pos - ax.edges[ei].opos
+        let s = ax.edges[ei].first
+        if s >= 0 {
+            loop {
+                let p = ax.segments[s.to_u64()].first
+                let last = ax.segments[s.to_u64()].last
+                loop {
+                    let pu = p.to_u64()
+                    if is_vert {
+                        pts[pu].y += delta
+                        pts[pu].flags = pts[pu].flags | AF_FLAG_TOUCH_Y
+                    } else {
+                        pts[pu].x += delta
+                        pts[pu].flags = pts[pu].flags | AF_FLAG_TOUCH_X
+                    }
+                    if p == last { break }
+                    p = pts[pu].next
+                }
+                s = ax.segments[s.to_u64()].edge_next
+                if s == ax.edges[ei].first { break }
+            }
+        }
+        ei += 1
+    }
+}
+
+fn af_cjk_align_edge_points(mut h: AfGlyphHints, is_vert: bool) {
+    if is_vert { af_cjk_align_edge_points_ax(mut h.points, h.vert, true) }
+    else { af_cjk_align_edge_points_ax(mut h.points, h.horz, false) }
+}
+
+// ============================================================
+// Unicode Script Range Coverage (`afranges.c`)
+// ============================================================
+
+fn af_is_latin_cp(cp: u32) -> bool {
+    (cp >= 0x0020 && cp <= 0x007F) || (cp >= 0x00A0 && cp <= 0x00A9) || (cp >= 0x00AB && cp <= 0x00B1)
+        || (cp >= 0x00B4 && cp <= 0x00B8) || (cp >= 0x00BB && cp <= 0x02AF)
+        || (cp >= 0x02B9 && cp <= 0x02DF) || (cp >= 0x02E5 && cp <= 0x036F)
+        || (cp >= 0x1AB0 && cp <= 0x1ABE) || (cp >= 0x1D00 && cp <= 0x1D2B)
+        || (cp >= 0x1D6B && cp <= 0x1D77) || (cp >= 0x1D79 && cp <= 0x1D9A)
+        || (cp >= 0x1DC0 && cp <= 0x1EFF) || (cp >= 0x2000 && cp <= 0x206F)
+        || (cp >= 0x20A0 && cp <= 0x20B8) || (cp >= 0x20BA && cp <= 0x20CF)
+        || (cp >= 0x2150 && cp <= 0x218F) || (cp >= 0x2C60 && cp <= 0x2C7B)
+        || (cp >= 0x2C7E && cp <= 0x2C7F) || (cp >= 0x2E00 && cp <= 0x2E7F)
+        || (cp >= 0xA720 && cp <= 0xA76F) || (cp >= 0xA771 && cp <= 0xA7F0)
+        || (cp >= 0xA7F2 && cp <= 0xA7F7) || (cp >= 0xA7FA && cp <= 0xA7FF)
+        || (cp >= 0xAB30 && cp <= 0xAB5B) || (cp >= 0xAB60 && cp <= 0xAB68)
+        || (cp >= 0xAB6A && cp <= 0xAB6F) || (cp >= 0xFB00 && cp <= 0xFB06)
+        || (cp >= 0x1D400 && cp <= 0x1D7FF) || (cp >= 0x1DF00 && cp <= 0x1DFFF)
+}
+
+fn af_is_latin_nonbase(cp: u32) -> bool {
+    (cp >= 0x005E && cp <= 0x0060) || cp == 0x007E || cp == 0x00A8 || cp == 0x00A9
+        || (cp >= 0x00AE && cp <= 0x00B0) || cp == 0x00B4 || cp == 0x00B8
+        || (cp >= 0x00BC && cp <= 0x00BE) || (cp >= 0x02B9 && cp <= 0x02DF)
+        || (cp >= 0x02E5 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AEB)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF) || cp == 0x2017 || cp == 0x203E
+        || cp == 0xA788 || (cp >= 0xA7F8 && cp <= 0xA7FA)
+}
+
+fn af_is_hani_cp(cp: u32) -> bool {
+    (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x2E80 && cp <= 0x2EFF) || (cp >= 0x2F00 && cp <= 0x2FDF)
+        || (cp >= 0x2FF0 && cp <= 0x31FF) || (cp >= 0x3300 && cp <= 0x4DFF) || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xAC00 && cp <= 0xD7FF)
+        || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE10 && cp <= 0xFE1F)
+        || (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFFEF)
+        || (cp >= 0x1AFF0 && cp <= 0x1B16F) || (cp >= 0x1D300 && cp <= 0x1D35F)
+        || (cp >= 0x20000 && cp <= 0x2EE5D) || (cp >= 0x2F800 && cp <= 0x2FA1F)
+        || (cp >= 0x30000 && cp <= 0x33479)
+}
+
+fn af_is_hani_nonbase(cp: u32) -> bool {
+    (cp >= 0x302A && cp <= 0x302F) || (cp >= 0x3190 && cp <= 0x319F)
+}
+
+// ============================================================
+// Public `AutoFitter` Engine
+// ============================================================
+
+/// FreeType-compatible auto-hinter (`FT_LOAD_FORCE_AUTOHINT`, `FT_RENDER_MODE_NORMAL`)
+/// supporting Latin (`latn`), CJK (`hani`), and fallback (`dummy`) writing systems.
+pub struct AutoFitter {
+    pub x_scale: i64
+    pub y_scale: i64
+    pub ppem: i64
+    is_italic: bool
+    is_fixed_width: bool
+    uni_cmap: Option<u64>
+    glyph_styles: Vec<u16>
+    rev_cmap: std.Map<u64, u32>
+    latin: AfLatinMetrics
+    cjk: AfCjkMetrics
+    hints: AfGlyphHints
+}
+
+fn af_find_unicode_cmap(face: TtfFace) -> Option<u64> {
+    // FreeType FT_Select_Charmap(FT_ENCODING_UNICODE) prefers (3,10), (0,4), (3,1), (0,3), (0,1), (0,0)
+    if face.find_cmap(3, 10) is .Some(i) { return .Some(i) }
+    if face.find_cmap(0, 4) is .Some(i) { return .Some(i) }
+    if face.find_cmap(3, 1) is .Some(i) { return .Some(i) }
+    if face.find_cmap(0, 3) is .Some(i) { return .Some(i) }
+    if face.find_cmap(0, 1) is .Some(i) { return .Some(i) }
+    if face.find_cmap(0, 0) is .Some(i) { return .Some(i) }
+    .None
+}
+
+pub fn AutoFitter.empty() -> AutoFitter {
+    AutoFitter {
+        x_scale: 0, y_scale: 0, ppem: 0,
+        is_italic: false, is_fixed_width: false,
+        uni_cmap: .None, glyph_styles: [], rev_cmap: std.Map.new(),
+        latin: AfLatinMetrics.new(1000),
+        cjk: AfCjkMetrics.new(1000),
+        hints: AfGlyphHints.new(),
+    }
+}
+
+pub fn AutoFitter.new(face: TtfFace, dpi: i64, ptsize: i64) -> AutoFitter {
+    let scaled_px = (ptsize * 64 * dpi + 36) / 72
+    let ppem = (scaled_px + 32) >> 6
+    let scale = ft_div_fix(scaled_px, face.units_per_em.to_i64())
+
+    // Check italic flag from `head.macStyle` bit 1 (matching FreeType `FT_STYLE_FLAG_ITALIC`)
+    let is_italic = false
+    if face.find_table(tt_tag("head")) is .Some((o, l)) {
+        if l >= 46 && (tt_u16(face.data, o + 44) & 2) != 0 { is_italic = true }
+    }
+    let uni_cmap = af_find_unicode_cmap(face)
+    let ng = face.num_glyphs
+    let gstyles: Vec<u16> = Vec.filled(ng, AF_STYLE_UNASSIGNED)
+    let rev_cmap: std.Map<u64, u32> = std.Map.new()
+
+    if uni_cmap is .Some(cm_i) {
+        let pairs = face.cmap_all_codes(cm_i, 0x33479)
+        for pr in pairs {
+            let (cp, g16) = pr
+            let gid = g16.to_u64()
+            if gid == 0 || gid >= ng { continue }
+            if af_is_latin_cp(cp) {
+                if (gstyles[gid] & AF_STYLE_MASK) == AF_STYLE_UNASSIGNED {
+                    gstyles[gid] = AF_STYLE_LATN
+                }
+                if (gstyles[gid] & AF_STYLE_MASK) == AF_STYLE_LATN && af_is_latin_nonbase(cp) {
+                    gstyles[gid] = gstyles[gid] | AF_NONBASE
+                }
+                if !rev_cmap.contains(gid) {
+                    rev_cmap.insert(gid, cp)
+                }
+            } else if af_is_hani_cp(cp) {
+                if (gstyles[gid] & AF_STYLE_MASK) == AF_STYLE_UNASSIGNED {
+                    gstyles[gid] = AF_STYLE_HANI
+                }
+                if (gstyles[gid] & AF_STYLE_MASK) == AF_STYLE_HANI && af_is_hani_nonbase(cp) {
+                    gstyles[gid] = gstyles[gid] | AF_NONBASE
+                }
+            }
+            if cp >= 0x30 && cp <= 0x39 {
+                gstyles[gid] = gstyles[gid] | AF_DIGIT
+            }
+        }
+    }
+    // Uncovered glyphs fall back to CJK (`AF_STYLE_FALLBACK = AF_STYLE_HANI_DFLT`)
+    let gi: u64 = 0
+    while gi < ng {
+        if (gstyles[gi] & AF_STYLE_MASK) == AF_STYLE_UNASSIGNED {
+            gstyles[gi] = (gstyles[gi] & (~AF_STYLE_MASK)) | AF_STYLE_HANI
+        }
+        gi += 1
+    }
+
+    AutoFitter {
+        x_scale: scale, y_scale: scale, ppem,
+        is_italic, is_fixed_width: face.post_fixed_pitch,
+        uni_cmap, glyph_styles: gstyles, rev_cmap,
+        latin: AfLatinMetrics.new(face.units_per_em.to_i64()),
+        cjk: AfCjkMetrics.new(face.units_per_em.to_i64()),
+        hints: AfGlyphHints.new(),
+    }
+}
+
+fn AutoFitter.init_latin(mut af: AutoFitter, face: TtfFace) {
+    if af.latin.initialized { return }
+    af.latin.initialized = true
+    let upem = af.latin.units_per_em
+    let .Some(cm_i) = af.uni_cmap else { af.latin.valid = false; return }
+
+    // 1. Standard widths from first available of 'o', 'O', '0'
+    let std_cps: [u32; 3] = [0x6F, 0x4F, 0x30]
+    let std_gid: u64 = 0
+    let si: u64 = 0
+    while si < 3 {
+        let g = face.map_char(cm_i, std_cps[si]).to_u64()
+        if g > 0 { std_gid = g; break }
+        si += 1
+    }
+    if std_gid > 0 {
+        if face.load_glyph(std_gid) is .Some((outl, _)) {
+            if outl.x.len() > 0 {
+                let th = AfGlyphHints.new()
+                th.x_scale = 0x10000; th.y_scale = 0x10000
+                th.reload(outl, upem)
+                let dim: u64 = 0
+                while dim < 2 {
+                    let is_v = dim == 1
+                    af_latin_compute_segments(mut th, is_v, upem)
+                    let empty_w: [AfWidth] = []
+                    af_latin_link_segments(mut th, empty_w, is_v, upem)
+                    let segs = if is_v { th.vert.segments } else { th.horz.segments }
+                    let ws: Vec<AfWidth> = []
+                    let k: u64 = 0
+                    while k < segs.len() {
+                        let lnk = segs[k].link
+                        if lnk >= 0 && lnk > k.to_i64() && segs[lnk.to_u64()].link == k.to_i64() {
+                            let d = af_abs(segs[k].pos - segs[lnk.to_u64()].pos)
+                            if ws.len() < 16 { ws.push(AfWidth { org: d, cur: d, fit: d }) }
+                        }
+                        k += 1
+                    }
+                    af_sort_and_quantize_widths(mut ws, upem / 100)
+                    if is_v { af.latin.vert.widths = ws } else { af.latin.horz.widths = ws }
+                    dim += 1
+                }
+            }
+        }
+    }
+    let fallback_w = (50 * upem) / 2048
+    let hw = if af.latin.horz.widths.len() > 0 { af.latin.horz.widths[0].org } else { fallback_w }
+    af.latin.horz.standard_width = hw; af.latin.horz.edge_dist_thresh = hw / 5
+    let vw = if af.latin.vert.widths.len() > 0 { af.latin.vert.widths[0].org } else { fallback_w }
+    af.latin.vert.standard_width = vw; af.latin.vert.edge_dist_thresh = vw / 5
+
+    // 2. Blue zones (`AF_BLUE_STRINGSET_LATN`: 6 zones)
+    let flat_thresh = upem / 14
+    let z_idx: u64 = 0
+    while z_idx < 6 {
+        let chars: Vec<u32> = []
+        let props: u32 = 0
+        if z_idx == 0 {
+            // CAPITAL_TOP: "T H E Z O C Q S"
+            chars = [84, 72, 69, 90, 79, 67, 81, 83]; props = AF_LATIN_BLUE_TOP
+        } else if z_idx == 1 {
+            // CAPITAL_BOTTOM: "H E Z L O C U S"
+            chars = [72, 69, 90, 76, 79, 67, 85, 83]; props = AF_LATIN_BLUE_BOTTOM
+        } else if z_idx == 2 {
+            // SMALL_F_TOP: "f i j k d b h"
+            chars = [102, 105, 106, 107, 100, 98, 104]; props = AF_LATIN_BLUE_TOP
+        } else if z_idx == 3 {
+            // SMALL_TOP (x-height): "u v x z o e s c"
+            chars = [117, 118, 120, 122, 111, 101, 115, 99]; props = AF_LATIN_BLUE_TOP | AF_LATIN_BLUE_ADJUSTMENT
+        } else if z_idx == 4 {
+            // SMALL_BOTTOM: "n r x z o e s c"
+            chars = [110, 114, 120, 122, 111, 101, 115, 99]; props = AF_LATIN_BLUE_BOTTOM_SMALL
+        } else {
+            // SMALL_DESCENDER: "p q g j y"
+            chars = [112, 113, 103, 106, 121]; props = 0
+        }
+        let is_top = (props & AF_LATIN_BLUE_TOP) != 0
+        let flats: Vec<i64> = []
+        let rounds: Vec<i64> = []
+        let ascender: i64 = 0
+        let descender: i64 = 0
+
+        for cp in chars {
+            let gid = face.map_char(cm_i, cp).to_u64()
+            if gid == 0 { continue }
+            let .Some((outl, _)) = face.load_glyph(gid) else { continue }
+            if outl.x.len() <= 2 { continue }
+            let best_pt: i64 = -1
+            let best_y: i64 = 0
+            let best_cf: i64 = -1; let best_cl: i64 = -1
+            let cf: i64 = 0
+            for cl_u in outl.contours {
+                let cl = cl_u.to_i64()
+                if cl <= cf { cf = cl + 1; continue }
+                let pp = cf
+                while pp <= cl {
+                    let py = outl.y[pp.to_u64()]
+                    if is_top {
+                        if best_pt < 0 || py > best_y {
+                            best_pt = pp; best_y = py
+                            if best_y > ascender { ascender = best_y }
+                        } else if py < descender { descender = py }
+                    } else {
+                        if best_pt < 0 || py < best_y {
+                            best_pt = pp; best_y = py
+                            if best_y < descender { descender = best_y }
+                        } else if py > ascender { ascender = py }
+                    }
+                    pp += 1
+                }
+                if best_pt > best_cl { best_cf = cf; best_cl = cl }
+                cf = cl + 1
+            }
+            if best_pt < 0 { continue }
+            let best_x = outl.x[best_pt.to_u64()]
+            let seg_f = best_pt; let seg_l = best_pt
+            let on_f: i64 = if (outl.tags[best_pt.to_u64()] & 3) == CURVE_TAG_ON { best_pt } else { -1 }
+            let on_l: i64 = on_f
+            let prev = best_pt
+            loop {
+                prev = if prev > best_cf { prev - 1 } else { best_cl }
+                let dist = af_abs(outl.y[prev.to_u64()] - best_y)
+                if dist > 5 && af_abs(outl.x[prev.to_u64()] - best_x) <= 20 * dist { break }
+                seg_f = prev
+                if (outl.tags[prev.to_u64()] & 3) == CURVE_TAG_ON {
+                    on_f = prev; if on_l < 0 { on_l = prev }
+                }
+                if prev == best_pt { break }
+            }
+            let nxt = best_pt
+            loop {
+                nxt = if nxt < best_cl { nxt + 1 } else { best_cf }
+                let dist = af_abs(outl.y[nxt.to_u64()] - best_y)
+                if dist > 5 && af_abs(outl.x[nxt.to_u64()] - best_x) <= 20 * dist { break }
+                seg_l = nxt
+                if (outl.tags[nxt.to_u64()] & 3) == CURVE_TAG_ON {
+                    on_l = nxt; if on_f < 0 { on_f = nxt }
+                }
+                if nxt == best_pt { break }
+            }
+            let is_round = if on_f >= 0 && on_l >= 0 && af_abs(outl.x[on_l.to_u64()] - outl.x[on_f.to_u64()]) > flat_thresh {
+                false
+            } else {
+                (outl.tags[seg_f.to_u64()] & 3) != CURVE_TAG_ON || (outl.tags[seg_l.to_u64()] & 3) != CURVE_TAG_ON
+            }
+            if is_round { rounds.push(best_y) } else { flats.push(best_y) }
+        }
+
+        if flats.len() > 0 || rounds.len() > 0 {
+            af_sort_pos(mut flats); af_sort_pos(mut rounds)
+            let b_ref: i64 = 0; let b_shoot: i64 = 0
+            if flats.len() == 0 { b_ref = rounds[rounds.len() / 2]; b_shoot = b_ref }
+            else if rounds.len() == 0 { b_ref = flats[flats.len() / 2]; b_shoot = b_ref }
+            else { b_ref = flats[flats.len() / 2]; b_shoot = rounds[rounds.len() / 2] }
+            if b_shoot != b_ref {
+                let over_ref = b_shoot > b_ref
+                if is_top != over_ref {
+                    let m = (b_shoot + b_ref) / 2
+                    b_ref = m; b_shoot = m
+                }
+            }
+            af.latin.vert.blues.push(AfLatinBlue {
+                ref_w: AfWidth { org: b_ref, cur: 0, fit: 0 },
+                shoot_w: AfWidth { org: b_shoot, cur: 0, fit: 0 },
+                ascender, descender, flags: props,
+            })
+        }
+        z_idx += 1
+    }
+
+    if af.latin.vert.blues.len() == 0 {
+        af.latin.valid = false
+        let gi: u64 = 0
+        while gi < af.glyph_styles.len() {
+            if (af.glyph_styles[gi] & AF_STYLE_MASK) == AF_STYLE_LATN {
+                af.glyph_styles[gi] = AF_STYLE_NONE
+            }
+            gi += 1
+        }
+        return
+    }
+
+    // Order blue zones so ref/shoot do not overlap (`aflatin.c:995-1045`)
+    let bc = af.latin.vert.blues.len()
+    let ord: Vec<u64> = []
+    let i: u64 = 0
+    while i < bc { ord.push(i); i += 1 }
+    i = 1
+    while i < bc {
+        let j = i
+        while j > 0 {
+            let ba = af.latin.vert.blues[ord[j - 1]]
+            let bb = af.latin.vert.blues[ord[j]]
+            let a = if (ba.flags & (AF_LATIN_BLUE_TOP | AF_LATIN_BLUE_SUB_TOP)) != 0 { ba.ref_w.org } else { ba.shoot_w.org }
+            let b = if (bb.flags & (AF_LATIN_BLUE_TOP | AF_LATIN_BLUE_SUB_TOP)) != 0 { bb.ref_w.org } else { bb.shoot_w.org }
+            if b >= a { break }
+            let t = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = t
+            j -= 1
+        }
+        i += 1
+    }
+    i = 0
+    while i + 1 < bc {
+        let ia = ord[i]; let ib = ord[i + 1]
+        let a_top = (af.latin.vert.blues[ia].flags & (AF_LATIN_BLUE_TOP | AF_LATIN_BLUE_SUB_TOP)) != 0
+        let b_top = (af.latin.vert.blues[ib].flags & (AF_LATIN_BLUE_TOP | AF_LATIN_BLUE_SUB_TOP)) != 0
+        let av = if a_top { af.latin.vert.blues[ia].shoot_w.org } else { af.latin.vert.blues[ia].ref_w.org }
+        let bv = if b_top { af.latin.vert.blues[ib].shoot_w.org } else { af.latin.vert.blues[ib].ref_w.org }
+        if av > bv {
+            if a_top { af.latin.vert.blues[ia].shoot_w.org = bv } else { af.latin.vert.blues[ia].ref_w.org = bv }
+        }
+        i += 1
+    }
+
+    // 3. Check digits same width
+    let started = false; let old_adv: i64 = 0; let same = true
+    let dcp: u32 = 0x30
+    while dcp <= 0x39 {
+        let g = face.map_char(cm_i, dcp).to_u64()
+        if g > 0 {
+            let (adv, _) = TtfVm.glyph_hmtx(face, g)
+            if started {
+                if adv != old_adv { same = false; break }
+            } else { old_adv = adv; started = true }
+        }
+        dcp += 1
+    }
+    af.latin.digits_same_width = same
+
+    // 4. Scale Latin metrics (incl. x-height vertical scale adjustment!)
+    af.scale_latin()
+}
+
+fn AutoFitter.scale_latin(mut af: AutoFitter) {
+    // Horizontal
+    let hs = af.x_scale
+    af.latin.horz.org_scale = hs; af.latin.horz.scale = hs
+    let i: u64 = 0
+    while i < af.latin.horz.widths.len() {
+        let c = ft_mul_fix(af.latin.horz.widths[i].org, hs)
+        af.latin.horz.widths[i].cur = c; af.latin.horz.widths[i].fit = c
+        i += 1
+    }
+    af.latin.horz.extra_light = ft_mul_fix(af.latin.horz.standard_width, hs) < 40
+
+    // Vertical + x-height scale adjustment (`aflatin.c:1195-1280`)
+    let vs = af.y_scale
+    af.latin.vert.org_scale = vs
+    let adj_idx: i64 = -1
+    i = 0
+    while i < af.latin.vert.blues.len() {
+        if (af.latin.vert.blues[i].flags & AF_LATIN_BLUE_ADJUSTMENT) != 0 { adj_idx = i.to_i64(); break }
+        i += 1
+    }
+    if adj_idx >= 0 {
+        let scaled = ft_mul_fix(af.latin.vert.blues[adj_idx.to_u64()].shoot_w.org, vs)
+        let fitted = (scaled + 40) & (~63)
+        if scaled != fitted && scaled != 0 {
+            let new_scale = ft_mul_div(vs, fitted, scaled)
+            let max_h = af.latin.units_per_em
+            let k: u64 = 0
+            while k < af.latin.vert.blues.len() {
+                if af.latin.vert.blues[k].ascender > max_h { max_h = af.latin.vert.blues[k].ascender }
+                if -af.latin.vert.blues[k].descender > max_h { max_h = -af.latin.vert.blues[k].descender }
+                k += 1
+            }
+            let dist = ft_mul_fix(max_h, new_scale - vs)
+            if dist > -128 && dist < 128 { vs = new_scale }
+        }
+    }
+    af.latin.vert.scale = vs
+    i = 0
+    while i < af.latin.vert.widths.len() {
+        let c = ft_mul_fix(af.latin.vert.widths[i].org, vs)
+        af.latin.vert.widths[i].cur = c; af.latin.vert.widths[i].fit = c
+        i += 1
+    }
+    af.latin.vert.extra_light = ft_mul_fix(af.latin.vert.standard_width, vs) < 40
+
+    // Scale blue zones
+    i = 0
+    while i < af.latin.vert.blues.len() {
+        let b = af.latin.vert.blues[i]
+        b.ref_w.cur = ft_mul_fix(b.ref_w.org, vs)
+        b.ref_w.fit = b.ref_w.cur
+        b.shoot_w.cur = ft_mul_fix(b.shoot_w.org, vs)
+        b.shoot_w.fit = b.shoot_w.cur
+        b.flags = b.flags & (~AF_LATIN_BLUE_ACTIVE)
+        let dist = ft_mul_fix(b.ref_w.org - b.shoot_w.org, vs)
+        if dist >= -48 && dist <= 48 {
+            let d2 = af_abs(dist)
+            if d2 < 32 { d2 = 0 } else if d2 < 48 { d2 = 32 } else { d2 = 64 }
+            if dist < 0 { d2 = -d2 }
+            b.ref_w.fit = af_pix_round(b.ref_w.cur)
+            b.shoot_w.fit = b.ref_w.fit - d2
+            b.flags = b.flags | AF_LATIN_BLUE_ACTIVE
+        }
+        af.latin.vert.blues[i] = b
+        i += 1
+    }
+}
+
+fn AutoFitter.init_cjk(mut af: AutoFitter, face: TtfFace) {
+    if af.cjk.initialized { return }
+    af.cjk.initialized = true
+    let upem = af.cjk.units_per_em
+    let fallback_w = (50 * upem) / 2048
+    if af.uni_cmap is .Some(cm_i) {
+        // 1. Standard widths from '田' (0x7530) or '囗' (0x56D7)
+        let std_gid = face.map_char(cm_i, 0x7530).to_u64()
+        if std_gid == 0 { std_gid = face.map_char(cm_i, 0x56D7).to_u64() }
+        if std_gid > 0 {
+            if face.load_glyph(std_gid) is .Some((outl, _)) {
+                if outl.x.len() > 0 {
+                    let th = AfGlyphHints.new()
+                    th.x_scale = 0x10000; th.y_scale = 0x10000
+                    th.reload(outl, upem)
+                    let dim: u64 = 0
+                    while dim < 2 {
+                        let is_v = dim == 1
+                        af_latin_compute_segments(mut th, is_v, upem)
+                        let empty_w: [AfWidth] = []
+                        af_latin_link_segments(mut th, empty_w, is_v, upem)
+                        let segs = if is_v { th.vert.segments } else { th.horz.segments }
+                        let ws: Vec<AfWidth> = []
+                        let k: u64 = 0
+                        while k < segs.len() {
+                            let lnk = segs[k].link
+                            if lnk >= 0 && lnk > k.to_i64() && segs[lnk.to_u64()].link == k.to_i64() {
+                                let d = af_abs(segs[k].pos - segs[lnk.to_u64()].pos)
+                                if ws.len() < 16 { ws.push(AfWidth { org: d, cur: 0, fit: 0 }) }
+                            }
+                            k += 1
+                        }
+                        af_sort_and_quantize_widths(mut ws, upem / 100)
+                        if is_v { af.cjk.vert.widths = ws } else { af.cjk.horz.widths = ws }
+                        dim += 1
+                    }
+                }
+            }
+        }
+
+        // 2. CJK vertical blue zones (`AF_BLUE_STRING_CJK_TOP` & `AF_BLUE_STRING_CJK_BOTTOM`)
+        let top_fills: [u32; 25] = [
+            0x4ED6, 0x4EEC, 0x4F60, 0x4F86, 0x5011, 0x5230, 0x548C, 0x5730,
+            0x5BF9, 0x5C0D, 0x5C31, 0x5E2D, 0x6211, 0x65F6, 0x6642, 0x6703,
+            0x6765, 0x70BA, 0x80FD, 0x8230, 0x8AAA, 0x8BF4, 0x8FD9, 0x9019, 0x9F4A,
+        ]
+        let top_flats: [u32; 25] = [
+            0x519B, 0x540C, 0x5DF2, 0x613F, 0x65E2, 0x661F, 0x662F, 0x666F,
+            0x6C11, 0x7167, 0x73B0, 0x73FE, 0x7406, 0x7528, 0x7F6E, 0x8981,
+            0x8ECD, 0x90A3, 0x914D, 0x91CC, 0x958B, 0x96F7, 0x9732, 0x9762, 0x987E,
+        ]
+        let bot_fills: [u32; 25] = [
+            0x4E2A, 0x4E3A, 0x4EBA, 0x4ED6, 0x4EE5, 0x4EEC, 0x4F60, 0x4F86,
+            0x500B, 0x5011, 0x5230, 0x548C, 0x5927, 0x5BF9, 0x5C0D, 0x5C31,
+            0x6211, 0x65F6, 0x6642, 0x6709, 0x6765, 0x70BA, 0x8981, 0x8AAA, 0x8BF4,
+        ]
+        let bot_flats: [u32; 25] = [
+            0x4E3B, 0x4E9B, 0x56E0, 0x5B83, 0x60F3, 0x610F, 0x7406, 0x751F,
+            0x7576, 0x770B, 0x7740, 0x7F6E, 0x8005, 0x81EA, 0x8457, 0x88E1,
+            0x8FC7, 0x8FD8, 0x8FDB, 0x9032, 0x904E, 0x9053, 0x9084, 0x91CC, 0x9762,
+        ]
+        let zi: u64 = 0
+        while zi < 2 {
+            let is_top = zi == 0
+            let fills: Vec<i64> = []
+            let flats: Vec<i64> = []
+            let pass: u64 = 0
+            while pass < 2 {
+                let k: u64 = 0
+                while k < 25 {
+                    let cp = if is_top {
+                        if pass == 0 { top_fills[k] } else { top_flats[k] }
+                    } else {
+                        if pass == 0 { bot_fills[k] } else { bot_flats[k] }
+                    }
+                    let gid = face.map_char(cm_i, cp).to_u64()
+                    if gid > 0 {
+                        if face.load_glyph(gid) is .Some((outl, _)) {
+                            if outl.x.len() > 2 {
+                                let bp: i64 = -1; let bpos: i64 = 0
+                                let cf: i64 = 0
+                                for cl_u in outl.contours {
+                                    let cl = cl_u.to_i64()
+                                    if cl <= cf { cf = cl + 1; continue }
+                                    let pp = cf
+                                    while pp <= cl {
+                                        let py = outl.y[pp.to_u64()]
+                                        if is_top {
+                                            if bp < 0 || py > bpos { bp = pp; bpos = py }
+                                        } else {
+                                            if bp < 0 || py < bpos { bp = pp; bpos = py }
+                                        }
+                                        pp += 1
+                                    }
+                                    cf = cl + 1
+                                }
+                                if bp >= 0 {
+                                    if pass == 0 { fills.push(bpos) } else { flats.push(bpos) }
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                pass += 1
+            }
+            if fills.len() > 0 || flats.len() > 0 {
+                af_sort_pos(mut fills); af_sort_pos(mut flats)
+                let b_ref: i64 = 0; let b_shoot: i64 = 0
+                if flats.len() == 0 { b_ref = fills[fills.len() / 2]; b_shoot = b_ref }
+                else if fills.len() == 0 { b_ref = flats[flats.len() / 2]; b_shoot = b_ref }
+                else { b_ref = fills[fills.len() / 2]; b_shoot = flats[flats.len() / 2] }
+                if b_shoot != b_ref {
+                    let under = b_shoot < b_ref
+                    if is_top != under {
+                        let m = (b_shoot + b_ref) / 2
+                        b_ref = m; b_shoot = m
+                    }
+                }
+                af.cjk.vert.blues.push(AfCjkBlue {
+                    ref_w: AfWidth { org: b_ref, cur: 0, fit: 0 },
+                    shoot_w: AfWidth { org: b_shoot, cur: 0, fit: 0 },
+                    flags: if is_top { AF_CJK_BLUE_TOP } else { 0 },
+                })
+            }
+            zi += 1
+        }
+        // Check digits
+        let started = false; let old_adv: i64 = 0; let same = true
+        let dcp: u32 = 0x30
+        while dcp <= 0x39 {
+            let g = face.map_char(cm_i, dcp).to_u64()
+            if g > 0 {
+                let (adv, _) = TtfVm.glyph_hmtx(face, g)
+                if started { if adv != old_adv { same = false; break } }
+                else { old_adv = adv; started = true }
+            }
+            dcp += 1
+        }
+        af.cjk.digits_same_width = same
+    }
+
+    let hw = if af.cjk.horz.widths.len() > 0 { af.cjk.horz.widths[0].org } else { fallback_w }
+    af.cjk.horz.standard_width = hw; af.cjk.horz.edge_dist_thresh = hw / 5
+    let vw = if af.cjk.vert.widths.len() > 0 { af.cjk.vert.widths[0].org } else { fallback_w }
+    af.cjk.vert.standard_width = vw; af.cjk.vert.edge_dist_thresh = vw / 5
+
+    // Scale CJK metrics (exact FreeType afcjk.c:644-740: blue zones scaled, widths[].cur stays 0)
+    let hs = af.x_scale; let vs = af.y_scale
+    af.cjk.horz.org_scale = hs; af.cjk.horz.scale = hs
+    af.cjk.vert.org_scale = vs; af.cjk.vert.scale = vs
+    let i: u64 = 0
+    while i < af.cjk.vert.blues.len() {
+        let b = af.cjk.vert.blues[i]
+        b.ref_w.cur = ft_mul_fix(b.ref_w.org, vs); b.ref_w.fit = b.ref_w.cur
+        b.shoot_w.cur = ft_mul_fix(b.shoot_w.org, vs); b.shoot_w.fit = b.shoot_w.cur
+        b.flags = b.flags & (~AF_CJK_BLUE_ACTIVE)
+        let dist = ft_mul_fix(b.ref_w.org - b.shoot_w.org, vs)
+        if dist >= -48 && dist <= 48 {
+            b.ref_w.fit = af_pix_round(b.ref_w.cur)
+            let d1 = ft_div_fix(b.ref_w.fit, vs) - b.shoot_w.org
+            let d2 = ft_mul_fix(af_abs(d1), vs)
+            if d2 < 32 { d2 = 0 } else { d2 = af_pix_round(d2) }
+            if d1 < 0 { d2 = -d2 }
+            b.shoot_w.fit = b.ref_w.fit - d2
+            b.flags = b.flags | AF_CJK_BLUE_ACTIVE
+        }
+        af.cjk.vert.blues[i] = b
+        i += 1
+    }
+}
+
+/// Auto-hint glyph `gid` matching FreeType `FT_Load_Glyph(face, gid, FT_LOAD_DEFAULT | FT_LOAD_FORCE_AUTOHINT)`.
+/// Returns `(hinted_outline, metrics)` where `metrics.vert_tsb` stores the exact
+/// scaled & floored `glyph->metrics.vertBearingY` (26.6 fixed point) for rotated PK output.
+pub fn AutoFitter.load_and_hint(mut af: AutoFitter, face: TtfFace, gid: u64) -> Option<(TtfOutline, TtfGlyphMetrics)> {
+    if gid >= face.num_glyphs { return .None }
+    let .Some((outl, gm)) = face.load_glyph(gid) else { return .None }
+
+    // Unscaled horizontal/vertical bearing delta for `vvector` (`afloader.c:509-513`)
+    let u_cbox = outl.cbox()
+    let vvec_y_unscaled = gm.vert_tsb - u_cbox.ymax
+
+    let style_raw = if gid < af.glyph_styles.len() { af.glyph_styles[gid] } else { AF_STYLE_NONE }
+    let style = style_raw & AF_STYLE_MASK
+    if style == AF_STYLE_LATN {
+        af.init_latin(face)
+        if !af.latin.valid { style = AF_STYLE_NONE }
+    } else if style == AF_STYLE_HANI {
+        af.init_cjk(face)
+    }
+
+    let eff_xs = af.x_scale
+    let eff_ys = af.y_scale
+    if style == AF_STYLE_LATN {
+        eff_xs = af.latin.horz.scale
+        eff_ys = af.latin.vert.scale
+    } else if style == AF_STYLE_HANI {
+        eff_xs = af.cjk.horz.scale
+        eff_ys = af.cjk.vert.scale
+    }
+
+    let pp1_x: i64 = 0
+    let pp2_x: i64 = ft_mul_fix(gm.hori_adv, eff_xs)
+
+    if outl.x.len() > 0 {
+        let upem = face.units_per_em.to_i64()
+        af.hints.x_scale = eff_xs; af.hints.x_delta = 0
+        af.hints.y_scale = eff_ys; af.hints.y_delta = 0
+        af.hints.do_horz = true
+        af.hints.do_vert = true
+        af.hints.do_blues = true
+        af.hints.do_advance = true
+        af.hints.do_stem_adjust = true
+        af.hints.do_horz_snap = false
+        af.hints.do_vert_snap = false
+        af.hints.do_mono = false
+
+        if style == AF_STYLE_LATN {
+            if af.is_italic { af.hints.do_horz = false }
+            af.hints.reload(outl, upem)
+            if af.hints.do_horz {
+                af_latin_compute_segments(mut af.hints, false, upem)
+                af_latin_link_segments(mut af.hints, af.latin.horz.widths, false, upem)
+                af_latin_compute_edges(mut af.hints, false, af.latin.horz.edge_dist_thresh)
+            }
+            let adj: u32 = AF_ADJ_NONE
+            let accent_h_lim: i64 = 0
+            if af.hints.do_vert {
+                let cp = af.rev_cmap.get(gid) ?? 0u32
+                if cp != 0 {
+                    adj = af_adjustment_lookup(cp)
+                }
+                if (adj & AF_ADJ_TILDE_TOP) != 0 {
+                    af.hints.compute_vert_extrema()
+                    let tc = af.hints.find_highest_contour()
+                    af.hints.stretch_and_align_top_tilde(tc)
+                }
+                af_latin_compute_segments(mut af.hints, true, upem)
+                af_latin_link_segments(mut af.hints, af.latin.vert.widths, true, upem)
+                af_latin_compute_edges(mut af.hints, true, af.latin.vert.edge_dist_thresh)
+                if adj != AF_ADJ_NONE {
+                    let (has_cap, cap_t, cap_b) = af_latin_get_base_blues(af.latin, true)
+                    let (has_sm, sm_t, sm_b) = af_latin_get_base_blues(af.latin, false)
+                    if (adj & AF_ADJ_NO_H_CHK) == 0 {
+                        if has_sm { accent_h_lim = (2 * (sm_t - sm_b)) / 3 }
+                        else if has_cap { accent_h_lim = (cap_t - cap_b) / 2 }
+                        else { accent_h_lim = ft_mul_fix((upem * 4) / 10, eff_ys) }
+                    }
+                    if has_cap {
+                        let bh = cap_t - cap_b
+                        if (adj & AF_ADJ_IGN_CAP_TOP) != 0 {
+                            let lim = cap_t + bh / 7 + 16
+                            let ei: u64 = 0
+                            while ei < af.hints.vert.edges.len() {
+                                if af.hints.vert.edges[ei].pos > lim { af.hints.vert.edges[ei].flags = af.hints.vert.edges[ei].flags | AF_EDGE_NO_BLUE }
+                                ei += 1
+                            }
+                        }
+                        if (adj & AF_ADJ_IGN_CAP_BOT) != 0 {
+                            let lim = cap_b - bh / 7 - 16
+                            let ei: u64 = 0
+                            while ei < af.hints.vert.edges.len() {
+                                if af.hints.vert.edges[ei].pos < lim { af.hints.vert.edges[ei].flags = af.hints.vert.edges[ei].flags | AF_EDGE_NO_BLUE }
+                                ei += 1
+                            }
+                        }
+                    }
+                    if has_sm {
+                        let bh = sm_t - sm_b
+                        if (adj & AF_ADJ_IGN_SM_TOP) != 0 {
+                            let lim = sm_t + bh / 7 + 16
+                            let ei: u64 = 0
+                            while ei < af.hints.vert.edges.len() {
+                                if af.hints.vert.edges[ei].pos > lim { af.hints.vert.edges[ei].flags = af.hints.vert.edges[ei].flags | AF_EDGE_NO_BLUE }
+                                ei += 1
+                            }
+                        }
+                        if (adj & AF_ADJ_IGN_SM_BOT) != 0 {
+                            let lim = sm_b - bh / 7 - 16
+                            let ei: u64 = 0
+                            while ei < af.hints.vert.edges.len() {
+                                if af.hints.vert.edges[ei].pos < lim { af.hints.vert.edges[ei].flags = af.hints.vert.edges[ei].flags | AF_EDGE_NO_BLUE }
+                                ei += 1
+                            }
+                        }
+                    }
+                }
+                if (style_raw & AF_NONBASE) == 0 {
+                    af_latin_compute_blue_edges(mut af.hints, af.latin)
+                }
+            }
+            if af.hints.do_horz {
+                af_latin_hint_edges(mut af.hints, af.latin, af.ppem, false)
+                af.hints.align_edge_points(false)
+                af.hints.align_strong_points(false)
+                af.hints.align_weak_points(false)
+            }
+            if af.hints.do_vert {
+                af_latin_hint_edges(mut af.hints, af.latin, af.ppem, true)
+                af.hints.align_edge_points(true)
+                af.hints.align_strong_points(true)
+                af.hints.align_weak_points(true)
+                if adj != AF_ADJ_NONE {
+                    af_latin_apply_vert_sep(mut af.hints, adj, accent_h_lim)
+                }
+            }
+            af.hints.save(mut outl)
+        } else if style == AF_STYLE_HANI {
+            af.hints.do_advance = false // CJK sets AF_SCALER_FLAG_NO_ADVANCE
+            af.hints.reload(outl, upem)
+            af_cjk_compute_segments(mut af.hints, false, upem)
+            af_cjk_link_segments(mut af.hints, false, upem)
+            af_cjk_compute_edges(mut af.hints, false, af.cjk.horz.edge_dist_thresh)
+            af_cjk_compute_blue_edges(mut af.hints, af.cjk, false)
+
+            af_cjk_compute_segments(mut af.hints, true, upem)
+            af_cjk_link_segments(mut af.hints, true, upem)
+            af_cjk_compute_edges(mut af.hints, true, af.cjk.vert.edge_dist_thresh)
+            af_cjk_compute_blue_edges(mut af.hints, af.cjk, true)
+
+            af_cjk_hint_edges(mut af.hints, af.cjk, false)
+            af_cjk_align_edge_points(mut af.hints, false)
+            af.hints.align_strong_points(false)
+            af.hints.align_weak_points(false)
+
+            af_cjk_hint_edges(mut af.hints, af.cjk, true)
+            af_cjk_align_edge_points(mut af.hints, true)
+            af.hints.align_strong_points(true)
+            af.hints.align_weak_points(true)
+            af.hints.save(mut outl)
+        } else {
+            // Dummy fallback: scale outline with no edge snapping
+            af.hints.do_advance = false
+            af.hints.reload(outl, upem)
+            af.hints.save(mut outl)
+        }
+
+        // Bearing & advance adjustment (`afloader.c:415-485`)
+        let ne_h = af.hints.horz.edges.len()
+        if ne_h > 1 && af.hints.do_advance {
+            let e1 = af.hints.horz.edges[0]
+            let e2 = af.hints.horz.edges[ne_h - 1]
+            let old_rsb = pp2_x - e2.opos
+            let old_lsb = e1.opos
+            let new_lsb = e1.pos
+            let pp1x_uh = new_lsb - old_lsb
+            let pp2x_uh = e2.pos + old_rsb
+            if old_lsb < 24 { pp1x_uh -= 8 }
+            if old_rsb < 24 { pp2x_uh += 8 }
+            pp1_x = af_pix_round(pp1x_uh)
+            pp2_x = af_pix_round(pp2x_uh)
+            if pp1_x >= new_lsb && old_lsb > 0 { pp1_x -= 64 }
+            if pp2_x <= e2.pos && old_rsb > 0 { pp2_x += 64 }
+        } else {
+            pp1_x = af_pix_round(pp1_x)
+            pp2_x = af_pix_round(pp2_x)
+        }
+
+        if pp1_x != 0 {
+            outl.translate(-pp1_x, 0)
+        }
+    }
+
+    // Compute exact hinted vertical bearing Y (`afloader.c:509-534`)
+    let cb = outl.cbox()
+    let vvec_y = ft_mul_fix(vvec_y_unscaled, eff_ys)
+    let vby_scaled = af_pix_floor(af_pix_ceil(cb.ymax) + vvec_y)
+
+    .Some((outl, TtfGlyphMetrics {
+        hori_adv: gm.hori_adv, hori_lsb: gm.hori_lsb,
+        vert_adv: gm.vert_adv, vert_tsb: vby_scaled,
+        glyf_ymin: gm.glyf_ymin, glyf_ymax: gm.glyf_ymax,
+    }))
+}
