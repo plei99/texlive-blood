@@ -1,0 +1,840 @@
+/// TrueType to Adobe Font Metrics (AFM) converter, matching pdfTeX's `ttf2afm`.
+namespace sfnt
+
+@derive(Copy, Eq)
+pub enum GlyphNaming { AsName, AsIndex, AsUnicode }
+
+pub struct EncVector {
+    pub names: Vec<str>
+    pub count: u64
+    pub warnings: Vec<str>
+}
+
+pub enum AfmError {
+    Fail { file: str, msg: str },
+}
+
+pub struct AfmResult {
+    pub afm: Vec<u8>
+    pub encodings: Vec<(str, Vec<u8>)>
+    pub warnings: Vec<str>
+}
+
+struct MtxEntry {
+    wx: u32 = 0
+    /// `None` means unnamed (`NULL`); `Some(".notdef")` with `is_notdef_ptr = true` matches C `notdef`.
+    name: Option<str> = .None
+    is_notdef_ptr: bool = false
+    bbox: [i32; 4] = [0, 0, 0, 0]
+    offset: u32 = 0
+    found: bool = false
+    unicodes: Vec<u16> = []
+}
+
+struct CmapSubtable {
+    platform_id: u16
+    encoding_id: u16
+    offset: u32
+}
+
+fn funit(n: i64, upem: i64) -> i64 {
+    if upem == 0 { return 0 }
+    if n < 0 {
+        let a = -n
+        -((a / upem) * 1000 + ((a % upem) * 1000) / upem)
+    } else {
+        (n / upem) * 1000 + ((n % upem) * 1000) / upem
+    }
+}
+
+fn fmt_warn(file: str, msg: str) -> str {
+    if file.is_empty() { "\nWarning: ttf2afm: $msg\n" }
+    else { "\nWarning: ttf2afm (file $file): $msg\n" }
+}
+
+/// Parses a dvips `.enc` encoding vector file.
+pub fn parse_enc_vector(encname: str, data: [u8]) -> EncVector fails { AfmError } {
+    let names: Vec<str> = Vec.filled(256, ".notdef")
+    let warnings: Vec<str> = []
+    let pos: u64 = 0
+    let count: u64 = 0
+
+    let line = next_enc_line(encname, data, mut pos)?
+    let lbr = std.bytes.find_byte(line, 0, line.len(), '[')
+    if line.len() == 0 || line.byte(0) != '/' || lbr >= line.len() {
+        fail .Fail { file: encname.clone(), msg: "invalid encoding vector: name or `[' missing:\n$line" }
+    }
+    let r = lbr + 1
+    if r < line.len() && line.byte(r) == ' ' { r += 1 }
+
+    loop {
+        while r < line.len() && line.byte(r) == '/' {
+            r += 1
+            let start = r
+            while r < line.len() && line.byte(r) != ' ' && line.byte(r) != '\n' && line.byte(r) != ']' && line.byte(r) != '/' {
+                r += 1
+            }
+            let name = line[start..r].clone()
+            if r < line.len() && line.byte(r) == ' ' { r += 1 }
+            if count >= 256 {
+                fail .Fail { file: encname.clone(), msg: "encoding vector contains more than 256 names" }
+            }
+            if name != ".notdef" { names[count] = move name }
+            count += 1
+        }
+        if r < line.len() && line.byte(r) != '\n' && line.byte(r) != '%' {
+            if line[r..].starts_with("] def") {
+                break
+            } else {
+                fail .Fail { file: encname.clone(), msg: "invalid encoding vector: a name or `] def' expected:\n$line" }
+            }
+        }
+        line = next_enc_line(encname, data, mut pos)?
+        r = 0
+    }
+    if count != 256 {
+        warnings.push(fmt_warn(encname, "encoding vector contains only $count names (expected 256)"))
+    }
+    EncVector { names, count, warnings }
+}
+
+fn next_enc_line(encname: str, data: [u8], mut pos: u64) -> str fails { AfmError } {
+    loop {
+        if pos >= data.len { fail .Fail { file: encname.clone(), msg: "unexpected end of file" } }
+        let start = pos
+        while pos < data.len && data[pos] != '\n' { pos += 1 }
+        if pos < data.len { pos += 1 }
+        let slice = data[start..pos]
+        // Mirror append_eol + skip empty/comment lines (p - enc_line <= 2 || *enc_line == '%')
+        let end = slice.len
+        while end > 0 && (slice[end - 1] == '\n' || slice[end - 1] == '\r' || slice[end - 1] == ' ') {
+            // C's append_eol only appends '\n' and '\0' after stripping trailing '\n'; keep raw up to '\n'
+            break
+        }
+        if slice.len <= 1 || slice[0] == '%' { continue }
+        return std.text.from_utf8_lossy(slice)
+    }
+}
+
+fn escape_eol_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len + 8)
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == 10 || b[i] == 13 {
+            out.push('\\')
+            out.push('n')
+        } else {
+            out.push(b[i])
+        }
+        i += 1
+    }
+    out
+}
+
+fn is_unicode_mapping(e: CmapSubtable) -> bool {
+    e.platform_id == 0 || e.platform_id == 3 || e.encoding_id == 1
+}
+
+/// Runs the full `ttf2afm` conversion on `font_data`.
+pub fn convert_ttf_to_afm(
+    fontname: str,
+    bname: str,
+    date: str,
+    font_data: [u8],
+    naming: GlyphNaming,
+    print_cmap: bool,
+    select_unicode: i32,
+    enc: Option<EncVector>,
+) -> AfmResult fails { AfmError } {
+    let warnings: Vec<str> = []
+    let print_glyph = naming
+
+    let ot = parse_offset_table(font_data, 0) catch {
+        _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" },
+    }
+
+    let head_rec = ot.find("head") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `head'" }
+    let r = Reader.new(font_data, head_rec.offset.to_u64() + 18)
+    let upem = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    r.skip(16) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+    let bbox1 = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    let bbox2 = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    let bbox3 = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    let bbox4 = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    r.skip(6) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+    let loca_format = r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+
+    let maxp_rec = ot.find("maxp") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `maxp'" }
+    r.seek(maxp_rec.offset.to_u64() + 4) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `maxp' table" } }
+    let nglyphs = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+
+    let mtx: Vec<MtxEntry> = Vec.with_capacity(nglyphs + 1)
+    let gi: u64 = 0
+    while gi <= nglyphs { mtx.push(MtxEntry {}); gi += 1 }
+
+    let hhea_rec = ot.find("hhea") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `hhea'" }
+    r.seek(hhea_rec.offset.to_u64() + 4) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `hhea' table" } }
+    let ascender = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    let descender = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    r.skip(26) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+    let nhmtx = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+
+    let hmtx_rec = ot.find("hmtx") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `hmtx'" }
+    r.seek(hmtx_rec.offset.to_u64()) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `hmtx' table" } }
+    let last_wx: u32 = 0
+    let hi: u64 = 0
+    while hi < nhmtx {
+        let wx = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u32()
+        let _ = r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        if hi < nglyphs { mtx[hi].wx = wx }
+        last_wx = wx
+        hi += 1
+    }
+    while hi < nglyphs { mtx[hi].wx = last_wx; hi += 1 }
+
+    // `post` table
+    let post_rec = ot.find("post") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `post'" }
+    r.seek(post_rec.offset.to_u64()) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `post' table" } }
+    let post_format = r.u32() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+    let italic_angle = r.i32() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+    let underline_pos = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    let underline_thick = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+    let is_fixed_pitch = r.u32() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+    r.skip(16) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+
+    if post_format == 0x00010000 {
+        let k: u64 = 0
+        while k < NMACGLYPHS && k < nglyphs {
+            mtx[k].name = .Some(MAC_GLYPH_NAMES[k].clone())
+            if k == 0 { mtx[k].is_notdef_ptr = true }
+            k += 1
+        }
+    } else if post_format == 0x00020000 {
+        let l = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+        let indices: Vec<u16> = Vec.with_capacity(l)
+        let k: u64 = 0
+        while k < l {
+            indices.push(r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } })
+            k += 1
+        }
+        let consumed = r.pos - post_rec.offset.to_u64()
+        let rem = if post_rec.length.to_u64() > consumed { post_rec.length.to_u64() - consumed } else { 0 }
+        let extra_names: Vec<str> = []
+        let got: u64 = 0
+        while got < rem {
+            let slen = (r.u8() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+            let sbytes: Vec<u8> = Vec.with_capacity(slen)
+            let si: u64 = 0
+            while si < slen {
+                sbytes.push(r.u8() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } })
+                si += 1
+            }
+            extra_names.push(std.text.from_utf8_lossy(sbytes))
+            got += slen + 1
+        }
+        let m: u64 = 0
+        while m < l && m < nglyphs {
+            let idx = indices[m].to_u64()
+            if idx < NMACGLYPHS {
+                mtx[m].name = .Some(MAC_GLYPH_NAMES[idx].clone())
+                if idx == 0 { mtx[m].is_notdef_ptr = true }
+            } else {
+                let ei = idx - NMACGLYPHS
+                if ei < extra_names.len() {
+                    mtx[m].name = .Some(extra_names[ei].clone())
+                } else {
+                    mtx[m].name = .None
+                }
+            }
+            m += 1
+        }
+    } else {
+        if post_format != 0x00030000 {
+            let hx: Vec<u8> = []
+            push_hex_upper(mut hx, post_format.to_u64(), 8)
+            let hxs = std.text.from_utf8_lossy(hx)
+            warnings.push(fmt_warn(fontname, "unsupported format ($hxs) of `post' table, assuming 3.0"))
+        }
+        if print_glyph == .AsName {
+            warnings.push(fmt_warn(fontname, "no names available in `post' table, print glyph names as indices"))
+            print_glyph = .AsIndex
+        }
+    }
+
+    // `loca` & `glyf`
+    let loca_rec = ot.find("loca") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `loca'" }
+    r.seek(loca_rec.offset.to_u64()) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `loca' table" } }
+    if loca_format == 1 {
+        let k: u64 = 0
+        while k <= nglyphs {
+            mtx[k].offset = r.u32() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+            k += 1
+        }
+    } else {
+        let k: u64 = 0
+        while k <= nglyphs {
+            mtx[k].offset = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u32() << 1
+            k += 1
+        }
+    }
+
+    let glyf_rec = ot.find("glyf") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `glyf'" }
+    let gbase = glyf_rec.offset.to_u64()
+    let k: u64 = 0
+    while k < nglyphs {
+        let off = gbase + mtx[k].offset.to_u64()
+        r.seek(off) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `glyf' table" } }
+        r.skip(2) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        mtx[k].bbox[0] = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i32()
+        mtx[k].bbox[1] = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i32()
+        mtx[k].bbox[2] = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i32()
+        mtx[k].bbox[3] = (r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i32()
+        k += 1
+    }
+
+    // `name` table (keep raw bytes so non-UTF8 MacRoman/Latin-1 bytes pass through verbatim)
+    let font_name_bytes: Option<Vec<u8>> = .None
+    let full_name_bytes: Option<Vec<u8>> = .None
+    let family_name_bytes: Option<Vec<u8>> = .None
+    let notice_bytes: Option<Vec<u8>> = .None
+    let version_bytes: Option<Vec<u8>> = .None
+    let weight_str: Option<str> = .None
+
+    let name_rec = ot.find("name") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `name'" }
+    let name_base = name_rec.offset.to_u64()
+    r.seek(name_base) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `name' table" } }
+    let _ = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+    let nrecs = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+    let str_base = name_base + (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+    let rec_off = name_base + 6
+    let ri: u64 = 0
+    while ri < nrecs {
+        r.seek(rec_off) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `name' table" } }
+        let pid = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        let eid = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        let _ = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        let nid = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        let slen = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+        if ((pid == 1 && eid == 0) || (pid == 3 || eid == 1)) && (nid == 0 || nid == 1 || nid == 4 || nid == 5 || nid == 6) {
+            let soff = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+            r.seek(str_base + soff) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `name' table" } }
+            let clamped = if slen >= 1024 { 1023 } else { slen }
+            let buf: Vec<u8> = Vec.with_capacity(clamped)
+            let bi: u64 = 0
+            while bi < clamped {
+                let b = r.u8() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                bi += 1
+                if b == 0 && pid == 3 {
+                    b = r.u8() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                    bi += 1
+                }
+                if b < 32 && b != '\r' && b != '\n' && b != '\t' {
+                    warnings.push(fmt_warn(fontname, "skipping unsafe character: ${b.to_u64()}"))
+                } else {
+                    buf.push(b)
+                }
+            }
+            if nid == 0 { notice_bytes = .Some(move buf) }
+            else if nid == 1 { family_name_bytes = .Some(move buf) }
+            else if nid == 4 { full_name_bytes = .Some(move buf) }
+            else if nid == 5 { version_bytes = .Some(move buf) }
+            else if nid == 6 { font_name_bytes = .Some(move buf) }
+            if notice_bytes is .Some(_) && family_name_bytes is .Some(_) && full_name_bytes is .Some(_) && font_name_bytes is .Some(_) && version_bytes is .Some(_) {
+                break
+            }
+        }
+        rec_off += 12
+        ri += 1
+    }
+
+    // Optional `PCLT` table
+    let x_height: i64 = 0
+    let cap_height: i64 = 0
+    if ot.find("PCLT") is .Some(pclt) {
+        r.seek(pclt.offset.to_u64() + 10) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `PCLT' table" } }
+        x_height = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+        if x_height > bbox4 {
+            warnings.push(fmt_warn(fontname, "XHeight is too big (${funit(x_height, upem)})\nThis is likely a font bug, so I discarded this parameter."))
+            x_height = 0
+        }
+        r.skip(4) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        cap_height = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_i64()
+        if cap_height > bbox4 {
+            warnings.push(fmt_warn(fontname, "CapHeight is too big (${funit(cap_height, upem)})\nThis is likely a font bug, so I discarded this parameter."))
+            cap_height = 0
+        }
+    }
+
+    // Optional `OS/2` table
+    if ot.find("OS/2") is .Some(os2) {
+        r.seek(os2.offset.to_u64() + 4) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `OS/2' table" } }
+        let wc = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        weight_str = match wc {
+            100 => .Some("Thin"),
+            200 => .Some("ExtraLight"),
+            300 => .Some("Light"),
+            400 => .Some("Normal"),
+            500 => .Some("Medium"),
+            600 => .Some("SemiBold"),
+            700 => .Some("Bold"),
+            800 => .Some("ExtraBold"),
+            900 => .Some("Black"),
+            _ => .None,
+        }
+    }
+
+    // `cmap` table
+    let cmap_rec = ot.find("cmap") ?? fail .Fail { file: fontname.clone(), msg: "can't find table `cmap'" }
+    let cmap_offset = cmap_rec.offset.to_u64()
+    r.seek(cmap_offset + 2) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `cmap' table" } }
+    let ncmap = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+    let cmap_tab: Vec<CmapSubtable> = Vec.with_capacity(ncmap)
+    let ci: u64 = 0
+    while ci < ncmap {
+        let pid = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        let eid = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        let off = r.u32() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        cmap_tab.push(CmapSubtable { platform_id: pid, encoding_id: eid, offset: off })
+        ci += 1
+    }
+
+    let unicode_map: Vec<u16> = Vec.filled(0xFFFF, 0xFFFF)
+    let unicode_map_count: i32 = 0
+    let found_cmap = false
+    for e in cmap_tab {
+        r.seek(cmap_offset + e.offset.to_u64()) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `cmap' table" } }
+        let fmt = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+        if is_unicode_mapping(e) && fmt == 4 {
+            unicode_map_count += 1
+            if unicode_map_count == select_unicode {
+                found_cmap = true
+                let length = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+                let _ = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                let seg_count = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64() / 2
+                r.skip(6) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                let end_code: Vec<u16> = Vec.with_capacity(seg_count)
+                let si: u64 = 0
+                while si < seg_count { end_code.push(r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }); si += 1 }
+                let _ = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                let start_code: Vec<u16> = Vec.with_capacity(seg_count)
+                si = 0
+                while si < seg_count { start_code.push(r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }); si += 1 }
+                let id_delta: Vec<u16> = Vec.with_capacity(seg_count)
+                si = 0
+                while si < seg_count { id_delta.push(r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }); si += 1 }
+                let id_range_off: Vec<u16> = Vec.with_capacity(seg_count)
+                si = 0
+                while si < seg_count { id_range_off.push(r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }); si += 1 }
+                let header_bytes = 16 + 8 * seg_count
+                let ngid = if length > header_bytes { (length - header_bytes) / 2 } else { 0 }
+                let glyph_ids: Vec<u16> = Vec.with_capacity(ngid)
+                si = 0
+                while si < ngid { glyph_ids.push(r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }); si += 1 }
+                si = 0
+                while si < seg_count {
+                    let sc = start_code[si].to_u64()
+                    let ec = end_code[si].to_u64()
+                    let delta = id_delta[si].to_u64()
+                    let roff = id_range_off[si].to_u64()
+                    let code = sc
+                    while code <= ec {
+                        if code == 0xFFFF { break }
+                        if roff != 0xFFFF {
+                            let idx: u64 = if roff == 0 {
+                                (delta + code) & 0xFFFF
+                            } else {
+                                let k_idx = (code - sc) + (roff / 2) + si - seg_count
+                                if k_idx < glyph_ids.len() {
+                                    let g = glyph_ids[k_idx].to_u64()
+                                    if g != 0 { (g + delta) & 0xFFFF } else { 0 }
+                                } else { 0 }
+                            }
+                            if idx >= nglyphs {
+                                fail .Fail { file: fontname.clone(), msg: "cmap: glyph index out of range [0..$nglyphs)" }
+                            }
+                            if unicode_map[code] != 0xFFFF {
+                                let hx: Vec<u8> = []
+                                push_hex_upper(mut hx, code, 4)
+                                let hxs = std.text.from_utf8_lossy(hx)
+                                fail .Fail { file: fontname.clone(), msg: "cmap: unicode $hxs is mapped to multiple glyphs" }
+                            }
+                            unicode_map[code] = idx.to_u16()
+                            mtx[idx].unicodes.push(code.to_u16())
+                        }
+                        code += 1
+                    }
+                    si += 1
+                }
+                break
+            }
+        }
+    }
+    if !found_cmap {
+        fail .Fail { file: fontname.clone(), msg: "Invalid argument `-m $select_unicode': out of range [1..$unicode_map_count]" }
+    }
+
+    // Optional `kern` table
+    let kern_pairs: Vec<Vec<(u16, i16)>> = []
+    let nkernpairs: u64 = 0
+    if ot.find("kern") is .Some(kern_rec) {
+        let gi2: u64 = 0
+        while gi2 < nglyphs { kern_pairs.push([]); gi2 += 1 }
+        r.seek(kern_rec.offset.to_u64() + 2) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `kern' table" } }
+        let nsub = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+        let si: u64 = 0
+        while si < nsub {
+            r.skip(4) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+            let cov = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+            if (cov & 1) == 0 || (cov & 2) != 0 || (cov & 4) != 0 { break }
+            if (cov >> 8) != 0 {
+                warnings.push(fmt_warn(fontname, "warning: only format 0 supported of `kern'                  subtables, others are ignored\n"))
+                si += 1
+                continue
+            }
+            let np = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+            r.skip(6) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+            let pi: u64 = 0
+            while pi < np {
+                let left = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+                let right = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                let kv = r.i16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                if kv != 0 && left < nglyphs {
+                    kern_pairs[left].push((right, kv))
+                    nkernpairs += 1
+                }
+                pi += 1
+            }
+            si += 1
+        }
+    }
+
+    // Format AFM output in one buffer
+    let afm: Vec<u8> = Vec.with_capacity(nglyphs * 48 + nkernpairs * 24 + 1024)
+    afm.push_str("StartFontMetrics 2.0\n")
+    afm.push_str("Comment Converted at $date by ttf2afm from font file `$fontname'\n")
+    if font_name_bytes is .Some(b) { afm.push_str("FontName "); afm.push_bytes(escape_eol_bytes(b)); afm.push('\n') }
+    if full_name_bytes is .Some(b) { afm.push_str("FullName "); afm.push_bytes(escape_eol_bytes(b)); afm.push('\n') }
+    if family_name_bytes is .Some(b) { afm.push_str("FamilyName "); afm.push_bytes(escape_eol_bytes(b)); afm.push('\n') }
+    if weight_str is .Some(s) { afm.push_str("Weight $s\n") }
+
+    let ia_hi: i64 = (italic_angle >> 16).to_i64()
+    if ia_hi > 0x8000 { ia_hi -= 0x10000 }
+    let ia_frac: f64 = (italic_angle.to_u32() & 0xFFFF).to_f64() / 65536.0
+    afm.push_str("ItalicAngle ")
+    if ia_frac >= 0.1 {
+        push_f64_1(mut afm, ia_frac + ia_hi.to_f64())
+    } else {
+        push_i64(mut afm, ia_hi)
+    }
+    afm.push('\n')
+    afm.push_str(if is_fixed_pitch != 0 { "IsFixedPitch true\n" } else { "IsFixedPitch false\n" })
+    afm.push_str("FontBBox ")
+    push_i64(mut afm, funit(bbox1, upem)); afm.push(' ')
+    push_i64(mut afm, funit(bbox2, upem)); afm.push(' ')
+    push_i64(mut afm, funit(bbox3, upem)); afm.push(' ')
+    push_i64(mut afm, funit(bbox4, upem)); afm.push('\n')
+    if underline_pos != 0 { afm.push_str("UnderlinePosition "); push_i64(mut afm, funit(underline_pos, upem)); afm.push('\n') }
+    if underline_thick != 0 { afm.push_str("UnderlineThickness "); push_i64(mut afm, funit(underline_thick, upem)); afm.push('\n') }
+    if version_bytes is .Some(b) { afm.push_str("Version "); afm.push_bytes(escape_eol_bytes(b)); afm.push('\n') }
+    if notice_bytes is .Some(b) { afm.push_str("Notice "); afm.push_bytes(escape_eol_bytes(b)); afm.push('\n') }
+    afm.push_str("EncodingScheme FontSpecific\n")
+    if cap_height != 0 { afm.push_str("CapHeight "); push_i64(mut afm, funit(cap_height, upem)); afm.push('\n') }
+    if x_height != 0 { afm.push_str("XHeight "); push_i64(mut afm, funit(x_height, upem)); afm.push('\n') }
+    if ascender != 0 { afm.push_str("Ascender "); push_i64(mut afm, funit(ascender, upem)); afm.push('\n') }
+    if descender != 0 { afm.push_str("Descender "); push_i64(mut afm, funit(descender, upem)); afm.push('\n') }
+
+    if enc is .None {
+        afm.push_str("StartCharMetrics $nglyphs\n")
+        let gi3: u64 = 0
+        while gi3 < nglyphs {
+            mtx[gi3].found = true
+            push_char_metric(mut afm, -1, gi3, mtx, upem, print_glyph, false, fontname, mut warnings)
+            gi3 += 1
+        }
+    } else if enc is .Some(ev) {
+        // Build name -> first glyph index map for O(1) encoding lookup
+        let name_map: std.Map<str, u64> = std.Map.with_capacity(nglyphs)
+        let gi3: u64 = 0
+        while gi3 < nglyphs {
+            if mtx[gi3].name is .Some(nm) {
+                if !name_map.contains_str(nm) { name_map.insert(nm.clone(), gi3) }
+            }
+            gi3 += 1
+        }
+        let mtx_index: Vec<u64> = Vec.filled(256, 0)
+        let ei: u64 = 0
+        while ei < ev.count {
+            let ename = ev.names[ei].clone()
+            if ename == ".notdef" { ei += 1; continue }
+            if parse_uni_prefix(ename) is .Some(uval) {
+                if uval < 0xFFFF && unicode_map[uval] != 0xFFFF {
+                    let gidx = unicode_map[uval].to_u64()
+                    mtx_index[ei] = gidx
+                    mtx[gidx].found = true
+                } else {
+                    let hx: Vec<u8> = []
+                    push_hex_upper(mut hx, uval, 4)
+                    let hxs = std.text.from_utf8_lossy(hx)
+                    warnings.push(fmt_warn(fontname, "`unicode uni$hxs' is not mapped to any glyph"))
+                }
+                ei += 1
+                continue
+            }
+            if parse_index_prefix(ename) is .Some(gidx) {
+                if gidx >= nglyphs {
+                    fail .Fail { file: fontname.clone(), msg: "`$ename' out of valid range [0..$nglyphs)" }
+                }
+                mtx_index[ei] = gidx
+                mtx[gidx].found = true
+                ei += 1
+                continue
+            }
+            if name_map.lookup_str(ename) is .Some(gidx) {
+                mtx_index[ei] = gidx
+                mtx[gidx].found = true
+            } else {
+                warnings.push(fmt_warn(fontname, "glyph `$ename' not found"))
+            }
+            ei += 1
+        }
+        afm.push_str("StartCharMetrics $nglyphs\n")
+        let ci2: u64 = 0
+        while ci2 < 256 {
+            let gidx = mtx_index[ci2]
+            if gidx != 0 && mtx[gidx].found {
+                push_char_metric(mut afm, ci2.to_i64(), gidx, mtx, upem, print_glyph, false, fontname, mut warnings)
+            }
+            ci2 += 1
+        }
+        gi3 = 0
+        while gi3 < nglyphs {
+            if !mtx[gi3].found {
+                push_char_metric(mut afm, -1, gi3, mtx, upem, print_glyph, false, fontname, mut warnings)
+            }
+            gi3 += 1
+        }
+    }
+    afm.push_str("EndCharMetrics\n")
+
+    if nkernpairs > 0 {
+        afm.push_str("StartKernData\nStartKernPairs $nkernpairs\n")
+        let ki: u64 = 0
+        while ki < nglyphs {
+            for pair in kern_pairs[ki] {
+                let (adj, kv) = pair
+                afm.push_str("KPX ")
+                push_glyph_name(mut afm, ki, mtx, print_glyph, false, fontname, mut warnings)
+                afm.push(' ')
+                push_glyph_name(mut afm, adj.to_u64(), mtx, print_glyph, false, fontname, mut warnings)
+                afm.push(' ')
+                push_i64(mut afm, funit(kv.to_i64(), upem))
+                afm.push('\n')
+            }
+            ki += 1
+        }
+        afm.push_str("EndKernPairs\nEndKernData\n")
+    }
+    afm.push_str("EndFontMetrics\n")
+
+    // Optional `-c` encoding tables
+    let encodings: Vec<(str, Vec<u8>)> = []
+    if print_cmap {
+        let ei: u64 = 0
+        while ei < cmap_tab.len() {
+            let e = cmap_tab[ei]
+            r.seek(cmap_offset + e.offset.to_u64()) catch { _ => fail .Fail { file: fontname.clone(), msg: "fseek() failed while reading `cmap' table" } }
+            let fmt = r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+            if fmt != 0 && fmt != 4 && fmt != 6 {
+                warnings.push(fmt_warn(fontname, "format ${fmt.to_u64()} of encoding subtable unsupported"))
+                ei += 1
+                continue
+            }
+            let out_name = "$bname.e${e.platform_id.to_u64()}${e.encoding_id.to_u64()}"
+            let eb: Vec<u8> = Vec.with_capacity(4096)
+            eb.push_str("% Encoding table from font file $fontname\n")
+            eb.push_str("% Platform ID ${e.platform_id.to_u64()}")
+            if e.platform_id == 0 { eb.push_str(" (Apple Unicode)") }
+            else if e.platform_id == 1 { eb.push_str(" (Macintosh)") }
+            else if e.platform_id == 2 { eb.push_str(" (ISO)") }
+            else if e.platform_id == 3 { eb.push_str(" (Microsoft)") }
+            eb.push('\n')
+            eb.push_str("% Encoding ID ${e.encoding_id.to_u64()}")
+            if e.platform_id == 1 && e.encoding_id == 0 { eb.push_str(" (Roman)") }
+            if e.platform_id == 3 {
+                if e.encoding_id == 0 { eb.push_str(" (Symbol)") }
+                else if e.encoding_id == 1 { eb.push_str(" (Unicode)") }
+            }
+            eb.push('\n')
+            eb.push_str("% Format ${fmt.to_u64()}")
+            if fmt == 0 { eb.push_str(" (byte encoding table)") }
+            else if fmt == 4 { eb.push_str(" (segment mapping to delta values)") }
+            else if fmt == 6 { eb.push_str(" (trimmed table mapping)") }
+            eb.push('\n')
+            eb.push_str("/Encoding${ei + 1} [\n")
+            if fmt == 0 {
+                r.skip(4) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                let j: u64 = 0
+                while j < 256 {
+                    let g = (r.u8() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+                    eb.push('/')
+                    push_glyph_name(mut eb, g, mtx, print_glyph, true, fontname, mut warnings)
+                    eb.push('\n')
+                    j += 1
+                }
+            } else if fmt == 4 {
+                let j: u64 = 0
+                while j < nglyphs {
+                    eb.push_str("% Glyph $j -> ")
+                    push_glyph_name(mut eb, j, mtx, .AsUnicode, true, fontname, mut warnings)
+                    eb.push('\n')
+                    j += 1
+                }
+            } else if fmt == 6 {
+                r.skip(4) catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }
+                let first_code = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+                let j: u64 = 0
+                while j < first_code { eb.push_str("/.notdef\n"); j += 1 }
+                let len = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+                j = first_code
+                while j < first_code + len {
+                    let g = (r.u16() catch { _ => fail .Fail { file: fontname.clone(), msg: "unexpected EOF" } }).to_u64()
+                    if j > 255 { eb.push_str("% ") }
+                    eb.push('/')
+                    push_glyph_name(mut eb, g, mtx, print_glyph, true, fontname, mut warnings)
+                    eb.push('\n')
+                    j += 1
+                }
+                j = first_code + len
+                while j < 256 { eb.push_str("/.notdef\n"); j += 1 }
+            }
+            eb.push_str("] def\n")
+            encodings.push((out_name, eb))
+            ei += 1
+        }
+    }
+
+    AfmResult { afm, encodings, warnings }
+}
+
+fn push_glyph_name(
+    mut out: Vec<u8>,
+    gidx: u64,
+    mtx: [MtxEntry],
+    conv: GlyphNaming,
+    printing_enc: bool,
+    fontname: str,
+    mut warnings: Vec<str>,
+) {
+    let m = mtx[gidx]
+    if printing_enc && (m.is_notdef_ptr || gidx == 0) {
+        out.push_str(".notdef")
+        return
+    }
+    match conv {
+        .AsName => {
+            if !m.is_notdef_ptr && m.name is .Some(nm) {
+                out.push_str(nm)
+            } else if m.is_notdef_ptr && gidx == 0 {
+                out.push_str(".notdef")
+            } else {
+                out.push_str("index")
+                push_u64(mut out, gidx)
+            }
+        },
+        .AsIndex => {
+            out.push_str("index")
+            push_u64(mut out, gidx)
+        },
+        .AsUnicode => {
+            if gidx == 0 || m.unicodes.is_empty() {
+                out.push_str("index")
+                push_u64(mut out, gidx)
+            } else {
+                out.push_str("uni")
+                push_hex_upper(mut out, m.unicodes[0].to_u64(), 4)
+                if m.unicodes.len() > 1 {
+                    let list: Vec<u8> = []
+                    for u in m.unicodes {
+                        list.push_str("uni")
+                        push_hex_upper(mut list, u.to_u64(), 4)
+                        list.push(' ')
+                    }
+                    let ls = std.text.from_utf8_lossy(list)
+                    warnings.push(fmt_warn(fontname, "glyph $gidx has multiple encodings (the first one being used): $ls"))
+                }
+            }
+        },
+    }
+}
+
+fn push_char_metric(
+    mut out: Vec<u8>,
+    charcode: i64,
+    gidx: u64,
+    mtx: [MtxEntry],
+    upem: i64,
+    conv: GlyphNaming,
+    printing_enc: bool,
+    fontname: str,
+    mut warnings: Vec<str>,
+) {
+    out.push_str("C ")
+    push_i64(mut out, charcode)
+    out.push_str(" ; WX ")
+    push_i64(mut out, funit(mtx[gidx].wx.to_i64(), upem))
+    out.push_str(" ; N ")
+    push_glyph_name(mut out, gidx, mtx, conv, printing_enc, fontname, mut warnings)
+    out.push_str(" ; B ")
+    push_i64(mut out, funit(mtx[gidx].bbox[0].to_i64(), upem)); out.push(' ')
+    push_i64(mut out, funit(mtx[gidx].bbox[1].to_i64(), upem)); out.push(' ')
+    push_i64(mut out, funit(mtx[gidx].bbox[2].to_i64(), upem)); out.push(' ')
+    push_i64(mut out, funit(mtx[gidx].bbox[3].to_i64(), upem))
+    out.push_str(" ;\n")
+}
+
+/// Formats `v` with one decimal place (`%.1f` with round-half-to-even).
+fn push_f64_1(mut out: Vec<u8>, v: f64) {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = a * 10.0
+    let floor_i = scaled.to_i64()
+    let rem = scaled - floor_i.to_f64()
+    let rounded = if rem > 0.5 || (rem == 0.5 && (floor_i & 1) == 1) { floor_i + 1 } else { floor_i }
+    if neg && rounded > 0 { out.push('-') }
+    push_u64(mut out, (rounded / 10).to_u64())
+    out.push('.')
+    out.push((48 + (rounded % 10)).to_u8())
+}
+
+fn parse_uni_prefix(s: str) -> Option<u64> {
+    if !s.starts_with("uni") { return .None }
+    let b: [u8] = s
+    let i: u64 = 3
+    let v: u64 = 0
+    let count: u64 = 0
+    while i < b.len && count < 4 {
+        let c = b[i]
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() }
+            else { break }
+        v = (v << 4) | d
+        i += 1
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(v) }
+}
+
+fn parse_index_prefix(s: str) -> Option<u64> {
+    if !s.starts_with("index") { return .None }
+    let b: [u8] = s
+    let i: u64 = 5
+    let v: u64 = 0
+    let count: u64 = 0
+    while i < b.len && b[i] >= '0' && b[i] <= '9' {
+        v = v * 10 + (b[i] - '0').to_u64()
+        i += 1
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(v) }
+}

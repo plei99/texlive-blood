@@ -1,0 +1,1784 @@
+/// Arena-based SyncTeX file parser (`synctex_scanner_parse` + form proxy expansion).
+namespace syncfile
+
+pub const NONE: u32 = 0xFFFF_FFFFu32
+pub const FRIEND_BUCKETS: u64 = 1024
+
+@derive(Eq, Copy)
+pub enum NodeKind {
+    None,
+    Input,
+    Sheet,
+    Form,
+    Ref,
+    Vbox,
+    VoidVbox,
+    Hbox,
+    VoidHbox,
+    Kern,
+    Glue,
+    Rule,
+    Math,
+    Boundary,
+    BoxBdry,
+    Proxy,
+    ProxyLast,
+    ProxyVbox,
+    ProxyHbox,
+    Handle,
+}
+
+/// Compact 64-byte arena node (1 cache line).
+/// `aux` stores kind-specific metadata:
+///   - Hbox: index into `Scanner.hboxes`
+///   - Sheet / ProxyHbox: `next_hbox` head/link
+///   - BoxBdry / Ref / ProxyLast: `arg_sibling`
+///   - Input: index into `Scanner.input_names`
+///   - Handle: `weight` (cast as u32)
+/// For Sheet, `tag` holds the 1-based `page` number.
+@derive(Copy)
+pub struct Node {
+    pub kind: NodeKind
+    pub sibling: u32
+    pub parent: u32
+    pub child: u32
+    pub friend: u32
+    pub aux: u32
+    pub last: u32
+    pub target: u32
+    pub tag: i32
+    pub line: i32
+    pub column: i32
+    pub h: i32
+    pub v: i32
+    pub width: i32
+    pub height: i32
+    pub depth: i32
+}
+
+/// Side table storing visible-box bounds, mean_line, weight, and next_hbox for `.Hbox` nodes only.
+@derive(Copy)
+pub struct HboxData {
+    pub h_v: i32
+    pub v_v: i32
+    pub width_v: i32
+    pub height_v: i32
+    pub depth_v: i32
+    pub mean_line: i32
+    pub weight: i32
+    pub next_hbox: u32
+}
+
+pub fn empty_node(kind: NodeKind) -> Node {
+    Node {
+        kind: kind,
+        sibling: NONE,
+        parent: NONE,
+        child: NONE,
+        friend: NONE,
+        aux: NONE,
+        last: NONE,
+        target: NONE,
+        tag: 0,
+        line: 0,
+        column: -1,
+        h: 0,
+        v: 0,
+        width: 0,
+        height: 0,
+        depth: 0,
+    }
+}
+
+pub struct Scanner {
+    pub nodes: Vec<Node>
+    pub hboxes: Vec<HboxData>
+    pub input_names: Vec<str>
+    pub output: str
+    pub synctex_path: str
+    pub output_fmt: str
+    pub version: i32
+    pub count: i32
+    pub pre_magnification: i32
+    pub pre_unit: i32
+    pub pre_x_offset: i32
+    pub pre_y_offset: i32
+    pub unit: f32
+    pub x_offset: f32
+    pub y_offset: f32
+    pub sheet_head: u32
+    pub form_head: u32
+    pub input_head: u32
+    pub ref_in_form: u32
+    pub ref_in_sheet: u32
+    pub friends: Vec<u32>
+}
+
+pub fn Scanner.new(output: str, synctex_path: str, est_nodes: u64) -> Scanner {
+    let friends: Vec<u32> = Vec.with_capacity<u32>(FRIEND_BUCKETS)
+    let i: u64 = 0
+    while i < FRIEND_BUCKETS {
+        friends.push(NONE)
+        i += 1
+    }
+    let cap: u64 = if est_nodes < 256 { 256 } else { est_nodes }
+    Scanner {
+        nodes: Vec.with_capacity<Node>(cap),
+        hboxes: Vec.with_capacity<HboxData>(cap / 12 + 32),
+        input_names: [],
+        output: output.clone(),
+        synctex_path: synctex_path.clone(),
+        output_fmt: "",
+        version: 0,
+        count: 0,
+        pre_magnification: 1000,
+        pre_unit: 8192,
+        pre_x_offset: 578,
+        pre_y_offset: 578,
+        unit: 0.0f32,
+        x_offset: 6.027e23f32,
+        y_offset: 6.027e23f32,
+        sheet_head: NONE,
+        form_head: NONE,
+        input_head: NONE,
+        ref_in_form: NONE,
+        ref_in_sheet: NONE,
+        friends: friends,
+    }
+}
+
+@inline
+pub fn Scanner.alloc(mut s: Scanner, kind: NodeKind) -> u32 {
+    let idx: u32 = s.nodes.len().to_u32()
+    s.nodes.push(empty_node(kind))
+    idx
+}
+
+@inline
+pub fn Scanner.alloc_handle(mut s: Scanner, target: u32) -> u32 {
+    let idx: u32 = s.nodes.len().to_u32()
+    let n: Node = empty_node(.Handle)
+    n.target = target
+    n.aux = 0u32
+    s.nodes.push(n)
+    idx
+}
+
+@inline
+pub fn Scanner.alloc_handle_child(mut s: Scanner, child: u32) -> u32 {
+    let idx: u32 = s.nodes.len().to_u32()
+    let n: Node = empty_node(.Handle)
+    n.child = child
+    n.aux = 0u32
+    s.nodes.push(n)
+    idx
+}
+
+@inline
+pub fn Scanner.kind_of(s: Scanner, id: u32) -> NodeKind {
+    if id == NONE { return .None }
+    s.nodes[id.to_u64()].kind
+}
+
+pub fn Scanner.is_box(s: Scanner, id: u32) -> bool {
+    let cur: u32 = id
+    while cur != NONE {
+        let k: NodeKind = s.nodes[cur.to_u64()].kind
+        if k == .Hbox || k == .VoidHbox || k == .Vbox || k == .VoidVbox {
+            return true
+        }
+        cur = s.nodes[cur.to_u64()].target
+    }
+    false
+}
+
+pub fn Scanner.is_hbox(s: Scanner, id: u32) -> bool {
+    let cur: u32 = id
+    while cur != NONE {
+        let k: NodeKind = s.nodes[cur.to_u64()].kind
+        if k == .Hbox || k == .VoidHbox {
+            return true
+        }
+        cur = s.nodes[cur.to_u64()].target
+    }
+    false
+}
+
+@inline
+pub fn Scanner.next_hbox_of(s: Scanner, id: u32) -> u32 {
+    if id == NONE { return NONE }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Hbox {
+        return s.hboxes[s.nodes[id.to_u64()].aux.to_u64()].next_hbox
+    }
+    s.nodes[id.to_u64()].aux
+}
+
+@inline
+pub fn Scanner.set_next_hbox(mut s: Scanner, id: u32, next: u32) {
+    if id == NONE { return }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Hbox {
+        let hi: u64 = s.nodes[id.to_u64()].aux.to_u64()
+        s.hboxes[hi].next_hbox = next
+    } else {
+        s.nodes[id.to_u64()].aux = next
+    }
+}
+
+pub fn Scanner.set_child(mut s: Scanner, parent: u32, new_child: u32) {
+    if parent == NONE { return }
+    let old: u32 = s.nodes[parent.to_u64()].child
+    s.nodes[parent.to_u64()].child = new_child
+    let c: u32 = old
+    while c != NONE {
+        s.nodes[c.to_u64()].parent = NONE
+        c = s.nodes[c.to_u64()].sibling
+    }
+    let last_c: u32 = NONE
+    c = new_child
+    while c != NONE {
+        s.nodes[c.to_u64()].parent = parent
+        last_c = c
+        c = s.nodes[c.to_u64()].sibling
+    }
+    s.nodes[parent.to_u64()].last = last_c
+}
+
+pub fn Scanner.tree_set_sibling(mut s: Scanner, node: u32, new_sib: u32) -> u32 {
+    if node == NONE { return NONE }
+    let old: u32 = s.nodes[node.to_u64()].sibling
+    s.nodes[node.to_u64()].sibling = new_sib
+    if new_sib != NONE {
+        let k: NodeKind = s.nodes[new_sib.to_u64()].kind
+        if k == .Ref || k == .BoxBdry || k == .ProxyLast {
+            s.nodes[new_sib.to_u64()].aux = node
+        }
+    }
+    old
+}
+
+pub fn Scanner.set_sibling(mut s: Scanner, node: u32, new_sib: u32) {
+    if node == NONE || new_sib == NONE { return }
+    let _ = s.tree_set_sibling(node, new_sib)
+    let parent: u32 = s.nodes[node.to_u64()].parent
+    if parent != NONE {
+        let cur: u32 = new_sib
+        while cur != NONE {
+            s.nodes[cur.to_u64()].parent = parent
+            s.nodes[parent.to_u64()].last = cur
+            cur = s.nodes[cur.to_u64()].sibling
+        }
+    }
+}
+
+/// Fast path for appending a freshly-allocated single node (with sibling == NONE) under `parent` after `child`.
+@inline
+priv fn attach_fresh(mut s: Scanner, parent: u32, child: u32, n: u32, set_arg_sib: bool) {
+    s.nodes[n.to_u64()].parent = parent
+    if child != NONE {
+        s.nodes[child.to_u64()].sibling = n
+        if set_arg_sib {
+            s.nodes[n.to_u64()].aux = child
+        }
+        if parent != NONE {
+            s.nodes[parent.to_u64()].last = n
+        }
+    } else if parent != NONE {
+        s.nodes[parent.to_u64()].child = n
+        s.nodes[parent.to_u64()].last = n
+    }
+}
+
+pub fn Scanner.last_sibling(s: Scanner, node: u32) -> u32 {
+    if node == NONE { return NONE }
+    let cur: u32 = node
+    while true {
+        let next: u32 = s.nodes[cur.to_u64()].sibling
+        if next == NONE { return cur }
+        cur = next
+    }
+    cur
+}
+
+pub fn Scanner.parent_sheet(s: Scanner, id: u32) -> u32 {
+    let cur: u32 = id
+    while cur != NONE && s.nodes[cur.to_u64()].kind != .Sheet {
+        cur = s.nodes[cur.to_u64()].parent
+    }
+    cur
+}
+
+pub fn Scanner.node_tag(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return -1 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.node_tag(t) }
+        return 0
+    }
+    if k == .Sheet || k == .None { return 0 }
+    s.nodes[id.to_u64()].tag
+}
+
+pub fn Scanner.node_line(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return -1 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.node_line(t) }
+        return 0
+    }
+    if k == .Sheet || k == .Form || k == .Ref || k == .None { return 0 }
+    s.nodes[id.to_u64()].line
+}
+
+pub fn Scanner.node_column(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return -1 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.node_column(t) }
+        return 0
+    }
+    if k == .Input || k == .Sheet || k == .Form || k == .Ref || k == .None { return 0 }
+    s.nodes[id.to_u64()].column
+}
+
+pub fn Scanner.node_h(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.nodes[id.to_u64()].h + s.node_h(t) }
+        return s.nodes[id.to_u64()].h
+    }
+    if k == .Input || k == .Sheet || k == .Form || k == .Ref || k == .None { return 0 }
+    s.nodes[id.to_u64()].h
+}
+
+pub fn Scanner.node_v(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.nodes[id.to_u64()].v + s.node_v(t) }
+        return s.nodes[id.to_u64()].v
+    }
+    if k == .Input || k == .Sheet || k == .Form || k == .Ref || k == .None { return 0 }
+    s.nodes[id.to_u64()].v
+}
+
+pub fn Scanner.node_width(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.node_width(t) }
+        return 0
+    }
+    if k == .Vbox || k == .Hbox || k == .VoidVbox || k == .VoidHbox || k == .Kern || k == .Rule {
+        return s.nodes[id.to_u64()].width
+    }
+    0
+}
+
+pub fn Scanner.node_height(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.node_height(t) }
+        return 0
+    }
+    if k == .Vbox || k == .Hbox || k == .VoidVbox || k == .VoidHbox || k == .Rule {
+        return s.nodes[id.to_u64()].height
+    }
+    0
+}
+
+pub fn Scanner.node_depth(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let k: NodeKind = s.nodes[id.to_u64()].kind
+    if k == .Proxy || k == .ProxyLast || k == .ProxyVbox || k == .ProxyHbox || k == .Handle {
+        let t: u32 = s.nodes[id.to_u64()].target
+        if t != NONE { return s.node_depth(t) }
+        return 0
+    }
+    if k == .Vbox || k == .Hbox || k == .VoidVbox || k == .VoidHbox || k == .Rule {
+        return s.nodes[id.to_u64()].depth
+    }
+    0
+}
+
+pub fn Scanner.node_h_v(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let t: u32 = s.nodes[id.to_u64()].target
+    if t != NONE { return s.nodes[id.to_u64()].h + s.node_h_v(t) }
+    if s.nodes[id.to_u64()].kind == .Hbox {
+        return s.hboxes[s.nodes[id.to_u64()].aux.to_u64()].h_v
+    }
+    s.nodes[id.to_u64()].h
+}
+
+pub fn Scanner.node_v_v(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let t: u32 = s.nodes[id.to_u64()].target
+    if t != NONE { return s.nodes[id.to_u64()].v + s.node_v_v(t) }
+    if s.nodes[id.to_u64()].kind == .Hbox {
+        return s.hboxes[s.nodes[id.to_u64()].aux.to_u64()].v_v
+    }
+    s.nodes[id.to_u64()].v
+}
+
+pub fn Scanner.node_width_v(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let t: u32 = s.nodes[id.to_u64()].target
+    if t != NONE { return s.nodes[id.to_u64()].width + s.node_width_v(t) }
+    if s.nodes[id.to_u64()].kind == .Hbox {
+        return s.hboxes[s.nodes[id.to_u64()].aux.to_u64()].width_v
+    }
+    s.nodes[id.to_u64()].width
+}
+
+pub fn Scanner.node_height_v(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let t: u32 = s.nodes[id.to_u64()].target
+    if t != NONE { return s.nodes[id.to_u64()].height + s.node_height_v(t) }
+    if s.nodes[id.to_u64()].kind == .Hbox {
+        return s.hboxes[s.nodes[id.to_u64()].aux.to_u64()].height_v
+    }
+    s.nodes[id.to_u64()].height
+}
+
+pub fn Scanner.node_depth_v(s: Scanner, id: u32) -> i32 {
+    if id == NONE { return 0 }
+    let t: u32 = s.nodes[id.to_u64()].target
+    if t != NONE { return s.nodes[id.to_u64()].depth + s.node_depth_v(t) }
+    if s.nodes[id.to_u64()].kind == .Hbox {
+        return s.hboxes[s.nodes[id.to_u64()].aux.to_u64()].depth_v
+    }
+    s.nodes[id.to_u64()].depth
+}
+
+@inline
+pub fn Scanner.make_friend(mut s: Scanner, id: u32, key: i32) {
+    if id == NONE || key < 0 { return }
+    let idx: u64 = (key.to_u64()) & 1023u64
+    let prev: u32 = s.friends[idx]
+    s.nodes[id.to_u64()].friend = prev
+    s.friends[idx] = id
+}
+
+@inline
+pub fn Scanner.make_friend_tlc(mut s: Scanner, id: u32) {
+    if id == NONE { return }
+    let key: i32 = s.node_tag(id) + s.node_line(id)
+    s.make_friend(id, key)
+}
+
+pub fn Scanner.input_with_tag(s: Scanner, tag: i32) -> u32 {
+    let cur: u32 = s.input_head
+    while cur != NONE {
+        if s.nodes[cur.to_u64()].tag == tag { return cur }
+        cur = s.nodes[cur.to_u64()].sibling
+    }
+    NONE
+}
+
+pub fn Scanner.form_content(s: Scanner, tag: i32) -> u32 {
+    let cur: u32 = s.form_head
+    while cur != NONE {
+        if s.nodes[cur.to_u64()].tag == tag {
+            return s.nodes[cur.to_u64()].child
+        }
+        cur = s.nodes[cur.to_u64()].sibling
+    }
+    if tag == 0 && s.form_head != NONE {
+        return s.nodes[s.form_head.to_u64()].child
+    }
+    NONE
+}
+
+@inline
+priv fn make_hbox_contain_point_hi(mut s: Scanner, hi: u64, ph: i32, pv: i32) {
+    let hb: HboxData = s.hboxes[hi]
+    if hb.width_v < 0 {
+        let max_h: i32 = hb.h_v
+        let min_h: i32 = max_h + hb.width_v
+        if ph < min_h { hb.width_v = ph - max_h }
+        else if ph > max_h { hb.h_v = ph; hb.width_v = min_h - ph }
+    } else {
+        let min_h: i32 = hb.h_v
+        let max_h: i32 = min_h + hb.width_v
+        if ph < min_h { hb.h_v = ph; hb.width_v = max_h - ph }
+        else if ph > max_h { hb.width_v = ph - min_h }
+    }
+    let v0: i32 = hb.v_v
+    if pv < v0 - hb.height_v { hb.height_v = v0 - pv }
+    else if pv > v0 + hb.depth_v { hb.depth_v = pv - v0 }
+    s.hboxes[hi] = hb
+}
+
+@inline
+priv fn make_hbox_contain_box_hi(mut s: Scanner, hi: u64, bmin_h: i32, bmax_h: i32, bmin_v: i32, bmax_v: i32) {
+    let hb: HboxData = s.hboxes[hi]
+    if hb.width_v < 0 {
+        let max_h: i32 = hb.h_v
+        let min_h: i32 = max_h + hb.width_v
+        if bmin_h < min_h { hb.width_v = bmin_h - max_h }
+        else if bmax_h > max_h { hb.h_v = bmax_h; hb.width_v = min_h - bmax_h }
+    } else {
+        let min_h: i32 = hb.h_v
+        let max_h: i32 = min_h + hb.width_v
+        if bmin_h < min_h { hb.h_v = bmin_h; hb.width_v = max_h - bmin_h }
+        else if bmax_h > max_h { hb.width_v = bmax_h - min_h }
+    }
+    let v0: i32 = hb.v_v
+    if bmin_v < v0 - hb.height_v { hb.height_v = v0 - bmin_v }
+    else if bmax_v > v0 + hb.depth_v { hb.depth_v = bmax_v - v0 }
+    s.hboxes[hi] = hb
+}
+
+@inline
+priv fn make_hbox_contain_dims_hi(mut s: Scanner, hi: u64, h: i32, v: i32, w: i32, ht: i32, dp: i32, is_xob: bool) {
+    let bmin_h: i32 = if is_xob {
+        if w > 0 { h - w } else { h }
+    } else {
+        if w < 0 { h + w } else { h }
+    }
+    let bmax_h: i32 = if is_xob {
+        if w > 0 { h } else { h - w }
+    } else {
+        if w < 0 { h } else { h + w }
+    }
+    make_hbox_contain_box_hi(mut s, hi, bmin_h, bmax_h, v - ht, v + dp)
+}
+
+// ============================================================
+// Fast byte cursor for SyncTeX parsing
+// ============================================================
+
+priv struct Cursor {
+    pos: u64
+    lastv: i32
+    postamble_seen: bool
+}
+
+priv fn cursor_match(data: [u8], mut cur: Cursor, lit: str) -> bool {
+    let lb: [u8] = lit
+    if cur.pos + lb.len() > data.len() { return false }
+    let i: u64 = 0
+    while i < lb.len() {
+        if data[cur.pos + i] != lb[i] { return false }
+        i += 1
+    }
+    cur.pos += lb.len()
+    true
+}
+
+@inline
+priv fn cursor_next_line(data: [u8], mut cur: Cursor) -> bool {
+    let p: u64 = cur.pos
+    let n: u64 = data.len()
+    if p >= n { return false }
+    if data[p] == 10u8 {
+        cur.pos = p + 1
+        return true
+    }
+    while p < n {
+        let b: u8 = data[p]
+        if b == 10u8 {
+            cur.pos = p + 1
+            return true
+        }
+        if b == 13u8 {
+            p += 1
+            if p < n && data[p] == 10u8 { p += 1 }
+            cur.pos = p
+            return true
+        }
+        p += 1
+    }
+    cur.pos = p
+    false
+}
+
+@inline
+priv fn cursor_decode_int(data: [u8], mut cur: Cursor) -> Option<i32> {
+    let n: u64 = data.len()
+    let p: u64 = cur.pos
+    if p >= n { return .None }
+    let b0: u8 = data[p]
+    if b0 == 58u8 || b0 == 44u8 {
+        p += 1
+        if p >= n { return .None }
+    }
+    while p < n && (data[p] == 32u8 || data[p] == 9u8) { p += 1 }
+    if p >= n { return .None }
+    let neg: bool = false
+    if data[p] == 45u8 { neg = true; p += 1 }
+    else if data[p] == 43u8 { p += 1 }
+    let start: u64 = p
+    let val: i32 = 0
+    while p < n {
+        let d: u8 = data[p]
+        if d < 48u8 || d > 57u8 { break }
+        val = val * 10 + (d - 48u8).to_i32()
+        p += 1
+    }
+    if p == start { return .None }
+    cur.pos = p
+    if neg { val = -val }
+    .Some(val)
+}
+
+@inline
+priv fn cursor_decode_int_opt(data: [u8], mut cur: Cursor, dflt: i32) -> Option<i32> {
+    let n: u64 = data.len()
+    let p: u64 = cur.pos
+    if p >= n { return .Some(dflt) }
+    if data[p] != 44u8 { return .Some(dflt) }
+    p += 1
+    while p < n && (data[p] == 32u8 || data[p] == 9u8) { p += 1 }
+    if p >= n { return .None }
+    let neg: bool = false
+    if data[p] == 45u8 { neg = true; p += 1 }
+    else if data[p] == 43u8 { p += 1 }
+    let start: u64 = p
+    let val: i32 = 0
+    while p < n {
+        let d: u8 = data[p]
+        if d < 48u8 || d > 57u8 { break }
+        val = val * 10 + (d - 48u8).to_i32()
+        p += 1
+    }
+    if p == start { return .None }
+    cur.pos = p
+    if neg { val = -val }
+    .Some(val)
+}
+
+@inline
+priv fn cursor_decode_int_v(data: [u8], mut cur: Cursor) -> Option<i32> {
+    let n: u64 = data.len()
+    let p: u64 = cur.pos
+    // Fast path for ",=" shorthand (extremely frequent in SyncTeX files!)
+    if p + 1 < n && data[p] == 44u8 && data[p + 1] == 61u8 {
+        cur.pos = p + 2
+        return .Some(cur.lastv)
+    }
+    match cursor_decode_int(data, mut cur) {
+        .Some(v) => {
+            cur.lastv = v
+            .Some(v)
+        },
+        .None => .None,
+    }
+}
+
+priv fn cursor_decode_string(data: [u8], mut cur: Cursor) -> Option<str> {
+    if cur.pos >= data.len() { return .None }
+    let start: u64 = cur.pos
+    while cur.pos < data.len() && data[cur.pos] != 10u8 {
+        cur.pos += 1
+    }
+    if cur.pos >= data.len() { return .None }
+    let end: u64 = cur.pos
+    while end > start && (data[end - 1] == 32u8 || data[end - 1] == 13u8) {
+        end -= 1
+    }
+    let out: str = ""
+    let i: u64 = start
+    while i < end {
+        out.push_byte(data[i])
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn cursor_decode_f64(data: [u8], mut cur: Cursor) -> Option<f64> {
+    let p: u64 = cur.pos
+    while p < data.len() && (data[p] == 32u8 || data[p] == 9u8) { p += 1 }
+    let start: u64 = p
+    if p < data.len() && (data[p] == 45u8 || data[p] == 43u8) { p += 1 }
+    let saw_digit: bool = false
+    while p < data.len() && data[p] >= 48u8 && data[p] <= 57u8 { saw_digit = true; p += 1 }
+    if p < data.len() && data[p] == 46u8 {
+        p += 1
+        while p < data.len() && data[p] >= 48u8 && data[p] <= 57u8 { saw_digit = true; p += 1 }
+    }
+    if !saw_digit { return .None }
+    if p < data.len() && (data[p] == 101u8 || data[p] == 69u8) {
+        let ep: u64 = p
+        p += 1
+        if p < data.len() && (data[p] == 45u8 || data[p] == 43u8) { p += 1 }
+        let ed: bool = false
+        while p < data.len() && data[p] >= 48u8 && data[p] <= 57u8 { ed = true; p += 1 }
+        if !ed { p = ep }
+    }
+    let s: str = ""
+    let i: u64 = start
+    while i < p { s.push_byte(data[i]); i += 1 }
+    let x: f64 = std.num.parse_f64(s) catch { _ => return .None }
+    cur.pos = p
+    .Some(x)
+}
+
+priv fn scan_named(data: [u8], mut cur: Cursor, name: str) -> bool {
+    while cur.pos < data.len() {
+        if cursor_match(data, mut cur, name) { return true }
+        if !cursor_next_line(data, mut cur) { return false }
+    }
+    false
+}
+
+priv fn parse_new_input(mut s: Scanner, data: [u8], mut cur: Cursor) -> u32 {
+    if !cursor_match(data, mut cur, "Input:") { return NONE }
+    let tag: i32 = match cursor_decode_int(data, mut cur) {
+        .Some(t) => t,
+        .None => return NONE,
+    }
+    if cur.pos >= data.len() { return NONE }
+    cur.pos += 1
+    let name: str = match cursor_decode_string(data, mut cur) {
+        .Some(n) => n,
+        .None => {
+            let _ = cursor_next_line(data, mut cur)
+            return NONE
+        },
+    }
+    let _ = cursor_next_line(data, mut cur)
+    let id: u32 = s.alloc(.Input)
+    let nidx: u32 = s.input_names.len().to_u32()
+    s.input_names.push(name)
+    s.nodes[id.to_u64()].tag = tag
+    s.nodes[id.to_u64()].aux = nidx
+    s.nodes[id.to_u64()].sibling = s.input_head
+    s.input_head = id
+    id
+}
+
+@inline
+priv fn input_register_line(mut s: Scanner, cur_input: u32, ntag: i32, nline: i32) -> u32 {
+    let inp: u32 = cur_input
+    if inp == NONE || s.nodes[inp.to_u64()].tag != ntag {
+        inp = s.input_with_tag(ntag)
+    }
+    if inp != NONE && nline > s.nodes[inp.to_u64()].line {
+        s.nodes[inp.to_u64()].line = nline
+    }
+    inp
+}
+
+priv fn handle_set_tlc(mut s: Scanner, x_handle: u32, ctag: i32, cline: i32, ccol: i32, make_friend: bool) {
+    if x_handle == NONE { return }
+    if s.nodes[x_handle.to_u64()].target == NONE && s.nodes[x_handle.to_u64()].sibling == NONE {
+        return
+    }
+    let sib: u32 = x_handle
+    while sib != NONE {
+        let t: u32 = s.nodes[sib.to_u64()].target
+        if t == NONE { break }
+        s.nodes[t.to_u64()].tag = ctag
+        s.nodes[t.to_u64()].line = cline
+        s.nodes[t.to_u64()].column = ccol
+        if make_friend {
+            s.make_friend(t, ctag + cline)
+        }
+        sib = s.nodes[sib.to_u64()].sibling
+    }
+    s.nodes[x_handle.to_u64()].target = NONE
+    s.nodes[x_handle.to_u64()].sibling = NONE
+}
+
+priv fn handle_make_friend_tlc(mut s: Scanner, x_handle: u32) {
+    let cur: u32 = x_handle
+    while cur != NONE {
+        let t: u32 = s.nodes[cur.to_u64()].target
+        s.nodes[cur.to_u64()].target = NONE
+        if t != NONE {
+            s.make_friend(t, s.nodes[t.to_u64()].tag + s.nodes[t.to_u64()].line)
+        }
+        cur = s.nodes[cur.to_u64()].sibling
+    }
+}
+
+@inline
+priv fn parse_node_tlchvwhd(kind: NodeKind, data: [u8], mut cur: Cursor, has_w: bool, has_hd: bool) -> Option<Node> {
+    let tag: i32 = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return .None }
+    let line: i32 = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return .None }
+    let col: i32 = match cursor_decode_int_opt(data, mut cur, -1) { .Some(v) => v, .None => return .None }
+    let h: i32 = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return .None }
+    let v: i32 = match cursor_decode_int_v(data, mut cur) { .Some(val) => val, .None => return .None }
+    let w: i32 = if has_w {
+        match cursor_decode_int(data, mut cur) { .Some(val) => val, .None => return .None }
+    } else { 0 }
+    let ht: i32 = 0
+    let dp: i32 = 0
+    if has_hd {
+        ht = match cursor_decode_int(data, mut cur) { .Some(val) => val, .None => return .None }
+        dp = match cursor_decode_int(data, mut cur) { .Some(val) => val, .None => return .None }
+    }
+    if !cursor_next_line(data, mut cur) { return .None }
+    .Some(Node {
+        kind: kind,
+        sibling: NONE,
+        parent: NONE,
+        child: NONE,
+        friend: NONE,
+        aux: NONE,
+        last: NONE,
+        target: NONE,
+        tag: tag,
+        line: line,
+        column: col,
+        h: h,
+        v: v,
+        width: w,
+        height: ht,
+        depth: dp,
+    })
+}
+
+priv fn scan_preamble(mut s: Scanner, data: [u8], mut cur: Cursor) -> bool {
+    if !scan_named(data, mut cur, "SyncTeX Version:") { return false }
+    let ver: i32 = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return false }
+    if !cursor_next_line(data, mut cur) { return false }
+    s.version = ver
+    while parse_new_input(mut s, data, mut cur) != NONE {}
+    if !scan_named(data, mut cur, "Output:") { return false }
+    s.output_fmt = match cursor_decode_string(data, mut cur) { .Some(v) => v, .None => return false }
+    if !cursor_next_line(data, mut cur) { return false }
+    if !scan_named(data, mut cur, "Magnification:") { return false }
+    s.pre_magnification = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return false }
+    if !cursor_next_line(data, mut cur) { return false }
+    if !scan_named(data, mut cur, "Unit:") { return false }
+    s.pre_unit = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return false }
+    if !cursor_next_line(data, mut cur) { return false }
+    if !scan_named(data, mut cur, "X Offset:") { return false }
+    s.pre_x_offset = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return false }
+    if !cursor_next_line(data, mut cur) { return false }
+    if !scan_named(data, mut cur, "Y Offset:") { return false }
+    s.pre_y_offset = match cursor_decode_int(data, mut cur) { .Some(v) => v, .None => return false }
+    if !cursor_next_line(data, mut cur) { return false }
+    true
+}
+
+priv fn parse_sfi(mut s: Scanner, data: [u8], mut cur: Cursor, target_page: i32) -> bool {
+    let x_handle: u32 = s.alloc(.Handle)
+    let sheet: u32 = NONE
+    let sheet_tail: u32 = NONE
+    let form: u32 = NONE
+    let form_tail: u32 = NONE
+    let parent: u32 = NONE
+    let parent_hi: i32 = -1
+    let child: u32 = NONE
+    let cur_input: u32 = NONE
+    let cur_inp_tag: i32 = -1
+    let last_k: u32 = NONE
+    let last_g: u32 = NONE
+    let form_depth: i32 = 0
+    let try_input: bool = true
+    let has_x: bool = false
+
+    while cur.pos < data.len() {
+        // MAIN LOOP when outside both sheet and form
+        if sheet == NONE && form == NONE {
+            let b: u8 = data[cur.pos]
+            if b == 60u8 { // '<' BEGIN_FORM
+                cur.pos += 1
+                let tag: Option<i32> = cursor_decode_int(data, mut cur)
+                if tag is .Some(t) && cursor_next_line(data, mut cur) {
+                    let fnode: u32 = s.alloc(.Form)
+                    s.nodes[fnode.to_u64()].tag = t
+                    if form_tail == NONE { s.form_head = fnode } else { s.nodes[form_tail.to_u64()].sibling = fnode }
+                    form_tail = fnode
+                    form_depth += 1
+                    s.nodes[fnode.to_u64()].parent = form
+                    form = fnode
+                    parent = fnode
+                    parent_hi = -1
+                    child = NONE
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                }
+                try_input = true
+                continue
+            } else if b == 123u8 { // '{' BEGIN_SHEET
+                cur.pos += 1
+                try_input = true
+                let page_opt: Option<i32> = cursor_decode_int(data, mut cur)
+                if page_opt is .Some(pg) && cursor_next_line(data, mut cur) {
+                    // Fast skip for single-page edit queries when this sheet is not the target page!
+                    // Still descend if a nested form `<` appears inside the skipped sheet.
+                    if target_page > 0 && pg != target_page {
+                        let dlen: u64 = data.len()
+                        let p: u64 = cur.pos
+                        let found_form: bool = false
+                        while p < dlen {
+                            let ch: u8 = data[p]
+                            if ch == 125u8 { // '}' end of sheet
+                                cur.pos = p + 1
+                                let _ = cursor_next_line(data, mut cur)
+                                break
+                            }
+                            if ch == 60u8 { // '<' nested form: fall back to normal parse for this sheet
+                                found_form = true
+                                break
+                            }
+                            while p < dlen && data[p] != 10u8 { p += 1 }
+                            if p < dlen { p += 1 }
+                        }
+                        if !found_form {
+                            continue
+                        }
+                    }
+                    let snode: u32 = s.alloc(.Sheet)
+                    s.nodes[snode.to_u64()].tag = pg
+                    if sheet_tail == NONE { s.sheet_head = snode } else { s.nodes[sheet_tail.to_u64()].sibling = snode }
+                    sheet_tail = snode
+                    sheet = snode
+                    parent = snode
+                    parent_hi = -1
+                    child = NONE
+                    last_k = NONE
+                    last_g = NONE
+                }
+                continue
+            } else if b == 33u8 { // '!' ANCHOR
+                cur.pos += 1
+                if !cursor_next_line(data, mut cur) { return false }
+                try_input = true
+                continue
+            } else if try_input {
+                try_input = false
+                while true {
+                    let inp: u32 = parse_new_input(mut s, data, mut cur)
+                    if inp == NONE { break }
+                    cur_input = inp
+                    cur_inp_tag = s.nodes[inp.to_u64()].tag
+                }
+                continue
+            } else if cursor_match(data, mut cur, "Postamble:") {
+                cur.postamble_seen = true
+                return true
+            } else {
+                if !cursor_next_line(data, mut cur) { return false }
+                continue
+            }
+        }
+
+        // CONTENT LOOP
+        let b: u8 = data[cur.pos]
+        if b == 103u8 { // 'g' GLUE
+            cur.pos += 1
+            match parse_node_tlchvwhd(.Glue, data, mut cur, false, false) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    attach_fresh(mut s, parent, child, n, false)
+                    child = n
+                    if form == NONE { s.make_friend(n, nv.tag + nv.line) }
+                    if has_x { handle_set_tlc(mut s, x_handle, nv.tag, nv.line, nv.column, form == NONE); has_x = false }
+                    if parent_hi >= 0 { make_hbox_contain_point_hi(mut s, parent_hi.to_u64(), nv.h, nv.v) }
+                    if nv.tag != cur_inp_tag {
+                        cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                        cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    } else if cur_input != NONE && nv.line > s.nodes[cur_input.to_u64()].line {
+                        s.nodes[cur_input.to_u64()].line = nv.line
+                    }
+                    if last_k != NONE { last_g = n } else { last_k = NONE; last_g = NONE }
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 107u8 { // 'k' KERN
+            cur.pos += 1
+            match parse_node_tlchvwhd(.Kern, data, mut cur, true, false) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    attach_fresh(mut s, parent, child, n, false)
+                    child = n
+                    if form == NONE { s.make_friend(n, nv.tag + nv.line) }
+                    if has_x { handle_set_tlc(mut s, x_handle, nv.tag, nv.line, nv.column, form == NONE); has_x = false }
+                    if parent_hi >= 0 { make_hbox_contain_dims_hi(mut s, parent_hi.to_u64(), nv.h, nv.v, nv.width, 0, 0, true) }
+                    if nv.tag != cur_inp_tag {
+                        cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                        cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    } else if cur_input != NONE && nv.line > s.nodes[cur_input.to_u64()].line {
+                        s.nodes[cur_input.to_u64()].line = nv.line
+                    }
+                    last_k = n
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 120u8 { // 'x' BOUNDARY
+            cur.pos += 1
+            match parse_node_tlchvwhd(.Boundary, data, mut cur, false, false) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    attach_fresh(mut s, parent, child, n, false)
+                    if (child != NONE && s.nodes[child.to_u64()].kind == .BoxBdry) || has_x {
+                        let prev_c: u32 = s.nodes[x_handle.to_u64()].child
+                        s.nodes[x_handle.to_u64()].child = NONE
+                        let nh: u32 = s.alloc_handle_child(prev_c)
+                        s.nodes[nh.to_u64()].sibling = x_handle
+                        x_handle = nh
+                        s.nodes[x_handle.to_u64()].target = n
+                        has_x = true
+                    } else if form == NONE {
+                        s.make_friend(n, nv.tag + nv.line)
+                    }
+                    child = n
+                    if parent_hi >= 0 { make_hbox_contain_point_hi(mut s, parent_hi.to_u64(), nv.h, nv.v) }
+                    if nv.tag != cur_inp_tag {
+                        cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                        cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    } else if cur_input != NONE && nv.line > s.nodes[cur_input.to_u64()].line {
+                        s.nodes[cur_input.to_u64()].line = nv.line
+                    }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 40u8 { // '(' BEGIN_HBOX
+            cur.pos += 1
+            match parse_node_tlchvwhd(.Hbox, data, mut cur, true, true) {
+                .Some(nv) => {
+                    let hidx: u32 = s.hboxes.len().to_u32()
+                    s.hboxes.push(HboxData {
+                        h_v: nv.h,
+                        v_v: nv.v,
+                        width_v: nv.width,
+                        height_v: nv.height,
+                        depth_v: nv.depth,
+                        mean_line: 0,
+                        weight: 0,
+                        next_hbox: NONE,
+                    })
+                    let hb_node: Node = nv
+                    hb_node.aux = hidx
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(hb_node)
+                    x_handle = s.alloc_handle_child(x_handle)
+                    has_x = false
+                    attach_fresh(mut s, parent, child, n, false)
+                    parent = n
+                    parent_hi = hidx.to_i32()
+                    let bdry_n: Node = Node {
+                        kind: .BoxBdry,
+                        sibling: NONE,
+                        parent: n,
+                        child: NONE,
+                        friend: NONE,
+                        aux: NONE,
+                        last: NONE,
+                        target: NONE,
+                        tag: nv.tag,
+                        line: nv.line,
+                        column: nv.column,
+                        h: nv.h,
+                        v: nv.v,
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    }
+                    let bdry: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(bdry_n)
+                    s.nodes[n.to_u64()].child = bdry
+                    s.nodes[n.to_u64()].last = bdry
+                    if form == NONE { s.make_friend(bdry, nv.tag + nv.line) }
+                    child = bdry
+                    cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                    cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 41u8 && parent != NONE && s.nodes[parent.to_u64()].kind == .Hbox { // ')' END_HBOX
+            cur.pos += 1
+            let p_hi: u64 = s.nodes[parent.to_u64()].aux.to_u64()
+            if form == NONE && sheet != NONE {
+                s.hboxes[p_hi].next_hbox = s.nodes[sheet.to_u64()].aux
+                s.nodes[sheet.to_u64()].aux = parent
+            }
+            let first_bdry: u32 = s.nodes[parent.to_u64()].child
+            let first_real: u32 = if first_bdry != NONE { s.nodes[first_bdry.to_u64()].sibling } else { NONE }
+            if first_bdry != NONE && first_real != NONE {
+                let nw: u64 = 0
+                let cum: u64 = 0
+                s.nodes[first_bdry.to_u64()].line = s.nodes[first_real.to_u64()].line
+                let it: u32 = first_real
+                while it != NONE {
+                    if s.nodes[it.to_u64()].kind == .Hbox {
+                        let ihi: u64 = s.nodes[it.to_u64()].aux.to_u64()
+                        let w: i32 = s.hboxes[ihi].weight
+                        let ml: i32 = s.hboxes[ihi].mean_line
+                        if w != 0 {
+                            nw += w.to_u32().to_u64()
+                            cum += (ml.to_u32().to_u64()) * (w.to_u32().to_u64())
+                        } else {
+                            nw += 1
+                            cum += ml.to_u32().to_u64()
+                        }
+                    } else {
+                        nw += 1
+                        cum += s.node_line(it).to_u32().to_u64()
+                    }
+                    it = s.nodes[it.to_u64()].sibling
+                }
+                let mean_l: u64 = (cum + nw / 2) / nw
+                s.hboxes[p_hi].mean_line = mean_l.to_u32().to_i32()
+                s.hboxes[p_hi].weight = nw.to_u32().to_i32()
+            } else {
+                s.hboxes[p_hi].mean_line = s.nodes[parent.to_u64()].line
+                s.hboxes[p_hi].weight = 1
+            }
+            let hb: HboxData = s.hboxes[p_hi]
+            let src_n: u32 = child
+            while src_n != NONE && s.nodes[src_n.to_u64()].kind == .Ref {
+                src_n = s.nodes[src_n.to_u64()].aux
+            }
+            let end_bdry: u32 = s.nodes.len().to_u32()
+            s.nodes.push(Node {
+                kind: .BoxBdry,
+                sibling: NONE,
+                parent: parent,
+                child: NONE,
+                friend: NONE,
+                aux: child,
+                last: NONE,
+                target: NONE,
+                tag: if src_n != NONE { s.nodes[src_n.to_u64()].tag } else { 0 },
+                line: if src_n != NONE { s.nodes[src_n.to_u64()].line } else { 0 },
+                column: if src_n != NONE { s.nodes[src_n.to_u64()].column } else { -1 },
+                h: hb.h_v + hb.width_v,
+                v: hb.v_v,
+                width: 0,
+                height: 0,
+                depth: 0,
+            })
+            if child != NONE {
+                s.nodes[child.to_u64()].sibling = end_bdry
+            }
+            s.nodes[parent.to_u64()].last = end_bdry
+            if first_bdry != NONE {
+                s.nodes[first_bdry.to_u64()].h = hb.h_v
+                s.nodes[first_bdry.to_u64()].v = hb.v_v
+            }
+            if last_k != NONE && last_g != NONE && first_bdry != NONE {
+                let c: u32 = first_bdry
+                while true {
+                    let nx: u32 = s.nodes[c.to_u64()].sibling
+                    if nx == NONE { break }
+                    if nx == last_k {
+                        let t: i32 = s.nodes[c.to_u64()].tag
+                        let l: i32 = s.nodes[c.to_u64()].line
+                        let cl: i32 = s.nodes[c.to_u64()].column
+                        s.nodes[last_k.to_u64()].tag = t
+                        s.nodes[last_k.to_u64()].line = l
+                        s.nodes[last_k.to_u64()].column = cl
+                        s.nodes[last_g.to_u64()].tag = t
+                        s.nodes[last_g.to_u64()].line = l
+                        s.nodes[last_g.to_u64()].column = cl
+                        break
+                    }
+                    c = nx
+                }
+            }
+            let ctag: i32 = s.nodes[parent.to_u64()].tag
+            let cline: i32 = s.nodes[parent.to_u64()].line
+            let ccol: i32 = s.nodes[parent.to_u64()].column
+            child = parent
+            parent = s.nodes[child.to_u64()].parent
+            parent_hi = if parent != NONE && s.nodes[parent.to_u64()].kind == .Hbox { s.nodes[parent.to_u64()].aux.to_i32() } else { -1 }
+            if form == NONE && has_x {
+                handle_make_friend_tlc(mut s, x_handle)
+            }
+            x_handle = s.nodes[x_handle.to_u64()].child
+            has_x = x_handle != NONE && s.nodes[x_handle.to_u64()].target != NONE
+            if has_x {
+                handle_set_tlc(mut s, x_handle, ctag, cline, ccol, form == NONE)
+                has_x = false
+            }
+            if parent_hi >= 0 {
+                make_hbox_contain_dims_hi(mut s, parent_hi.to_u64(), hb.h_v, hb.v_v, hb.width_v, hb.height_v, hb.depth_v, false)
+            }
+            if !cursor_next_line(data, mut cur) { return false }
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 91u8 { // '[' BEGIN_VBOX
+            cur.pos += 1
+            match parse_node_tlchvwhd(.Vbox, data, mut cur, true, true) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    x_handle = s.alloc_handle_child(x_handle)
+                    has_x = false
+                    attach_fresh(mut s, parent, child, n, false)
+                    parent = n
+                    parent_hi = -1
+                    child = NONE
+                    cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                    cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 93u8 && parent != NONE && s.nodes[parent.to_u64()].kind == .Vbox { // ']' END_VBOX
+            cur.pos += 1
+            let ctag: i32 = s.nodes[parent.to_u64()].tag
+            let cline: i32 = s.nodes[parent.to_u64()].line
+            let ccol: i32 = s.nodes[parent.to_u64()].column
+            if s.nodes[parent.to_u64()].child == NONE && form == NONE {
+                s.make_friend(parent, ctag + cline)
+            }
+            child = parent
+            parent = s.nodes[child.to_u64()].parent
+            parent_hi = if parent != NONE && s.nodes[parent.to_u64()].kind == .Hbox { s.nodes[parent.to_u64()].aux.to_i32() } else { -1 }
+            if form == NONE && has_x {
+                handle_make_friend_tlc(mut s, x_handle)
+            }
+            x_handle = s.nodes[x_handle.to_u64()].child
+            has_x = x_handle != NONE && s.nodes[x_handle.to_u64()].target != NONE
+            if has_x {
+                handle_set_tlc(mut s, x_handle, ctag, cline, ccol, form == NONE)
+                has_x = false
+            }
+            if !cursor_next_line(data, mut cur) { return false }
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 104u8 { // 'h' VOID_HBOX
+            cur.pos += 1
+            match parse_node_tlchvwhd(.VoidHbox, data, mut cur, true, true) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    attach_fresh(mut s, parent, child, n, false)
+                    child = n
+                    if has_x { handle_set_tlc(mut s, x_handle, nv.tag, nv.line, nv.column, form == NONE); has_x = false }
+                    if parent_hi >= 0 { make_hbox_contain_dims_hi(mut s, parent_hi.to_u64(), nv.h, nv.v, nv.width, nv.height, nv.depth, false) }
+                    cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                    cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 118u8 { // 'v' VOID_VBOX
+            cur.pos += 1
+            match parse_node_tlchvwhd(.VoidVbox, data, mut cur, true, true) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    attach_fresh(mut s, parent, child, n, false)
+                    child = n
+                    if has_x { handle_set_tlc(mut s, x_handle, nv.tag, nv.line, nv.column, form == NONE); has_x = false }
+                    cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                    cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 36u8 { // '$' MATH
+            cur.pos += 1
+            match parse_node_tlchvwhd(.Math, data, mut cur, false, false) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    attach_fresh(mut s, parent, child, n, false)
+                    child = n
+                    if form == NONE { s.make_friend(n, nv.tag + nv.line) }
+                    if has_x { handle_set_tlc(mut s, x_handle, nv.tag, nv.line, nv.column, form == NONE); has_x = false }
+                    if parent_hi >= 0 { make_hbox_contain_point_hi(mut s, parent_hi.to_u64(), nv.h, nv.v) }
+                    cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                    cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 114u8 { // 'r' RULE
+            cur.pos += 1
+            match parse_node_tlchvwhd(.Rule, data, mut cur, true, true) {
+                .Some(nv) => {
+                    let n: u32 = s.nodes.len().to_u32()
+                    s.nodes.push(nv)
+                    attach_fresh(mut s, parent, child, n, false)
+                    child = n
+                    if form == NONE { s.make_friend(n, nv.tag + nv.line) }
+                    if has_x { handle_set_tlc(mut s, x_handle, nv.tag, nv.line, nv.column, form == NONE); has_x = false }
+                    cur_input = input_register_line(mut s, cur_input, nv.tag, nv.line)
+                    cur_inp_tag = if cur_input != NONE { s.nodes[cur_input.to_u64()].tag } else { -1 }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                },
+                .None => {},
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 102u8 { // 'f' FORM_REF
+            cur.pos += 1
+            let tag_opt: Option<i32> = cursor_decode_int(data, mut cur)
+            let h_opt: Option<i32> = cursor_decode_int(data, mut cur)
+            let v_opt: Option<i32> = cursor_decode_int_v(data, mut cur)
+            if tag_opt is .Some(t) && h_opt is .Some(hv) && v_opt is .Some(vv) && cursor_next_line(data, mut cur) {
+                let n: u32 = s.alloc(.Ref)
+                s.nodes[n.to_u64()].tag = t
+                s.nodes[n.to_u64()].h = hv
+                s.nodes[n.to_u64()].v = vv
+                attach_fresh(mut s, parent, child, n, true)
+                child = n
+                if form != NONE {
+                    s.nodes[child.to_u64()].friend = s.ref_in_form
+                    s.ref_in_form = child
+                } else {
+                    s.nodes[child.to_u64()].friend = s.ref_in_sheet
+                    s.ref_in_sheet = child
+                }
+                last_k = NONE
+                last_g = NONE
+                continue
+            }
+            let _ = cursor_next_line(data, mut cur)
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 99u8 || b == 33u8 { // 'c' CHARACTER or '!' ANCHOR
+            cur.pos += 1
+            if !cursor_next_line(data, mut cur) { return false }
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 125u8 && sheet != NONE && parent == sheet { // '}' END_SHEET
+            cur.pos += 1
+            let _ = cursor_next_line(data, mut cur)
+            parent = NONE
+            parent_hi = -1
+            sheet = NONE
+            child = NONE
+            continue
+        } else if b == 60u8 { // '<' BEGIN_FORM nested
+            cur.pos += 1
+            let tag_opt: Option<i32> = cursor_decode_int(data, mut cur)
+            if tag_opt is .Some(t) && cursor_next_line(data, mut cur) {
+                let fnode: u32 = s.alloc(.Form)
+                s.nodes[fnode.to_u64()].tag = t
+                if form_tail == NONE { s.form_head = fnode } else { s.nodes[form_tail.to_u64()].sibling = fnode }
+                form_tail = fnode
+                form_depth += 1
+                if form != NONE && s.nodes[form.to_u64()].parent != NONE {
+                    let ig: i32 = 1
+                    while ig > 0 && cur.pos < data.len() {
+                        let ib: u8 = data[cur.pos]
+                        if ib == 60u8 { ig += 1 } else if ib == 62u8 { ig -= 1 }
+                        if !cursor_next_line(data, mut cur) { return false }
+                    }
+                    last_k = NONE
+                    last_g = NONE
+                    continue
+                }
+                s.nodes[fnode.to_u64()].parent = form
+                form = fnode
+                parent = fnode
+                parent_hi = -1
+                child = NONE
+                last_k = NONE
+                last_g = NONE
+                continue
+            }
+            last_k = NONE
+            last_g = NONE
+            continue
+        } else if b == 62u8 && parent == form && form_depth > 0 { // '>' END_FORM
+            cur.pos += 1
+            form_depth -= 1
+            if !cursor_next_line(data, mut cur) && (form_depth > 0 || sheet != NONE) {
+                return false
+            }
+            let fp: u32 = s.nodes[form.to_u64()].parent
+            if fp != NONE {
+                s.nodes[form.to_u64()].parent = NONE
+                child = form
+                form = fp
+                parent = fp
+                parent_hi = -1
+                continue
+            } else if sheet != NONE {
+                form = NONE
+                parent = sheet
+                parent_hi = -1
+                child = s.last_sibling(child)
+                continue
+            } else {
+                form = NONE
+                parent = NONE
+                parent_hi = -1
+                child = NONE
+                continue
+            }
+        } else {
+            if !cursor_next_line(data, mut cur) { return false }
+            last_k = NONE
+            last_g = NONE
+            continue
+        }
+    }
+    false
+}
+
+// ============================================================
+// Form proxy expansion (`_synctex_post_process`)
+// ============================================================
+
+priv fn new_proxy_from_ref(mut s: Scanner, ref_id: u32, to_node: u32) -> u32 {
+    if ref_id == NONE || to_node == NONE { return NONE }
+    let tk: NodeKind = s.nodes[to_node.to_u64()].kind
+    let pk: NodeKind = if tk == .Vbox { .ProxyVbox } else if tk == .Hbox { .ProxyHbox } else { return NONE }
+    let p: u32 = s.alloc(pk)
+    s.nodes[p.to_u64()].h = s.nodes[ref_id.to_u64()].h
+    s.nodes[p.to_u64()].v = s.nodes[ref_id.to_u64()].v - s.nodes[to_node.to_u64()].height
+    s.nodes[p.to_u64()].target = to_node
+    p
+}
+
+priv fn new_child_proxy_to(mut s: Scanner, owner: u32, to_node: u32) -> u32 {
+    if owner == NONE || to_node == NONE { return NONE }
+    let tk: NodeKind = s.nodes[to_node.to_u64()].kind
+    let oh: i32 = s.nodes[owner.to_u64()].h
+    let ov: i32 = s.nodes[owner.to_u64()].v
+    match tk {
+        .Vbox => {
+            let p: u32 = s.alloc(.ProxyVbox)
+            s.nodes[p.to_u64()].h = oh
+            s.nodes[p.to_u64()].v = ov
+            s.nodes[p.to_u64()].target = to_node
+            p
+        },
+        .ProxyVbox => {
+            let p: u32 = s.alloc(.ProxyVbox)
+            s.nodes[p.to_u64()].h = oh + s.nodes[to_node.to_u64()].h
+            s.nodes[p.to_u64()].v = ov + s.nodes[to_node.to_u64()].v
+            s.nodes[p.to_u64()].target = s.nodes[to_node.to_u64()].target
+            p
+        },
+        .Hbox => {
+            let p: u32 = s.alloc(.ProxyHbox)
+            s.nodes[p.to_u64()].h = oh
+            s.nodes[p.to_u64()].v = ov
+            s.nodes[p.to_u64()].target = to_node
+            p
+        },
+        .ProxyHbox => {
+            let p: u32 = s.alloc(.ProxyHbox)
+            s.nodes[p.to_u64()].h = oh + s.nodes[to_node.to_u64()].h
+            s.nodes[p.to_u64()].v = ov + s.nodes[to_node.to_u64()].v
+            s.nodes[p.to_u64()].target = s.nodes[to_node.to_u64()].target
+            p
+        },
+        .Proxy | .ProxyLast => {
+            let p: u32 = s.alloc(.Proxy)
+            s.nodes[p.to_u64()].h = oh + s.nodes[to_node.to_u64()].h
+            s.nodes[p.to_u64()].v = ov + s.nodes[to_node.to_u64()].v
+            s.nodes[p.to_u64()].target = s.nodes[to_node.to_u64()].target
+            p
+        },
+        _ => {
+            let p: u32 = s.alloc(.Proxy)
+            s.nodes[p.to_u64()].h = oh
+            s.nodes[p.to_u64()].v = ov
+            s.nodes[p.to_u64()].target = to_node
+            p
+        },
+    }
+}
+
+pub fn Scanner.node_child(mut s: Scanner, id: u32) -> u32 {
+    if id == NONE { return NONE }
+    let c: u32 = s.nodes[id.to_u64()].child
+    if c != NONE { return c }
+    let t: u32 = s.nodes[id.to_u64()].target
+    if t != NONE {
+        let tc: u32 = s.node_child(t)
+        if tc != NONE {
+            let first: u32 = new_child_proxy_to(mut s, id, tc)
+            if first != NONE {
+                let last: u32 = first
+                let next_ts: u32 = s.nodes[tc.to_u64()].sibling
+                while next_ts != NONE {
+                    let ts: u32 = next_ts
+                    next_ts = s.nodes[ts.to_u64()].sibling
+                    if next_ts != NONE {
+                        let sib: u32 = new_child_proxy_to(mut s, id, ts)
+                        if sib != NONE {
+                            let _ = s.tree_set_sibling(last, sib)
+                            last = sib
+                        }
+                    } else {
+                        let plast: u32 = s.alloc(.ProxyLast)
+                        let _ = s.tree_set_sibling(last, plast)
+                        last = plast
+                        s.nodes[plast.to_u64()].h = s.nodes[first.to_u64()].h
+                        s.nodes[plast.to_u64()].v = s.nodes[first.to_u64()].v
+                        s.nodes[plast.to_u64()].target = ts
+                    }
+                }
+                s.set_child(id, first)
+                return first
+            }
+        }
+    }
+    NONE
+}
+
+priv fn node_sibling_or_parents(s: Scanner, id: u32) -> u32 {
+    let cur: u32 = id
+    while cur != NONE {
+        let sib: u32 = s.nodes[cur.to_u64()].sibling
+        if sib != NONE { return sib }
+        cur = s.nodes[cur.to_u64()].parent
+        if cur != NONE {
+            let k: NodeKind = s.nodes[cur.to_u64()].kind
+            if k == .Sheet || k == .Form { return NONE }
+        }
+    }
+    NONE
+}
+
+priv fn node_next(mut s: Scanner, id: u32) -> u32 {
+    let c: u32 = s.node_child(id)
+    if c != NONE { return c }
+    node_sibling_or_parents(s, id)
+}
+
+priv fn replace_refs(mut s: Scanner, ref_list: u32) -> u32 {
+    let proxy_head: u32 = NONE
+    let cur: u32 = ref_list
+    while cur != NONE {
+        let next_ref: u32 = s.nodes[cur.to_u64()].friend
+        s.nodes[cur.to_u64()].friend = NONE
+        let parent: u32 = s.nodes[cur.to_u64()].parent
+        if parent != NONE {
+            let sib: u32 = s.nodes[cur.to_u64()].sibling
+            s.nodes[cur.to_u64()].sibling = NONE
+            let arg_sib: u32 = s.nodes[cur.to_u64()].aux
+            let target: u32 = s.form_content(s.nodes[cur.to_u64()].tag)
+            let p: u32 = new_proxy_from_ref(mut s, cur, target)
+            if p != NONE {
+                if arg_sib != NONE { s.set_sibling(arg_sib, p) } else { s.set_child(parent, p) }
+                if sib != NONE { s.set_sibling(p, sib) }
+                s.nodes[p.to_u64()].friend = proxy_head
+                proxy_head = p
+            } else if arg_sib != NONE {
+                let _ = s.tree_set_sibling(arg_sib, sib)
+            }
+            s.nodes[cur.to_u64()].parent = NONE
+        }
+        cur = next_ref
+    }
+    proxy_head
+}
+
+priv fn post_process_proxies(mut s: Scanner, proxy_list: u32, register_friends: bool) {
+    let proxy: u32 = proxy_list
+    while proxy != NONE {
+        let next_proxy: u32 = s.nodes[proxy.to_u64()].friend
+        let halt: u32 = s.nodes[proxy.to_u64()].sibling
+        if halt == NONE {
+            let par: u32 = s.nodes[proxy.to_u64()].parent
+            while halt == NONE && par != NONE {
+                halt = s.nodes[par.to_u64()].sibling
+                par = s.nodes[par.to_u64()].parent
+            }
+        }
+        let cur: u32 = proxy
+        while cur != NONE && cur != halt {
+            if register_friends {
+                let tgt: u32 = s.nodes[cur.to_u64()].target
+                if tgt != NONE {
+                    let key: i32 = s.nodes[tgt.to_u64()].tag + s.nodes[tgt.to_u64()].line
+                    s.make_friend(cur, key)
+                } else {
+                    s.nodes[cur.to_u64()].friend = NONE
+                }
+                if s.nodes[cur.to_u64()].kind == .ProxyHbox {
+                    let sh: u32 = s.parent_sheet(cur)
+                    if sh != NONE {
+                        s.nodes[cur.to_u64()].aux = s.nodes[sh.to_u64()].aux
+                        s.nodes[sh.to_u64()].aux = cur
+                    }
+                }
+            } else {
+                s.nodes[cur.to_u64()].friend = NONE
+            }
+            cur = node_next(mut s, cur)
+        }
+        proxy = next_proxy
+    }
+}
+
+priv fn scan_float_and_dimension(data: [u8], mut cur: Cursor) -> Option<f32> {
+    let v_opt: Option<f64> = cursor_decode_f64(data, mut cur)
+    let val: f32 = match v_opt {
+        .Some(v) => v.to_f32(),
+        .None => return .None,
+    }
+    if cursor_match(data, mut cur, "in") { val = val * (72.27f32 * 65536.0f32) }
+    else if cursor_match(data, mut cur, "cm") { val = val * (72.27f32 * 65536.0f32 / 2.54f32) }
+    else if cursor_match(data, mut cur, "mm") { val = val * (72.27f32 * 65536.0f32 / 25.4f32) }
+    else if cursor_match(data, mut cur, "pt") { val = val * 65536.0f32 }
+    else if cursor_match(data, mut cur, "bp") { val = val * (72.27f32 / 72.0f32 * 65536.0f32) }
+    else if cursor_match(data, mut cur, "pc") { val = val * (12.0f32 * 65536.0f32) }
+    else if cursor_match(data, mut cur, "sp") { val = val * 1.0f32 }
+    else if cursor_match(data, mut cur, "dd") { val = val * (1238.0f32 / 1157.0f32 * 65536.0f32) }
+    else if cursor_match(data, mut cur, "cc") { val = val * (14856.0f32 / 1157.0f32 * 65536.0f32) }
+    else if cursor_match(data, mut cur, "nd") { val = val * (685.0f32 / 642.0f32 * 65536.0f32) }
+    else if cursor_match(data, mut cur, "nc") { val = val * (1370.0f32 / 107.0f32 * 65536.0f32) }
+    .Some(val)
+}
+
+priv fn scan_post_scriptum(mut s: Scanner, data: [u8], mut cur: Cursor) {
+    if !scan_named(data, mut cur, "Post scriptum:") { return }
+    while cursor_next_line(data, mut cur) {
+        if cur.pos >= data.len() { return }
+        if cursor_match(data, mut cur, "Magnification:") {
+            match cursor_decode_f64(data, mut cur) {
+                .Some(v) => {
+                    let f: f32 = v.to_f32()
+                    if f <= 0.0f32 { return }
+                    s.unit = f
+                },
+                .None => return,
+            }
+        } else if cursor_match(data, mut cur, "X Offset:") {
+            match scan_float_and_dimension(data, mut cur) {
+                .Some(v) => { s.x_offset = v },
+                .None => return,
+            }
+        } else if cursor_match(data, mut cur, "Y Offset:") {
+            match scan_float_and_dimension(data, mut cur) {
+                .Some(v) => { s.y_offset = v },
+                .None => return,
+            }
+        }
+    }
+}
+
+priv fn scan_postamble(mut s: Scanner, data: [u8], mut cur: Cursor) {
+    if !cur.postamble_seen && !cursor_match(data, mut cur, "Postamble:") { return }
+    if !cursor_next_line(data, mut cur) { return }
+    if !scan_named(data, mut cur, "Count:") { return }
+    match cursor_decode_int(data, mut cur) {
+        .Some(c) => { s.count = c },
+        .None => return,
+    }
+    if !cursor_next_line(data, mut cur) { return }
+    scan_post_scriptum(mut s, data, mut cur)
+}
+
+/// Open and parse a SyncTeX file for `output` (with optional `build_dir`).
+pub fn parse_output(output: str, build_dir: Option<str>) -> Option<Scanner> needs { std.sys.Fs } {
+    parse_output_for_page(output, build_dir, 0)
+}
+
+/// Open and parse a SyncTeX file, optionally skipping sheets other than `target_page` (> 0).
+pub fn parse_output_for_page(output: str, build_dir: Option<str>, target_page: i32) -> Option<Scanner> needs { std.sys.Fs } {
+    let opened: OpenResult = match open_synctex(output, build_dir) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let data: [u8] = opened.data.view_of()
+    let est: u64 = if target_page > 0 { 1024 } else { data.len() / 20 + 64 }
+    let s: Scanner = Scanner.new(output, opened.path, est)
+    let cur: Cursor = Cursor { pos: 0, lastv: -1, postamble_seen: false }
+
+    if !scan_preamble(mut s, data, mut cur) { return .None }
+    if !scan_named(data, mut cur, "Content:") { return .None }
+    if !cursor_next_line(data, mut cur) { return .None }
+    if !parse_sfi(mut s, data, mut cur, target_page) { return .None }
+
+    if s.ref_in_form != NONE {
+        let form_proxies: u32 = replace_refs(mut s, s.ref_in_form)
+        s.ref_in_form = NONE
+        post_process_proxies(mut s, form_proxies, false)
+    }
+    if s.ref_in_sheet != NONE {
+        let sheet_proxies: u32 = replace_refs(mut s, s.ref_in_sheet)
+        s.ref_in_sheet = NONE
+        post_process_proxies(mut s, sheet_proxies, true)
+    }
+
+    scan_postamble(mut s, data, mut cur)
+
+    if s.pre_unit <= 0 { s.pre_unit = 8192 }
+    if s.pre_magnification <= 0 { s.pre_magnification = 1000 }
+    let unit_scale: f64 = s.pre_unit.to_f64() / 65781.76
+    if s.unit <= 0.0f32 {
+        s.unit = unit_scale.to_f32()
+    } else {
+        s.unit = (s.unit.to_f64() * unit_scale).to_f32()
+    }
+    s.unit = (s.unit.to_f64() * (s.pre_magnification.to_f64() / 1000.0)).to_f32()
+    if s.x_offset > 6.0e23f32 {
+        s.x_offset = (s.pre_x_offset.to_f64() * unit_scale).to_f32()
+        s.y_offset = (s.pre_y_offset.to_f64() * unit_scale).to_f32()
+    } else {
+        s.x_offset = s.x_offset / 65781.76f32
+        s.y_offset = s.y_offset / 65781.76f32
+    }
+
+    .Some(s)
+}
