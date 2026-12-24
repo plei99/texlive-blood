@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the hand-written programs (lib/, cmd/) and install them for testing.
 
-usage: make.py [--quick] [--source DIR] [tl] [engine]     both when none is named
+usage: make.py [--quick] [--source DIR] [BINARY...]     all of NAMES when none is named
   --quick       no profile-guided step for the engine
   --source DIR  take lib/ and cmd/ from another checkout
 Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
@@ -19,9 +19,20 @@ NAMES = {
     'tl': '''kpsewhich kpseaccess kpsestat kpsereadlink bibtex upbibtex pbibtex makeindex mendex tftopl ptftopl uptftopl
              vftovp pltotf ppltotf uppltotf vptovf tangle weave mft wovp2ovf gftype gftopk gftodvi pktype pktogf dvicopy
              updvitype pdvitype ptekf makejvf ttf2afm ttfdump t4ht synctex tex4ht dvips afm2tfm'''.split(),
+    'dvitools': '''bbox chkdvifont disdvi dt2dv dv2dt dvi2tty dvibook dviconcat dvidvi dvilj dvilj2p dvilj4 dvilj4l
+                 dvipos dviselect dvispc dvitodvi dvitype epsffit extconv gsftopk pk2bm ps2pk psbook psnup psresize
+                 psselect pstops'''.split(),
+    'fonttools': '''cfftot1 mmafm mmpfb otfinfo otftotfm pfb2pfa t1ascii t1asm t1binary t1disasm t1dotlessj t1lint t1mac
+                  t1rawafm t1reencode t1testpage t1unmac ttf2pk ttf2tfm ttftotype42'''.split(),
+    'webtools': '''afm2pl ctangle ctie ctwill ctwill-refsort ctwill-twinx cweave mag odvicopy odvitype ofm2opl omfonts
+                 opl2ofm otangle otp2ocp outocp ovf2ovp ovp2ovf patgen pktest pooltype tie twill wofm2opl wopl2ofm
+                 wovf2ovp'''.split(),
+    'texttools': '''autosp axohelp bg5conv bibtex8 cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
+                  msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc upmendex vlna xml2pmx'''.split(),
+    'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
     'engine': 'tex initex etex pdftex pdfetex latex pdflatex'.split(),
 }
-PACKAGE = {'tl': 'tl', 'engine': 'engine_cmd'}
+PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # program, arguments, whether the run makes a format
 RUNS = [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
