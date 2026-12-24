@@ -6,7 +6,8 @@ these groups.
 ## Memory figures and limits
 
 - The log's "words of memory out of" may be lower: boxes share their contents, and free nodes are kept by size.
-- Fixed limits of the C programs are not copied where they only end the program. A document that needs more than
+- Fixed limits of the C programs are not copied where they only end the program (`ps2pk` runs out of memory on
+  `qtmbi.pfb`). A document that needs more than
   the release's 5,000,000 words of memory may go through.
 
 ## Undefined behaviour in the originals
@@ -21,6 +22,7 @@ these groups.
 | `dvispc -d` | Keeps the stacks of `color` and `pdf:bcolor` in one buffer, where they overwrite each other. |
 | `dviconcat`, `dviselect` | A special of nearly 2^32 bytes makes them write a file of 1 GB. |
 | `dvilj*` | Characters above 255 index past the end of a font's table; missing Japanese fonts print uninitialised memory. |
+| `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
 | `histretch` | One case reads uninitialised memory. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. |
 
