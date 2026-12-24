@@ -1,0 +1,720 @@
+/// TrueType fonts, whole or as subsets, and the outlines of OpenType fonts.
+namespace pdfparts
+
+const MAC_NAMES: u64 = 258
+
+/// Names that stand for two characters each, so that they are always spelled out.
+const TWOFOLD_NAMES: str = " Delta Omega Pi Sigma dmacron macron periodcentered "
+
+@derive(Copy) struct Table { tag: u32, offset: u64, length: u64, sum: u32 = 0 }
+
+/// A font file being read. Reading past its end fails; the message is left to `Parts.write_sfnt`.
+struct Sfnt { d: Vec<u8>, at: u64 = 0, tables: Vec<Table> = [], units: i64 = 1000, long_places: bool = false }
+
+/// A character map for Unicode or a symbol font: the glyph of each code, or -1.
+struct CharMap { file: Vec<u8>, pid: i32, eid: i32, glyphs: Vec<i32> }
+
+fn Sfnt.u16(mut s: Sfnt) -> u64 fails { Stop } {
+    if s.at + 2 > s.d.len() { fail Stop.Fatal }
+    s.at += 2
+    s.d[s.at - 2].to_u64() << 8 | s.d[s.at - 1].to_u64()
+}
+
+fn Sfnt.i16(mut s: Sfnt) -> i64 fails { Stop } { s.u16()?.to_i16().to_i64() }
+
+fn Sfnt.u32(mut s: Sfnt) -> u64 fails { Stop } { let high = s.u16()?; high << 16 | s.u16()? }
+
+/// The next `n` bytes.
+fn Sfnt.take(mut s: Sfnt, n: u64) -> [u8] from { s } fails { Stop } {
+    if s.at + n > s.d.len() { fail Stop.Fatal }
+    s.at += n
+    s.d[s.at - n..s.at]
+}
+
+fn Sfnt.copy_to(mut s: Sfnt, n: u64, mut to: Vec<u8>) fails { Stop } { to.push_bytes(s.take(n)?) }
+
+fn tag_of(name: str) -> u32 { name.byte(0).to_u32() << 24 | name.byte(1).to_u32() << 16 | name.byte(2).to_u32() << 8 | name.byte(3).to_u32() }
+
+fn Sfnt.table(s: Sfnt, name: str) -> Option<Table> {
+    let tag = tag_of(name)
+    for t in s.tables { if t.tag == tag { return .Some(t) } }
+    .None
+}
+
+/// Goes to `from` in a table that must be there.
+fn Sfnt.seek(mut s: Sfnt, name: str, from: u64, mut out: Output) -> Table fails { Stop } {
+    let .Some(t) = s.table(name) else { fail out.fatal(phrase("can't find table `", std.bytes.of_str(name), "'")) }
+    s.at = t.offset + from
+    t
+}
+
+/// A length in thousandths of the font's size.
+fn Sfnt.thousandths(mut s: Sfnt) -> i32 fails { Stop } { let n = s.i16()?; (n / s.units * 1000 + n % s.units * 1000 / s.units).to_i32() }
+
+fn Sfnt.read_tables(mut s: Sfnt) fails { Stop } {
+    s.at += 4
+    let n = s.u16()?
+    s.at += 6
+    for _ in 0..n {
+        let tag = s.u32()?.to_u32()
+        s.at += 4
+        let offset = s.u32()?
+        s.tables.push(Table { tag, offset, length: s.u32()? })
+    }
+}
+
+/// Notes the measures that `head`, `hhea`, `PCLT` and `post` hold.
+fn Sfnt.measure(mut s: Sfnt, mut dims: Dims, all: bool, mut out: Output) fails { Stop } {
+    if all || s.table("head") is .Some(_) {
+        let _ = s.seek("head", 18, mut out)?
+        s.units = std.num.max(s.u16()?.to_i64(), 1)
+        s.at += 16
+        for i in 0u64..4 { dims.set(BOX + i, s.thousandths()?) }
+        s.at += 6
+        s.long_places = s.u16()? != 0
+    }
+    if all || s.table("hhea") is .Some(_) {
+        let _ = s.seek("hhea", 4, mut out)?
+        dims.set(ASCENT, s.thousandths()?)
+        dims.set(DESCENT, s.thousandths()?)
+    }
+    if s.table("PCLT") is .Some(_) {
+        let _ = s.seek("PCLT", 10, mut out)?
+        let units = s.units.to_u64()
+        let x = s.u16()?
+        dims.set(X_HEIGHT, (x / units * 1000 + x % units * 1000 / units).to_i32())
+        s.at += 4
+        let h = s.u16()?
+        dims.set(CAP_HEIGHT, (h / units * 1000 + h % units * 1000 / units).to_i32())
+    }
+    if all || s.table("post") is .Some(_) {
+        let _ = s.seek("post", 4, mut out)?
+        let whole = s.u16()?.to_i64()
+        let part = s.u16()?
+        let low = whole > 0x7FFF
+        if low { whole = 0x10000 - whole }
+        // the fraction is always added
+        let n = whole + part.to_i64() / 0x10000
+        dims.set(ITALIC, (if low { -n } else { n }).to_i32())
+    }
+}
+
+/// A TrueType font being written.
+struct TrueType {
+    font: Sfnt
+    /// How many glyphs the font has, and how many of them have their own advance width.
+    count: u64 = 0
+    metrics: u64 = 0
+    made: Vec<u8> = []
+    tables: Vec<Table> = []
+    /// The glyphs of the subset, and for each glyph its number there or -1.
+    glyphs: Vec<u64> = [0, 1]
+    numbers: Vec<i32> = []
+    /// Where they begin in the new `glyf` table, with its end.
+    places: Vec<u64> = []
+    /// The new number of the glyph for each code.
+    codes: Vec<u64>
+    /// Each glyph's name and its place in the `post` table.
+    names: Vec<Span> = []
+    name_text: Vec<u8> = []
+    name_numbers: Vec<u64> = []
+    post: u64 = 0
+    adjust_at: u64 = 0
+}
+
+/// The file `name`, which stays loaded as one big font may be written in many parts.
+fn Parts.load_font(mut p: Parts, mut k: kpath.Kpse, name: [u8], kind: kpath.Format, mut out: Output) -> Option<Vec<u8>> needs { Io } {
+    if p.loaded.data.len() > 0 && std.bytes.eq(p.loaded.name, name) {
+        let path = p.loaded.path.clone()
+        let _ = out.took(path, [])
+        return .Some(std.mem.take(mut p.loaded.data))
+    }
+    let .Some(d) = p.open(mut k, name, kind, mut out) else { return .None }
+    p.loaded = Loaded { name: name.to_vec(), path: std.text.from_utf8_lossy(out.file) }
+    .Some(move d)
+}
+
+/// The font file of `f` as it goes into the PDF file.
+fn Parts.write_sfnt(mut p: Parts, mut k: kpath.Kpse, mut f: Descriptor, mut out: Output) -> Vec<u8> needs { Io } fails { Stop } {
+    let e = p.maps.entries[f.entry.to_u64()]
+    let kind = if e.kind == .TrueType { kpath.Format.Truetype } else { kpath.Format.Opentype }
+    out.file = f.file.clone()
+    if e.kind == .TrueType && e.subset && f.encoding is .None && e.subfont is .None { fail out.fatal("Subset TrueType must be a reencoded or a subfont") }
+    if e.kind != .TrueType && e.subset { fail out.fatal("OTF fonts must be included entirely") }
+    let file = p.load_font(mut k, f.file, kind, mut out)
+    let .Some(d) = move file else { fail out.fatal(if e.kind == .TrueType { "cannot open TrueType font file for reading" } else { "cannot open OpenType font file for reading" }) }
+    let t = TrueType { font: Sfnt { d: move d }, codes: Vec.filled(256, 0) }
+    if e.kind == .TrueType { p.make_truetype(mut t, mut f, e, mut out) catch { x => { if !out.failed() { let _ = out.fatal("unexpected EOF") }; fail x } } } else {
+        out.say(phrase("<<", out.file, ""))
+        t.make_opentype(mut f, mut out) catch { x => { if !out.failed() { let _ = out.fatal("unexpected EOF") }; fail x } }
+    }
+    out.say(if e.subset { ">" } else { ">>" })
+    out.file.clear()
+    let TrueType { font, made, .. } = move t
+    let Sfnt { d: back, .. } = move font
+    p.loaded.data = move back
+    made
+}
+
+fn TrueType.make_opentype(mut t: TrueType, mut f: Descriptor, mut out: Output) fails { Stop } {
+    t.font.read_tables()?
+    t.font.measure(mut f.dims, false, mut out)?
+    let c = t.font.seek("CFF ", 0, mut out)?
+    t.font.copy_to(c.length, mut t.made)?
+}
+
+fn Parts.make_truetype(mut p: Parts, mut t: TrueType, mut f: Descriptor, e: Entry, mut out: Output) fails { Stop } {
+    if ends_like(out.file, ".ttc") && std.bytes.starts_with(t.font.d, "ttcf") { t.font.at = 12; t.font.at = t.font.u32()? }
+    out.say(phrase(if e.subset { "<" } else { "<<" }, out.file, ""))
+    t.font.read_tables()?
+    let _ = t.font.seek("maxp", 4, mut out)?
+    t.count = t.font.u16()?
+    t.font.measure(mut f.dims, true, mut out)?
+    let _ = t.font.seek("hhea", 34, mut out)?
+    t.metrics = std.num.min(t.font.u16()?, t.count)
+    let _ = t.font.seek("hmtx", 0, mut out)?
+    t.read_post(f.encoding is .Some(_), mut out)?
+    let _ = t.font.seek("loca", 0, mut out)?
+    t.read_name(mut f, mut out)?
+    if !e.subset { t.copy_whole(mut out)?; return }
+    t.numbers = Vec.filled(t.count, -1)
+    let wanted: Vec<i32> = Vec.filled(256, -1)
+    if f.encoding is .Some(i) {
+        // for Acrobat Reader 4
+        if std.bytes.eq(p.encodings[i].glyphs['a'], "a") { f.codes['a'] = true }
+        f.tag = p.subset_tag(f.glyphs.spaced(), f.name, mut out)
+        p.pick_named(mut t, f, i, mut out)?
+    } else if e.subfont is .Some(i) {
+        for c in 0u64..256 {
+            if !f.codes[c] { continue }
+            wanted[c] = p.maps.subfonts[i.to_u64()].codes[c]
+            if wanted[c] == -1 {
+                let m = numbered("character ", c.to_i64(), " in subfont ")
+                m.push_bytes(e.tfm.of(p.maps.text))
+                m.push_str(" is not mapped to any charcode")
+                out.warn(m)
+            } else {
+                let name = std.bytes.of_str("/c")
+                push_hex(mut name, wanted[c].to_u64(), 4)
+                let _ = f.glyphs.add(name)
+            }
+        }
+        f.tag = p.subset_tag(f.glyphs.spaced(), f.name, mut out)
+        p.pick_coded(mut t, wanted, e, mut out)?
+    }
+    t.write_subset(f, mut out)?
+}
+
+/// Reads the glyphs' names, if they are needed.
+fn TrueType.read_post(mut t: TrueType, needed: bool, mut out: Output) fails { Stop } {
+    let post = t.font.seek("post", 0, mut out)?
+    t.post = t.font.u32()?
+    if t.post != 0x10000 && t.post != 0x20000 && t.post != 0x30000 {
+        let m = std.bytes.of_str("unsupported format (")
+        push_hex(mut m, t.post, 8)
+        m.push_str(") of `post' table, assuming 3.0")
+        out.warn(m)
+    }
+    if !needed { return }
+    for i in 0u64..MAC_NAMES {
+        let from = t.name_text.len()
+        t.name_text.push_str(sfnt.MAC_GLYPH_NAMES[i])
+        t.names.push(span(from, t.name_text.len()))
+    }
+    if t.post != 0x20000 {
+        t.name_numbers = [if i < MAC_NAMES { i } else { 0 } for i in 0u64..t.count]
+        return
+    }
+    t.font.at = post.offset + 32
+    let n = t.font.u16()?
+    for _ in 0..n { t.name_numbers.push(t.font.u16()?) }
+    while t.name_numbers.len() < t.count { t.name_numbers.push(0) }
+    let end = post.offset + post.length
+    while t.font.at < end {
+        let size = t.font.take(1)?[0].to_u64()
+        let from = t.name_text.len()
+        t.font.copy_to(size, mut t.name_text)?
+        t.names.push(span(from, t.name_text.len()))
+    }
+}
+
+/// The name of glyph `i`.
+fn TrueType.glyph_name(t: TrueType, i: u64) -> [u8] from { t } {
+    let n = t.name_numbers[i]
+    // without names all are `.notdef`, which comes first
+    if t.post != 0x20000 && (t.post != 0x10000 || i >= MAC_NAMES) { n = 0 }
+    if n < t.names.len() { t.names[n].of(t.name_text) } else { "" }
+}
+
+/// Takes the PostScript name for the font's.
+fn TrueType.read_name(mut t: TrueType, mut f: Descriptor, mut out: Output) fails { Stop } {
+    let table = t.font.seek("name", 2, mut out)?
+    let n = t.font.u16()?
+    let texts = table.offset + 6 + 12 * n
+    for mac in [true, false] {
+        t.font.at = table.offset + 6
+        for _ in 0..n {
+            let pid = t.font.u16()?
+            let eid = t.font.u16()?
+            t.font.at += 2
+            let id = t.font.u16()?
+            let length = t.font.u16()?
+            let from = t.font.u16()?
+            if id != 6 || (if mac { pid != 1 || eid != 0 } else { pid != 3 || eid > 1 }) { continue }
+            t.font.at = texts + from
+            let name: Vec<u8> = []
+            let i: u64 = if mac { 0 } else { 1 }
+            for c in t.font.take(length)? {
+                if i % 2 == 0 || mac { if c == 0 { break }; if !blank(c) && std.bytes.find_byte("()<>[]{}/%", 0, 10, c) == 10 { name.push(c) } }
+                i += 1
+            }
+            f.name = move name
+            return
+        }
+    }
+}
+
+/// Finds the glyphs for the names that the encoding gives the used codes.
+fn Parts.pick_named(mut p: Parts, mut t: TrueType, f: Descriptor, encoding: u64, mut out: Output) fails { Stop } {
+    let places = Names {}
+    for i in 0..t.count {
+        let g = t.count - 1 - i
+        let name = t.glyph_name(g)
+        if !no_glyph(name) { places.put(name, g.to_u32()) }
+    }
+    // the font's Unicode map, looked for once
+    let map: Option<Option<u64>> = .None
+    for code in 0u64..256 {
+        if !f.codes[code] { continue }
+        let name = p.encodings[encoding].glyphs[code].clone()
+        if no_glyph(name) { continue }
+        if places.get(name) is .Some(g) { t.pick(code, g.to_u64()); continue }
+        if std.bytes.starts_with(name, "uni") {
+            if number_in_base(name[3..], 16) is .Some(c) {
+                if map is .None {
+                    let m = p.char_map(mut t, f.file, 3, 1, false, mut out)?
+                    if m is .None { m = p.char_map(mut t, f.file, 0, 3, false, mut out)? }
+                    if m is .None { out.warn("no unicode mapping found, all `uniXXXX' names will be ignored") }
+                    map = .Some(m)
+                }
+                let .Some(.Some(m)) = map else { continue }
+                let g = if c < 0x10000 { p.char_maps[m].glyphs[c] } else { -1 }
+                if g >= 0 && g.to_u64() < t.count { t.pick(code, g.to_u64()); continue }
+                if g >= 0 {
+                    let m2 = phrase("`", name, "' is mapped to index ")
+                    m2.push_i64(g.to_i64())
+                    m2.push_str(" which is out of valid range [0..")
+                    m2.push_u64(t.count)
+                    m2.push(')')
+                    out.warn(m2)
+                    continue
+                }
+                let m2 = std.bytes.of_str("`unicode uni")
+                push_hex(mut m2, c, 4)
+                m2.push_str("' is not mapped to any glyph")
+                out.warn(m2)
+                continue
+            }
+        }
+        if std.bytes.starts_with(name, "index") {
+            let s = Scan { at: 5 }
+            let n = s.number(name)
+            if n is .Some(x) && s.at == name.len() {
+                let g = if x < 0 { t.count } else { x.to_u64() }
+                if g < t.count { t.pick(code, g); continue }
+                let m = phrase("`", name, "' out of valid range [0..")
+                m.push_u64(t.count)
+                m.push(')')
+                out.warn(m)
+                continue
+            }
+        }
+        out.warn(phrase("glyph `", name, "' not found"))
+    }
+}
+
+/// The number all of `s` stands for.
+fn number_in_base(s: [u8], base: u64) -> Option<u64> {
+    if s.len == 0 || s.len > 9 { return .None }
+    let n: u64 = 0
+    for c in s {
+        let .Some(v) = hex_value(c) else { return .None }
+        if v.to_u64() >= base { return .None }
+        n = n * base + v.to_u64()
+    }
+    .Some(n)
+}
+
+/// Finds the glyphs of a part of a big font by the character codes in `wanted`.
+fn Parts.pick_coded(mut p: Parts, mut t: TrueType, wanted: Vec<i32>, e: Entry, mut out: Output) fails { Stop } {
+    let file = e.file.of(p.maps.text).to_vec()
+    let map: Option<Option<u64>> = .None
+    for code in 0u64..256 {
+        if wanted[code] == -1 { continue }
+        if map is .None { map = .Some(p.char_map(mut t, file, e.pid, e.eid, true, mut out)?) }
+        let .Some(.Some(m)) = map else { return }
+        let c = wanted[code].to_u64()
+        let g = if c < 0x10000 { p.char_maps[m].glyphs[c] } else { -1 }
+        if g >= 0 { t.pick(code, g.to_u64()); continue }
+        let m2 = phrase("subfont ", e.tfm.of(p.maps.text), ": wrong mapping: character ")
+        m2.push_u64(code)
+        m2.push_str(" --> 0x")
+        push_hex(mut m2, c, 4)
+        m2.push_str(" --> .notdef")
+        out.warn(m2)
+    }
+}
+
+/// Takes glyph `g` into the subset, for `code`.
+fn TrueType.pick(mut t: TrueType, code: u64, g: u64) { t.codes[code] = t.number_of(g) }
+
+fn TrueType.number_of(mut t: TrueType, g: u64) -> u64 {
+    if t.numbers[g] < 0 { t.numbers[g] = t.glyphs.len().to_i32(); t.glyphs.push(g) }
+    t.numbers[g].to_u64()
+}
+
+/// A character map of the font `file`, read if it wasn't yet.
+fn Parts.char_map(mut p: Parts, mut t: TrueType, file: [u8], pid: i32, eid: i32, warn: bool, mut out: Output) -> Option<u64> fails { Stop } {
+    for i in 0..p.char_maps.len() {
+        let m = p.char_maps[i]
+        if m.pid == pid && m.eid == eid && std.bytes.eq(m.file, file) { return .Some(i) }
+    }
+    let table = t.font.seek("cmap", 2, mut out)?
+    let n = t.font.u16()?
+    for _ in 0..n {
+        let a = t.font.u16()?
+        let b = t.font.u16()?
+        let from = t.font.u32()?
+        if a.to_i64() != pid.to_i64() || b.to_i64() != eid.to_i64() { continue }
+        t.font.at = table.offset + from
+        let format = t.font.u16()?
+        if format != 4 {
+            if warn { out.warn(numbered("cmap format ", format.to_i64(), " unsupported")) }
+            return .None
+        }
+        let glyphs = t.read_char_map(mut out)?
+        p.char_maps.push(CharMap { file: file.to_vec(), pid, eid, glyphs: move glyphs })
+        return .Some(p.char_maps.len() - 1)
+    }
+    if warn {
+        let m = numbered("cannot find cmap subtable for (pid,eid) = (", pid.to_i64(), ", ")
+        m.push_i64(eid.to_i64())
+        m.push(')')
+        out.warn(m)
+    }
+    .None
+}
+
+/// Reads a map made of segments: their ends, starts, differences and places of glyph numbers.
+fn TrueType.read_char_map(mut t: TrueType, mut out: Output) -> Vec<i32> fails { Stop } {
+    t.font.at += 4
+    let n = t.font.u16()? / 2
+    t.font.at += 6
+    let ends = t.font.at
+    if ends + 8 * n + 2 > t.font.d.len() { fail Stop.Fatal }
+    let glyphs: Vec<i32> = Vec.filled(0x10000, -1)
+    for i in 0..n {
+        t.font.at = ends + 2 * i
+        let end = t.font.u16()?
+        t.font.at += 2 * n
+        let start = t.font.u16()?
+        t.font.at += 2 * n - 2
+        let shift = t.font.u16()?
+        t.font.at += 2 * n - 2
+        let place = t.font.at
+        let from = t.font.u16()?
+        if from == 0xFFFF { continue }
+        for c in start..end + 1 {
+            if c == 0xFFFF { break }
+            let g = (shift + c) & 0xFFFF
+            if from != 0 {
+                t.font.at = place + from + 2 * (c - start)
+                g = t.font.u16()?
+                if g != 0 { g = (g + shift) & 0xFFFF }
+            }
+            if g >= t.count {
+                let m = numbered("cmap: glyph index ", g.to_i64(), " out of range [0..")
+                m.push_u64(t.count)
+                m.push(')')
+                fail out.fatal(m)
+            }
+            if glyphs[c] == -1 { glyphs[c] = g.to_i32(); continue }
+            let m = std.bytes.of_str("cmap: multiple glyphs are mapped to unicode ")
+            push_hex(mut m, c, 4)
+            m.push_str(", only ")
+            m.push_i64(glyphs[c].to_i64())
+            m.push_str(" will be used (glyph ")
+            m.push_u64(g)
+            m.push_str(" being ignored)")
+            out.warn(m)
+        }
+    }
+    glyphs
+}
+
+/// Begins the file with a table directory for `n` tables.
+fn TrueType.begin(mut t: TrueType, n: u64) {
+    let (above, bits): (u64, u64) = (1, 0)
+    while above <= n { above <<= 1; bits += 1 }
+    t.made.push_u32_be(0x10000)
+    t.made.push_u16_be(n.to_u16())
+    t.made.push_u16_be((above << 3).to_u16())
+    t.made.push_u16_be((bits - 1).to_u16())
+    t.made.push_u16_be(((n << 4) - (above << 3)).to_u16())
+    for _ in 0..4 * n { t.made.push_u32_be(0) }
+}
+
+/// Ends the table that began at `from`: pads it and adds up its checksum.
+fn TrueType.end_table(mut t: TrueType, name: u32, from: u64) {
+    let length = t.made.len() - from
+    while t.made.len() % 4 != 0 { t.made.push(0) }
+    let sum: u32 = 0
+    let i = from
+    while i < t.made.len() { sum = sum.wrapping_add(std.bytes.load_u32_be(t.made, i)); i += 4 }
+    t.tables.push(Table { tag: name, offset: from, length, sum })
+}
+
+fn TrueType.copy_table(mut t: TrueType, tag: u32) fails { Stop } {
+    for x in t.font.tables {
+        if x.tag != tag { continue }
+        let from = t.made.len()
+        t.font.at = x.offset
+        t.font.copy_to(x.length, mut t.made)?
+        t.end_table(tag, from)
+        return
+    }
+}
+
+fn TrueType.copy_whole(mut t: TrueType, mut out: Output) fails { Stop } {
+    let tags = [x.tag for x in t.font.tables]
+    t.begin(tags.len())
+    for tag in tags { if tag == tag_of("head") { t.write_head(false, mut out)? } else { t.copy_table(tag)? } }
+    t.finish(false)
+}
+
+/// Writes the directory and the checksum of the whole.
+@overflow(wrap) fn TrueType.finish(mut t: TrueType, sorted: bool) {
+    if sorted { t.tables.sort_by { a, b => a.tag.cmp(b.tag) } }
+    let at: u64 = 12
+    for x in t.tables {
+        for n in [x.tag, x.sum, x.offset.to_u32(), x.length.to_u32()] {
+            for i in 0u64..4 { t.made[at + i] = (n >> (24 - 8 * i).to_u32()).to_u8() }
+            at += 4
+        }
+    }
+    // pdfTeX adds up signed bytes here
+    let sum: u32 = 0
+    let i: u64 = 0
+    while i < t.made.len() {
+        let n: u32 = 0
+        for k in 0u64..4 { n = (n << 8) + t.made[i + k].to_i8().to_i32().to_u32() }
+        sum += n
+        i += 4
+    }
+    let left = 0xB1B0AFBAu32 - sum
+    for k in 0u64..4 { t.made[t.adjust_at + k] = (left >> (24 - 8 * k).to_u32()).to_u8() }
+}
+
+fn TrueType.write_head(mut t: TrueType, subset: bool, mut out: Output) fails { Stop } {
+    let from = t.made.len()
+    let _ = t.font.seek("head", 0, mut out)?
+    t.font.copy_to(54, mut t.made)?
+    t.adjust_at = from + 8
+    for i in 0u64..4 { t.made[t.adjust_at + i] = 0 }
+    if subset { t.made[from + 50] = 0; t.made[from + 51] = if t.font.long_places { 1 } else { 0 }; t.made[from + 52] = 0; t.made[from + 53] = 0 }
+    t.end_table(tag_of("head"), from)
+}
+
+fn TrueType.write_subset(mut t: TrueType, f: Descriptor, mut out: Output) fails { Stop } {
+    let n: u64 = 10
+    for name in ["PCLT", "fpgm", "cvt ", "prep"] { if t.font.table(name) is .Some(_) { n += 1 } }
+    t.begin(n)
+    for name in ["PCLT", "fpgm", "cvt ", "prep"] { t.copy_table(tag_of(name))? }
+    t.write_glyphs(mut out)?
+    t.write_places()
+    t.write_os2(mut out)?
+    t.write_head(true, mut out)?
+    let from = t.made.len()
+    let _ = t.font.seek("hhea", 0, mut out)?
+    t.font.copy_to(34, mut t.made)?
+    t.made.push_u16_be(t.glyphs.len().to_u16())
+    t.end_table(tag_of("hhea"), from)
+    t.write_widths(mut out)?
+    from = t.made.len()
+    let _ = t.font.seek("maxp", 6, mut out)?
+    t.made.push_u32_be(0x10000)
+    t.made.push_u16_be(t.glyphs.len().to_u16())
+    t.font.copy_to(26, mut t.made)?
+    t.end_table(tag_of("maxp"), from)
+    t.write_names(f.tag, mut out)?
+    t.write_post(f.encoding is .Some(_), mut out)?
+    t.write_char_maps()
+    t.finish(true)
+}
+
+/// Where glyph `g` begins in the font's `glyf` table.
+fn TrueType.place(mut t: TrueType, g: u64, mut out: Output) -> u64 fails { Stop } {
+    let _ = t.font.seek("loca", if t.font.long_places { 4 * g } else { 2 * g }, mut out)?
+    if t.font.long_places { t.font.u32()? } else { t.font.u16()? * 2 }
+}
+
+/// Copies the glyphs, and those they are made of, which join the list on the way.
+fn TrueType.write_glyphs(mut t: TrueType, mut out: Output) fails { Stop } {
+    let table = t.font.seek("glyf", 0, mut out)?
+    let from = t.made.len()
+    let i: u64 = 0
+    while i < t.glyphs.len() {
+        let g = t.glyphs[i]
+        i += 1
+        t.places.push(t.made.len() - from)
+        let at = t.place(g, mut out)?
+        let end = t.place(g + 1, mut out)?
+        if at == end { continue }
+        t.font.at = table.offset + at
+        let made_of = t.font.i16()? < 0
+        t.font.at -= 2
+        if !made_of { t.font.copy_to(std.num.max(end, at + 10) - at, mut t.made)?; continue }
+        t.font.copy_to(10, mut t.made)?
+        let flags: u64 = 32
+        while flags & 32 != 0 {
+            flags = t.font.u16()?
+            t.made.push_u16_be(flags.to_u16())
+            let part = t.font.u16()?
+            if part >= t.count { fail Stop.Fatal }
+            t.made.push_u16_be(t.number_of(part).to_u16())
+            let scale: u64 = if flags & 8 != 0 { 2 } else if flags & 64 != 0 { 4 } else if flags & 128 != 0 { 8 } else { 0 }
+            t.font.copy_to((if flags & 1 != 0 { 4 } else { 2 }) + scale, mut t.made)?
+        }
+        if flags & 256 != 0 {
+            let n = t.font.u16()?
+            t.made.push_u16_be(n.to_u16())
+            t.font.copy_to(n, mut t.made)?
+        }
+    }
+    t.places.push(t.made.len() - from)
+    t.end_table(tag_of("glyf"), from)
+}
+
+fn TrueType.write_places(mut t: TrueType) {
+    let from = t.made.len()
+    t.font.long_places = t.places[t.places.len() - 1] >= 0x20000
+    for x in t.places { if x & 1 != 0 { t.font.long_places = true } }
+    for x in t.places { if t.font.long_places { t.made.push_u32_be(x.to_u32()) } else { t.made.push_u16_be((x / 2).to_u16()) } }
+    t.end_table(tag_of("loca"), from)
+}
+
+/// The `OS/2` table in version 1, as for a symbol font.
+fn TrueType.write_os2(mut t: TrueType, mut out: Output) fails { Stop } {
+    let from = t.made.len()
+    let _ = t.font.seek("OS/2", 0, mut out)?
+    let version = t.font.u16()?
+    if version > 5 {
+        let m = std.bytes.of_str("unknown version of OS/2 table (")
+        push_hex(mut m, version, 4)
+        m.push(')')
+        out.warn(m)
+    }
+    t.made.push_u16_be(1)
+    t.font.copy_to(40, mut t.made)?
+    t.font.at += 16
+    for n in [3u32, 0x10000000, 0, 0] { t.made.push_u32_be(n) }
+    t.font.copy_to(6, mut t.made)?
+    t.font.at += 4
+    t.made.push_u32_be(0xF0FF)
+    t.font.copy_to(10, mut t.made)?
+    t.made.push_u32_be(0x80000000)
+    t.made.push_u32_be(0)
+    t.end_table(tag_of("OS/2"), from)
+}
+
+fn TrueType.write_widths(mut t: TrueType, mut out: Output) fails { Stop } {
+    let from = t.made.len()
+    for i in 0..t.glyphs.len() {
+        let g = t.glyphs[i]
+        if g < t.metrics { let _ = t.font.seek("hmtx", 4 * g, mut out)?; t.font.copy_to(4, mut t.made)?; continue }
+        let _ = t.font.seek("hmtx", 4 * std.num.max(t.metrics, 1) - 4, mut out)?
+        t.font.copy_to(2, mut t.made)?
+        t.font.at += 2 + 2 * (g - t.metrics)
+        t.font.copy_to(2, mut t.made)?
+    }
+    t.end_table(tag_of("hmtx"), from)
+}
+
+/// Copies the `name` table, with the subset tag before the font's names.
+fn TrueType.write_names(mut t: TrueType, tag: [u8], mut out: Output) fails { Stop } {
+    let table = t.font.seek("name", 2, mut out)?
+    let from = t.made.len()
+    let n = t.font.u16()?
+    let texts = table.offset + 6 + 12 * n
+    let text: Vec<u8> = []
+    t.made.push_u16_be(0)
+    t.made.push_u16_be(n.to_u16())
+    t.made.push_u16_be((6 + 12 * n).to_u16())
+    for i in 0..n {
+        t.font.at = table.offset + 6 + 12 * i
+        let pid = t.font.u16()?
+        let eid = t.font.u16()?
+        t.font.at += 2
+        let id = t.font.u16()?
+        let length = t.font.u16()?
+        let place = t.font.u16()?
+        t.font.at -= 12
+        t.font.copy_to(8, mut t.made)?
+        let at = text.len()
+        if (id == 1 || id == 3 || id == 4 || id == 6) && (pid == 1 && eid == 0 || pid == 3 && eid <= 1) {
+            for c in tag { if pid == 3 { text.push(0) }; text.push(c) }
+            if pid == 3 { text.push(0) }
+            text.push('+')
+        }
+        t.font.at = texts + place
+        t.font.copy_to(length, mut text)?
+        t.made.push_u16_be((text.len() - at).to_u16())
+        t.made.push_u16_be(at.to_u16())
+    }
+    t.made.push_bytes(text)
+    t.end_table(tag_of("name"), from)
+}
+
+fn TrueType.write_post(mut t: TrueType, named: bool, mut out: Output) fails { Stop } {
+    let from = t.made.len()
+    let _ = t.font.seek("post", 4, mut out)?
+    let spelled = named && t.post != 0x30000
+    t.made.push_u32_be(if spelled { 0x20000 } else { 0x30000 })
+    t.font.copy_to(28, mut t.made)?
+    if spelled {
+        t.made.push_u16_be(t.glyphs.len().to_u16())
+        let text: Vec<u8> = []
+        let own = MAC_NAMES
+        for g in t.glyphs {
+            if g >= t.name_numbers.len() { fail Stop.Fatal }
+            let name = t.glyph_name(g)
+            let n = t.name_numbers[g]
+            if n >= MAC_NAMES || std.bytes.find(TWOFOLD_NAMES, 0, TWOFOLD_NAMES.len(), phrase(" ", name, " ")) < TWOFOLD_NAMES.len() {
+                n = own
+                own += 1
+                text.push(name.len.to_u8())
+                text.push_bytes(name)
+            }
+            t.made.push_u16_be(n.to_u16())
+        }
+        t.made.push_bytes(text)
+    }
+    t.end_table(tag_of("post"), from)
+}
+
+/// Two character maps, for the Macintosh and for Windows' symbol fonts, from the codes as they are.
+fn TrueType.write_char_maps(mut t: TrueType) {
+    let from = t.made.len()
+    let bytes = t.glyphs.len() < 256
+    for n in [0u32, 2, 1, 0, 0, 20, 3, 0, 0, if bytes { 282 } else { 542 }] { t.made.push_u16_be(n.to_u16()) }
+    if bytes {
+        for n in [0u16, 262, 0] { t.made.push_u16_be(n) }
+        for g in t.codes { t.made.push(g.to_u8()) }
+    } else {
+        for n in [6u16, 522, 0, 0, 256] { t.made.push_u16_be(n) }
+        for g in t.codes { t.made.push_u16_be(g.to_u16()) }
+    }
+    for n in [4u16, 544, 0, 4, 4, 1, 0, 0xF0FF, 0xFFFF, 0, 0xF000, 0xFFFF, 0, 1, 4, 0] { t.made.push_u16_be(n) }
+    for g in t.codes { t.made.push_u16_be(g.to_u16()) }
+    t.end_table(tag_of("cmap"), from)
+}

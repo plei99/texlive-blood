@@ -1,0 +1,520 @@
+/// PNG images: checks a file as libpng does, unpacks its pixels, and changes them as pdfTeX has it do.
+namespace pdfparts
+
+/// Places in `Png.seen`, in the order in which pdfTeX talks about them.
+const GAMMA: u64 = 0
+const TINTS: u64 = 1
+const PROFILE: u64 = 2
+const EXACT: u64 = 3
+const COMMON: u64 = 4
+const GROUND: u64 = 5
+const HISTOGRAM: u64 = 6
+const CLEAR: u64 = 7
+const SUGGESTED: u64 = 8
+
+const EXTRAS: [str; 9] = ["gAMA", "cHRM", "iCCP", "sBIT", "sRGB", "bKGD", "hIST", "tRNS", "sPLT"]
+
+/// The bits of a colour type.
+const INDEXED: u8 = 1
+const COLORED: u8 = 2
+const ALPHA: u8 = 4
+
+struct Png {
+    width: u64 = 0
+    height: u64 = 0
+    depth: u64 = 0
+    colors: u8 = 0
+    interlaced: bool = false
+    palette: Vec<u8> = []
+    /// Which optional chunks are there and good.
+    seen: [bool; 9] = [false; 9]
+    gamma: i64 = 0
+    /// How many bits of a sample matter.
+    exact: u64 = 0
+    /// How opaque the first colours of the palette are, or the one colour that is transparent.
+    clear: Vec<u8> = []
+    /// Pixels per metre.
+    density: Option<(u64, u64)> = .None
+    /// Where the first chunk of pixels starts.
+    pixels: u64 = 0
+}
+
+@derive(Copy) struct Chunk { name: u32, from: u64, size: u64 }
+
+@cold fn png_error(text: str, mut out: Output) -> Stop {
+    out.errors.push_str("libpng error: ")
+    out.errors.push_str(text)
+    out.errors.push(10)
+    out.fatal("libpng: internal error")
+}
+
+const IDAT: u32 = 0x49444154
+
+fn png_word(d: [u8], at: u64) -> u64 { std.bytes.load_u32_be(d, at).to_u64() }
+
+/// The next chunk, and whether it is undamaged. Moves on to the one after it.
+fn next_chunk(d: [u8], mut at: u64, mut out: Output) -> (Chunk, bool) fails { Stop } {
+    if at + 8 > d.len { fail png_error("Read Error", mut out) }
+    let c = Chunk { name: std.bytes.load_u32_be(d, at + 4), from: at + 8, size: png_word(d, at) }
+    let name = d[at + 4..at + 8]
+    if c.size >= 0x80000000 { fail png_error("${chunk_name(name)}: bad header (invalid length)", mut out) }
+    for i in 0u64..4 { if name[i] | 32 < 'a' || name[i] | 32 > 'z' || (i == 2 && name[i] >= 'a') { fail png_error("${chunk_name(name)}: bad header (invalid type)", mut out) } }
+    let end = c.from + c.size
+    if end + 4 > d.len { fail png_error("Read Error", mut out) }
+    at = end + 4
+    (c, std.hash.crc32(d[c.from - 4..end]) == std.bytes.load_u32_be(d, end))
+}
+
+fn chunk_name(name: [u8]) -> str {
+    let t: Vec<u8> = []
+    for c in name { if c | 32 >= 'a' && c | 32 <= 'z' { t.push(c) } else { t.push('['); push_hex(mut t, c.to_u64(), 2); t.push(']') } }
+    std.text.from_utf8_lossy(t)
+}
+
+/// Reads everything that comes before the pixels.
+fn Png.read(d: [u8], mut out: Output) -> Png fails { Stop } {
+    let sign: [u8] = [0x89u8, 0x50, 0x4E, 0x47, 13, 10, 26, 10]
+    if d.len < 8 { fail png_error("Read Error", mut out) }
+    if !std.bytes.starts_with(d, sign) { fail png_error(if std.bytes.starts_with(d, sign[..4]) { "PNG file corrupted by ASCII conversion" } else { "Not a PNG file" }, mut out) }
+    let p = Png {}
+    let at: u64 = 8
+    loop {
+        let start = at
+        let (c, good) = next_chunk(d, mut at, mut out)?
+        let name = std.text.from_utf8_lossy(d[start + 4..start + 8])
+        let v = d[c.from..c.from + c.size]
+        if p.width == 0 && name != "IHDR" { fail png_error("$name: missing IHDR", mut out) }
+        match name {
+            "IDAT" => {
+                if p.colors == 3 && p.palette.len() == 0 { fail png_error("IDAT: Missing PLTE before IDAT", mut out) }
+                p.pixels = start
+                return p
+            }
+            "IHDR" => {
+                if p.width != 0 { fail png_error("IHDR: out of place", mut out) }
+                if c.size != 13 { fail png_error(if c.size < 13 { "IHDR: too short" } else { "IHDR: too long" }, mut out) }
+                if !good { fail png_error("IHDR: CRC error", mut out) }
+                if !p.measure(v) { fail png_error("Invalid IHDR data", mut out) }
+            }
+            "PLTE" => p.read_palette(v, good, mut out)?
+            "IEND" => fail png_error("IEND: out of place", mut out)
+            _ => {
+                if name.byte(0) & 32 == 0 { fail png_error(if good { "$name: unhandled critical chunk" } else { "$name: CRC error" }, mut out) }
+                if good { p.read_extra(name, v) }
+            }
+        }
+    }
+}
+
+fn Png.measure(mut p: Png, v: [u8]) -> bool {
+    p.width = png_word(v, 0)
+    p.height = png_word(v, 4)
+    p.depth = v[8].to_u64()
+    p.colors = v[9]
+    p.interlaced = v[12] != 0
+    // the sums of the depths allowed for each kind
+    let depths: u64 = match p.colors { 0 => 31, 3 => 15, 2 | 4 | 6 => 24, _ => 0 }
+    p.depth & (p.depth - 1) == 0 && depths & p.depth != 0 && p.width > 0 && p.width <= 1000000 && p.height > 0 && p.height <= 1000000 && v[10] == 0 && v[11] == 0 && v[12] < 2
+}
+
+fn Png.read_palette(mut p: Png, v: [u8], good: bool, mut out: Output) fails { Stop } {
+    let needed = p.colors == 3
+    let trouble = if p.palette.len() > 0 { "duplicate" } else if p.colors & COLORED == 0 { "ignored in grayscale PNG" }
+        else if v.len > 768 || v.len % 3 != 0 { "invalid" }
+        else if !needed && (p.seen[CLEAR] || p.seen[GROUND]) { "out of place" } else { "" }
+    if needed && !good { fail png_error("PLTE: CRC error", mut out) }
+    if trouble != "" { if needed { fail png_error("PLTE: $trouble", mut out) }; return }
+    if v.len == 0 { fail png_error("Invalid palette", mut out) }
+    p.palette = v[..std.num.min(v.len, if needed { 3 << p.depth } else { 768 })].to_vec()
+}
+
+fn Png.channels(p: Png) -> u64 { match p.colors { 2 => 3, 4 => 2, 6 => 4, _ => 1 } }
+
+/// Takes note of a chunk that isn't vital, if it is as it should be.
+fn Png.read_extra(mut p: Png, name: str, v: [u8]) {
+    if name == "pHYs" { if p.density is .None && v.len == 9 { p.density = .Some((png_word(v, 0), png_word(v, 4))) }; return }
+    let which: Option<u64> = .None
+    for i in 0u64..9 { if EXTRAS[i] == name { which = .Some(i) } }
+    let i = which ?? return
+    if (p.seen[i] && i != SUGGESTED) || (i <= COMMON && p.palette.len() > 0) { return }
+    let good = match i {
+        GAMMA => v.len == 4 && v[0] < 128
+        TINTS => { let ok = v.len == 32; if ok { for k in 0u64..8 { if png_word(v, 4 * k) == 0x80000000 { ok = false } } }; ok }
+        PROFILE => p.good_profile(v)
+        EXACT => {
+            let ok = v.len == (if p.colors == 3 { 3 } else { p.channels() })
+            if ok { for b in v { if b == 0 || b.to_u64() > (if p.colors == 3 { 8 } else { p.depth }) { ok = false } } }
+            ok
+        }
+        COMMON => v.len == 1 && v[0] <= 3
+        GROUND => match p.colors {
+            3 => v.len == 1 && v[0].to_u64() * 3 < p.palette.len()
+            0 | 4 => v.len == 2 && (p.depth == 16 || (v[0] == 0 && v[1].to_u64() < 1 << p.depth))
+            _ => v.len == 6 && (p.depth == 16 || (v[0] == 0 && v[2] == 0 && v[4] == 0))
+        }
+        // comes before the palette but must be as long as that
+        HISTOGRAM => v.len == 0 && p.palette.len() == 0
+        CLEAR => match p.colors { 0 => v.len == 2, 2 => v.len == 6, 3 => v.len > 0 && v.len <= p.palette.len() / 3, _ => false }
+        _ => {
+            let n = std.bytes.find_byte(v, 0, v.len, 0) + 1
+            v.len >= 3 && n + 1 < v.len + 0 && (v.len - n - 1) % (if v[n] == 8 { 6 } else { 10 }) == 0
+        }
+    }
+    if !good { return }
+    p.seen[i] = true
+    if i == GAMMA { p.gamma = png_word(v, 0).to_i64() }
+    if i == CLEAR { p.clear = v.to_vec() }
+    if i == EXACT { for k in 0..(if p.colors & COLORED != 0 { 3u64 } else { 1 }) { p.exact = std.num.max(p.exact, v[k].to_u64()) } }
+}
+
+/// Whether a colour profile is one that libpng keeps.
+fn Png.good_profile(p: Png, v: [u8]) -> bool {
+    let name = std.bytes.find_byte(v, 0, v.len, 0)
+    // the shortest data there can be follows a name of any length
+    if v.len < 14 || v.len < 81 + 11 && v.len - std.num.min(v.len, 81) < 11 { return false }
+    if name < 1 || name > 79 || v[name + 1] != 0 { return false }
+    let r = flate.inflate(v[name + 2..])
+    let d: [u8] = r.data
+    if d.len < 132 { return false }
+    let size = png_word(d, 0)
+    let tags = png_word(d, 128)
+    if size < 132 || size > 8000000 || d.len < size || (d[8] > 3 && size % 4 != 0) || tags > 357913930 || size < 132 + 12 * tags || png_word(d, 64) >= 0xFFFF { return false }
+    if !std.bytes.starts_with(d[36..], "acsp") { return false }
+    if !std.bytes.starts_with(d[16..], if p.colors & COLORED != 0 { "RGB " } else { "GRAY" }) { return false }
+    if std.bytes.starts_with(d[12..], "abst") || std.bytes.starts_with(d[12..], "link") { return false }
+    if !std.bytes.starts_with(d[20..], "XYZ ") && !std.bytes.starts_with(d[20..], "Lab ") { return false }
+    for i in 0..tags {
+        let (from, long) = (png_word(d, 136 + 12 * i), png_word(d, 140 + 12 * i))
+        if from > size || long > size - from { return false }
+    }
+    true
+}
+
+fn read_png(p: Png) -> Image {
+    let (x, y) = match p.density { .Some((a, b)) => (per_inch(a), per_inch(b)), .None => (0i64, 0i64) }
+    Image {
+        kind: .Png, pages: 1, width: p.width.to_i64(), height: p.height.to_i64(), depth: p.depth.to_i64(), x_res: x, y_res: y
+        color: if p.colors == 3 { COLOR_IMAGE | INDEXED_IMAGE } else if p.colors & COLORED != 0 { COLOR_IMAGE } else { GRAY_IMAGE }
+    }
+}
+
+/// The compressed pixels, from all chunks that hold some of them.
+fn Png.gather(p: Png, d: [u8], mut out: Output) -> Vec<u8> fails { Stop } {
+    let v: Vec<u8> = Vec.with_capacity(d.len - p.pixels)
+    let at = p.pixels
+    loop {
+        if at + 8 > d.len || std.bytes.load_u32_be(d, at + 4) != IDAT { return v }
+        let (c, good) = next_chunk(d, mut at, mut out)?
+        if !good { fail png_error("IDAT: CRC error", mut out) }
+        v.push_bytes(d[c.from..c.from + c.size])
+    }
+}
+
+/// All pixels, line by line from the top, as many bits each as in the file.
+fn Png.unpack(p: Png, d: [u8], mut out: Output) -> Vec<u8> fails { Stop } {
+    let r = flate.inflate(p.gather(d, mut out)?)
+    let bits = p.depth * p.channels()
+    let step = std.num.max(bits / 8, 1)
+    let row = (p.width * bits + 7) / 8
+    if !p.interlaced {
+        let from: u64 = 0
+        let v = unfilter(r.data, mut from, row, p.height, step, mut out)?
+        // the bits after the last pixel of a line mean nothing
+        let spare = row * 8 - p.width * bits
+        if spare > 0 { for y in 1..p.height + 1 { v[y * row - 1] &= (255u8 << spare.to_u8()) } }
+        return v
+    }
+    // seven coarse pictures, each filling in between the ones before
+    let v: Vec<u8> = Vec.zeroed_u8(row * p.height)
+    let from: u64 = 0
+    for (x0, y0, dx, dy) in [(0u64, 0u64, 8u64, 8u64), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] {
+        if p.width <= x0 || p.height <= y0 { continue }
+        let (wide, high) = ((p.width - x0 + dx - 1) / dx, (p.height - y0 + dy - 1) / dy)
+        let size = (wide * bits + 7) / 8
+        let lines = unfilter(r.data, mut from, size, high, step, mut out)?
+        for y in 0..high {
+            let (a, b) = (y * size, (y0 + y * dy) * row)
+            if bits >= 8 { for x in 0..wide { for k in 0..step { v[b + (x0 + x * dx) * step + k] = lines[a + x * step + k] } }; continue }
+            for x in 0..wide {
+                let c = sample(lines[a..], x, bits)
+                let to = (x0 + x * dx) * bits
+                v[b + to / 8] |= c << (8 - bits - to % 8).to_u8()
+            }
+        }
+    }
+    v
+}
+
+/// Sample `i` of those that share bytes.
+fn sample(line: [u8], i: u64, bits: u64) -> u8 { line[i * bits / 8] >> (8 - bits - i * bits % 8).to_u8() & ((1u8 << bits.to_u8()) - 1) }
+
+/// Undoes the filters of `high` lines, each of which starts with the number of its own.
+fn unfilter(d: [u8], mut from: u64, row: u64, high: u64, step: u64, mut out: Output) -> Vec<u8> fails { Stop } {
+    if d.len < from + (row + 1) * high { fail png_error("Not enough image data", mut out) }
+    let v: Vec<u8> = Vec.with_capacity(row * high)
+    let above: Vec<u8> = Vec.zeroed_u8(row)
+    let line: Vec<u8> = Vec.zeroed_u8(row)
+    for _ in 0..high {
+        let kind = d[from]
+        if kind > 4 { fail png_error("bad adaptive filter value", mut out) }
+        line.copy_from_slice(0, d, from + 1, row)
+        unfilter_line(mut line, above, kind, step, row)
+        v.push_bytes(line)
+        std.mem.swap(mut line, mut above)
+        from += row + 1
+    }
+    v
+}
+
+/// Pixels as they go into the PDF file.
+struct Pixels { data: Vec<u8>, depth: u64, channels: u64, opacity: bool, mask: Vec<u8> = [] }
+
+/// Changes pixels to what the PDF file can hold: `strip` takes away their opacity, `narrow` the lower
+/// halves of 16 bits, and `gamma` are the values of screen and file, if they are to be made up for.
+fn Png.convert(mut p: Png, move v: Vec<u8>, strip: bool, narrow: bool, gamma: Option<(i64, i64)>) -> Pixels {
+    let x = Pixels { data: v, depth: p.depth, channels: p.channels(), opacity: p.colors & ALPHA != 0 }
+    let table: Option<Vec<u16>> = match gamma { .Some((screen, file)) => gamma_table(screen, file, p.depth, if p.exact > 0 { p.exact } else { 16 }, narrow), .None => .None }
+    if table is .Some(t) && p.colors == 3 { for b in mut p.palette { b = t[b.to_u64()].to_u8() }; table = .None }
+    if p.seen[CLEAR] { p.show_clear(mut x) }
+    if strip { x.keep(x.channels - 1); x.opacity = false }
+    if table is .Some(t) { x.correct(t) }
+    if narrow { let d: Vec<u8> = Vec.with_capacity(x.data.len() / 2); let i: u64 = 0; while i < x.data.len() { d.push(x.data[i]); i += 2 }; x.data = move d; x.depth = 8 }
+    x
+}
+
+/// Gives each pixel the opacity that the `tRNS` chunk says it has. Samples get at least 8 bits.
+fn Png.show_clear(p: Png, mut x: Pixels) {
+    let bits = p.depth
+    let row = (p.width * bits + 7) / 8
+    x.opacity = true
+    if p.colors == 3 {
+        let d: Vec<u8> = Vec.with_capacity(4 * p.width * p.height)
+        for y in 0..p.height {
+            let line = x.data[y * row..(y + 1) * row]
+            for i in 0..p.width {
+                let c = (if bits == 8 { line[i] } else { sample(line, i, bits) }).to_u64()
+                for k in 0u64..3 { d.push(at_or_zero(p.palette, 3 * c + k)) }
+                d.push(if c < p.clear.len() { p.clear[c] } else { 255 })
+            }
+        }
+        x.data = move d
+        x.channels = 4
+        x.depth = 8
+        return
+    }
+    let key = p.clear.clone()
+    if bits < 8 {
+        // spread over all values that 8 bits can have
+        let scale: u8 = match bits { 1 => 255, 2 => 0x55, _ => 0x11 }
+        let d: Vec<u8> = Vec.with_capacity(p.width * p.height)
+        for y in 0..p.height { let line = x.data[y * row..(y + 1) * row]; for i in 0..p.width { d.push(sample(line, i, bits) * scale) } }
+        x.data = move d
+        key[1] = (key[1] & (255 / scale)) * scale
+        x.depth = 8
+    }
+    let wide = x.depth == 16
+    if !wide { key = [key[2 * k + 1] for k in 0..key.len() / 2] }
+    let n = key.len()
+    let d: Vec<u8> = Vec.with_capacity(x.data.len() + x.data.len() / x.channels)
+    let at: u64 = 0
+    while at < x.data.len() {
+        let c: u8 = if std.bytes.eq(x.data[at..at + n], key) { 0 } else { 255 }
+        d.push_bytes(x.data[at..at + n])
+        d.push(c)
+        if wide { d.push(c) }
+        at += n
+    }
+    x.data = move d
+    x.channels += 1
+}
+
+/// Keeps the first `n` samples of each pixel.
+fn Pixels.keep(mut x: Pixels, n: u64) {
+    let size = x.depth / 8
+    let d: Vec<u8> = Vec.with_capacity(x.data.len() / x.channels * n)
+    let at: u64 = 0
+    while at < x.data.len() { d.push_bytes(x.data[at..at + n * size]); at += x.channels * size }
+    x.data = move d
+    x.channels = n
+}
+
+/// Takes the opacity out into `mask`, 8 bits for each pixel.
+fn Pixels.split(mut x: Pixels) {
+    let size = x.depth / 8
+    let (colors, all) = ((x.channels - 1) * size, x.channels * size)
+    let count = x.data.len() / all
+    let d: Vec<u8> = Vec.zeroed_u8(count * colors)
+    let m: Vec<u8> = Vec.zeroed_u8(count)
+    if all == 4 && colors == 3 {
+        for i in 0..count { let w = std.bytes.load_u32_le(x.data, 4 * i); d[3 * i] = (w & 255).to_u8(); d[3 * i + 1] = (w >> 8 & 255).to_u8(); d[3 * i + 2] = (w >> 16 & 255).to_u8(); m[i] = (w >> 24).to_u8() }
+    } else { for i in 0..count { for k in 0..colors { d[colors * i + k] = x.data[all * i + k] }; m[i] = x.data[all * i + colors] } }
+    x.data = move d
+    x.mask = move m
+}
+
+/// Looks the samples up in a table, but not their opacity.
+fn Pixels.correct(mut x: Pixels, t: Vec<u16>) {
+    let colors = x.channels - (if x.opacity { 1 } else { 0 })
+    match x.depth {
+        1 => {}
+        2 => for b in mut x.data {
+            let c = b
+            b = 0
+            for shift in [6u8, 4, 2, 0] { b |= (t[((c >> shift & 3) * 0x55).to_u64()] >> 6).to_u8() << shift }
+        }
+        4 => for b in mut x.data { b = (t[((b >> 4) * 0x11).to_u64()].to_u8() & 0xF0) | (t[((b & 15) * 0x11).to_u64()] >> 4).to_u8() }
+        8 => for i in 0..x.data.len() { if i % x.channels < colors { x.data[i] = t[x.data[i].to_u64()].to_u8() } }
+        _ => {
+            let shift: u64 = 16 - t.len().trailing_zeros()
+            for i in 0..x.data.len() / 2 {
+                if i % x.channels >= colors { continue }
+                let c = t[std.bytes.load_u16_be(x.data, 2 * i).to_u64() >> shift]
+                x.data[2 * i] = (c >> 8).to_u8()
+                x.data[2 * i + 1] = (c & 255).to_u8()
+            }
+        }
+    }
+}
+
+/// New values for all samples; for 16 bits only for the upper ones that matter. Nothing if the two
+/// gammas make up for each other.
+fn gamma_table(screen: i64, file: i64, depth: u64, exact: u64, narrow: bool) -> Option<Vec<u16>> {
+    if !matters(rounded(screen.to_f64() * file.to_f64() / 100000.0)) { return .None }
+    let g = rounded(1e15 / screen.to_f64() / file.to_f64())
+    if depth <= 8 { return .Some([(if matters(g) { powered(i.to_f64() / 255.0, g, 255.0) } else { i }).to_u16() for i in 0u64..256]) }
+    let shift = std.num.min(std.num.max(16 - exact, if narrow { 5 } else { 0 }), 8)
+    let size = 1u64 << (16 - shift)
+    let top = size - 1
+    if !narrow { return .Some([(if matters(g) { powered(i.to_f64() * (1.0 / top.to_f64()), g, 65535.0) } else { (i * 65535 + size / 2) / top }).to_u16() for i in 0..size]) }
+    // here for each result the samples are sought that lead to it
+    let back = rounded(1e10 / g.to_f64())
+    let t: Vec<u16> = Vec.with_capacity(size)
+    for i in 0u64..255 {
+        let v = i * 257 + 128
+        let bound = (powered(v.to_f64() / 65535.0, back, 65535.0) * top + 32768) / 65535 + 1
+        while t.len() < bound { t.push((i * 257).to_u16()) }
+    }
+    while t.len() < size { t.push(65535) }
+    .Some(t)
+}
+
+fn rounded(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+fn matters(gamma: i64) -> bool { gamma < 95000 || gamma > 105000 }
+
+fn powered(x: f64, gamma: i64, top: f64) -> u64 { std.f64.floor(top * std.f64.pow(x, gamma.to_f64() * 0.00001) + 0.5).to_u64() }
+
+/// A gamma as libpng takes it: 100000 stands for 1, and some numbers for usual values. Nothing if it is no use.
+fn png_gamma(x: f64, screen: bool) -> Option<i64> {
+    let g = rounded(if x > 0.0 && x < 128.0 { x * 100000.0 } else { x })
+    if g == -1 || g == -100000 { return .Some(if screen { 220000 } else { 45455 }) }
+    if g == -2 || g == -50000 { return .Some(if screen { 151724 } else { 65909 }) }
+    if g > 0 && g <= 0x7FFFFFFF { .Some(g) } else { .None }
+}
+
+fn Parts.write_png(mut p: Parts, image: Image, object: u64, move t: Vec<u8>, d: [u8], mut out: Output) needs { std.sys.Env } fails { Stop } {
+    let png = Png.read(d, mut out)?
+    let old = p.set.major == 1
+    if old && p.set.minor < 5 { p.set.image_hicolor = 0 }
+    let strip = old && p.set.minor < 4 && png.colors & ALPHA != 0
+    let narrow = png.depth == 16 && p.set.image_hicolor == 0
+    let gamma: Option<(i64, i64)> = .None
+    if p.set.image_apply_gamma != 0 {
+        let file = if png.seen[GAMMA] { png.gamma.to_f64() * 0.00001 } else { 1000.0 / p.set.image_gamma.to_f64() }
+        let .Some(a) = png_gamma(p.set.gamma.to_f64() / 1000.0, true) else { fail png_error("invalid screen gamma in png_set_gamma", mut out) }
+        let .Some(b) = png_gamma(file, false) else { fail png_error("invalid file gamma in png_set_gamma", mut out) }
+        // outside of this range libpng does nothing
+        if std.num.min(a, b) >= 1000 && std.num.max(a, b) <= 10000000 { gamma = .Some((a, b)) }
+    }
+    let kept = !png.seen[CLEAR] && !strip && !narrow && p.set.image_apply_gamma == 0
+    let plain = png.colors == 0 || png.colors == 2
+    let marked = png.seen[GAMMA] && png.gamma != 100000
+    for i in TINTS..9 { if png.seen[i] { marked = true } }
+    if kept && !(old && p.set.minor <= 1) && !png.interlaced && plain && !marked { return copy_png(png, image, object, move t, d, mut out)? }
+    if (std.sys.Env.var("TEXMF_DEBUG_PNG_COPY") ?? "") == "1" { p.explain_png(png, kept, plain, mut out) }
+
+    let v = png.unpack(d, mut out)?
+    let size = v.len()
+    let x = png.convert(move v, strip, narrow, gamma)
+    if png.interlaced && size > 0 && png.height * x.row(png.width) >= 10240000 { out.warn("large interlaced PNG might cause out of memory (use non-interlaced PNG to fix this)") }
+    image.push_size(mut t, x.depth.to_i64())
+    t.push_str("/ColorSpace ")
+    let indexed = png.colors == 3 && !png.seen[CLEAR]
+    let more: u64 = if indexed { out.new_object() } else { 0 }
+    if image.colorspace != 0 { add_link(mut t, "", image.colorspace) } else if indexed {
+        t.push_str("[/Indexed /DeviceRGB ")
+        t.push_u64(png.palette.len() / 3 - 1)
+        t.push(' ')
+        t.push_u64(more)
+        t.push_str(" 0 R]\n")
+    } else { t.push_str(if png.colors & COLORED != 0 { "/DeviceRGB\n" } else { "/DeviceGray\n" }) }
+    let split = x.opacity && !(old && p.set.minor < 4)
+    let row = x.row(png.width)
+    if split {
+        more = out.new_object()
+        add_link(mut t, "/SMask ", more)
+        x.split()
+    }
+    out.items.push(.Object(Object { number: object, body: move t, data: .Some(std.mem.take(mut x.data)), piece: piece_of(row) }))
+    if indexed { out.items.push(.Object(Object { number: more, body: std.bytes.of_str("<<\n"), data: .Some(png.palette.clone()), piece: 16383 })) }
+    if !split { return }
+    let m = std.bytes.of_str("<<\n")
+    image.push_size(mut m, 8)
+    m.push_str("/ColorSpace /DeviceGray\n")
+    out.items.push(.Object(Object { number: more, body: move m, data: .Some(std.mem.take(mut x.mask)) }))
+    if p.clear_group != 0 && !p.clear_group_written {
+        p.clear_group_written = true
+        let g: Vec<u8> = []
+        if p.set.compress == 0 { g.push_str("%PTEX Group needed for transparent pngs\n") }
+        g.push_str("<</Type/Group /S/Transparency /CS/DeviceRGB /I true>>\n")
+        out.object(p.clear_group, 2, move g)
+    }
+}
+
+/// How many bytes a line takes.
+fn Pixels.row(x: Pixels, width: u64) -> u64 { (width * x.channels * x.depth + 7) / 8 }
+
+/// How much of an image pdfTeX compresses at a time: as many whole lines as its buffer has room for.
+fn piece_of(row: u64) -> u64 { if row > 16384 { 16384 } else { 16384 / row * row } }
+
+/// Says why the data can't be taken as they are.
+fn Parts.explain_png(p: Parts, png: Png, kept: bool, plain: bool, mut out: Output) {
+    out.say(" *** PNG copy skipped because:")
+    if !kept { out.say(" !png_copy") }
+    if p.set.major == 1 && p.set.minor <= 1 { out.say(numbered(" minorversion=", p.set.minor, " (and majorversion=1)")) }
+    if png.interlaced { out.say(" interlaced") }
+    if !plain || png.seen[CLEAR] { out.say(" colortype") }
+    if p.set.image_apply_gamma != 0 { out.say(" apply gamma") }
+    if png.seen[GAMMA] && png.gamma != 100000 { out.say(" gamma") }
+    for i in TINTS..9 { if png.seen[i] { out.say(phrase(" ", std.bytes.of_str(EXTRAS[i]), "")) } }
+}
+
+/// Takes over the compressed pixels, for PDF knows the filters of PNG.
+fn copy_png(png: Png, image: Image, object: u64, move t: Vec<u8>, d: [u8], mut out: Output) fails { Stop } {
+    image.push_size(mut t, image.depth)
+    t.push_str("/ColorSpace ")
+    if image.colorspace != 0 { add_link(mut t, "", image.colorspace) } else { t.push_str(if png.colors == 0 { "/DeviceGray\n" } else { "/DeviceRGB\n" }) }
+    out.say(" (PNG copy)")
+    let data: Vec<u8> = Vec.with_capacity(d.len - png.pixels)
+    let at: u64 = 8
+    let after = false
+    loop {
+        if at + 8 > d.len { fail out.fatal("writepng: reading chunk type failed") }
+        let (size, name) = (png_word(d, at), std.bytes.load_u32_be(d, at + 4))
+        if name == 0x49454E44 { break }
+        if name == IDAT {
+            if after { fail out.fatal("writepng: IDAT chunk sequence broken") }
+            data.push_bytes(d[at + 8..std.num.min(at + 8 + size, d.len)])
+        } else if data.len() > 0 { after = true }
+        at += size + 12
+    }
+    add_entry(mut t, "/Length ", data.len())
+    t.push_str("/Filter/FlateDecode\n/DecodeParms<</Colors ")
+    t.push_u64(png.channels())
+    t.push_str("/Columns ")
+    t.push_u64(png.width)
+    t.push_str("/BitsPerComponent ")
+    t.push_u64(png.depth)
+    t.push_str("/Predictor 10>>\n")
+    out.items.push(.Object(Object { number: object, body: move t, copied: .Some(move data) }))
+}

@@ -1,0 +1,239 @@
+/// Unpacks the streams of PDF files.
+namespace pdfparts
+
+/// The data of a stream with all its filters undone.
+fn PdfFile.decoded(f: PdfFile, s: PdfStream, mut m: Notes, depth: u64) -> Vec<u8> {
+    let d = f.raw(s)
+    let filters = f.look(s.dict, "Filter", mut m, depth)
+    if filters is .Null { filters = f.look(s.dict, "F", mut m, depth) }
+    let settings = f.look(s.dict, "DecodeParms", mut m, depth)
+    if settings is .Null { settings = f.look(s.dict, "DP", mut m, depth) }
+    m.spot = .Some(s.from)
+    match filters {
+        .Name(n) => { let _ = f.unfilter(n, settings, mut d, mut m, depth) }
+        .Array(a) => {
+            for i in 0..a.len() {
+                let one: Pdf = if settings is .Array(p) && i < p.len() { f.follow(p[i], mut m, depth) } else { .Null }
+                let .Name(n) = f.follow(a[i], mut m, depth) else { m.fault(0, "Bad filter name"); d.clear(); break }
+                if !f.unfilter(n, one, mut d, mut m, depth) { break }
+                // where the next one is reading isn't known
+                m.spot = .None
+            }
+        }
+        .Null => {}
+        _ => m.fault(0, "Bad 'Filter' attribute in stream")
+    }
+    m.spot = .None
+    d
+}
+
+/// Undoes one filter; false if it isn't known, and then nothing is left.
+fn PdfFile.unfilter(f: PdfFile, name: [u8], settings: Pdf, mut d: Vec<u8>, mut m: Notes, depth: u64) -> bool {
+    match name.to_str() ?? "" {
+        "FlateDecode" | "Fl" => {
+            let out: Vec<u8> = []
+            if d.len() >= 2 {
+                if d[0] & 15 != 8 { m.fault(2, "Unknown compression method in flate stream") }
+                else if (d[0].to_u64() * 256 + d[1].to_u64()) % 31 != 0 { m.fault(2, "Bad FCHECK in flate stream") }
+                else if d[1] & 32 != 0 { m.fault(2, "FDICT bit set in flate stream") }
+                else {
+                    let at: u64 = 2
+                    match flate.inflate_raw(d, mut at, mut out) { .Whole => {}, .Short => m.fault(d.len(), "Unexpected end of file in flate stream"), .Bad => m.fault(at, "Bad block header in flate stream") }
+                }
+            }
+            d = f.predicted(settings, move out, mut m, depth)
+        }
+        "LZWDecode" | "LZW" => {
+            let early: Pdf = if settings is .Dict(p) { f.look(p, "EarlyChange", mut m, depth) } else { .Null }
+            d = f.predicted(settings, lzw(d, if early is .Int(0) { 0 } else { 1 }, mut m), mut m, depth)
+        }
+        "ASCIIHexDecode" | "AHx" => d = ascii_hex(d, mut m)
+        "ASCII85Decode" | "A85" => d = ascii_85(d)
+        "RunLengthDecode" | "RL" => d = run_length(d)
+        "Crypt" => {}
+        _ => { m.fault(0, phrase("Unknown filter '", name, "'")); d.clear(); return false }
+    }
+    true
+}
+
+fn ascii_hex(d: [u8], mut m: Notes) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let high: Option<u8> = .None
+    for i in 0..d.len {
+        let c = d[i]
+        if blank(c) { continue }
+        if c == '>' { break }
+        let x = hex_value(c)
+        if x is .None {
+            let t = std.bytes.of_str("Illegal character <")
+            for h in lower_hex(c) { t.push(h) }
+            t.push_str("> in ASCIIHex stream")
+            m.fault(i + 1, t)
+        }
+        if high is .Some(h) { v.push(h << 4 | (x ?? 0)); high = .None } else { high = .Some(x ?? 0) }
+    }
+    if high is .Some(h) { v.push(h << 4) }
+    v
+}
+
+@overflow(wrap) fn ascii_85(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let n: u64 = 0
+    let x: u64 = 0
+    for c in d {
+        if pdf_blank(c) { continue }
+        if c == '~' { break }
+        if c == 'z' && n == 0 { for _ in 0..4 { v.push(0) }; continue }
+        x = x * 85 + c.to_u64() - 33
+        n += 1
+        if n == 5 { for i in 0u32..4 { v.push((x >> (24 - 8 * i) & 255).to_u8()) }; n = 0; x = 0 }
+    }
+    if n > 1 {
+        for _ in n..5 { x = x * 85 + 84 }
+        for i in 0..n - 1 { v.push((x >> (24 - 8 * i) & 255).to_u8()) }
+    }
+    v
+}
+
+fn run_length(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len && d[i] != 128 {
+        let c = d[i].to_u64()
+        i += 1
+        if c < 128 {
+            let to = std.num.min(i + c + 1, d.len)
+            v.push_bytes(d[i..to])
+            for _ in to..i + c + 1 { v.push(255) }
+            i += c + 1
+        } else {
+            for _ in 0..257 - c { v.push(if i < d.len { d[i] } else { 255 }) }
+            i += 1
+        }
+    }
+    v
+}
+
+fn lzw(d: [u8], early: u64, mut m: Notes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len * 3)
+    // each entry of the table is a piece of the output
+    let from: Vec<u32> = Vec.filled(4097, 0)
+    let size: Vec<u32> = Vec.filled(4097, 0)
+    let next: u64 = 258
+    let bits: u64 = 9
+    let last: Option<(u64, u64)> = .None
+    let hold: u64 = 0
+    let held: u64 = 0
+    let at: u64 = 0
+    loop {
+        while held < bits && at < d.len { hold = (hold << 8 | d[at].to_u64()) & 0xFFFFFF; held += 8; at += 1 }
+        if held < bits { break }
+        let code = hold >> (held - bits) & ((1u64 << bits) - 1)
+        held -= bits
+        if code == 257 { break }
+        if code == 256 { next = 258; bits = 9; last = .None; continue }
+        if next >= 4097 { m.fault(at, "Bad LZW stream - expected clear-table code"); next = 258; bits = 9; last = .None }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) } else if code < next { for i in 0..size[code].to_u64() { out.push(out[from[code].to_u64() + i]) } }
+        else if code == next && last is .Some((a, n)) { for i in 0..n { out.push(out[a + i]) }; out.push(out[a]) }
+        else { m.fault(at, "Bad LZW stream - unexpected code"); break }
+        if last is .Some((a, n)) {
+            from[next] = a.to_u32()
+            size[next] = (n + 1).to_u32()
+            next += 1
+            if next + early == 512 { bits = 10 } else if next + early == 1024 { bits = 11 } else if next + early == 2048 { bits = 12 }
+        }
+        last = .Some((start, out.len() - start))
+    }
+    out
+}
+
+fn PdfFile.setting(f: PdfFile, p: PdfDict, key: str, usual: i64, mut m: Notes, depth: u64) -> i64 { if f.look(p, key, mut m, depth) is .Int(n) { n.to_i64() } else { usual } }
+
+/// Undoes the predictor that made the data easier to compress, if one was used.
+fn PdfFile.predicted(f: PdfFile, settings: Pdf, move d: Vec<u8>, mut m: Notes, depth: u64) -> Vec<u8> {
+    let .Dict(p) = settings else { return d }
+    let kind = f.setting(p, "Predictor", 1, mut m, depth)
+    if kind == 1 { return d }
+    let width = f.setting(p, "Columns", 1, mut m, depth)
+    let colors = f.setting(p, "Colors", 1, mut m, depth)
+    let bits = f.setting(p, "BitsPerComponent", 8, mut m, depth)
+    if width <= 0 || colors <= 0 || bits <= 0 || colors > 32 || bits > 16 || width >= 0x7FFFFFF0 / colors / bits { return d }
+    let row = ((width * colors * bits + 7) / 8).to_u64()
+    let step = ((colors * bits + 7) / 8).to_u64()
+    if kind != 2 && kind < 10 { return d }
+    if kind >= 10 { return unpredict_png(d, row, step) }
+    let v = move d
+    let from: u64 = 0
+    // what is missing of the last line is taken as 0
+    if v.len() % row != 0 { for _ in v.len() % row..row { v.push(0) } }
+    while from < v.len() { undo_differences(mut v, from, width.to_u64(), colors.to_u64(), bits.to_u64()); from += row }
+    v
+}
+
+/// Undoes the filters that PNG files know. The first byte of each line tells which one was used.
+@overflow(wrap) fn unpredict_png(d: [u8], row: u64, step: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(d.len)
+    let zeros: Vec<u8> = Vec.filled(row, 0)
+    let at: u64 = 0
+    while at + 1 < d.len {
+        let from = v.len()
+        let n = std.num.min(row, d.len - at - 1)
+        v.push_bytes(d[at + 1..at + 1 + n])
+        // a line that is cut short ends like the one before it
+        if n < row { for i in n..row { v.push(if from == 0 { 0 } else { v[from - row + i] }) } }
+        if from == 0 { unfilter_line(mut v[from..], zeros, d[at], step, n) } else { let above = v[from - row..from].to_vec(); unfilter_line(mut v[from..], above, d[at], step, n) }
+        at += row + 1
+    }
+    v
+}
+
+/// Undoes PNG filter `kind` for the first `n` bytes of `line`.
+@overflow(wrap) fn unfilter_line(mut line: [u8], above: [u8], kind: u8, step: u64, n: u64) {
+    match kind {
+        1 => for i in step..n { line[i] += line[i - step] }
+        2 => for i in 0..n { line[i] += above[i] }
+        3 => for i in 0..n {
+            let left = if i >= step { line[i - step].to_u32() } else { 0 }
+            line[i] += ((left + above[i].to_u32()) >> 1).to_u8()
+        }
+        4 => for i in 0..n {
+            let a = if i >= step { line[i - step].to_i32() } else { 0 }
+            let b = above[i].to_i32()
+            let c = if i >= step { above[i - step].to_i32() } else { 0 }
+            let (p, q) = (b - c, a - c)
+            let (x, y, z) = (p.abs(), q.abs(), (p + q).abs())
+            line[i] += (if x <= y && x <= z { a } else if y <= z { b } else { c }).to_u8()
+        }
+        _ => {}
+    }
+}
+
+/// Undoes TIFF's predictor for the line at `from`: each sample is stored as the difference to the one before.
+@overflow(wrap) fn undo_differences(mut v: Vec<u8>, from: u64, width: u64, colors: u64, bits: u64) {
+    let row = (width * colors * bits + 7) / 8
+    if bits == 8 { for i in from + colors..from + row { v[i] += v[i - colors] }; return }
+    if bits == 16 {
+        let i = from + 2 * colors
+        while i + 1 < from + row {
+            let x = (v[i].to_u32() << 8 | v[i + 1].to_u32()) + (v[i - 2 * colors].to_u32() << 8 | v[i + 1 - 2 * colors].to_u32())
+            v[i] = (x >> 8 & 255).to_u8()
+            v[i + 1] = (x & 255).to_u8()
+            i += 2
+        }
+        return
+    }
+    let before: [u32; 33] = [0; 33]
+    let (hold, held, out, ready): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (j, k) = (from, from)
+    let mask = (1u64 << bits) - 1
+    for _ in 0..width { for c in 0..colors {
+        while held < bits { hold = (hold << 8 | v[j].to_u64()) & 0xFFFFFFFF; j += 1; held += 8 }
+        before[c] = ((before[c].to_u64() + (hold >> (held - bits))) & mask).to_u32()
+        held -= bits
+        out = (out << bits | before[c].to_u64()) & 0xFFFFFFFF
+        ready += bits
+        if ready >= 8 { v[k] = (out >> (ready - 8) & 255).to_u8(); k += 1; ready -= 8 }
+    } }
+    if ready > 0 { v[k] = ((out << (8 - ready) & 255) | (hold & ((1u64 << (8 - ready)) - 1))).to_u8() }
+}

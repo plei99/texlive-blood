@@ -1,0 +1,801 @@
+/// Reads PDF files, and is as forgiving of damage as xpdf is, in the same ways and with the same complaints.
+namespace pdfparts
+
+@derive(Copy, Eq) struct Ref { num: i32, gen: i32 }
+
+/// Anything that stands in a PDF file.
+enum Pdf {
+    Null
+    Bool(bool)
+    Int(i32)
+    Real(f64)
+    Text(Vec<u8>)
+    Name(Vec<u8>)
+    Array(Vec<Pdf>)
+    Dict(PdfDict)
+    Stream(PdfStream)
+    Ref(Ref)
+    /// A word or bracket that isn't a value.
+    Word(Vec<u8>)
+    Broken
+    End
+}
+
+/// Entries in the order in which their keys first came.
+struct PdfDict { items: Vec<(Vec<u8>, Pdf)> = [] }
+
+/// The data stand in the file, `size` bytes from `from` on, though the file may end before.
+struct PdfStream { dict: PdfDict, from: u64, size: u64, locked: Option<Ref> = .None }
+
+/// How deep values may be nested.
+const DEEP: u64 = 500
+
+fn Pdf.type_name(v: Pdf) -> str {
+    match v {
+        .Null => "null", .Bool(_) => "boolean", .Int(_) => "integer", .Real(_) => "real", .Text(_) => "string", .Name(_) => "name", .Array(_) => "array"
+        .Dict(_) => "dictionary", .Stream(_) => "stream", .Ref(_) => "ref", .Word(_) => "cmd", .Broken => "error", .End => "eof"
+    }
+}
+
+fn Pdf.number(v: Pdf) -> Option<f64> { match v { .Int(n) => .Some(n.to_f64()), .Real(x) => .Some(x), _ => .None } }
+
+fn Pdf.named(v: Pdf, name: str) -> bool { if v is .Name(n) { std.bytes.eq(n, name) } else { false } }
+
+fn Pdf.word(v: Pdf, word: str) -> bool { if v is .Word(n) { std.bytes.eq(n, word) } else { false } }
+
+fn PdfDict.place(d: PdfDict, key: [u8]) -> Option<u64> {
+    for i in 0..d.items.len() { if std.bytes.eq(d.items[i].0, key) { return .Some(i) } }
+    .None
+}
+
+/// The value under `key` as it stands there, which may be a reference.
+fn PdfDict.get(d: PdfDict, key: [u8]) -> Pdf { match d.place(key) { .Some(i) => d.items[i].1.clone(), .None => .Null } }
+
+fn PdfDict.put(mut d: PdfDict, key: [u8], move v: Pdf) { match d.place(key) { .Some(i) => d.items[i].1 = move v, .None => d.items.push((key.to_vec(), move v)) } }
+
+/// Keeps for each key only its last value, in its first place.
+fn PdfDict.settle(mut d: PdfDict) {
+    let seen = Names {}
+    let kept: Vec<(Vec<u8>, Pdf)> = Vec.with_capacity(d.items.len())
+    for (key, v) in std.mem.take(mut d.items) {
+        if seen.get(key) is .Some(i) { kept[i.to_u64()].1 = move v; continue }
+        seen.put(key, kept.len().to_u32())
+        kept.push((move key, move v))
+    }
+    d.items = move kept
+}
+
+/// Where an object stands: at a place in the file, or as one of those packed into object `at`.
+@derive(Copy) struct Spot { kind: SpotKind = .Free, at: i64 = -1, gen: i32 = 0 }
+
+@derive(Copy, Eq) enum SpotKind { Free, Here, Packed }
+
+struct PdfFile {
+    data: Vec<u8>
+    /// Garbage before `%PDF`, which positions don't count.
+    start: u64 = 0
+    version: f64 = 0.0
+    spots: Vec<Spot> = []
+    last: i64 = -1
+    trailer: Option<PdfDict> = .None
+    root: Ref = Ref { num: -1, gen: 0 }
+    /// Where `endstream` stands, if the file had to be repaired.
+    stream_ends: Vec<u64> = []
+    lock: Option<Lock> = .None
+    /// Whether its owner allows to print it, without which nothing is taken from it.
+    printable: bool = true
+}
+
+/// What changes while a file is being read.
+struct Notes {
+    /// xpdf's complaints, for the standard error output.
+    log: Vec<u8> = []
+    unpacked: Vec<Unpacked> = []
+    /// Set while the table of objects isn't known, so that no reference can be followed.
+    blind: bool = false
+    /// Where the stream being decoded begins in the file, if that is still what matters.
+    spot: Option<u64> = .None
+}
+
+/// The objects packed in a stream: their numbers and where each starts.
+struct Unpacked { num: i32, data: Vec<u8>, places: Vec<(i32, u64)> }
+
+/// Notes a complaint; `at` is the position in the file, if one is known.
+fn Notes.say(mut m: Notes, kind: str, at: Option<u64>, text: [u8]) {
+    m.log.push_str("\nlibxpdf: ")
+    m.log.push_str(kind)
+    if at is .Some(n) { m.log.push_str(" ("); m.log.push_u64(n); m.log.push(')') }
+    m.log.push_str(": ")
+    for c in text { if c >= ' ' && c <= '~' { m.log.push(c) } else { m.log.push('<'); for h in lower_hex(c) { m.log.push(h) }; m.log.push('>') } }
+    m.log.push(10)
+}
+
+fn Notes.error(mut m: Notes, text: [u8]) { m.say("Syntax Error", .None, text) }
+
+/// Complains about what stands `n` bytes into the stream being decoded.
+fn Notes.fault(mut m: Notes, n: u64, text: [u8]) { let at: Option<u64> = if m.spot is .Some(from) { .Some(from + n) } else { .None }; m.say("Syntax Error", at, text) }
+
+fn Notes.warning(mut m: Notes, text: [u8]) { m.say("Syntax Warning", .None, text) }
+
+/// `n` as C takes it for a size.
+@overflow(wrap) fn unsigned(n: i32) -> u64 { n.to_u32().to_u64() }
+
+@overflow(wrap) fn low_half(n: i64) -> i32 { n.to_i32() }
+
+fn lower_hex(c: u8) -> [u8; 2] {
+    let digits: [u8] = "0123456789abcdef"
+    [digits[(c >> 4).to_u64()], digits[(c & 15).to_u64()]]
+}
+
+fn pdf_blank(c: u8) -> bool { c == ' ' || c == 10 || c == 13 || c == 9 || c == 12 || c == 0 }
+
+/// Whether `c` ends a name or a word.
+fn pdf_special(c: u8) -> bool {
+    match c { ' ' | 10 | 13 | 9 | 12 | 0 | '%' | '(' | ')' | '/' | '<' | '>' | '[' | ']' | '{' | '}' => true, _ => false }
+}
+
+/// Splits text into words and values, two of which are read ahead.
+struct PdfText { d: [u8], at: u64, one: Pdf = .End, two: Pdf = .End, over: bool = false, streams: bool }
+
+fn PdfText.new(d: [u8], at: u64, streams: bool) -> PdfText from { d } { PdfText { d, at, streams } }
+
+/// Reads ahead; to be called first.
+fn PdfText.start(mut t: PdfText, mut m: Notes) {
+    t.one = t.next(mut m)
+    t.two = t.next(mut m)
+}
+
+fn PdfText.look(t: PdfText) -> Option<u8> { if t.at < t.d.len { .Some(t.d[t.at]) } else { .None } }
+
+fn PdfText.take(mut t: PdfText) -> Option<u8> {
+    if t.at >= t.d.len { t.over = true; return .None }
+    t.at += 1
+    .Some(t.d[t.at - 1])
+}
+
+fn PdfText.bad(t: PdfText, mut m: Notes, text: [u8]) { m.say("Syntax Error", if t.over { .None } else { .Some(t.at) }, text) }
+
+fn PdfText.shift(mut t: PdfText, mut m: Notes) -> Pdf {
+    let first = std.mem.replace(mut t.one, .Null)
+    t.one = std.mem.replace(mut t.two, .Null)
+    t.two = t.next(mut m)
+    first
+}
+
+/// Reads `12 0 obj`; nothing if something else is there.
+fn PdfText.heading(mut t: PdfText, mut m: Notes) -> Option<Ref> {
+    let (num, gen, word) = (t.shift(mut m), t.shift(mut m), t.shift(mut m))
+    if num is .Int(n) && gen is .Int(g) && word.word("obj") { .Some(Ref { num: n, gen: g }) } else { .None }
+}
+
+fn PdfText.whole(mut t: PdfText, mut m: Notes) -> Option<i32> { if t.shift(mut m) is .Int(n) { .Some(n) } else { .None } }
+
+/// Reads the numbers of `count` packed objects and where each stands after `start`, as far as they are good.
+fn PdfText.places(mut t: PdfText, count: i32, start: u64, mut places: Vec<(i32, u64)>, mut m: Notes) {
+    let before: i32 = 0
+    for _ in 0..count {
+        let n = t.whole(mut m) ?? return
+        let at = t.whole(mut m) ?? return
+        if n < 0 || at < before { return }
+        before = at
+        places.push((n, start + at.to_u64()))
+    }
+}
+
+fn PdfText.next(mut t: PdfText, mut m: Notes) -> Pdf {
+    let c: u8 = 0
+    loop {
+        let .Some(x) = t.take() else { return .End }
+        if x == '%' {
+            loop { let .Some(y) = t.take() else { return .End }; if y == 13 || y == 10 { break } }
+            continue
+        }
+        if !pdf_blank(x) { c = x; break }
+    }
+    match c {
+        '+' | '-' | '.' => t.numeral(c, mut m)
+        _ if digit(c) => t.numeral(c, mut m)
+        '(' => t.text(mut m)
+        '/' => t.name(mut m)
+        '[' | ']' => .Word([c])
+        '<' => {
+            if t.look() == .Some('<') { t.at += 1; return .Word(std.bytes.of_str("<<")) }
+            t.hex_text(mut m)
+        }
+        '>' => {
+            if t.look() == .Some('>') { t.at += 1; return .Word(std.bytes.of_str(">>")) }
+            t.bad(mut m, "Illegal character '>'")
+            .Broken
+        }
+        ')' | '{' | '}' => { t.bad(mut m, phrase("Illegal character '", [c], "'")); .Broken }
+        _ => {
+            let from = t.at - 1
+            while t.at < t.d.len && !pdf_special(t.d[t.at]) { t.at += 1; if t.at - from == 128 { t.bad(mut m, "Command token too long"); break } }
+            let w = t.d[from..t.at]
+            if std.bytes.eq(w, "true") { .Bool(true) } else if std.bytes.eq(w, "false") { .Bool(false) } else if std.bytes.eq(w, "null") { .Null } else { .Word(before_nul(w).to_vec()) }
+        }
+    }
+}
+
+/// A number that starts with `c`. What to make of several signs was learned from Adobe's programs.
+@overflow(wrap) fn PdfText.numeral(mut t: PdfText, c: u8, mut m: Notes) -> Pdf {
+    let minus = c == '-'
+    let twice = false
+    let n: i32 = 0
+    let x: f64 = 0.0
+    if minus { while t.look() == .Some('-') { t.at += 1; twice = true } }
+    if digit(c) { n = (c - '0').to_i32(); x = n.to_f64() }
+    if c != '.' {
+        while t.at < t.d.len && digit(t.d[t.at]) {
+            let v = t.d[t.at] - '0'
+            n = n * 10 + v.to_i32()
+            if x < 1e20 { x = x * 10.0 + v.to_f64() }
+            t.at += 1
+        }
+        if t.look() != .Some('.') {
+            t.skip_rest()
+            return .Int(if twice { 0 } else if minus { 0 - n } else { n })
+        }
+        t.at += 1
+    }
+    let scale = 0.1
+    while t.at < t.d.len {
+        let v = t.d[t.at]
+        if v == '-' { m.say("Syntax Warning", .Some(t.at), "Badly formatted number"); t.at += 1; continue }
+        if !digit(v) { break }
+        t.at += 1
+        x += scale * (v - '0').to_f64()
+        scale *= 0.1
+    }
+    t.skip_rest()
+    .Real(if minus { -x } else { x })
+}
+
+fn PdfText.skip_rest(mut t: PdfText) { while t.at < t.d.len && (t.d[t.at] == '-' || digit(t.d[t.at])) { t.at += 1 } }
+
+fn PdfText.text(mut t: PdfText, mut m: Notes) -> Pdf {
+    let v: Vec<u8> = []
+    let open: u64 = 1
+    loop {
+        let .Some(c) = t.take() else { t.bad(mut m, "Unterminated string"); break }
+        match c {
+            '(' => { open += 1; v.push(c) }
+            ')' => { open -= 1; if open == 0 { break }; v.push(c) }
+            13 => { if t.look() == .Some(10) { t.at += 1 }; v.push(10) }
+            '\\' => {
+                let .Some(e) = t.take() else { t.bad(mut m, "Unterminated string"); break }
+                match e {
+                    'n' => v.push(10)
+                    'r' => v.push(13)
+                    't' => v.push(9)
+                    'b' => v.push(8)
+                    'f' => v.push(12)
+                    13 => { if t.look() == .Some(10) { t.at += 1 } }
+                    10 => {}
+                    _ if e >= '0' && e <= '7' => {
+                        let x = (e - '0').to_u32()
+                        for _ in 0..2 {
+                            if t.at >= t.d.len || t.d[t.at] < '0' || t.d[t.at] > '7' { break }
+                            x = x * 8 + (t.d[t.at] - '0').to_u32()
+                            t.at += 1
+                        }
+                        v.push((x & 255).to_u8())
+                    }
+                    _ => v.push(e)
+                }
+            }
+            _ => v.push(c)
+        }
+    }
+    .Text(v)
+}
+
+fn PdfText.hex_text(mut t: PdfText, mut m: Notes) -> Pdf {
+    let v: Vec<u8> = []
+    let high: Option<u8> = .None
+    let faults: u64 = 0
+    while faults < 100 {
+        let .Some(c) = t.take() else { t.bad(mut m, "Unterminated hex string"); break }
+        if c == '>' { break }
+        if pdf_blank(c) { continue }
+        let x = hex_value(c)
+        if x is .None {
+            let what = std.bytes.of_str("Illegal character <")
+            for h in lower_hex(c) { what.push(h) }
+            what.push_str("> in hex string")
+            t.bad(mut m, what)
+            faults += 1
+        }
+        if high is .Some(h) { v.push(h << 4 | (x ?? 0)); high = .None } else { high = .Some(x ?? 0) }
+    }
+    if high is .Some(h) { v.push(h << 4) }
+    .Text(v)
+}
+
+fn PdfText.name(mut t: PdfText, mut m: Notes) -> Pdf {
+    let from = t.at
+    while t.at < t.d.len && !pdf_special(t.d[t.at]) && t.d[t.at] != '#' { t.at += 1 }
+    let v = t.d[from..t.at].to_vec()
+    let good = true
+    while t.at < t.d.len && !pdf_special(t.d[t.at]) {
+        let c = t.d[t.at]
+        t.at += 1
+        if c == '#' {
+            // a wrong digit is taken as an ordinary character, after what was made of the first one
+            let .Some(a) = hex_value(at_or_zero(t.d, t.at)) else { t.bad(mut m, "Invalid hex escape in name"); v.push(c); continue }
+            t.at += 1
+            let .Some(b) = hex_value(at_or_zero(t.d, t.at)) else { t.bad(mut m, "Invalid hex escape in name"); v.push(a); continue }
+            t.at += 1
+            c = a << 4 | b
+            if c == 0 { good = false }
+        }
+        v.push(c)
+    }
+    if !good { t.bad(mut m, "Null character in name"); return .Broken }
+    // a wrong escape can leave a null character still, and there the name ends
+    v.truncate(std.bytes.find_byte(v, 0, v.len(), 0))
+    .Name(v)
+}
+
+/// The next value. Strings and streams are those of object `whose`, if the file is locked.
+fn PdfFile.value(f: PdfFile, mut t: PdfText, whose: Option<Ref>, mut m: Notes, depth: u64) -> Pdf {
+    if t.one is .Word(w) && depth < DEEP {
+        if std.bytes.eq(w, "[") { return f.array(mut t, whose, mut m, depth) }
+        if std.bytes.eq(w, "<<") { return f.dictionary(mut t, whose, mut m, depth) }
+    }
+    match t.shift(mut m) {
+        .Int(num) => {
+            let .Int(gen) = t.one else { return .Int(num) }
+            if !t.two.word("R") { return .Int(num) }
+            let good = num >= 0 && gen >= 0
+            if !good { t.bad(mut m, "Negative number or generation in indirect reference") }
+            let _ = t.shift(mut m)
+            let _ = t.shift(mut m)
+            if good { .Ref(Ref { num, gen }) } else { .Broken }
+        }
+        .Text(s) => match (whose, f.lock) { (.Some(r), .Some(k)) => .Text(k.unlock(r, s)), _ => .Text(s) }
+        v => v
+    }
+}
+
+fn PdfFile.array(f: PdfFile, mut t: PdfText, whose: Option<Ref>, mut m: Notes, depth: u64) -> Pdf {
+    let _ = t.shift(mut m)
+    let items: Vec<Pdf> = []
+    while !t.one.word("]") && !(t.one is .End) { items.push(f.value(mut t, whose, mut m, depth + 1)) }
+    if t.one is .End { t.bad(mut m, "End of file inside array") }
+    let _ = t.shift(mut m)
+    .Array(items)
+}
+
+fn PdfFile.dictionary(f: PdfFile, mut t: PdfText, whose: Option<Ref>, mut m: Notes, depth: u64) -> Pdf {
+    let _ = t.shift(mut m)
+    let dict = PdfDict {}
+    while !t.one.word(">>") && !(t.one is .End) {
+        if !(t.one is .Name(_)) { t.bad(mut m, "Dictionary key must be a name object"); let _ = t.shift(mut m); continue }
+        let .Name(key) = t.shift(mut m) else { continue }
+        if t.one is .End || t.one is .Broken { break }
+        let v = f.value(mut t, whose, mut m, depth + 1)
+        if dict.items.len() < 12 { dict.put(key, move v) } else { dict.items.push((move key, move v)) }
+    }
+    if dict.items.len() > 12 { dict.settle() }
+    if t.one is .End { t.bad(mut m, "End of file inside dictionary") }
+    if t.streams && t.two.word("stream") { return f.stream(mut t, move dict, whose, mut m, depth + 1) }
+    let _ = t.shift(mut m)
+    .Dict(dict)
+}
+
+/// Whether `endstream` stands in `d` at `at`.
+fn stream_ends_at(d: [u8], at: u64) -> bool { at < d.len && std.bytes.starts_with(d[at..], "endstream") }
+
+fn PdfFile.stream(f: PdfFile, mut t: PdfText, move dict: PdfDict, whose: Option<Ref>, mut m: Notes, depth: u64) -> Pdf {
+    loop {
+        let .Some(c) = t.take() else { return .Broken }
+        if c == 10 { break }
+        if c == 13 { if t.look() == .Some(10) { t.at += 1 }; break }
+    }
+    let from = t.at
+    let size: Option<u64> = .None
+    if !m.blind && f.stream_ends.len() > 0 && from <= f.stream_ends[f.stream_ends.len() - 1] {
+        let (low, high): (u64, u64) = (0, f.stream_ends.len() - 1)
+        while low < high { let mid = (low + high) / 2; if from <= f.stream_ends[mid] { high = mid } else { low = mid + 1 } }
+        size = .Some(f.stream_ends[low] - from)
+    } else {
+        match f.look(dict, "Length", mut m, depth) {
+            .Int(n) => size = .Some(unsigned(n))
+            _ => t.bad(mut m, "Missing or invalid 'Length' attribute in stream")
+        }
+    }
+    if size is .Some(n) {
+        let at = from + n
+        let spaces: u64 = 0
+        while at < t.d.len && spaces < 99 && pdf_blank(t.d[at]) { at += 1; spaces += 1 }
+        if !stream_ends_at(t.d, at) {
+            // the position is told as 32 bits, and after what was read in search of the word
+            let read = if at < t.d.len && t.d[at] == 'e' { std.num.min(at + 9, t.d.len) } else { std.num.min(at + 1, std.num.max(from + n, t.d.len)) }
+            m.say("Syntax Error", .Some(read & 0xFFFFFFFF), "Missing 'endstream'")
+            // the length may be wrong, and this much more is hoped to be enough
+            size = .Some(n + 5000)
+            t.at = std.num.min(read, t.d.len)
+        } else { t.at = at + 9 }
+    } else {
+        let at = from
+        // an `e` that isn't the right one takes the eight characters after it with it
+        while at < t.d.len && !stream_ends_at(t.d, at) { at += if t.d[at] == 'e' { 9 } else { 1 } }
+        if at >= t.d.len { m.say("Syntax Error", .Some(t.d.len), "Couldn't find 'endstream' for stream"); return .Broken }
+        size = .Some(at - from)
+        t.at = at + 9
+    }
+    let locked: Option<Ref> = if f.lock is .Some(_) { whose } else { .None }
+    if locked is .Some(_) {
+        let first = f.look(dict, "Filter", mut m, depth)
+        if first is .Array(a) && a.len() > 0 { let one = f.follow(a[0], mut m, depth); first = move one }
+        if first.named("Crypt") { locked = .None }
+    }
+    .Stream(PdfStream { dict, from, size: size ?? 0, locked })
+}
+
+/// `v`, or the object it refers to.
+fn PdfFile.follow(f: PdfFile, v: Pdf, mut m: Notes, depth: u64) -> Pdf { match v { .Ref(r) if !m.blind => f.fetch(r, mut m, depth), _ => v.clone() } }
+
+/// The value under `key`, not a reference.
+fn PdfFile.look(f: PdfFile, d: PdfDict, key: str, mut m: Notes, depth: u64 = 0) -> Pdf {
+    match d.place(key) { .Some(i) => f.follow(d.items[i].1, mut m, depth), .None => .Null }
+}
+
+/// The object a reference means; null if there is none.
+fn PdfFile.fetch(f: PdfFile, r: Ref, mut m: Notes, depth: u64 = 0) -> Pdf {
+    if r.num < 0 || r.num.to_u64() >= f.spots.len() { return .Null }
+    let s = f.spots[r.num.to_u64()]
+    if s.kind == .Here {
+        if s.gen != r.gen || depth > DEEP { return .Null }
+        let t = PdfText.new(f.data, f.start + s.at.to_u64(), true)
+        t.start(mut m)
+        if t.heading(mut m) != .Some(r) { return .Null }
+        return f.value(mut t, .Some(r), mut m, depth)
+    }
+    if s.kind == .Free { return .Null }
+    if s.at.to_u64() >= f.spots.len() || f.spots[s.at.to_u64()].kind != .Here { m.error("Invalid object stream"); return .Null }
+    if depth >= DEEP { return .Null }
+    let .Some(i) = f.unpack(s.at.to_i32(), mut m, depth + 1) else { return .Null }
+    let u = std.mem.replace(mut m.unpacked[i], Unpacked { num: -1, data: [], places: [] })
+    let v = Pdf.Null
+    let k = s.gen.to_u64()
+    if s.gen >= 0 && k < u.places.len() && u.places[k].0 == r.num {
+        let from = std.num.min(u.places[k].1, u.data.len())
+        let to = if k + 1 < u.places.len() { std.num.min(u.places[k + 1].1, u.data.len()) } else { u.data.len() }
+        let t = PdfText.new(u.data[from..to], 0, false)
+        t.start(mut m)
+        v = f.value(mut t, .None, mut m, 0)
+    }
+    m.unpacked[i] = move u
+    v
+}
+
+/// Takes the stream `num` of packed objects apart, if that wasn't done yet; gives its place.
+fn PdfFile.unpack(f: PdfFile, num: i32, mut m: Notes, depth: u64) -> Option<u64> {
+    for i in 0..m.unpacked.len() { if m.unpacked[i].num == num { return .Some(i) } }
+    let .Stream(s) = f.fetch(Ref { num, gen: 0 }, mut m, depth) else { return .None }
+    let .Int(count) = f.look(s.dict, "N", mut m, depth) else { return .None }
+    let .Int(first) = f.look(s.dict, "First", mut m, depth) else { return .None }
+    if count <= 0 || first < 0 { return .None }
+    if count > 1000000 { m.error("Too many objects in an object stream"); return .None }
+    let data = f.decoded(s, mut m, depth)
+    let start = std.num.min(first.to_u64(), data.len())
+    let places: Vec<(i32, u64)> = []
+    let t = PdfText.new(data, 0, false)
+    t.start(mut m)
+    t.places(count, start, mut places, mut m)
+    if places.len() != count.to_u64() { return .None }
+    m.unpacked.push(Unpacked { num, data, places })
+    .Some(m.unpacked.len() - 1)
+}
+
+/// The data of a stream as they are in the file, but unlocked.
+fn PdfFile.raw(f: PdfFile, s: PdfStream) -> Vec<u8> {
+    let from = std.num.min(s.from, f.data.len())
+    let d = f.data[from..std.num.min(from + s.size, f.data.len())]
+    match (s.locked, f.lock) { (.Some(r), .Some(k)) => k.unlock(r, d), _ => d.to_vec() }
+}
+
+/// Reads a file; nothing if that can't be done, and the reasons are in `m`.
+fn PdfFile.open(move data: Vec<u8>, mut m: Notes) -> Option<(PdfFile, PageTree)> {
+    let f = PdfFile { data }
+    f.header(mut m)
+    let start = f.start
+    let version = f.version
+    let state = f.set_up(false, mut m)
+    match move state { .Good(tree) => return .Some((f, move tree)), .Locked => return .None, .Damaged => {} }
+    m.warning("PDF file is damaged - attempting to reconstruct xref table...")
+    let again = PdfFile { data: std.mem.take(mut f.data), start, version }
+    m.unpacked.clear()
+    match again.set_up(true, mut m) { .Good(tree) => .Some((again, move tree)), _ => .None }
+}
+
+enum Opened { Good(PageTree), Damaged, Locked }
+
+fn PdfFile.set_up(mut f: PdfFile, repair: bool, mut m: Notes) -> Opened {
+    if !(if repair { f.rebuild(mut m) } else { f.tables(mut m) }) { m.error("Couldn't read xref table"); return .Damaged }
+    if !f.authorize(mut m) { return .Locked }
+    if PageTree.open(f, mut m) is .Some(tree) { return .Good(tree) }
+    m.error("Couldn't read page catalog")
+    .Damaged
+}
+
+/// Finds the version.
+fn PdfFile.header(mut f: PdfFile, mut m: Notes) {
+    let d = f.data[..std.num.min(f.data.len(), 1024)]
+    let i: u64 = 0
+    while i < 1019 && !(i < d.len && std.bytes.starts_with(d[i..], "%PDF-")) { i += 1 }
+    if i == 1019 { m.warning("May not be a PDF file (continuing anyway)"); return }
+    let from = i + 5
+    f.start = i
+    while from < d.len && (d[from] == ' ' || d[from] == 9 || d[from] == 10 || d[from] == 13) { from += 1 }
+    let to = from
+    while to < d.len && !(d[to] == ' ' || d[to] == 9 || d[to] == 10 || d[to] == 13 || d[to] == 0) { to += 1 }
+    if to == from { m.warning("May not be a PDF file (continuing anyway)"); return }
+    let text = d[from..to].to_vec()
+    f.version = parse_prefix(text)
+    if !digit(at_or_zero(d, i + 5)) || f.version > 2.0001 {
+        m.warning(phrase("PDF version ", text, " -- xpdf supports version 2.0 (continuing anyway)"))
+    }
+}
+
+/// The number that `d` starts with, as `atof` reads it; 0 if there is none.
+fn parse_prefix(d: [u8]) -> f64 {
+    let i: u64 = if at_or_zero(d, 0) == '-' || at_or_zero(d, 0) == '+' { 1 } else { 0 }
+    let from = i
+    while i < d.len && digit(d[i]) { i += 1 }
+    if at_or_zero(d, i) == '.' { i += 1; while i < d.len && digit(d[i]) { i += 1 } }
+    if i == from { return 0.0 }
+    if at_or_zero(d, i) | 32 == 'e' {
+        let j = i + 1
+        if at_or_zero(d, j) == '-' || at_or_zero(d, j) == '+' { j += 1 }
+        if digit(at_or_zero(d, j)) { while j < d.len && digit(d[j]) { j += 1 }; i = j }
+    }
+    std.num.parse_f64_bytes(d[..i]) catch { _ => 0.0 }
+}
+
+/// Reads the tables of objects, from the last one back to the first.
+fn PdfFile.tables(mut f: PdfFile, mut m: Notes) -> bool {
+    let size = f.data.len()
+    let low = size - std.num.min(size, 1024)
+    let at = std.bytes.rfind(f.data[low..], "startxref") ?? return false
+    let i = low + at + 9
+    while i < size && blank(f.data[i]) { i += 1 }
+    let next: u64 = 0
+    while i < size && digit(f.data[i]) && next < 1000000000000000 { next = next * 10 + (f.data[i] - '0').to_u64(); i += 1 }
+    if next == 0 { return false }
+    m.blind = true
+    let seen: Vec<u64> = []
+    let good = true
+    while f.table(mut next, mut seen, false, mut good, mut m) {}
+    m.blind = false
+    if !good { return false }
+    if f.trailer is .Some(t) { if t.get("Root") is .Ref(r) { f.root = r; return true } }
+    f.rebuild(mut m)
+}
+
+/// Reads the table at `pos` and sets `pos` to that of the one before it; false if there is none.
+fn PdfFile.table(mut f: PdfFile, mut pos: u64, mut seen: Vec<u64>, hybrid: bool, mut good: bool, mut m: Notes) -> bool {
+    for p in seen { if p == pos { m.warning("Infinite loop in xref table"); return false } }
+    seen.push(pos)
+    let i = f.start + pos
+    let from = i
+    while i < f.data.len() && i < from + 100 && pdf_blank(f.data[i]) { i += 1 }
+    if !hybrid && i + 4 < f.data.len() && std.bytes.starts_with(f.data[i..], "xref") && pdf_blank(f.data[i + 4]) {
+        let more = f.plain_table(i + 5, mut pos, mut seen, mut good, mut m)
+        if more is .Some(b) { return b }
+        good = false
+        return false
+    }
+    let t = PdfText.new(f.data, std.num.min(from, f.data.len()), true)
+    t.start(mut m)
+    if t.heading(mut m) is .Some(_) {
+        if f.value(mut t, .None, mut m, 0) is .Stream(s) {
+            let more = f.stream_table(s, mut pos, mut m)
+            if more is .Some(b) { return b }
+            good = false
+            return false
+        }
+    }
+    if hybrid { m.error("Invalid XRefStm link in trailer") } else { good = false }
+    false
+}
+
+fn PdfFile.make_room(mut f: PdfFile, size: u64) { while f.spots.len() < size { f.spots.push(Spot {}) } }
+
+/// Skips blanks and reads digits up to another blank, which is skipped too. The first of them may be
+/// any character unless `strict`.
+fn PdfFile.digits(f: PdfFile, mut i: u64, strict: bool) -> Option<i64> {
+    while i < f.data.len() && pdf_blank(f.data[i]) { i += 1 }
+    if i >= f.data.len() || (strict && !digit(f.data[i])) { return .None }
+    let n = f.data[i].to_i64() - 48
+    i += 1
+    while i < f.data.len() && digit(f.data[i]) { if n < 100000000000000 { n = n * 10 + (f.data[i] - '0').to_i64() }; i += 1 }
+    if i >= f.data.len() || !pdf_blank(f.data[i]) { return .None }
+    i += 1
+    .Some(n)
+}
+
+/// Reads a table that starts with `xref`; nothing if it is damaged.
+fn PdfFile.plain_table(mut f: PdfFile, move i: u64, mut pos: u64, mut seen: Vec<u64>, mut good: bool, mut m: Notes) -> Option<bool> {
+    loop {
+        while i < f.data.len() && pdf_blank(f.data[i]) { i += 1 }
+        if i < f.data.len() && f.data[i] == 't' { if !std.bytes.starts_with(f.data[i..], "trailer") { return .None }; i += 7; break }
+        let first = f.digits(mut i, true) ?? return .None
+        let n = f.digits(mut i, false) ?? return .None
+        if n < 0 || first + n > 0x7FFFFFFF { return .None }
+        // a table can't have more entries than the file has room for
+        if n.to_u64() > f.data.len() / 4 { return .None }
+        f.make_room((first + n).to_u64())
+        let k = first
+        while k < first + n {
+            let at = f.digits(mut i, false) ?? return .None
+            let gen = f.digits(mut i, false) ?? return .None
+            while i < f.data.len() && pdf_blank(f.data[i]) { i += 1 }
+            if i + 1 >= f.data.len() || !pdf_blank(f.data[i + 1]) { return .None }
+            let c = f.data[i]
+            if c != 'n' && c != 'f' { return .None }
+            i += 2
+            if f.spots[k.to_u64()].at == -1 {
+                f.spots[k.to_u64()] = Spot { kind: if c == 'n' { .Here } else { .Free }, at, gen: low_half(gen) }
+                // some programs start with 1 where they mean 0
+                if k == 1 && first == 1 && at == 0 && gen == 65535 && c == 'f' {
+                    k = 0
+                    first = 0
+                    f.spots[0] = f.spots[1]
+                    f.spots[1].at = -1
+                }
+                f.last = std.num.max(f.last, k)
+            }
+            k += 1
+        }
+    }
+    let t = PdfText.new(f.data, i, true)
+    t.start(mut m)
+    let .Dict(dict) = f.value(mut t, .None, mut m, 0) else { return .None }
+    let more = true
+    match dict.get("Prev") { .Int(n) => pos = unsigned(n), .Ref(r) => pos = r.num.to_u64(), _ => more = false }
+    let extra = dict.get("XRefStm")
+    if f.trailer is .None { f.trailer = .Some(dict) }
+    if extra is .Int(n) {
+        let other = unsigned(n)
+        let _ = f.table(mut other, mut seen, true, mut good, mut m)
+        if !good { return .None }
+    }
+    .Some(more)
+}
+
+/// Reads a table that is a stream; nothing if it is damaged.
+fn PdfFile.stream_table(mut f: PdfFile, s: PdfStream, mut pos: u64, mut m: Notes) -> Option<bool> {
+    let .Int(size) = s.dict.get("Size") else { return .None }
+    if size < 0 || size.to_u64() > 100 * f.data.len() + 1000 { return .None }
+    f.make_room(size.to_u64())
+    let .Array(widths) = s.dict.get("W") else { return .None }
+    if widths.len() < 3 { return .None }
+    let w: [u64; 3] = [0; 3]
+    for i in 0u64..3 { let .Int(n) = widths[i] else { return .None }; if n < 0 || n > 8 { return .None }; w[i] = n.to_u64() }
+    let data = f.decoded(s, mut m, 0)
+    let at: u64 = 0
+    if s.dict.get("Index") is .Array(a) {
+        let i: u64 = 0
+        while i + 1 < a.len() {
+            let .Int(first) = a[i] else { return .None }
+            let .Int(n) = a[i + 1] else { return .None }
+            if first < 0 || n < 0 || !f.section(data, mut at, w, first.to_i64(), n.to_i64()) { return .None }
+            i += 2
+        }
+    } else if !f.section(data, mut at, w, 0, size.to_i64()) { return .None }
+    let more = false
+    if s.dict.get("Prev") is .Int(n) { pos = unsigned(n); more = true }
+    if f.trailer is .None { f.trailer = .Some(s.dict.clone()) }
+    .Some(more)
+}
+
+@overflow(wrap) fn PdfFile.section(mut f: PdfFile, d: [u8], mut at: u64, w: [u64; 3], first: i64, n: i64) -> bool {
+    let row = w[0] + w[1] + w[2]
+    for i in first..first + n {
+        if at + row > d.len { return false }
+        let x: [i64; 3] = [if w[0] == 0 { 1 } else { 0 }, 0, 0]
+        for k in 0u64..3 { for _ in 0..w[k] { x[k] = x[k] << 8 | d[at].to_i64(); at += 1 } }
+        if x[1] < 0 || ((x[2] < 0 || x[2] > 0x7FFFFFFF) && x[0] != 0) { return false }
+        f.make_room((i + 1).to_u64())
+        if f.spots[i.to_u64()].at != -1 { continue }
+        let kind: SpotKind = match x[0] { 0 => .Free, 1 => .Here, 2 => .Packed, _ => return false }
+        f.spots[i.to_u64()] = Spot { kind, at: x[1], gen: low_half(x[2]) }
+        f.last = std.num.max(f.last, i)
+    }
+    true
+}
+
+/// Makes the table of objects anew by looking for them all over the file.
+fn PdfFile.rebuild(mut f: PdfFile, mut m: Notes) -> bool {
+    f.root = Ref { num: -1, gen: 0 }
+    let holders: Vec<i32> = []
+    let last: i32 = -1
+    let line = true
+    let space = true
+    let i = f.start
+    while i < f.data.len() {
+        let c = f.data[i]
+        if line && c == 't' && std.bytes.starts_with(f.data[i..], "trailer") {
+            i += 7
+            m.blind = true
+            let t = PdfText.new(f.data, i, false)
+            t.start(mut m)
+            if f.value(mut t, .None, mut m, 0) is .Dict(d) { f.keep_trailer(d, false) }
+            m.blind = false
+            line = false
+            space = false
+        } else if line && c == 'e' && std.bytes.starts_with(f.data[i..], "endstream") {
+            f.stream_ends.push(i)
+            i += 9
+            line = false
+            space = false
+        } else if space && digit(c) {
+            f.found(mut i, mut last)
+            line = false
+            space = false
+        } else if c == '>' && at_or_zero(f.data, i + 1) == '>' {
+            i += 2
+            line = false
+            space = false
+            while i < f.data.len() && pdf_blank(f.data[i]) && f.data[i] != 0 { if f.data[i] == 10 || f.data[i] == 13 { line = true }; space = true; i += 1 }
+            if i < f.data.len() && std.bytes.starts_with(f.data[i..], "stream") {
+                if last >= 0 { holders.push(last) }
+                i += 6
+                line = false
+                space = false
+            }
+        } else {
+            if c == 10 || c == 13 { line = true; space = true } else if pdf_blank(c) { space = true } else { line = false; space = false }
+            i += 1
+        }
+    }
+    for n in holders {
+        let .Stream(s) = f.fetch(Ref { num: n, gen: f.spots[n.to_u64()].gen }, mut m) else { continue }
+        let kind = f.look(s.dict, "Type", mut m)
+        if kind.named("XRef") { f.keep_trailer(s.dict, true) } else if kind.named("ObjStm") { f.found_packed(s, n, mut m) }
+    }
+    m.unpacked.clear()
+    if f.root.num < 0 { m.error("Couldn't find trailer dictionary"); return false }
+    true
+}
+
+fn PdfFile.keep_trailer(mut f: PdfFile, d: PdfDict, checked: bool) {
+    if d.get("Root") is .Ref(r) { if !checked || r.num.to_i64() <= f.last { f.root = r; f.trailer = .Some(d.clone()) } }
+}
+
+/// Looks for `n n obj` at `i`, and files the object if it is one.
+fn PdfFile.found(mut f: PdfFile, mut i: u64, mut last: i32) {
+    let at = i
+    let n: [i32; 2] = [0; 2]
+    for k in 0u64..2 {
+        if i >= f.data.len() || !digit(f.data[i]) { return }
+        while i < f.data.len() && digit(f.data[i]) && n[k] < 100000000 { n[k] = n[k] * 10 + (f.data[i] - '0').to_i32(); i += 1 }
+        let from = i
+        while i < f.data.len() && (f.data[i] == 9 || f.data[i] == 12 || f.data[i] == ' ') { i += 1 }
+        if i == from { return }
+    }
+    if i < f.data.len() && std.bytes.starts_with(f.data[i..], "obj") { if f.file_spot(n[0], Spot { kind: .Here, at: (at - f.start).to_i64(), gen: n[1] }) { last = n[0] } }
+}
+
+fn PdfFile.file_spot(mut f: PdfFile, num: i32, s: Spot) -> bool {
+    // no file this size has as many objects
+    if num.to_u64() > f.data.len() + 1000000 { return false }
+    f.make_room(num.to_u64() + 1)
+    if f.spots[num.to_u64()].kind == .Free || s.gen >= f.spots[num.to_u64()].gen { f.spots[num.to_u64()] = s; f.last = std.num.max(f.last, num.to_i64()) }
+    true
+}
+
+fn PdfFile.found_packed(mut f: PdfFile, s: PdfStream, holder: i32, mut m: Notes) {
+    let .Int(count) = f.look(s.dict, "N", mut m) else { return }
+    if count <= 0 || count > 1000000 { return }
+    let data = f.decoded(s, mut m, 0)
+    let t = PdfText.new(data, 0, false)
+    t.start(mut m)
+    for i in 0..count {
+        let head = (t.shift(mut m), t.shift(mut m))
+        if head.0 is .Int(num) && head.1 is .Int(_) { if num >= 0 && num < 1000000 { let _ = f.file_spot(num, Spot { kind: .Packed, at: holder.to_i64(), gen: i }) } }
+    }
+}

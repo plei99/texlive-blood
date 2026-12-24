@@ -2,7 +2,7 @@
 """Runs a program from the official TeX Live and its Blood replacement on the same inputs, each in its
 own directory (a native build stands in for programs the release lacks, see refbin.sh), and compares exit status, terminal output and every file written.
 
-usage: run.py PROGRAM [-k SUBSTRING] [-v]
+usage: run.py PROGRAM [-k SUBSTRING] [-v] [--bin DIR]
 
 tools/parity/PROGRAM.py lists the cases: `cases()` yields (name, {file: contents}, arguments, environment).
 """
@@ -52,7 +52,9 @@ def main():
     ap.add_argument('program')
     ap.add_argument('-k', default='')
     ap.add_argument('-v', action='store_true', help='show whole differences')
+    ap.add_argument('--bin', default='new', help='the directory in texlive-release/bin to test')
     o = ap.parse_args()
+    BINS[1] = os.path.join(ROOT, 'texlive-release/bin', o.bin)
     cases = [c for c in importlib.import_module(o.program).cases() if o.k in c[0]]
 
     bins = BINS if os.path.exists(os.path.join(BINS[0], o.program)) else [os.path.join(ROOT, 'texlive-release/bin/ref'), BINS[1]]

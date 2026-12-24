@@ -1,0 +1,479 @@
+/// Takes pages out of PDF files and writes them as forms, with everything they refer to.
+namespace pdfparts
+
+/// A PDF file that images are taken from.
+struct Document {
+    name: str
+    f: PdfFile
+    tree: PageTree
+    notes: Notes
+    /// Its objects that were given numbers in the new file, in the order in which they came up.
+    copied: Vec<Copied> = []
+    /// Places in `copied` by reference.
+    places: Names = Names {}
+    /// How often it was asked for since it was opened, less the images written.
+    uses: i64 = 0
+    /// Encodings of replaced fonts that the current image needs; nothing for a font that has none.
+    encodings: Vec<(u64, Option<Coded>)> = []
+}
+
+struct Copied { from: Ref, number: u64, kind: CopiedKind, written: bool = false }
+
+@derive(Copy) enum CopiedKind {
+    Plain
+    /// Its place is taken by a font descriptor of pdfTeX.
+    Descriptor
+    Font(Replaced)
+}
+
+/// A font that pdfTeX has too, so that both share one font file.
+@derive(Copy) struct Replaced { descriptor: u64, encoding: u64 }
+
+/// Starts a new line, unless there is one already.
+fn new_line(mut t: Vec<u8>) { if t.len() > 0 && t[t.len() - 1] != 10 { t.push(10) } }
+
+fn copy_name(name: [u8], mut t: Vec<u8>) {
+    t.push('/')
+    for c in name {
+        if digit(c) || (c | 32 >= 'a' && c | 32 <= 'z') || c == '_' || c == '.' || c == '-' || c == '+' { t.push(c) } else { t.push('#'); push_hex(mut t, c.to_u64(), 2) }
+    }
+}
+
+fn copy_text(s: [u8], mut t: Vec<u8>) {
+    if std.bytes.find_byte(s, 0, s.len, 0) < s.len {
+        t.push('<')
+        for c in s { for h in lower_hex(c) { t.push(h) } }
+        t.push('>')
+        return
+    }
+    t.push('(')
+    for c in s {
+        if c == '(' || c == ')' || c == '\\' { t.push('\\'); t.push(c) }
+        else if c < ' ' || c > 127 { t.push('\\'); t.push('0' + c / 64); t.push('0' + c / 8 % 8); t.push('0' + c % 8) }
+        else { t.push(c) }
+    }
+    t.push(')')
+}
+
+/// A number with at most six decimals.
+fn copy_real(x: f64, mut t: Vec<u8>) {
+    if x.abs() < 0.0000005 { t.push('0'); return }
+    if x < 0.0 { t.push('-') }
+    let n = x.abs() + 0.0000005
+    let whole = n.to_i32()
+    t.push_i64(whole.to_i64())
+    let part = ((n - whole.to_f64()) * 1000000.0).to_i32()
+    if part == 0 { return }
+    let places: u64 = 6
+    while part % 10 == 0 { part /= 10; places -= 1 }
+    t.push('.')
+    let digits: [u8; 6] = [0; 6]
+    for i in 0..places { digits[places - 1 - i] = '0' + (part % 10).to_u8(); part /= 10 }
+    t.push_bytes(digits[..places])
+}
+
+fn Ref.key(r: Ref) -> [u8; 8] {
+    let k: [u8; 8] = [0; 8]
+    let (n, g) = (r.num, r.gen)
+    for i in 0..4 {
+        k[i] = (n & 255).to_u8()
+        k[4 + i] = (g & 255).to_u8()
+        n >>= 8
+        g >>= 8
+    }
+    k
+}
+
+/// The number that object `r` has in the new file, if it has one.
+fn Document.number_of(d: Document, r: Ref) -> Option<u64> { match d.places.get(r.key()) { .Some(i) => .Some(d.copied[i.to_u64()].number), .None => .None } }
+
+/// Notes that `r` is to be written too. `number` is what it is written as, or 0 for a new number.
+fn Document.include(mut d: Document, r: Ref, kind: CopiedKind, number: u64, mut out: Output) -> u64 fails { Stop } {
+    if r.num == 0 { fail out.fatal("PDF inclusion: invalid reference") }
+    if d.number_of(r) is .Some(n) { return n }
+    d.places.put(r.key(), d.copied.len().to_u32())
+    let n = if number == 0 { out.new_object() } else { number }
+    d.copied.push(Copied { from: r, number: n, kind })
+    n
+}
+
+fn Document.copy_value(mut d: Document, v: Pdf, mut t: Vec<u8>, mut out: Output) fails { Stop } {
+    match v {
+        .Bool(b) => t.push_str(if b { "true" } else { "false" })
+        .Int(n) => t.push_i64(n.to_i64())
+        .Real(x) => copy_real(x, mut t)
+        .Text(s) => copy_text(s, mut t)
+        .Name(n) => copy_name(n, mut t)
+        .Null => t.push_str("null")
+        .Array(a) => {
+            t.push('[')
+            for x in a { if !(x is .Name(_)) { t.push(' ') }; d.copy_value(x, mut t, mut out)? }
+            t.push(']')
+        }
+        .Dict(e) => { d.copy_entries(e, mut t, mut out)?; t.push_str(">>") }
+        // only in a damaged file there is one inside of another object
+        .Stream(s) => {
+            d.copy_entries(s.dict, mut t, mut out)?
+            t.push_str(">>\nstream\n")
+            t.push_bytes(d.f.raw(s))
+            t.push_str("\nendstream")
+        }
+        .Ref(r) => {
+            if r.num == 0 { fail out.fatal("PDF inclusion: reference to invalid object (is the included pdf broken?)") }
+            t.push_u64(d.include(r, .Plain, 0, mut out)?)
+            t.push_str(" 0 R")
+        }
+        _ => fail out.fatal(phrase("PDF inclusion: type <", v.type_name(), "> cannot be copied"))
+    }
+}
+
+/// A dictionary without the `>>` at its end.
+fn Document.copy_entries(mut d: Document, e: PdfDict, mut t: Vec<u8>, mut out: Output) fails { Stop } {
+    t.push_str("<<\n")
+    for i in 0..e.items.len() { d.copy_entry(e, i, mut t, mut out)? }
+}
+
+fn Document.copy_entry(mut d: Document, e: PdfDict, i: u64, mut t: Vec<u8>, mut out: Output) fails { Stop } {
+    copy_name(e.items[i].0, mut t)
+    t.push(' ')
+    d.copy_value(e.items[i].1, mut t, mut out)?
+    t.push(10)
+}
+
+/// Passes on what the reader had to say.
+fn Output.complain(mut o: Output, mut n: Notes) {
+    let log = std.mem.take(mut n.log)
+    o.errors.push_bytes(log)
+}
+
+/// Stands in for a document that is closed or lent out.
+fn no_document() -> Document {
+    Document { name: "", f: PdfFile { data: [] }, tree: PageTree { catalog: PdfDict {}, count: 0, nodes: [] }, notes: Notes {} }
+}
+
+/// The place of the open file at `path`.
+fn Parts.known_document(p: Parts, path: str) -> Option<u64> {
+    for i in 0..p.documents.len() { if p.documents[i].name == path { return .Some(i) } }
+    .None
+}
+
+fn Parts.open_document(mut p: Parts, path: str, move data: Vec<u8>, mut out: Output) -> u64 fails { Stop } {
+    let notes = Notes {}
+    let made = PdfFile.open(move data, mut notes)
+    out.complain(mut notes)
+    let .Some((f, tree)) = move made else { fail out.fatal("xpdf: reading PDF image failed") }
+    if !f.printable { fail out.fatal("xpdf: reading PDF image failed") }
+    let d = Document { name: path.clone(), f: move f, tree: move tree, notes: move notes }
+    if p.known_document("") is .Some(i) { p.documents[i] = move d; return i }
+    p.documents.push(move d)
+    p.documents.len() - 1
+}
+
+/// Finds a page of document `at` and its measures: the one of a destination `named` like that if this isn't empty, else number `page`.
+fn Parts.read_page(mut p: Parts, at: u64, page: i64, named: [u8], box: u64, error_level: i64, mut out: Output) -> Image fails { Stop } {
+    let d = std.mem.replace(mut p.documents[at], no_document())
+    let image: Option<Image> = .None
+    try { image = .Some(d.measure(p.set, page, named, box, error_level, mut out)?) } catch { _ => {} }
+    out.complain(mut d.notes)
+    p.documents[at] = move d
+    let .Some(i) = move image else { fail Stop.Fatal }
+    i.document = at
+    i
+}
+
+fn Document.measure(mut d: Document, set: Settings, page: i64, named: [u8], box: u64, error_level: i64, mut out: Output) -> Image fails { Stop } {
+    let found = d.f.version.to_f32().to_f64()
+    let wanted = (set.major.to_f64() + set.minor.to_f64() * 0.1).to_f32().to_f64()
+    if found > wanted + 0.01 && error_level >= 0 {
+        let t = std.bytes.of_str("PDF inclusion: found PDF version <")
+        push_fixed(mut t, found, 1)
+        t.push_str(">, but at most version <")
+        push_fixed(mut t, wanted, 1)
+        t.push_str("> allowed")
+        if error_level > 0 { fail out.fatal(t) }
+        out.warn(t)
+    }
+    let n = page
+    if named.len > 0 {
+        let .Some(r) = d.tree.destination(d.f, named, mut d.notes) else { fail out.fatal(phrase("PDF inclusion: invalid destination <", named, ">")) }
+        n = d.tree.find(d.f, r, mut d.notes).to_i64()
+        if n == 0 { fail out.fatal(phrase("PDF inclusion: destination is not a page <", named, ">")) }
+    } else if n <= 0 || n > d.tree.count { fail out.fatal(numbered("PDF inclusion: required page does not exist <", d.tree.count, ">")) }
+    let q = d.tree.page(d.f, mut d.notes, n.to_u64())
+    if box < 1 || box > 5 { fail out.fatal(numbered("PDF inclusion: unknown value of pagebox spec (", box.to_i64(), ")")) }
+    let a = d.tree.pages[q].boxes[box - 1]
+    Image {
+        kind: .Pdf, page: n, box, pages: d.tree.count, rotate: d.tree.pages[q].rotate, group: if d.tree.pages[q].grouped { -1 } else { 0 }
+        width: from_points(a.x2 - a.x1), height: from_points(a.y2 - a.y1), orig_x: from_points(a.x1), orig_y: from_points(a.y1)
+    }
+}
+
+/// TeX's units for a length in a PDF file, where it is counted in `f32`.
+fn from_points(x: f64) -> i64 { nearest(x.to_f32().to_f64() * (6578176.0 / 100.0)) }
+
+/// Writes the page of an image, and then what it refers to and wasn't written yet.
+fn Parts.write_page(mut p: Parts, mut k: kpath.Kpse, image: Image, object: u64, move t: Vec<u8>, mut out: Output) needs { Io } fails { Stop } {
+    let d = std.mem.replace(mut p.documents[image.document], no_document())
+    let good = true
+    p.copy_page(mut k, mut d, image, object, move t, mut out) catch { _ => good = false }
+    out.complain(mut d.notes)
+    p.documents[image.document] = move d
+    if !good { fail Stop.Fatal }
+}
+
+fn Parts.copy_page(mut p: Parts, mut k: kpath.Kpse, mut d: Document, image: Image, object: u64, move t: Vec<u8>, mut out: Output) needs { Io } fails { Stop } {
+    d.uses -= 1
+    d.encodings.clear()
+    let page = d.tree.pages[d.tree.page(d.f, mut d.notes, image.page.to_u64())].clone()
+    let hide = p.set.suppress_ptex_info
+    let key = if p.set.use_underscore || p.set.major > 1 { "/PTEX_" } else { "/PTEX." }
+    t.push_str("/Type /XObject\n/Subtype /Form\n/FormType 1\n")
+    if hide & 2 == 0 { t.push_str(key); t.push_str("FileName ("); t.push_bytes(escape_string(std.bytes.of_str(d.name))); t.push_str(")\n") }
+    if hide & 4 == 0 { t.push_str(key); t.push_str("PageNumber "); t.push_i64(image.page); t.push(10) }
+    if hide & 8 == 0 {
+        let info = match d.f.trailer { .Some(x) => x.get("Info"), .None => Pdf.Null }
+        if info is .Ref(r) { t.push_str(key); add_link(mut t, "InfoDict ", d.include(r, .Plain, 0, mut out)?) }
+    }
+    let a = page.boxes[image.box - 1]
+    if page.rotate != 0 && page.rotate % 90 == 0 {
+        out.say(numbered(", page is rotated ", page.rotate, " degrees"))
+        // the page's key turns clockwise, but the matrix the other way
+        push_numbers(mut t, "/Matrix [", match page.rotate {
+            90 => [0.0, -1.0, 1.0, 0.0, a.x1 - a.y1, a.y1 + a.x2]
+            180 => [-1.0, 0.0, 0.0, -1.0, a.x1 + a.x2, a.y1 + a.y2]
+            _ => [0.0, 1.0, -1.0, 0.0, a.x1 + a.y2, a.y1 - a.x1]
+        })
+    }
+    push_numbers(mut t, "/BBox [", [a.x1, a.y1, a.x2, a.y2])
+    let about = page.dict.get("Metadata")
+    if !(about is .Null) && !(about is .Ref(_)) { out.warn("PDF inclusion: /Metadata must be indirect object") }
+    for name in ["LastModified", "Metadata", "PieceInfo", "SeparationInfo"] {
+        let v = page.dict.get(name)
+        if v is .Null { continue }
+        new_line(mut t)
+        copy_name(std.bytes.of_str(name), mut t)
+        t.push(' ')
+        d.copy_value(v, mut t, mut out)?
+    }
+    let group = page.dict.get("Group")
+    let apart = false
+    if !(group is .Null) {
+        if p.page_group == 0 {
+            if p.set.suppress_page_group_warning == 0 { out.warn("PDF inclusion: multiple pdfs with page group included in a single page") }
+            new_line(mut t)
+            t.push_str("/Group ")
+            d.copy_value(group, mut t, mut out)?
+        } else {
+            let g = d.f.follow(group, mut d.notes, 0)
+            if !(g is .Dict(_)) { fail out.fatal("PDF inclusion: /Group dict missing") }
+            group = move g
+            apart = true
+            // the page refers to it as well
+            add_link(mut t, "/Group ", p.page_group)
+        }
+    }
+    match page.resources {
+        .None => out.warn("PDF inclusion: /Resources missing. 'This practice is not recommended' (PDF Ref)")
+        .Some(r) => {
+            new_line(mut t)
+            t.push_str("/Resources <<\n")
+            for (name, v) in r.items { let x = d.f.follow(v, mut d.notes, 0); p.copy_resource(mut k, mut d, name, x, mut t, mut out)? }
+            t.push_str(">>\n")
+        }
+    }
+    let o = d.contents(page, object, move t, mut out)?
+    out.items.push(.Object(move o))
+    // the last one first
+    let encodings = std.mem.take(mut d.encodings)
+    for i in 0..encodings.len() {
+        let (number, c) = encodings[encodings.len() - 1 - i]
+        let .Some(e) = c else { fail out.fatal("PDF inclusion: CID fonts are not supported (try to disable font replacement to fix this)") }
+        write_encoding(e.names, e.known, number, mut out)
+    }
+    if apart {
+        out.begin(2)
+        let g: Vec<u8> = []
+        d.copy_value(group, mut g, mut out)?
+        g.push(10)
+        out.put(p.page_group, 2, move g)
+        // only the first page included gives the page it is on its group
+        p.page_group = 0
+    }
+    p.write_copied(mut d, mut out)?
+}
+
+/// The numbers in a line of a dictionary, with as many decimals as matter.
+fn push_numbers(mut t: Vec<u8>, key: str, x: [f64]) {
+    t.push_str(key)
+    for i in 0..x.len {
+        if i > 0 { t.push(' ') }
+        let n: Vec<u8> = []
+        push_fixed(mut n, x[i], 8)
+        strip_zeros(mut n)
+        t.push_bytes(n)
+    }
+    t.push_str("]\n")
+}
+
+/// The form object of a page: its dictionary, begun in `t`, and what the page shows.
+fn Document.contents(mut d: Document, page: Page, object: u64, move t: Vec<u8>, mut out: Output) -> Object fails { Stop } {
+    let shown = d.f.follow(page.contents, mut d.notes, 0)
+    if shown is .Stream(s) {
+        if !(d.f.look(s.dict, "F", mut d.notes) is .Null) { fail out.fatal("PDF inclusion: Unsupported external stream") }
+        let data = d.f.raw(s)
+        t.push_str("/Length ")
+        let size = d.f.look(s.dict, "Length", mut d.notes)
+        if size is .Null { t.push_u64(data.len()) } else { d.copy_value(size, mut t, mut out)? }
+        t.push(10)
+        for key in ["Filter", "DecodeParms"] {
+            let v = d.f.look(s.dict, key, mut d.notes)
+            if v is .Null { break }
+            copy_name(std.bytes.of_str(key), mut t)
+            t.push(' ')
+            d.copy_value(v, mut t, mut out)?
+            t.push(10)
+        }
+        return Object { number: object, body: move t, copied: .Some(move data) }
+    }
+    let all: Vec<u8> = []
+    if shown is .Array(a) {
+        for i in 0..a.len() {
+            let part: Vec<u8> = if d.f.follow(a[i], mut d.notes, 0) is .Stream(s) { d.f.decoded(s, mut d.notes, 0) } else { [] }
+            all.push_bytes(part)
+            if i + 1 < a.len() && (part.len() == 0 || part[part.len() - 1] != 10) { all.push(10) }
+        }
+    }
+    Object { number: object, body: move t, data: .Some(move all) }
+}
+
+fn Parts.copy_resource(mut p: Parts, mut k: kpath.Kpse, mut d: Document, key: [u8], v: Pdf, mut t: Vec<u8>, mut out: Output) needs { Io } fails { Stop } {
+    match key.to_str() ?? "" {
+        "Font" => {
+            let .Dict(fonts) = v else { fail out.fatal(phrase("PDF inclusion: invalid font resources dict type <", v.type_name(), ">")) }
+            t.push_str("/Font << ")
+            for (tag, x) in fonts.items {
+                copy_name(tag, mut t)
+                t.push(' ')
+                match x {
+                    .Ref(r) => p.copy_font(mut k, mut d, r, mut t, mut out)?
+                    .Dict(_) => d.copy_value(x, mut t, mut out)?
+                    _ => fail out.fatal(phrase("PDF inclusion: invalid font in reference type <", x.type_name(), ">"))
+                }
+            }
+            t.push_str(">>\n")
+        }
+        "ProcSet" => {
+            let .Array(a) = v else { fail out.fatal(phrase("PDF inclusion: invalid ProcSet array type <", v.type_name(), ">")) }
+            t.push_str("/ProcSet [ ")
+            for x in a {
+                let .Name(n) = x else { fail out.fatal(phrase("PDF inclusion: invalid ProcSet entry type <", x.type_name(), ">")) }
+                copy_name(n, mut t)
+                t.push(' ')
+            }
+            t.push_str("]\n")
+        }
+        name => {
+            let what = if name == "Subtype" { if v is .Name(_) { "" } else { "PDF inclusion: Subtype in Resources dict is not a name (key '" } }
+                else if v is .Dict(_) { "" } else { "PDF inclusion: invalid other resource which is no dict (key '" }
+            if what != "" {
+                let m = phrase(what, key, "', type <")
+                m.push_str(v.type_name())
+                m.push_str(">); ignored.")
+                out.warn(m)
+                return
+            }
+            copy_name(key, mut t)
+            t.push(' ')
+            d.copy_value(v, mut t, mut out)?
+        }
+    }
+}
+
+/// Refers to a font of the page. If pdfTeX has the same font, that is used in its place.
+fn Parts.copy_font(mut p: Parts, mut k: kpath.Kpse, mut d: Document, r: Ref, mut t: Vec<u8>, mut out: Output) needs { Io } fails { Stop } {
+    let n = d.number_of(r)
+    if n is .None && p.set.copy_fonts == 0 { n = p.replace_font(mut k, mut d, r, mut out)? }
+    if n is .Some(x) { t.push_u64(x); t.push_str(" 0 R ") } else { d.copy_value(.Ref(r), mut t, mut out)? }
+}
+
+fn Parts.replace_font(mut p: Parts, mut k: kpath.Kpse, mut d: Document, r: Ref, mut out: Output) -> Option<u64> needs { Io } fails { Stop } {
+    let .Dict(font) = d.f.fetch(r, mut d.notes) else { return .None }
+    if !d.f.look(font, "Subtype", mut d.notes).named("Type1") { return .None }
+    let .Name(name) = d.f.look(font, "BaseFont", mut d.notes) else { return .None }
+    let .Ref(at) = font.get("FontDescriptor") else { return .None }
+    let .Dict(about) = d.f.fetch(at, mut d.notes) else { return .None }
+    if !(d.f.look(about, "FontFile", mut d.notes) is .Stream(_)) {
+        let .Stream(s) = d.f.look(about, "FontFile3", mut d.notes) else { return .None }
+        if !d.f.look(s.dict, "Subtype", mut d.notes).named("Type1C") { return .None }
+    }
+    let .Some(entry) = p.look_up_ps(mut k, name, mut out)? else { return .None }
+    let stem = d.f.look(about, "StemV", mut d.notes).number() ?? 0.0
+    let i = p.descriptor_for(entry, nearest(stem), mut out)
+    let glyphs = d.f.look(about, "CharSet", mut d.notes)
+    if glyphs is .Text(s) && p.maps.entries[entry.to_u64()].subset { add_glyphs(before_nul(s), mut p.descriptors[i].glyphs) } else { p.descriptors[i].all_glyphs = true }
+    let _ = d.include(at, .Descriptor, p.descriptors[i].object, mut out)?
+    let coded = d.f.font_encoding(font, mut d.notes)
+    let encoding = out.new_object()
+    d.encodings.push((encoding, move coded))
+    .Some(d.include(r, .Font(Replaced { descriptor: i, encoding }), 0, mut out)?)
+}
+
+/// The descriptor of a font in the map, made if no font needed it yet.
+fn Parts.descriptor_for(mut p: Parts, entry: u32, stem: i64, mut out: Output) -> u64 {
+    if p.find_descriptor(entry) is .Some(i) { return i }
+    p.maps.use_entry(entry)
+    let e = p.maps.entries[entry.to_u64()]
+    let f = Descriptor { entry, file: e.file.of(p.maps.text).to_vec(), name: e.ps.of(p.maps.text).to_vec(), object: out.new_object() }
+    f.dims.set(STEM, stem.to_i32())
+    p.descriptor_places.put(p.descriptor_key(entry), p.descriptors.len().to_u32())
+    p.descriptors.push(move f)
+    p.descriptors.len() - 1
+}
+
+/// Adds the names in a list like `/a/b /c`.
+fn add_glyphs(s: [u8], mut glyphs: Sorted) {
+    let at = after_blanks(s, 0) + 1
+    while at < s.len {
+        let to = at
+        while to < s.len && s[to] != '/' && !blank(s[to]) { to += 1 }
+        let _ = glyphs.add(s[at..to])
+        at = after_blanks(s, to) + 1
+    }
+}
+
+/// Writes the objects whose turn hasn't come yet, and those that they refer to.
+fn Parts.write_copied(mut p: Parts, mut d: Document, mut out: Output) fails { Stop } {
+    let i: u64 = 0
+    while i < d.copied.len() {
+        let (r, number, kind, written) = (d.copied[i].from, d.copied[i].number, d.copied[i].kind, d.copied[i].written)
+        d.copied[i].written = true
+        i += 1
+        if written || kind is .Descriptor { continue }
+        let v = d.f.fetch(r, mut d.notes)
+        let t: Vec<u8> = []
+        if v is .Stream(s) {
+            d.copy_entries(s.dict, mut t, mut out)?
+            out.items.push(.Object(Object { number, body: move t, copied: .Some(d.f.raw(s)) }))
+            continue
+        }
+        out.begin(2)
+        if kind is .Font(x) {
+            let .Dict(font) = v else { fail out.fatal(phrase("PDF inclusion: invalid dict type <", v.type_name(), ">")) }
+            t.push_str("<<\n")
+            for j in 0..font.items.len() {
+                let key = font.items[j].0
+                if std.bytes.starts_with(key, "FontDescriptor") || std.bytes.starts_with(key, "BaseFont") || std.bytes.starts_with(key, "Encoding") { continue }
+                d.copy_entry(font, j, mut t, mut out)?
+            }
+            let f = p.descriptors[x.descriptor]
+            add_link(mut t, "/FontDescriptor ", f.object)
+            let name = f.name_object
+            if name == 0 { name = out.new_object(); p.descriptors[x.descriptor].name_object = name }
+            add_link(mut t, "/BaseFont ", name)
+            add_link(mut t, "/Encoding ", x.encoding)
+            t.push_str(">>")
+        } else { d.copy_value(v, mut t, mut out)? }
+        t.push(10)
+        out.put(number, 2, move t)
+    }
+}

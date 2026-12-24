@@ -1,23 +1,737 @@
 /// SyncTeX: a map from places on the pages to lines of the source.
 namespace engine
 
+const SYNCTEX_VERSION: i32 = 1
+const SYNCTEX_ONE_INCH: i32 = 4736287
+
+@derive(Copy, Eq) enum SyncRecorder { None, Kern }
+
 struct Synctex {
+    /// Fast guard checked by the ship-out loops.
     on: bool = false
     /// `-synctex` on the command line.
     asked: Option<i32> = .None
+    option_read: bool = false
+    content_ready: bool = false
+    off: bool = false
+    no_gz: bool = false
+    not_void: bool = false
+    warned: bool = false
+    quoted: bool = false
+    output_p: bool = false
+    open: bool = false
+    busy: Sink = Sink {}
+    busy_name: str = ""
+    root_name: Option<str> = .None
+    tag_counter: u32 = 0
+    count: i32 = 0
+    node: u64 = 0
+    recorder: SyncRecorder = .None
+    tag: i32 = 0
+    line: i32 = 0
+    curh: i32 = 0
+    curv: i32 = 0
+    magnification: i32 = 0
+    unit: i32 = 1
+    total_length: i32 = 0
+    options: i32 = 0
+    lastv: i32 = -1
+    form_depth: i32 = 0
+    pdf_output_value: i32 = 0
+    pdf_cur_form: i32 = 0
+    rule_w: i32 = 0
+    rule_h: i32 = 0
+    rule_d: i32 = 0
+    buf: Vec<u8> = []
 }
 
-fn Tex.synctex_begin(mut t: Tex) needs { Io } {}
-fn Tex.synctex_end(mut t: Tex) needs { Io } {}
-fn Tex.synctex_start_input(mut t: Tex) needs { Io } {}
-fn Tex.synctex_sheet(mut t: Tex, mag: i32) needs { Io } {}
-fn Tex.synctex_end_sheet(mut t: Tex) needs { Io } {}
-fn Tex.synctex_hlist(mut t: Tex, box: u64) needs { Io } {}
-fn Tex.synctex_end_hlist(mut t: Tex, box: u64) needs { Io } {}
-fn Tex.synctex_vlist(mut t: Tex, box: u64) needs { Io } {}
-fn Tex.synctex_end_vlist(mut t: Tex, box: u64) needs { Io } {}
-fn Tex.synctex_void_box(mut t: Tex, p: u64, box: u64) needs { Io } {}
-fn Tex.synctex_rule_or_glue(mut t: Tex, p: u64, box: u64) needs { Io } {}
-fn Tex.synctex_kern(mut t: Tex, p: u64, box: u64) needs { Io } {}
-fn Tex.synctex_math(mut t: Tex, p: u64, box: u64) needs { Io } {}
-fn Tex.synctex_current(mut t: Tex) needs { Io } {}
+fn Synctex.end(move s: Synctex) needs { std.sys.Fs } {
+    let Synctex { busy, .. } = move s
+    (move busy).end()
+}
+
+@inline fn Synctex.no_gz_aux_name(s: Synctex) -> bool { s.no_gz || (s.options & 2) != 0 }
+@inline fn Synctex.with_forms(s: Synctex) -> bool { (s.options & 4) != 0 }
+@inline fn Synctex.h_compress(s: Synctex) -> bool { (s.options & 8) != 0 }
+@inline fn Synctex.should_compress_v(s: Synctex) -> bool { s.h_compress() && s.lastv == s.curv }
+
+/// Whether SyncTeX may record nodes (used to avoid sharing hboxes whose rules need fresh copy tags).
+@inline fn Tex.synctex_active(t: Tex) -> bool { t.sizes.synctex && !t.synctex.off && (t.synctex.open || t.par(SYNCTEX) != 0) }
+
+fn Synctex.scale(s: Synctex, v: i32) -> i32 { if s.unit == 1 { v } else { v / s.unit } }
+
+/// Decodes a TeX string through `xchr`.
+fn Tex.synctex_str(t: Tex, id: u64) -> str {
+    if id == 0 { return "" }
+    let src = t.text(id)
+    let out: Vec<u8> = Vec.with_capacity(src.len)
+    for c in src { out.push(t.xchr[c.to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Appends a signed 32-bit decimal integer directly into `b`.
+@overflow(wrap) fn push_i32(mut b: Vec<u8>, v: i32) {
+    let x: u64 = if v < 0 { b.push('-'); (0i64 - v.to_i64()).to_u64() } else { v.to_u64() }
+    if x < 10 { b.push((48u64 + x).to_u8()); return }
+    let digits: [u8; 12] = [0; 12]
+    let n: u64 = 0
+    while x > 0 { digits[n] = (48u64 + x % 10).to_u8(); x /= 10; n += 1 }
+    while n > 0 { n -= 1; b.push(digits[n]) }
+}
+
+/// Compresses `raw` as a gzip stream identical to zlib's `gzopen(..., "wb")` on macOS.
+fn synctex_gzip(raw: [u8]) -> Vec<u8> {
+    let z = flate.deflate(raw, 6)
+    let out: Vec<u8> = Vec.with_capacity(z.len() + 12)
+    out.push_bytes([0x1Fu8, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13])
+    out.push_bytes(z[2..z.len() - 4])
+    out.push_u32_le(std.hash.crc32_from(0u32, raw))
+    out.push_u32_le((raw.len & 0xFFFFFFFF).to_u32())
+    out
+}
+
+/// Reads `-synctex` once and initializes `\synctex`.
+@overflow(wrap) fn Tex.synctex_read_option(mut t: Tex) {
+    if !t.sizes.synctex { t.synctex.off = true; t.synctex.option_read = true; return }
+    if t.synctex.option_read { return }
+    match t.synctex.asked {
+        .None => t.set_par(SYNCTEX, 0)
+        .Some(0) => { t.synctex.off = true; t.set_par(SYNCTEX, 0) }
+        .Some(opt) => {
+            if opt < 0 { t.synctex.no_gz = true; t.synctex.options = 0 - opt }
+            else { t.synctex.no_gz = false; t.synctex.options = opt }
+            t.set_par(SYNCTEX, opt | 1)
+        }
+    }
+    t.synctex.option_read = true
+}
+
+fn Tex.synctex_begin(mut t: Tex) needs { Io } {
+    t.synctex_read_option()
+}
+
+/// Closes and removes the working file, and disables SyncTeX for the rest of the run.
+fn Tex.synctex_abort(mut t: Tex) needs { Io } {
+    if !t.sizes.synctex { return }
+    if t.synctex.open {
+        t.synctex.busy.waiting.clear()
+        t.synctex.busy.close()
+        t.synctex.open = false
+        try { std.sys.Fs.remove(t.synctex.busy_name)? } catch { _ => () }
+        t.synctex.busy_name = ""
+    }
+    t.synctex.root_name = .None
+    t.synctex.buf.clear()
+    t.synctex.off = true
+    t.synctex.on = false
+}
+
+fn Tex.synctex_current_name(t: Tex) -> str needs { Io } {
+    let raw = t.synctex_str(t.sources[t.in_open].full_name)
+    if raw.is_empty() { return "" }
+    if kpath.absolute(raw, false) { return raw }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { _ => "." }
+    "$cwd/$raw"
+}
+
+fn Tex.synctex_record_preamble(mut t: Tex) {
+    let ver = if t.synctex.options > SYNCTEX_VERSION { t.synctex.options } else { SYNCTEX_VERSION }
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push_str("SyncTeX Version:")
+    push_i32(mut t.synctex.buf, ver)
+    t.synctex.buf.push('\n')
+    t.synctex.total_length = (t.synctex.buf.len() - before).to_i32()
+}
+
+fn Tex.synctex_record_input(mut t: Tex, tag: i32, name: str) {
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push_str("Input:")
+    push_i32(mut t.synctex.buf, tag)
+    t.synctex.buf.push(':')
+    t.synctex.buf.push_str(name)
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+}
+
+fn Tex.synctex_record_settings(mut t: Tex) {
+    if !t.synctex.open { return }
+    let is_pdf = t.synctex.pdf_output_value > 0
+    let off = if is_pdf { 0 } else { t.synctex.scale(SYNCTEX_ONE_INCH) }
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push_str("Output:")
+    t.synctex.buf.push_str(if is_pdf { "pdf" } else { "dvi" })
+    t.synctex.buf.push_str("\nMagnification:")
+    push_i32(mut t.synctex.buf, t.synctex.magnification)
+    t.synctex.buf.push_str("\nUnit:")
+    push_i32(mut t.synctex.buf, t.synctex.unit)
+    t.synctex.buf.push_str("\nX Offset:")
+    push_i32(mut t.synctex.buf, off)
+    t.synctex.buf.push_str("\nY Offset:")
+    push_i32(mut t.synctex.buf, off)
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+}
+
+fn Tex.synctex_record_content(mut t: Tex) {
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push_str("Content:\n")
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+}
+
+fn Tex.synctex_record_anchor(mut t: Tex) {
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push('!')
+    push_i32(mut t.synctex.buf, t.synctex.total_length)
+    t.synctex.buf.push('\n')
+    t.synctex.total_length = (t.synctex.buf.len() - before).to_i32()
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_record_sheet(mut t: Tex, sheet: i32) {
+    t.synctex_record_anchor()
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push('{')
+    push_i32(mut t.synctex.buf, sheet)
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_record_teehs(mut t: Tex, sheet: i32) {
+    t.synctex_record_anchor()
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push('}')
+    push_i32(mut t.synctex.buf, sheet)
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_record_postamble(mut t: Tex) {
+    t.synctex_record_anchor()
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push_str("Postamble:\nCount:")
+    push_i32(mut t.synctex.buf, t.synctex.count)
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+    t.synctex_record_anchor()
+    let after = t.synctex.buf.len()
+    t.synctex.buf.push_str("Post scriptum:\n")
+    t.synctex.total_length += (t.synctex.buf.len() - after).to_i32()
+}
+
+/// Ensures the `(busy)` file is open and its preamble + root input are recorded.
+fn Tex.synctex_dot_open(mut t: Tex) -> bool needs { Io } {
+    if !t.sizes.synctex || t.synctex.off || t.par(SYNCTEX) == 0 { return false }
+    if t.synctex.open { return true }
+    t.synctex_read_option()
+    let job = t.synctex_str(t.job_name)
+    if job.is_empty() {
+        t.term.push_str("\nSyncTeX information: no synchronization with keyboard input\n")
+        t.synctex_abort()
+        return false
+    }
+    let name: Vec<u8> = []
+    if !t.output_dir.is_empty() && !kpath.absolute(job, false) {
+        t.synctex.output_p = true
+        name.push_str(t.output_dir)
+        name.push('/')
+    }
+    if job.len() >= 2 && job.byte(0) == '"' && job.byte(job.len() - 1) == '"' {
+        t.synctex.quoted = true
+        name.push_str(job[1..job.len() - 1])
+    } else {
+        t.synctex.quoted = false
+        name.push_str(job)
+    }
+    name.push_str(".synctex(busy)")
+    let busy_name = std.text.from_utf8_lossy(name)
+    if !t.synctex.busy.create(busy_name) {
+        t.synctex_abort()
+        return false
+    }
+    t.synctex.open = true
+    t.synctex.busy_name = busy_name
+    t.synctex_record_preamble()
+    if t.synctex.magnification == 0 { t.synctex.magnification = 1000 }
+    t.synctex.unit = 1
+    if std.mem.take(mut t.synctex.root_name) is .Some(root) {
+        t.synctex_record_input(1, root)
+    }
+    t.synctex.count = 0
+    true
+}
+
+fn Tex.synctex_prepare_content(mut t: Tex) -> bool needs { Io } {
+    if t.synctex.content_ready { return t.synctex.open }
+    if t.synctex_dot_open() {
+        t.synctex_record_settings()
+        t.synctex_record_content()
+        t.synctex.content_ready = true
+        return true
+    }
+    t.synctex_abort()
+    false
+}
+
+fn Tex.synctex_start_input(mut t: Tex) needs { Io } {
+    if !t.sizes.synctex { return }
+    t.synctex_read_option()
+    if t.synctex.off { return }
+    if t.synctex.tag_counter == 0xFFFFFFFFu32 {
+        t.input.synctex_tag = 0
+        return
+    }
+    t.synctex.tag_counter += 1
+    let tag = t.synctex.tag_counter.to_i32()
+    t.input.synctex_tag = tag
+    if t.synctex.tag_counter == 1 {
+        let name = t.synctex_current_name()
+        t.synctex.root_name = .Some(if name.is_empty() { "texput" } else { name })
+        return
+    }
+    if t.synctex.open || t.synctex_dot_open() {
+        let name = t.synctex_current_name()
+        t.synctex_record_input(tag, name)
+    }
+}
+
+fn Tex.synctex_warn_disabled(mut t: Tex) {
+    if t.par(SYNCTEX) != 0 && !t.synctex.warned {
+        t.synctex.warned = true
+        t.term.push_str("\nSyncTeX warning: Synchronization was disabled from\nthe command line with -synctex=0\nChanging the value of \\synctex has no effect.")
+    }
+}
+
+fn Tex.synctex_sheet(mut t: Tex, mag: i32) needs { Io } {
+    if !t.sizes.synctex { return }
+    t.synctex.pdf_output_value = t.par(PDFOUTPUT)
+    if t.synctex.off {
+        t.synctex_warn_disabled()
+        t.synctex.on = false
+        return
+    }
+    if t.total_pages == 0 && mag > 0 { t.synctex.magnification = mag }
+    if t.synctex_prepare_content() {
+        t.synctex_record_sheet((t.total_pages + 1).to_i32())
+    }
+    t.synctex.on = t.synctex.open && !t.synctex.off && t.par(SYNCTEX) != 0
+}
+
+fn Tex.synctex_end_sheet(mut t: Tex) needs { Io } {
+    if !t.sizes.synctex { return }
+    t.synctex.on = false
+    if t.synctex.off || !t.synctex.open { return }
+    t.synctex_record_teehs(t.total_pages.to_i32())
+}
+
+fn Tex.synctex_pdfxform(mut t: Tex, p: u64, cur_form: i32) needs { Io } {
+    if !t.sizes.synctex { return }
+    t.synctex.pdf_output_value = t.par(PDFOUTPUT)
+    t.synctex.pdf_cur_form = cur_form
+    if t.synctex.off {
+        t.synctex_warn_disabled()
+        t.synctex.on = false
+        return
+    }
+    if t.synctex_prepare_content() {
+        if !t.synctex_ignore_box() {
+            t.synctex.form_depth += 1
+            if t.synctex.with_forms() {
+                let before = t.synctex.buf.len()
+                t.synctex.buf.push('<')
+                push_i32(mut t.synctex.buf, cur_form)
+                t.synctex.buf.push('\n')
+                t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+                t.synctex.count += 1
+            }
+        }
+    }
+    t.synctex.on = t.synctex.open && !t.synctex.off && t.par(SYNCTEX) != 0
+}
+
+fn Tex.synctex_end_pdfxform(mut t: Tex) needs { Io } {
+    if !t.sizes.synctex || !t.synctex.open { return }
+    t.synctex_record_anchor()
+    t.synctex.form_depth -= 1
+    if t.synctex.with_forms() {
+        let before = t.synctex.buf.len()
+        t.synctex.buf.push_str(">\n")
+        t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+        t.synctex.count += 1
+    }
+    t.synctex.on = t.synctex.open && !t.synctex.off && t.par(SYNCTEX) != 0
+}
+
+fn Tex.synctex_pdfrefxform(mut t: Tex, objnum: i32) needs { Io } {
+    if !t.sizes.synctex || !t.synctex.open { return }
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    if t.synctex_ignore_box() { return }
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push('f')
+    push_i32(mut t.synctex.buf, objnum)
+    t.synctex.buf.push(':')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.cur_h))
+    t.synctex.buf.push(',')
+    if t.synctex.should_compress_v() {
+        t.synctex.buf.push('=')
+    } else {
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.cur_v))
+        t.synctex.lastv = t.cur_v
+    }
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+    t.synctex.count += 1
+}
+
+@inline fn Tex.synctex_ignore_box(t: Tex) -> bool {
+    t.synctex.off || t.par(SYNCTEX) == 0 || !t.synctex.open || (t.synctex.form_depth > 0 && !t.synctex.with_forms())
+}
+
+@inline fn Tex.sync_tag(t: Tex, p: u64, size: u64) -> i32 { t.int(p + size - 2) }
+@inline fn Tex.sync_line(t: Tex, p: u64, size: u64) -> i32 { t.int(p + size - 1) }
+
+/// Writes `<kind><tag>,<line>:<curh>,<curv|=>:<w>,<h>,<d>\n`.
+fn Tex.synctex_record_box(mut t: Tex, kind: u8, p: u64) {
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push(kind)
+    push_i32(mut t.synctex.buf, t.sync_tag(p, t.sizes.box))
+    t.synctex.buf.push(',')
+    push_i32(mut t.synctex.buf, t.sync_line(p, t.sizes.box))
+    t.synctex.buf.push(':')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curh))
+    t.synctex.buf.push(',')
+    if t.synctex.should_compress_v() {
+        t.synctex.buf.push('=')
+    } else {
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curv))
+        t.synctex.lastv = t.synctex.curv
+    }
+    t.synctex.buf.push(':')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.width(p)))
+    t.synctex.buf.push(',')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.height(p)))
+    t.synctex.buf.push(',')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.depth(p)))
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_record_kern_width(mut t: Tex, p: u64, w: i32) {
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push('k')
+    push_i32(mut t.synctex.buf, t.sync_tag(p, t.sizes.medium))
+    t.synctex.buf.push(',')
+    push_i32(mut t.synctex.buf, t.sync_line(p, t.sizes.medium))
+    t.synctex.buf.push(':')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curh))
+    t.synctex.buf.push(',')
+    if t.synctex.should_compress_v() {
+        t.synctex.buf.push('=')
+    } else {
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curv))
+        t.synctex.lastv = t.synctex.curv
+    }
+    t.synctex.buf.push(':')
+    push_i32(mut t.synctex.buf, t.synctex.scale(w))
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_record_kern_node(mut t: Tex, p: u64) { t.synctex_record_kern_width(p, t.width(p)) }
+
+/// Records a set glue node that e-TeX would have frozen into a kern of width `w` if not shared.
+fn Tex.synctex_frozen_glue(mut t: Tex, p: u64, w: i32) needs { Io } {
+    if t.synctex.off || t.par(SYNCTEX) == 0 || !t.synctex.open { return }
+    let tag = t.sync_tag(p, t.sizes.medium)
+    let line = t.sync_line(p, t.sizes.medium)
+    if tag <= 0 || line <= 0 { return }
+    t.synctex.node = p
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.recorder = .None
+    t.synctex.tag = tag
+    t.synctex.line = line
+    t.synctex_record_kern_width(p, w)
+}
+
+fn Tex.synctex_flush_recorder(mut t: Tex) {
+    if t.synctex.recorder == .Kern {
+        let p = t.synctex.node
+        t.synctex_record_kern_node(p)
+    }
+}
+
+fn Tex.synctex_hlist(mut t: Tex, box: u64) needs { Io } {
+    if t.synctex_ignore_box() { return }
+    t.synctex.node = box
+    t.synctex.tag = t.sync_tag(box, t.sizes.box)
+    t.synctex.line = t.sync_line(box, t.sizes.box)
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.recorder = .None
+    t.synctex.not_void = true
+    t.synctex_record_box('(', box)
+}
+
+fn Tex.synctex_end_hlist(mut t: Tex, box: u64) needs { Io } {
+    if t.synctex_ignore_box() { return }
+    t.synctex.node = box
+    t.synctex.tag = t.sync_tag(box, t.sizes.box)
+    t.synctex.line = t.sync_line(box, t.sizes.box)
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.recorder = .None
+    t.synctex.buf.push_str(")\n")
+    t.synctex.total_length += 2
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_vlist(mut t: Tex, box: u64) needs { Io } {
+    if t.synctex_ignore_box() { return }
+    t.synctex.node = box
+    t.synctex.recorder = .None
+    t.synctex.tag = t.sync_tag(box, t.sizes.box)
+    t.synctex.line = t.sync_line(box, t.sizes.box)
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.not_void = true
+    t.synctex_record_box('[', box)
+}
+
+fn Tex.synctex_end_vlist(mut t: Tex, box: u64) needs { Io } {
+    if t.synctex_ignore_box() { return }
+    t.synctex.node = box
+    t.synctex.tag = t.sync_tag(box, t.sizes.box)
+    t.synctex.line = t.sync_line(box, t.sizes.box)
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.recorder = .None
+    t.synctex.buf.push_str("]\n")
+    t.synctex.total_length += 2
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_void_box(mut t: Tex, p: u64, box: u64) needs { Io } {
+    if t.synctex_ignore_box() { return }
+    let is_v = t.typ(p) == VLIST
+    if !is_v { t.synctex_flush_recorder() }
+    t.synctex.node = p
+    t.synctex.tag = t.sync_tag(p, t.sizes.box)
+    t.synctex.line = t.sync_line(p, t.sizes.box)
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.recorder = .None
+    t.synctex_record_box(if is_v { 'v' } else { 'h' }, p)
+}
+
+fn Tex.synctex_rule_or_glue(mut t: Tex, p: u64, box: u64) needs { Io } {
+    if t.synctex.off || t.par(SYNCTEX) == 0 || !t.synctex.open { return }
+    let kind = t.typ(p)
+    let size = if kind == RULE { t.sizes.rule } else if kind == GLUE || kind == KERN_NODE { t.sizes.medium } else { return }
+    let tag = t.sync_tag(p, size)
+    let line = t.sync_line(p, size)
+    if tag <= 0 || line <= 0 { return }
+    t.synctex.node = p
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.recorder = .None
+    t.synctex.tag = tag
+    t.synctex.line = line
+    if kind == RULE {
+        let before = t.synctex.buf.len()
+        t.synctex.buf.push('r')
+        push_i32(mut t.synctex.buf, tag)
+        t.synctex.buf.push(',')
+        push_i32(mut t.synctex.buf, line)
+        t.synctex.buf.push(':')
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curh))
+        t.synctex.buf.push(',')
+        if t.synctex.should_compress_v() {
+            t.synctex.buf.push('=')
+        } else {
+            push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curv))
+            t.synctex.lastv = t.synctex.curv
+        }
+        t.synctex.buf.push(':')
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.rule_w))
+        t.synctex.buf.push(',')
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.rule_h))
+        t.synctex.buf.push(',')
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.rule_d))
+        t.synctex.buf.push('\n')
+        t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+        t.synctex.count += 1
+    } else if kind == GLUE {
+        let before = t.synctex.buf.len()
+        t.synctex.buf.push('g')
+        push_i32(mut t.synctex.buf, tag)
+        t.synctex.buf.push(',')
+        push_i32(mut t.synctex.buf, line)
+        t.synctex.buf.push(':')
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curh))
+        t.synctex.buf.push(',')
+        if t.synctex.should_compress_v() {
+            t.synctex.buf.push('=')
+        } else {
+            push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curv))
+            t.synctex.lastv = t.synctex.curv
+        }
+        t.synctex.buf.push('\n')
+        t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+        t.synctex.count += 1
+    } else {
+        t.synctex_record_kern_node(p)
+    }
+}
+
+fn Tex.synctex_kern(mut t: Tex, p: u64, box: u64) needs { Io } {
+    if t.synctex.off || t.par(SYNCTEX) == 0 || !t.synctex.open { return }
+    let tag = t.sync_tag(p, t.sizes.medium)
+    let line = t.sync_line(p, t.sizes.medium)
+    if tag <= 0 || line <= 0 { return }
+    let changed = t.synctex.node == 0 || tag != t.synctex.tag || line != t.synctex.line
+    if changed {
+        t.synctex_flush_recorder()
+        let first = t.synctex.node == box
+        t.synctex.node = p
+        t.synctex.tag = tag
+        t.synctex.line = line
+        if first {
+            t.synctex.recorder = .Kern
+        } else {
+            t.synctex.recorder = .None
+            t.synctex_record_kern_node(p)
+        }
+    } else {
+        t.synctex.node = p
+        t.synctex.tag = tag
+        t.synctex.line = line
+        t.synctex.recorder = .Kern
+    }
+}
+
+fn Tex.synctex_math(mut t: Tex, p: u64, box: u64) needs { Io } {
+    if t.synctex_ignore_box() { return }
+    let tag = t.sync_tag(p, t.sizes.medium)
+    let line = t.sync_line(p, t.sizes.medium)
+    if t.synctex.recorder != .None && (t.synctex.node == 0 || tag != t.synctex.tag || line != t.synctex.line) {
+        t.synctex_flush_recorder()
+    }
+    t.synctex.node = p
+    t.synctex.tag = tag
+    t.synctex.line = line
+    t.synctex.curh = t.cur_h
+    t.synctex.curv = t.cur_v
+    t.synctex.recorder = .None
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push('$')
+    push_i32(mut t.synctex.buf, tag)
+    t.synctex.buf.push(',')
+    push_i32(mut t.synctex.buf, line)
+    t.synctex.buf.push(':')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curh))
+    t.synctex.buf.push(',')
+    if t.synctex.should_compress_v() {
+        t.synctex.buf.push('=')
+    } else {
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.synctex.curv))
+        t.synctex.lastv = t.synctex.curv
+    }
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+    t.synctex.count += 1
+}
+
+fn Tex.synctex_current(mut t: Tex) needs { Io } {
+    if t.synctex.off || t.par(SYNCTEX) == 0 || !t.synctex.open { return }
+    let before = t.synctex.buf.len()
+    t.synctex.buf.push('x')
+    push_i32(mut t.synctex.buf, t.synctex.tag)
+    t.synctex.buf.push(',')
+    push_i32(mut t.synctex.buf, t.synctex.line)
+    t.synctex.buf.push(':')
+    push_i32(mut t.synctex.buf, t.synctex.scale(t.cur_h))
+    t.synctex.buf.push(',')
+    if t.synctex.should_compress_v() {
+        t.synctex.buf.push('=')
+    } else {
+        push_i32(mut t.synctex.buf, t.synctex.scale(t.cur_v))
+        t.synctex.lastv = t.cur_v
+    }
+    t.synctex.buf.push('\n')
+    t.synctex.total_length += (t.synctex.buf.len() - before).to_i32()
+}
+
+/// Closes and renames the SyncTeX file on completion, or cleans up stale ones.
+fn Tex.synctex_end(mut t: Tex) needs { Io } {
+    if !t.sizes.synctex { return }
+    if t.log_opened && t.log_name != 0 {
+        let log = t.synctex_str(t.log_name)
+        let stem = match std.bytes.rfind_byte(log, '.') { .Some(i) => log[..i].clone(), .None => log.clone() }
+        let base = "${stem}.synctex"
+        let real = base.clone()
+        if !t.synctex.no_gz {
+            try { std.sys.Fs.remove(base)? } catch { _ => () }
+            if !t.synctex.no_gz_aux_name() { real = "${base}.gz" }
+        }
+        try { std.sys.Fs.remove(real)? } catch { e =>
+            if e.kind == .Denied { std.sys.Stdio.eprintln("SyncTeX: Can't remove $real (file is open or read only)") }
+        }
+        if t.synctex.open {
+            if t.synctex.not_void {
+                t.synctex_record_postamble()
+                if t.synctex.no_gz {
+                    if t.synctex.busy.fd is .Some(fd) {
+                        try { std.sys.Fs.write_all(fd, t.synctex.buf)? } catch { _ => () }
+                    }
+                } else {
+                    let gz = synctex_gzip(t.synctex.buf)
+                    if t.synctex.busy.fd is .Some(fd) {
+                        try { std.sys.Fs.write_all(fd, gz)? } catch { _ => () }
+                    }
+                }
+                t.synctex.busy.waiting.clear()
+                t.synctex.busy.close()
+                t.synctex.open = false
+                let renamed = try { std.sys.Fs.rename(t.synctex.busy_name, real)?; true } catch { _ => false }
+                if renamed {
+                    if t.interaction > BATCH_MODE {
+                        if t.synctex.quoted {
+                            t.term.push_str("\nSyncTeX written on \"$real\"")
+                        } else {
+                            t.term.push_str("\nSyncTeX written on $real.")
+                        }
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("SyncTeX: Can't rename ${t.synctex.busy_name} to $real")
+                    try { std.sys.Fs.remove(t.synctex.busy_name)? } catch { _ => () }
+                }
+            } else {
+                t.synctex.busy.waiting.clear()
+                t.synctex.busy.close()
+                t.synctex.open = false
+                try { std.sys.Fs.remove(t.synctex.busy_name)? } catch { _ => () }
+            }
+        }
+        if t.synctex.no_gz || t.synctex.no_gz_aux_name() {
+            try { std.sys.Fs.remove("${real}.gz")? } catch { _ => () }
+        }
+    } else if t.job_name != 0 {
+        let job = t.synctex_str(t.job_name)
+        let stem = if job.len() >= 2 && job.byte(0) == '"' && job.byte(job.len() - 1) == '"' { job[1..job.len() - 1].clone() } else { job }
+        try { std.sys.Fs.remove("${stem}.synctex")? } catch { _ => () }
+        try { std.sys.Fs.remove("${stem}.synctex.gz")? } catch { _ => () }
+        if t.synctex.open {
+            t.synctex.busy.waiting.clear()
+            t.synctex.busy.close()
+            t.synctex.open = false
+            try { std.sys.Fs.remove(t.synctex.busy_name)? } catch { _ => () }
+        }
+    }
+    t.synctex.busy_name = ""
+    t.synctex_abort()
+}

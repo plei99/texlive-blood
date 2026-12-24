@@ -1,0 +1,292 @@
+/// The contents of a PDF page: text, rules and literals at their places.
+namespace engine
+
+/// Where the text on the page has got to, in the page's coordinates as TeX counts them.
+@derive(Copy) struct Pen {
+    /// The font of the last character, with 0 at the start of a text object.
+    font: u64 = 0
+    /// Where the last piece of text was placed, where its `TJ` array started, and the width of the array so far.
+    h: i32 = 0, v: i32 = 0, start: i32 = 0, moved: i32 = 0
+    /// The origin PDF has now.
+    origin_h: i32 = 0, origin_v: i32 = 0
+    in_text: bool = false, in_string: bool = false
+    /// How far the text matrix stretches the text, in thousandths.
+    stretch: i32 = 0
+    /// The font resource and size PDF has now.
+    resource: u64 = 0, size: i32 = 0
+    /// `\pdfinterwordspaceon`: a gap between words is to have a space in it.
+    spaces: bool = false
+}
+
+// How a literal is placed: at the current point, outside of text objects, anywhere, or as the text of a `\special` says.
+const SET_ORIGIN: u64 = 0
+const DIRECT_PAGE: u64 = 1
+const DIRECT_ALWAYS: u64 = 2
+const SCAN_SPECIAL: u64 = 3
+
+@inline @overflow(wrap) fn far(a: i32, b: i32, least: i32) -> bool { let d = a - b; d >= least || d <= 0 - least }
+
+/// Writes a `cm` that moves the origin to a place, and gives where it is then.
+@overflow(wrap) fn Tex.put_origin(mut t: Tex, h: i32, v: i32) -> (i32, i32) {
+    let (x, y) = (t.pdf.pen.origin_h, t.pdf.pen.origin_v)
+    if !far(h, x, t.pdf.fixed.least) && !far(v, y, t.pdf.fixed.least) { return (x, y) }
+    t.put("1 0 0 1 ")
+    x += t.put_bp(h - x)
+    t.put(" ")
+    y -= t.put_bp(y - v)
+    t.put(" cm\n")
+    (x, y)
+}
+
+fn Tex.set_origin(mut t: Tex, h: i32, v: i32) {
+    let (x, y) = t.put_origin(h, v)
+    t.pdf.pen.origin_h = x
+    t.pdf.pen.origin_v = y
+    t.pdf.pen.h = x
+    t.pdf.pen.start = x
+    t.pdf.pen.v = y
+}
+
+fn Tex.end_string(mut t: Tex) { if t.pdf.pen.in_string { t.put(")]TJ"); t.pdf.pen.in_string = false } }
+fn Tex.end_string_line(mut t: Tex) { if t.pdf.pen.in_string { t.put(")]TJ\n"); t.pdf.pen.in_string = false } }
+fn Tex.end_text(mut t: Tex) { if t.pdf.pen.in_text { t.end_string_line(); t.put("ET\n"); t.pdf.pen.in_text = false } }
+
+fn Tex.begin_text(mut t: Tex) {
+    t.set_origin(0, t.page_height)
+    t.put("BT\n")
+    let p = t.pdf.pen
+    t.pdf.pen = Pen { in_text: true, in_string: false, font: 0, resource: 0, size: 0, stretch: 0, ..p }
+}
+
+/// How far a font is stretched by the text matrix, as it has no file of its own.
+@inline fn Tex.matrix_stretch(t: Tex, f: u64) -> i32 { let x = t.fonts[f].expansion; if x.auto { x.ratio } else { 0 } }
+
+/// Starts a new line of text: at the current point, or `v` down from the last where only that is to be told.
+@overflow(wrap) fn Tex.set_text_place(mut t: Tex, v: i32, down: i32, f: u64) {
+    let stretch = t.matrix_stretch(f)
+    t.put(" ")
+    if stretch != 0 || t.pdf.pen.stretch != 0 {
+        put_real(mut t.pdf.file.out, 1000 + stretch, 3)
+        t.put(" 0 0 1 ")
+        t.pdf.pen.h = t.pdf.pen.origin_h + t.put_bp(t.cur_h - t.pdf.pen.origin_h)
+        t.put(" ")
+        t.pdf.pen.v = t.pdf.pen.origin_v - t.put_bp(t.pdf.pen.origin_v - t.cur_v)
+        t.put(" Tm")
+        t.pdf.pen.stretch = stretch
+    } else {
+        t.pdf.pen.h = t.pdf.pen.start + t.put_bp(t.cur_h - t.pdf.pen.start)
+        t.put(" ")
+        put_real(mut t.pdf.file.out, v, t.pdf.fixed.digits)
+        t.pdf.pen.v -= down
+        t.put(" Td")
+    }
+    t.pdf.pen.start = t.pdf.pen.h
+    t.pdf.pen.moved = 0
+}
+
+/// Chooses a font, if it is not the one in use.
+fn Tex.set_pdf_font(mut t: Tex, f: u64) needs { Io } {
+    t.pdf.pen.font = f
+    t.init_font(f)
+    let r = t.pdf.fonts[f].resource
+    if !t.pdf.page.uses.fonts.contains(r.to_u32()) { t.pdf.page.uses.fonts.push(r.to_u32()) }
+    let size = t.fonts[f].size
+    if r == t.pdf.pen.resource && size == t.pdf.pen.size { return }
+    t.put("/F$r")
+    t.pdf.file.out.push_bytes(t.pdf.suffix)
+    t.put(" ")
+    put_real(mut t.pdf.file.out, split_scaled(size, HUNDRED_BP, 6).0, 4)
+    t.put(" Tf")
+    t.pdf.pen.resource = r
+    t.pdf.pen.size = size
+}
+
+/// How far character `c` moves the point in PDF, in thousandths of the font's size with a decimal and in TeX's units.
+@overflow(wrap) fn Tex.advance(mut t: Tex, f: u64, c: u64) -> (i32, i32) {
+    let w = t.chars[f << 8 | c].width
+    let size = t.pdf.fonts[f].size
+    if !t.pdf.fonts[f].scalable { return (0, t.pdf.parts.bitmap_width(size.to_i64(), w.to_i64()).to_i32()) }
+    let stretch = t.pdf.pen.stretch
+    if stretch == 0 { return split_scaled(w, size, 4) }
+    let s = split_scaled(t.round_xn_over_d(w, 1000, 1000 + stretch), size, 4).0
+    (s, t.stretched_part(size, s, 10000, stretch))
+}
+
+/// `s / unit` of a font's size as the text matrix stretches it.
+@overflow(wrap) fn Tex.stretched_part(mut t: Tex, size: i32, s: i32, unit: i32, stretch: i32) -> i32 {
+    let a = t.round_xn_over_d(t.round_xn_over_d(size, if s < 0 { 0 - s } else { s }, unit), 1000 + stretch, 1000)
+    if s < 0 { 0 - a } else { a }
+}
+
+const UNKNOWN_STEP: i32 = -0x80000000
+
+/// Puts character `c`, as PDF writes it.
+@inline @overflow(wrap) fn Tex.put_code(mut t: Tex, f: u64, c: u64) {
+    t.pdf.fonts[f].used[c] = true
+    let b = c.to_u8()
+    if c <= 32 || c > 127 || c == '\\' || c == '(' || c == ')' { t.pdf.file.out.push_bytes(['\\', '0' + (b >> 6), '0' + (b >> 3 & 7), '0' + (b & 7)]) } else { t.pdf.file.out.push(b) }
+    let step = t.pdf.fonts[f].steps[c]
+    if step == UNKNOWN_STEP { step = t.advance(f, c).1; t.pdf.fonts[f].steps[c] = step }
+    t.pdf.pen.moved += step
+}
+
+/// Puts a character at the current point, by way of its packet if the font is virtual.
+@inline @overflow(wrap) fn Tex.pdf_char(mut t: Tex, f: u64, c: u64) needs { Io } {
+    // mostly it goes on in the line where the last one ended, but for rounding
+    let p = t.pdf.pen
+    if p.in_string && f == p.font && t.cur_v == p.v && !p.spaces {
+        let gap = (t.cur_h - p.start - p.moved).to_i64() * 4000
+        let size = t.pdf.fonts[f].size.to_i64()
+        if gap < size && gap > 0 - size { t.put_code(f, c); return }
+    }
+    if t.font_sort(f) == .Virtual { t.do_packet(f, c); return }
+    t.begin_string(f)
+    t.put_code(f, c)
+}
+
+/// Makes the current point the end of the text so far, so that the next character comes right.
+@overflow(wrap) fn Tex.begin_string(mut t: Tex, f: u64) needs { Io } {
+    let place = !t.pdf.pen.in_text
+    if place { t.begin_text() }
+    let last = t.pdf.pen.font
+    if if t.pdf.pen.spaces { !(t.fonts[f].used && t.fonts[last].used) } else { last != f } { t.end_string(); t.set_pdf_font(f) }
+    let stretch = t.pdf.pen.stretch
+    let size = t.pdf.fonts[f].size
+    let gap = t.cur_h - (t.pdf.pen.start + t.pdf.pen.moved)
+    let (s, moved) = split_scaled(if stretch == 0 { gap } else { t.round_xn_over_d(gap, 1000, 1000 + stretch) }, size, 3)
+    let big = s >= 0x8000 || s <= -0x8000
+    if stretch != 0 && !big { moved = t.stretched_part(size, s, 1000, stretch) }
+    let (v, down) = if far(t.cur_v, t.pdf.pen.v, t.pdf.fixed.least) { split_scaled(t.pdf.pen.v - t.cur_v, HUNDRED_BP, t.pdf.fixed.digits + 2) } else { (0i32, 0i32) }
+    let own = t.matrix_stretch(f)
+    if v != 0 || big || own != stretch || own != t.matrix_stretch(t.pdf.pen.font) { place = true }
+    let space = t.font_param(f, SPACE)
+    let split = place
+    let blank = t.pdf.pen.spaces && space > ONE_BP && moved > space - t.font_param(f, SPACE_SHRINK) - ONE_BP / 10 && v == 0
+    if blank {
+        if t.pdf.fonts[f].space && t.pdf.pen.in_string {
+            t.put(" ")
+            let (a, b) = t.advance(f, 32)
+            t.pdf.pen.moved += b
+            s -= half_up(a, 10)
+            moved -= b
+            t.pdf.fonts[f].used[32] = true
+        } else { split = true }
+    }
+    if split {
+        t.end_string()
+        if blank && !t.pdf.fonts[f].space {
+            t.read_space_font()
+            t.set_pdf_font(t.pdf.space_font)
+            t.put("( )Tj")
+        }
+        t.set_pdf_font(f)
+        t.set_text_place(v, down, f)
+        s = 0
+    }
+    if t.pdf.pen.spaces && t.pdf.pen.font != f { t.end_string(); t.set_pdf_font(f) }
+    if !t.pdf.pen.in_string { t.put(if s == 0 { " [(" } else { " [" }) }
+    if s != 0 {
+        if t.pdf.pen.in_string { t.put(")") }
+        t.pdf.file.out.push_i64(0 - s.to_i64())
+        t.put("(")
+        t.pdf.pen.moved += moved
+    }
+    t.pdf.pen.in_string = true
+}
+
+/// `x / n` rounded, halves away from zero.
+fn half_up(x: i32, n: i32) -> i32 { if x < 0 { 0 - (n / 2 - x) / n } else { (x + n / 2) / n } }
+
+/// Loads the font that has the space for fonts without one.
+fn Tex.read_space_font(mut t: Tex) needs { Io } {
+    if t.pdf.space_font != 0 { return }
+    let name = t.intern(t.pdf.space_font_name)
+    t.pdf.space_font = t.read_font_info(0, name, EMPTY_STRING, -1000)
+    let o = t.wishes()
+    t.pdf.parts.map_space_font(mut t.kpse, mut o) catch { _ => {} }
+    t.play(move o)
+    t.font_record(t.pdf.space_font)
+    t.pdf.fonts[t.pdf.space_font].used[32] = true
+}
+
+/// `\pdffakespace`: a space that takes no room.
+fn Tex.put_fake_space(mut t: Tex) needs { Io } {
+    let spaces = t.pdf.pen.spaces
+    t.pdf.pen.spaces = false
+    t.read_space_font()
+    let f = t.pdf.space_font
+    t.begin_string(f)
+    t.put(" ")
+    t.pdf.pen.moved = t.pdf.pen.moved.wrapping_add(t.advance(f, 32).1)
+    t.end_string_line()
+    t.pdf.pen.spaces = spaces
+}
+
+/// Fills a rectangle whose lower left corner is given. Thin ones are strokes, which show at any resolution.
+@overflow(wrap) fn Tex.pdf_rule(mut t: Tex, h: i32, v: i32, width: i32, height: i32) needs { Io } {
+    t.end_text()
+    t.put("q\n")
+    if height <= ONE_BP {
+        let _ = t.put_origin(h, ((2 * v.to_i64() - height.to_i64() - 1) / 2).to_i32())
+        t.put("[]0 d 0 J ")
+        let _ = t.put_bp(height)
+        t.put(" w 0 0 m ")
+        let _ = t.put_bp(width)
+        t.put(" 0 l S\nQ\n")
+    } else if width <= ONE_BP {
+        let _ = t.put_origin(((2 * h.to_i64() + width.to_i64() + 1) / 2).to_i32(), v)
+        t.put("[]0 d 0 J ")
+        let _ = t.put_bp(width)
+        t.put(" w 0 0 m 0 ")
+        let _ = t.put_bp(height)
+        t.put(" l S\nQ\n")
+    } else {
+        let _ = t.put_origin(h, v)
+        t.put("0 0 ")
+        let _ = t.put_bp(width)
+        t.put(" ")
+        let _ = t.put_bp(height)
+        t.put(" re f\nQ\n")
+    }
+}
+
+fn starts_at(s: [u8], at: u64, word: str) -> bool { s.len >= at + word.len() && std.bytes.eq(s[at..at + word.len()], word) }
+
+/// Puts PDF code on the page. If `mode` is `SCAN_SPECIAL` it is a `\special`, which must start with `pdf:`.
+fn Tex.literal(mut t: Tex, text: [u8], mode: u64, warn: bool) needs { Io } {
+    let from: u64 = 0
+    let how = mode
+    if how == SCAN_SPECIAL {
+        if !starts_at(text, 0, "PDF:") && !starts_at(text, 0, "pdf:") {
+            if warn && text.len > 0 && !starts_at(text, 0, "SRC:") && !starts_at(text, 0, "src:") {
+                t.say_nl("Non-PDF special ignored!")
+                t.say_nl("<special> ")
+                t.say_bytes(text[..std.num.min(text.len, 65)])
+                if text.len > 65 { t.say("...") }
+                t.print_ln()
+            }
+            return
+        }
+        from = 4
+        how = SET_ORIGIN
+        if starts_at(text, 4, "direct:") { from = 11; how = DIRECT_ALWAYS } else if starts_at(text, 4, "page:") { from = 9; how = DIRECT_PAGE }
+    }
+    match how {
+        SET_ORIGIN => { t.end_text(); t.set_origin(t.cur_h, t.cur_v) }
+        DIRECT_PAGE => t.end_text()
+        DIRECT_ALWAYS => t.end_string_line()
+        _ => t.confusion("literal1")
+    }
+    t.pdf.file.out.push_bytes(text[from..])
+    t.put("\n")
+}
+
+/// A literal made of the tokens of a whatsit, which are expanded now if it is `late`.
+fn Tex.pdf_token_literal(mut t: Tex, p: u64, late: bool, how: u64) needs { Io } {
+    if late { t.expand_write(p) }
+    let text = t.tokens_text(if late { t.def_ref } else { t.write_tokens(p) })
+    t.literal(text, how, how == SCAN_SPECIAL)
+    if late { t.flush_list(t.def_ref) }
+}
+
+fn Tex.pdf_special(mut t: Tex, p: u64) needs { Io } { t.pdf_token_literal(p, t.sub(p) == LATE_SPECIAL_NODE, SCAN_SPECIAL) }

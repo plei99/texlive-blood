@@ -1,0 +1,249 @@
+/// Opens encrypted PDF files, as far as that takes no password.
+namespace pdfparts
+
+@derive(Copy, Eq) enum Cipher { Rc4, Aes, Aes256 }
+
+/// The key of a file.
+struct Lock { cipher: Cipher, key: Vec<u8> }
+
+/// What stands in for the missing part of a password.
+const PADDING: [u8; 32] = [0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A]
+
+/// Finds the key, if the file is locked. False if that takes a password, or isn't possible.
+fn PdfFile.authorize(mut f: PdfFile, mut m: Notes) -> bool {
+    let trailer = match f.trailer { .Some(t) => t.clone(), .None => return true }
+    let .Dict(e) = f.look(trailer, "Encrypt", mut m) else { return true }
+    match f.look(e, "Filter", mut m) {
+        .Name(n) => if !std.bytes.eq(n, "Standard") { m.error(phrase("Couldn't find the '", n, "' security handler")); return false }
+        _ => { m.error("Missing or invalid 'Filter' entry in encryption dictionary"); return false }
+    }
+    let .Int(version) = f.look(e, "V", mut m) else { return m.unlockable() }
+    let .Int(revision) = f.look(e, "R", mut m) else { return m.unlockable() }
+    let .Int(permissions) = f.look(e, "P", mut m) else { return m.unlockable() }
+    let .Text(owner) = f.look(e, "O", mut m) else { return m.unlockable() }
+    let .Text(user) = f.look(e, "U", mut m) else { return m.unlockable() }
+    let size: i32 = 5
+    if revision != 2 { if f.look(e, "Length", mut m) is .Int(n) { size = n / 8 } }
+    let cipher = Cipher.Rc4
+    let open_metadata = false
+    if (version == 4 || version == 5) && revision >= 4 && revision <= 6 {
+        let same = f.look(e, "StmF", mut m)
+        if same is .Name(name) && f.look(e, "StrF", mut m).named(name.to_str() ?? "") {
+            if same.named("Identity") { return m.no_entry() }
+            let filters = f.look(e, "CF", mut m)
+            if filters is .Dict(all) && f.look(all, name.to_str() ?? "", mut m) is .Dict(filter) {
+                let how = f.look(filter, "CFM", mut m)
+                if how.named("V2") || how.named("AESV2") {
+                    if f.look(filter, "Length", mut m) is .Int(n) { size = n }
+                    if how.named("AESV2") { cipher = .Aes }
+                    version = 2
+                    revision = 3
+                } else if how.named("AESV3") {
+                    size = 32
+                    cipher = .Aes256
+                    version = 5
+                    if revision < 5 { revision = 6 }
+                }
+            }
+        }
+        if f.look(e, "EncryptMetadata", mut m) is .Bool(b) { open_metadata = !b }
+    }
+    if revision <= 4 {
+        if owner.len() != 32 || user.len() != 32 { m.error("Invalid encryption key length") }
+        while owner.len() < 32 { owner.push(0) }
+        while user.len() < 32 { user.push(0) }
+    }
+    let secret = if f.look(e, "UE", mut m) is .Text(t) { t } else { [] }
+    if revision == 5 || revision == 6 {
+        let other = if f.look(e, "OE", mut m) is .Text(t) { t.len() } else { 0 }
+        if owner.len() < 48 || user.len() < 48 || secret.len() != 32 || other != 32 { m.error("Invalid encryption key length"); return m.no_entry() }
+    }
+    if version >= 1 && version <= 2 && revision >= 2 && revision <= 3 {
+        let n: u64 = if size > 16 || size <= 0 { 16 } else { size.to_u64() }
+        let id: Vec<u8> = []
+        if f.look(trailer, "ID", mut m) is .Array(a) && a.len() > 0 { if f.follow(a[0], mut m, 0) is .Text(t) { id = t.clone() } }
+        let key = PADDING[..].to_vec()
+        key.push_bytes(owner[..32])
+        for i in 0i32..4 { key.push((permissions >> (8 * i) & 255).to_u8()) }
+        key.push_bytes(id)
+        if open_metadata { for _ in 0..4 { key.push(255) } }
+        let digest = std.crypto.md5(key)
+        if revision == 3 { for _ in 0..50 { digest = std.crypto.md5(digest[..n]) } }
+        let probe = PADDING[..].to_vec()
+        if revision == 2 { rc4(digest[..n], mut probe) } else {
+            probe.push_bytes(id)
+            probe = std.crypto.md5(probe)[..].to_vec()
+            for i in 0u8..20 { rc4([c ^ i for c in digest[..n]], mut probe) }
+        }
+        if !std.bytes.eq(probe, user[..probe.len()]) { return m.no_entry() }
+        f.lock = .Some(Lock { cipher, key: digest[..n].to_vec() })
+    } else if version == 5 && (revision == 5 || revision == 6) {
+        if !std.bytes.eq(hard_hash(user[32..40], revision), user[..32]) { return m.no_entry() }
+        let key: Vec<u8> = Vec.filled(16, 0)
+        key.push_bytes(secret)
+        key = Aes.new(hard_hash(user[40..48], revision)).unchain(key, false)
+        if size > 0 && size < 32 { key.truncate(size.to_u64()) }
+        f.lock = .Some(Lock { cipher, key })
+    } else {
+        let t = numbered("Unsupported version/revision (", version.to_i64(), "/")
+        t.push_i64(revision.to_i64())
+        t.push_str(") of Standard security handler")
+        m.say("Unimplemented Feature", .None, t)
+        return m.no_entry()
+    }
+    f.printable = permissions & 4 != 0
+    true
+}
+
+/// xpdf then goes on as if the file weren't encrypted.
+fn Notes.unlockable(mut m: Notes) -> bool { m.error("Invalid encryption parameters"); true }
+
+fn Notes.no_entry(mut m: Notes) -> bool { m.say("Command Line Error", .None, "Incorrect password"); false }
+
+/// The digest of an empty password with `salt`; revision 6 made it expensive.
+fn hard_hash(salt: [u8], revision: i32) -> Vec<u8> {
+    let key = std.crypto.sha256(salt)[..].to_vec()
+    if revision != 6 { return key }
+    let i: u64 = 0
+    loop {
+        let text: Vec<u8> = []
+        for _ in 0..64 { text.push_bytes(key) }
+        Aes.new(key[..16]).chain(key[16..32], mut text)
+        let sum: u64 = 0
+        for c in text[..16] { sum += c.to_u64() }
+        key = match sum % 3 { 0 => std.crypto.sha256(text)[..].to_vec(), 1 => std.crypto.sha384(text)[..].to_vec(), _ => std.crypto.sha512(text)[..].to_vec() }
+        i += 1
+        if i >= 64 && text[text.len() - 1].to_u64() <= i - 32 { break }
+    }
+    key.truncate(32)
+    key
+}
+
+/// Unlocks text or data of object `r`.
+fn Lock.unlock(k: Lock, r: Ref, d: [u8]) -> Vec<u8> {
+    let key = k.key.clone()
+    if k.cipher != .Aes256 {
+        for i in 0i32..3 { key.push((r.num >> (8 * i) & 255).to_u8()) }
+        for i in 0i32..2 { key.push((r.gen >> (8 * i) & 255).to_u8()) }
+        if k.cipher == .Aes { key.push_str("sAlT") }
+        key = std.crypto.md5(key)[..if k.cipher == .Aes { 16 } else { std.num.min(k.key.len() + 5, 16) }].to_vec()
+    }
+    if k.cipher != .Rc4 { return Aes.new(key).unchain(d, true) }
+    let v = d.to_vec()
+    rc4(key, mut v)
+    v
+}
+
+@overflow(wrap) fn rc4(key: [u8], mut d: Vec<u8>) {
+    let s: [u8; 256] = [0; 256]
+    for i in 0u64..256 { s[i] = i.to_u8() }
+    let j: u8 = 0
+    for i in 0u64..256 { j = j + s[i] + key[i % key.len]; s.swap(i, j.to_u64()) }
+    let a: u8 = 0
+    let b: u8 = 0
+    for i in 0..d.len() {
+        a += 1
+        b += s[a.to_u64()]
+        s.swap(a.to_u64(), b.to_u64())
+        d[i] ^= s[(s[a.to_u64()] + s[b.to_u64()]).to_u64()]
+    }
+}
+
+/// The block cipher AES with keys of 16 or 32 bytes.
+struct Aes { keys: Vec<u8>, sub: [u8; 256], back: [u8; 256] }
+
+fn twice(x: u8) -> u8 { (x & 127) << 1 ^ (if x >= 128 { 0x1B } else { 0 }) }
+
+fn Aes.new(key: [u8]) -> Aes {
+    let a = Aes { keys: key.to_vec(), sub: [0; 256], back: [0; 256] }
+    // p runs through all numbers but 0 as powers of 3, and q through their inverses
+    let p: u8 = 1
+    let q: u8 = 1
+    loop {
+        p = p ^ twice(p)
+        q ^= (q & 127) << 1
+        q ^= (q & 63) << 2
+        q ^= (q & 15) << 4
+        if q >= 128 { q ^= 9 }
+        let x = q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63
+        a.sub[p.to_u64()] = x
+        a.back[x.to_u64()] = p
+        if p == 1 { break }
+    }
+    a.sub[0] = 0x63
+    a.back[0x63] = 0
+    let round: u8 = 1
+    let size = key.len
+    while a.keys.len() < 16 * (size / 4 + 7) {
+        let n = a.keys.len()
+        let w: [u8; 4] = [a.keys[n - 4], a.keys[n - 3], a.keys[n - 2], a.keys[n - 1]]
+        if n % size == 0 { w = [a.sub[w[1].to_u64()] ^ round, a.sub[w[2].to_u64()], a.sub[w[3].to_u64()], a.sub[w[0].to_u64()]]; round = twice(round) }
+        else if size == 32 && n % size == 16 { for i in 0u64..4 { w[i] = a.sub[w[i].to_u64()] } }
+        for i in 0u64..4 { a.keys.push(a.keys[n - size + i] ^ w[i]) }
+    }
+    a
+}
+
+fn Aes.mix(a: Aes, mut s: [u8; 16], round: u64) { for i in 0u64..16 { s[i] ^= a.keys[16 * round + i] } }
+
+/// Enciphers `d`, whose length is a multiple of 16.
+fn Aes.chain(a: Aes, iv: [u8], mut d: Vec<u8>) {
+    let s: [u8; 16] = [0; 16]
+    for i in 0u64..16 { s[i] = iv[i] }
+    let rounds = a.keys.len() / 16 - 1
+    let at: u64 = 0
+    while at < d.len() {
+        for i in 0u64..16 { s[i] ^= d[at + i] }
+        a.mix(mut s, 0)
+        for r in 1..rounds + 1 {
+            let t: [u8; 16] = [0; 16]
+            for i in 0u64..16 { t[i] = a.sub[s[(i * 5) % 16].to_u64()] }
+            if r < rounds {
+                for c in 0u64..4 {
+                    let all = t[4 * c] ^ t[4 * c + 1] ^ t[4 * c + 2] ^ t[4 * c + 3]
+                    for i in 0u64..4 { s[4 * c + i] = t[4 * c + i] ^ all ^ twice(t[4 * c + i] ^ t[4 * c + (i + 1) % 4]) }
+                }
+            } else { s = t }
+            a.mix(mut s, r)
+        }
+        for i in 0u64..16 { d[at + i] = s[i] }
+        at += 16
+    }
+}
+
+/// Deciphers `d`, which starts with the block that the first one was mixed with. `padded` data end
+/// with bytes that tell how many of them there are.
+fn Aes.unchain(a: Aes, d: [u8], padded: bool) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(d.len)
+    let rounds = a.keys.len() / 16 - 1
+    let at: u64 = 16
+    while at + 16 <= d.len {
+        let s: [u8; 16] = [0; 16]
+        for i in 0u64..16 { s[i] = d[at + i] }
+        for k in 0..rounds {
+            let r = rounds - k
+            a.mix(mut s, r)
+            if k > 0 {
+                for c in 0u64..4 {
+                    // four, eight times the sums that the inverse has more than the way forth
+                    let u = twice(twice(s[4 * c] ^ s[4 * c + 2]))
+                    let w = twice(twice(s[4 * c + 1] ^ s[4 * c + 3]))
+                    let t: [u8; 4] = [s[4 * c] ^ u, s[4 * c + 1] ^ w, s[4 * c + 2] ^ u, s[4 * c + 3] ^ w]
+                    let all = t[0] ^ t[1] ^ t[2] ^ t[3]
+                    for i in 0u64..4 { s[4 * c + i] = t[i] ^ all ^ twice(t[i] ^ t[(i + 1) % 4]) }
+                }
+            }
+            let t: [u8; 16] = [0; 16]
+            for i in 0u64..16 { t[(i * 5) % 16] = a.back[s[i].to_u64()] }
+            s = t
+        }
+        a.mix(mut s, 0)
+        for i in 0u64..16 { v.push(s[i] ^ d[at - 16 + i]) }
+        at += 16
+    }
+    if padded && v.len() > 0 {
+        let n = v[v.len() - 1].to_u64()
+        if n >= 1 && n <= 16 { v.truncate(v.len() - n) } else { v.truncate(v.len() - 16) }
+    }
+    v
+}

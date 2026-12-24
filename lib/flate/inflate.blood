@@ -1,0 +1,211 @@
+namespace flate
+
+/// How a stream ended: as it should, before its time, or in nonsense.
+@derive(Copy, Eq) pub enum Ending { Whole, Short, Bad }
+
+/// What came out of a stream, which may be only the start of it, and how many bytes of the input were used.
+pub struct Inflated { pub data: Vec<u8>, pub ending: Ending, pub used: u64 }
+
+/// A table that gives for the next bits a symbol and the length of its code. Codes of up to `FAST`
+/// bits are looked up at once; the entry for a longer one points at a second table.
+struct Lookup { of: Vec<u32>, fast: u64 }
+
+const FAST: u64 = 10
+
+/// `lens` holds the length of each symbol's code. Nothing if they don't make a full code.
+@overflow(wrap)
+fn Lookup.new(lens: [u8], fast: u64, partial: bool) -> Option<Lookup> {
+    let count: [u32; 17] = [0; 17]
+    let longest: u64 = 0
+    for l in lens { count[l.to_u64()] += 1; if l.to_u64() > longest { longest = l.to_u64() } }
+    count[0] = 0
+    let next: [u32; 17] = [0; 17]
+    let code: u32 = 0
+    let room: i64 = 1
+    for i in 1u64..16 {
+        code = (code + count[i - 1]) << 1
+        next[i] = code
+        room = room * 2 - count[i].to_i64()
+        if room < 0 { return .None }
+    }
+    if room > 0 && !(partial && longest <= 1) { return .None }
+    let one: u64 = 1
+    let of: Vec<u32> = Vec.filled(one << fast, 0)
+    for i in 0..lens.len {
+        let l = lens[i].to_u64()
+        if l == 0 { continue }
+        let bits = (next[l].reverse_bits() >> (32 - l.to_u32())).to_u64()
+        next[l] += 1
+        if l <= fast {
+            let at = bits
+            while at < one << fast { of[at] = ((i << 8) | l).to_u32(); at += one << l }
+            continue
+        }
+        let low = bits & ((one << fast) - 1)
+        if of[low] == 0 {
+            of[low] = ((of.len() << 8) | 0x80 | (longest - fast)).to_u32()
+            for _ in 0..one << (longest - fast) { of.push(0) }
+        }
+        let sub = of[low].to_u64() >> 8
+        let at = bits >> fast
+        while at < one << (longest - fast) { of[sub + at] = ((i << 8) | l).to_u32(); at += one << (l - fast) }
+    }
+    .Some(Lookup { of, fast })
+}
+
+/// Takes a zlib stream apart.
+pub fn inflate(d: [u8]) -> Inflated {
+    let out: Vec<u8> = []
+    if d.len < 2 { return Inflated { data: out, ending: .Short, used: d.len } }
+    if d[0] & 15 != 8 || d[0] >> 4 > 7 || (d[0].to_u64() * 256 + d[1].to_u64()) % 31 != 0 || d[1] & 32 != 0 { return Inflated { data: out, ending: .Bad, used: 2 } }
+    let at: u64 = 2
+    let ending = inflate_raw(d, mut at, mut out)
+    if ending == .Whole {
+        if at + 4 > d.len { ending = .Short; at = d.len }
+        else { if std.bytes.load_u32_be(d, at) != adler32(1, out) { ending = .Bad }; at += 4 }
+    }
+    Inflated { data: out, ending, used: at }
+}
+
+/// Bits still to be used, lowest first. Past the end of the input come zeros, which `over` counts.
+@derive(Copy) struct Bits { hold: u64 = 0, held: u64 = 0, at: u64, over: u64 = 0 }
+
+@inline(always) @overflow(wrap)
+fn Bits.fill(mut b: Bits, d: [u8]) {
+    if b.at + 8 <= d.len {
+        b.hold |= std.bytes.load_u64_le(d, b.at) << b.held
+        b.at += (63 - b.held) >> 3
+        b.held |= 56
+        return
+    }
+    while b.held <= 56 {
+        if b.at < d.len { b.hold |= d[b.at].to_u64() << b.held; b.at += 1 } else { b.over += 1 }
+        b.held += 8
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    let x = b.hold & ((1u64 << n) - 1)
+    b.hold >>= n
+    b.held -= n
+    x
+}
+
+@inline(always) @overflow(wrap)
+fn Bits.symbol(mut b: Bits, t: [u32], fast: u64) -> u64 {
+    let e = t[b.hold & ((1u64 << fast) - 1)].to_u64()
+    if e & 0x80 != 0 { e = t[(e >> 8) + ((b.hold >> fast) & ((1u64 << (e & 0x7F)) - 1))].to_u64() }
+    if e == 0 { return 0xFFFF }
+    b.hold >>= e & 0x7F
+    b.held -= e & 0x7F
+    e >> 8
+}
+
+fn Bits.past(b: Bits) -> bool { b.over * 8 > b.held }
+
+/// Adds what the bare deflate stream at `at` holds to `out`.
+@overflow(wrap)
+pub fn inflate_raw(d: [u8], mut at: u64, mut out: Vec<u8>) -> Ending {
+    let b = Bits { at }
+    let n = out.len()
+    let begin = n
+    let ending = Ending.Whole
+    loop {
+        b.fill(d)
+        let ends = b.take(1) == 1
+        let kind = b.take(2)
+        if b.past() { ending = .Short; break }
+        if kind == 3 { ending = .Bad; break }
+        if kind == 0 {
+            let _ = b.take(b.held & 7)
+            b.fill(d)
+            let size = b.take(16)
+            let check = b.take(16)
+            if b.past() { ending = .Short; break }
+            if size ^ check != 0xFFFF { ending = .Bad; break }
+            let from = b.at + b.over - b.held / 8
+            let have = std.num.min(size, d.len - from)
+            out.truncate(n)
+            out.push_bytes(d[from..from + have])
+            n += have
+            b = Bits { at: from + have }
+            if have < size { ending = .Short; break }
+        } else {
+            let literal: Option<Lookup> = .None
+            let distance: Option<Lookup> = .None
+            if kind == 1 {
+                literal = Lookup.new([(if i < 144 { 8u8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) for i in 0u64..288], FAST, false)
+                distance = Lookup.new(Vec.filled(32, 5u8), 5, false)
+            } else {
+                let literals = b.take(5) + 257
+                let distances = b.take(5) + 1
+                let some = b.take(4) + 4
+                if literals > 286 || distances > 30 { ending = if b.past() { .Short } else { .Bad }; break }
+                let first: [u8; 19] = [0; 19]
+                for i in 0..some { b.fill(d); first[ORDER[i].to_u64()] = b.take(3).to_u8() }
+                if b.past() { ending = .Short; break }
+                let .Some(t) = Lookup.new(first, 7, false) else { ending = .Bad; break }
+                let lens: [u8; 320] = [0; 320]
+                let i: u64 = 0
+                let good = true
+                while i < literals + distances {
+                    b.fill(d)
+                    let x = b.symbol(t.of, 7)
+                    if x < 16 { lens[i] = x.to_u8(); i += 1; continue }
+                    let l: u8 = 0
+                    let times: u64 = 0
+                    if x == 16 { if i == 0 { good = false; break }; l = lens[i - 1]; times = 3 + b.take(2) }
+                    else if x == 17 { times = 3 + b.take(3) } else if x == 18 { times = 11 + b.take(7) } else { good = false; break }
+                    if i + times > literals + distances { good = false; break }
+                    for _ in 0..times { lens[i] = l; i += 1 }
+                }
+                if b.past() { ending = .Short; break }
+                if !good || lens[END] == 0 { ending = .Bad; break }
+                literal = Lookup.new(lens[..literals], FAST, true)
+                distance = Lookup.new(lens[literals..literals + distances], 8, true)
+            }
+            let .Some(l) = literal else { ending = .Bad; break }
+            let .Some(f) = distance else { ending = .Bad; break }
+            let lt: [u32] = l.of
+            let ft: [u32] = f.of
+            let done = false
+            loop {
+                if out.len() < n + 300 { out.resize_u8(std.num.max(2 * n, d.len * 4 + 1000), 0) }
+                b.fill(d)
+                let x = b.symbol(lt, FAST)
+                if x < 256 {
+                    if b.past() { ending = .Short; break }
+                    out[n] = x.to_u8()
+                    n += 1
+                    continue
+                }
+                if x == END { if b.past() { ending = .Short } else { done = true }; break }
+                if x > 285 { ending = if b.past() || b.over > 6 { .Short } else { .Bad }; break }
+                let size = x - 254
+                if x >= 265 && x < 285 {
+                    let more = (x - 261) / 4
+                    size = 3 + ((4 + ((x - 261) & 3)) << more) + b.take(more)
+                } else if x == 285 { size = 258 }
+                let y = b.symbol(ft, f.fast)
+                if y > 29 { ending = if b.past() || b.over > 6 { .Short } else { .Bad }; break }
+                let back = y + 1
+                if y >= 4 {
+                    let more = y / 2 - 1
+                    back = 1 + ((2 + (y & 1)) << more) + b.take(more)
+                }
+                if b.past() { ending = .Short; break }
+                if back > n - begin || back > WINDOW { ending = .Bad; break }
+                let to = n + size
+                if back >= size { out.copy_within(n, n - back, size); n = to }
+                else { while n < to { out[n] = out[n - back]; n += 1 } }
+            }
+            if !done { break }
+        }
+        if ends { break }
+    }
+    out.truncate(n)
+    let unused = if b.held / 8 > b.over { b.held / 8 - b.over } else { 0 }
+    at = b.at - unused
+    ending
+}

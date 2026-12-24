@@ -1,0 +1,389 @@
+/// The fonts of a PDF file: the objects they get, and virtual fonts.
+namespace engine
+
+@derive(Eq, Copy) enum FontSort { New, Real, Virtual }
+
+/// What the PDF file needs to know of a font.
+struct PdfFont {
+    sort: FontSort = .New
+    /// The font whose object and resource this one takes, perhaps its own; and that object.
+    resource: u64 = 0, object: u64 = 0
+    /// The size as PDF is told it.
+    size: i32 = 0
+    /// Whether it is an outline font, and has a space of its own.
+    scalable: bool = false, space: bool = false
+    used: [bool; 256] = [false; 256]
+    /// How far each character moves the point; `UNKNOWN_STEP` before it is asked for.
+    steps: Vec<i32> = []
+    /// `\pdffontattr` as a string, and `\pdfnobuiltintounicode`.
+    attributes: u64 = EMPTY_STRING, no_unicode: bool = false
+    /// If it is virtual, its place in `Pdf.virtual`.
+    virtual: u64 = 0
+}
+
+/// The fonts a virtual font uses, with the numbers it gives them, and where in `Pdf.packets` its own are, which stretched copies share.
+struct VirtualFont { locals: Vec<(i32, u64)> = [], packets: u64 = 0 }
+
+struct Packets { text: Vec<u8> = [], places: Vec<(u32, u32)> }
+
+fn no_packets() -> Packets { Packets { places: Vec.filled(256, (0, 0)) } }
+
+/// Makes sure there is a record for a font.
+@inline fn Tex.font_record(mut t: Tex, f: u64) { while t.pdf.fonts.len() <= f { t.pdf.fonts.push(PdfFont {}) } }
+
+/// The font whose name the map file knows: a stretched copy without a file goes by that of the font it is made from.
+fn Tex.mapped_font(t: Tex, f: u64) -> u64 { let x = t.fonts[f].expansion; if x.auto && x.base != 0 { x.base } else { f } }
+
+/// Whether the font map makes it an outline font.
+fn Tex.is_scalable(mut t: Tex, f: u64) -> bool needs { Io } {
+    let b = t.mapped_font(f)
+    let o = t.wishes()
+    let name = t.text(t.fonts[b].name).to_vec()
+    let yes = t.pdf.parts.scalable(mut t.kpse, b, name, mut o) catch { _ => false }
+    t.play(move o)
+    yes
+}
+
+/// Gives a font an object, or lets it share that of the same font at another size.
+fn Tex.init_font(mut t: Tex, f: u64) needs { Io } {
+    if t.fonts[f].used { return }
+    t.font_record(f)
+    let b = t.mapped_font(f)
+    if b != f {
+        if !t.is_scalable(b) { t.pdf_error("font expansion", "auto expansion is only possible with scalable fonts") }
+        t.init_font(b)
+    }
+    let scalable = t.is_scalable(f)
+    t.pdf.fonts[f].scalable = scalable
+    if scalable {
+        let i = t.pdf.heads[ObjectKind.Font.place()]
+        while i != 0 {
+            let k = t.pdf.objects[i].info.to_u64()
+            if t.pdf.fonts[k].scalable && (t.same_text(t.fonts[k].name, t.fonts[f].name) || t.same_text(t.fonts[k].name, t.fonts[b].name)) { t.take_font(f, k, i); return }
+            i = t.pdf.objects[i].next
+        }
+    }
+    let n = t.create_object(.Font, f.to_i32())
+    let o = t.wishes()
+    let name = t.text(t.fonts[b].name).to_vec()
+    let space = t.pdf.parts.has_space(mut t.kpse, b, name, mut o) catch { _ => false }
+    t.play(move o)
+    t.pdf.fonts[f].space = space && t.chars[f << 8 | 32].width > ONE_BP
+    t.take_font(f, f, n)
+}
+
+fn Tex.take_font(mut t: Tex, f: u64, resource: u64, object: u64) needs { Io } {
+    t.pdf.fonts[f].size = split_scaled(t.fonts[f].size, HUNDRED_BP, 6).1
+    t.pdf.fonts[f].resource = resource
+    t.pdf.fonts[f].object = object
+    t.pdf.fonts[f].steps = Vec.filled(256, UNKNOWN_STEP)
+    t.fonts[f].used = true
+    if t.par(PDFMOVECHARS) > 0 { t.pdf_warning("", "Primitive \\pdfmovechars is obsolete.", true, true); t.set_par(PDFMOVECHARS, 0) }
+}
+
+/// Makes a font ready for a command that wants its object, which a virtual font has none of.
+fn Tex.pdf_use_font(mut t: Tex, f: u64) needs { Io } { t.need_real_font(f); t.init_font(f) }
+
+fn Tex.need_real_font(mut t: Tex, f: u64) needs { Io } { if t.font_sort(f) == .Virtual { t.pdf_error("font", "command cannot be used with virtual font") } }
+
+fn Tex.pdf_font_resource(mut t: Tex, f: u64) -> i32 needs { Io } { t.pdf.fonts[f].resource.to_i32() }
+fn Tex.pdf_font_object(mut t: Tex, f: u64) -> i32 needs { Io } { t.pdf.fonts[f].object.to_i32() }
+
+fn Tex.warn_if_font_in_use(mut t: Tex, f: u64) needs { Io } {
+    if f < t.pdf.fonts.len() && t.pdf.fonts[f].sort == .Real { t.pdf_warning("font expansion", "font should be expanded before its first use", true, true) }
+}
+
+/// Lets the fonts that a virtual one uses expand as it does.
+fn Tex.expand_local_fonts(mut t: Tex, f: u64) needs { Io } {
+    if t.fonts[f].spaced == 0 && !(f < t.pdf.fonts.len() && t.pdf.fonts[f].sort == .Virtual) { return }
+    let _ = t.font_sort(f)
+    let v = t.pdf.fonts[f].virtual
+    for i in 0..t.pdf.virtual[v].locals.len() {
+        let k = t.pdf.virtual[v].locals[i].1
+        t.expand_like(k, f)
+        t.expand_local_fonts(k)
+    }
+}
+
+fn Tex.expand_like(mut t: Tex, k: u64, f: u64) needs { Io } {
+    let x = t.fonts[f].expansion
+    t.set_expansion(k, x.auto, t.fonts[x.stretch].expansion.ratio, 0 - t.fonts[x.shrink].expansion.ratio, x.step, x.ratio)
+}
+
+/// Whether a font is virtual; its VF file, if it has one, is read the first time.
+@inline fn Tex.font_sort(mut t: Tex, f: u64) -> FontSort needs { Io } {
+    if f < t.pdf.fonts.len() { let s = t.pdf.fonts[f].sort; if s != .New { return s } }
+    t.find_sort(f)
+}
+
+fn Tex.find_sort(mut t: Tex, f: u64) -> FontSort needs { Io } {
+    t.font_record(f)
+    t.pdf.fonts[f].sort = .Real
+    let v = if t.fonts[f].spaced != 0 { Option.Some(t.spaced_packets(f)) } else if t.mapped_font(f) != f { t.stretched_packets(f) } else { t.read_vf(f) }
+    if move v is .Some(v) {
+        t.pdf.fonts[f].virtual = t.pdf.virtual.len()
+        t.pdf.virtual.push(move v)
+        t.pdf.fonts[f].sort = .Virtual
+    }
+    t.pdf.fonts[f].sort
+}
+
+/// The packets of a stretched copy of a virtual font: the same, with the fonts it uses stretched.
+fn Tex.stretched_packets(mut t: Tex, f: u64) -> Option<VirtualFont> needs { Io } {
+    let b = t.mapped_font(f)
+    if t.font_sort(b) != .Virtual { return .None }
+    let e = t.fonts[f].expansion.ratio
+    let from = t.pdf.fonts[b].virtual
+    let locals: Vec<(i32, u64)> = []
+    for i in 0..t.pdf.virtual[from].locals.len() {
+        let (n, k) = t.pdf.virtual[from].locals[i]
+        let name = t.name_with(k, e, "")
+        let made = t.auto_expand_font(k, name, e)
+        t.copy_expansion(made, k, e)
+        locals.push((n, made))
+    }
+    .Some(VirtualFont { locals, packets: t.pdf.virtual[from].packets })
+}
+
+/// The packets of a letterspaced font: each character with space before and after it.
+@overflow(wrap) fn Tex.spaced_packets(mut t: Tex, f: u64) -> VirtualFont {
+    let k = t.fonts[f].spaced
+    let p = no_packets()
+    // the space as a `fix_word` of the font's size
+    let r = Scaler.at(t.fonts[k].size)
+    let w = t.fonts[f].spacing.to_i64()
+    let sign: u8 = if w < 0 { 255 } else { 0 }
+    let x = (if w < 0 { r.alpha + w } else { w }) * r.beta
+    let bytes: [u8; 5] = [RIGHT1 + 3, sign, (x / r.z).to_u8(), (x % r.z * 256 / r.z).to_u8(), (x % r.z * 256 % r.z * 256 / r.z).to_u8()]
+    for c in t.fonts[f].bc..t.fonts[f].ec + 1 {
+        let from = p.text.len()
+        p.text.push_bytes(bytes)
+        if c >= 128 { p.text.push(SET1) }
+        p.text.push(c.to_u8())
+        p.text.push_bytes(bytes)
+        p.places[c] = (from.to_u32(), p.text.len().to_u32())
+    }
+    VirtualFont { locals: [(0, k)], packets: t.keep_packets(move p) }
+}
+
+fn Tex.keep_packets(mut t: Tex, move p: Packets) -> u64 { t.pdf.packets.push(move p); t.pdf.packets.len() - 1 }
+
+/// Reads a VF file. Anything wrong with it ends the run.
+struct VfReader { data: Vec<u8>, at: u64 = 0, file: str }
+
+fn Tex.vf_byte(mut t: Tex, mut r: VfReader) -> u8 needs { Io } {
+    if r.at >= r.data.len() { t.pdf_error("vf", "unexpected EOF or error") }
+    r.at += 1
+    r.data[r.at - 1]
+}
+
+@overflow(wrap) fn Tex.vf_signed(mut t: Tex, mut r: VfReader, n: u64) -> i32 needs { Io } {
+    let x = t.vf_byte(mut r).to_i8().to_i32()
+    for _ in 1..n { x = x << 8 | t.vf_byte(mut r).to_i32() }
+    x
+}
+
+@overflow(wrap) fn Tex.vf_unsigned(mut t: Tex, mut r: VfReader, n: u64) -> i32 needs { Io } {
+    let x = t.vf_byte(mut r).to_i32()
+    if n == 4 && x >= 128 { t.pdf_error(r.file, "number too big") }
+    for _ in 1..n { x = x << 8 | t.vf_byte(mut r).to_i32() }
+    x
+}
+
+fn Tex.vf_scaled(mut t: Tex, s: Scaler, w: i32) -> i32 needs { Io } {
+    s.scale(w.to_u32()) ?? { t.pdf_error("vf", "scaling failed"); 0 }
+}
+
+// DVI commands that only packets have, beside those `dvi.blood` names.
+const PUT1: u8 = 133
+const NOP: u8 = 138
+const W0: u8 = 147
+const X0: u8 = 152
+const Y0: u8 = 161
+const Z0: u8 = 166
+const FNT_NUM0: u8 = 171
+
+const NO_CHECK: [u8; 4] = [0; 4]
+const VF_ID: u8 = 202
+const VF_LONG_CHAR: u8 = 242
+
+fn Tex.read_vf(mut t: Tex, f: u64) -> Option<VirtualFont> needs { Io } {
+    let file = "${std.text.from_utf8_lossy(t.text(t.fonts[f].name))}.vf"
+    let found = t.open_in(file, .Vf, false) ?? return .None
+    let r = VfReader { data: found.text, file: file.clone() }
+    if t.vf_byte(mut r) != PRE { t.pdf_error(file, "PRE command expected") }
+    if t.vf_byte(mut r) != VF_ID { t.pdf_error(file, "wrong id byte") }
+    for _ in 0..t.vf_byte(mut r) { let _ = t.vf_byte(mut r) }
+    let check: [u8; 4] = [t.vf_byte(mut r), t.vf_byte(mut r), t.vf_byte(mut r), t.vf_byte(mut r)]
+    let own = t.fonts[f].check
+    if check != NO_CHECK && own != NO_CHECK && check != own { t.vf_complaint("checksum mismatch", file) }
+    if t.vf_signed(mut r, 4) / 16 != t.fonts[f].design_size { t.vf_complaint("design size mismatch", file) }
+
+    let v = VirtualFont {}
+    let cmd = t.vf_byte(mut r)
+    while cmd >= FNT_DEF1 && cmd < FNT_DEF1 + 4 {
+        let n = t.vf_unsigned(mut r, (cmd - FNT_DEF1 + 1).to_u64())
+        v.locals.push((n, t.vf_local_font(mut r, f)))
+        cmd = t.vf_byte(mut r)
+    }
+    let scaler = Scaler.at(t.fonts[f].size)
+    let p = no_packets()
+    while cmd <= VF_LONG_CHAR {
+        let long = cmd == VF_LONG_CHAR
+        let n = if long { t.vf_unsigned(mut r, 4) } else { cmd.to_i32() }
+        let c = if long { t.vf_unsigned(mut r, 4) } else { t.vf_byte(mut r).to_i32() }
+        if c > 255 || !t.chars[f << 8 | c.to_u64()].exists { t.pdf_error(file, "invalid character code") }
+        let w = t.vf_scaled(scaler, if long { t.vf_signed(mut r, 4) } else { t.vf_unsigned(mut r, 3) })
+        if n > 10000 { t.pdf_error(file, "packet length too long") }
+        if w != t.chars[f << 8 | c.to_u64()].width { t.vf_complaint("character width mismatch", file) }
+        let from = p.text.len()
+        t.check_packet(mut r, n.to_u64(), v.locals)
+        p.text.push_bytes(r.data[r.at - n.to_u64()..r.at])
+        p.places[c.to_u64()] = (from.to_u32(), p.text.len().to_u32())
+        cmd = t.vf_byte(mut r)
+    }
+    if cmd != POST { t.pdf_error(file, "POST command expected") }
+    v.packets = t.keep_packets(move p)
+    .Some(move v)
+}
+
+fn Tex.vf_complaint(mut t: Tex, what: str, file: str) needs { Io } { t.say_nl("$what in font $file ignored") }
+
+/// How many bytes follow a command in a packet; none is known for commands that may not be there.
+fn operand_size(cmd: u8) -> Option<u64> {
+    match cmd {
+        _ if cmd < SET1 || cmd == NOP || cmd == PUSH || cmd == POP => .Some(0)
+        SET_RULE | PUT_RULE => .Some(8)
+        _ if cmd < SET_RULE => .Some((cmd - SET1 + 1).to_u64())
+        _ if cmd >= PUT1 && cmd < PUT1 + 4 => .Some((cmd - PUT1 + 1).to_u64())
+        _ if cmd >= RIGHT1 && cmd < RIGHT1 + 4 => .Some((cmd - RIGHT1 + 1).to_u64())
+        _ if cmd >= W0 && cmd < DOWN1 => .Some(((cmd - W0) % 5).to_u64())
+        _ if cmd >= DOWN1 && cmd < Y0 => .Some((cmd - DOWN1 + 1).to_u64())
+        _ if cmd >= Y0 && cmd < FNT_NUM0 => .Some(((cmd - Y0) % 5).to_u64())
+        _ if cmd < FNT1 => .Some(0)
+        _ if cmd < XXX1 => .Some((cmd - FNT1 + 1).to_u64())
+        _ if cmd < FNT_DEF1 => .Some((cmd - XXX1 + 1).to_u64())
+        _ => .None
+    }
+}
+
+/// Reads over a packet of `n` bytes, and complains about what may not be there.
+fn Tex.check_packet(mut t: Tex, mut r: VfReader, n: u64, locals: [(i32, u64)]) needs { Io } {
+    let level: u64 = 0
+    let end = r.at + n
+    while r.at < end {
+        let cmd = t.vf_byte(mut r)
+        let size = operand_size(cmd) ?? { t.pdf_error(r.file, "improver DVI command"); 0 }
+        if cmd == PUSH { if level == 100 { t.overflow("virtual font stack size", 100) }; level += 1 }
+        if cmd == POP { if level == 0 { t.pdf_error(r.file, "more POPs than PUSHs in character") }; level -= 1 }
+        if cmd >= FNT_NUM0 && cmd < XXX1 {
+            let k = if cmd < FNT1 { (cmd - FNT_NUM0).to_i32() } else { t.vf_unsigned(mut r, size) }
+            if k >= 256 { t.pdf_error(r.file, "too many local fonts") }
+            if !locals.any({ x => x.0 == k }) { t.pdf_error(r.file, "undefined local font") }
+        } else if cmd >= XXX1 && cmd < FNT_DEF1 {
+            let long = t.vf_unsigned(mut r, size)
+            if long > 10000 { t.pdf_error(r.file, "packet length too long") }
+            r.at += long.to_u64()
+        } else { r.at += size }
+    }
+    if level != 0 { t.pdf_error(r.file, "more PUSHs than POPs in character packet") }
+    if r.at != end || end > r.data.len() { t.pdf_error(r.file, "invalid packet length or DVI command in packet") }
+}
+
+/// Loads a font that a virtual font uses, if it isn't yet.
+fn Tex.vf_local_font(mut t: Tex, mut r: VfReader, f: u64) -> u64 needs { Io } {
+    let check: [u8; 4] = [t.vf_byte(mut r), t.vf_byte(mut r), t.vf_byte(mut r), t.vf_byte(mut r)]
+    let size = t.vf_scaled(Scaler.at(t.fonts[f].size), t.vf_signed(mut r, 4))
+    let design = t.vf_signed(mut r, 4) / 16
+    let area = t.vf_byte(mut r).to_u64()
+    let length = t.vf_byte(mut r).to_u64()
+    for _ in 0..area { let _ = t.vf_byte(mut r) }
+    let name = t.string_of([t.vf_byte(mut r) for _ in 0..length])
+    let k = if size == 0 { t.find_named(name) } else { t.find_loaded(name, size) }
+    if k != 0 { if name + 1 == t.str_ptr() { t.flush_string() } } else { k = t.read_font_info(0, name, EMPTY_STRING, size) }
+    if k == 0 { return 0 }
+    let own = t.fonts[k].check
+    if check != NO_CHECK && own != NO_CHECK && check != own { t.vf_font_complaint(f, k, "checksum mismatch") }
+    if design != t.fonts[k].design_size { t.vf_font_complaint(f, k, "design size mismatch") }
+    if t.fonts[f].expansion.step != 0 { t.expand_like(k, f) }
+    k
+}
+
+fn Tex.find_named(t: Tex, name: u64) -> u64 { for k in 1..t.fonts.len() { if !t.fonts[k].copied && t.same_text(t.fonts[k].name, name) { return k } }; 0 }
+
+fn Tex.vf_font_complaint(mut t: Tex, f: u64, k: u64, what: str) needs { Io } {
+    t.say_nl(what)
+    t.say(" in local font ")
+    t.print(t.fonts[k].name)
+    t.say(" in virtual font ")
+    t.print(t.fonts[f].name)
+    t.say(".vf ignored.")
+}
+
+/// The registers of a DVI program.
+@derive(Copy) struct Registers { h: i32, v: i32, w: i32 = 0, x: i32 = 0, y: i32 = 0, z: i32 = 0 }
+
+/// The value of `n` bytes, signed.
+@inline @overflow(wrap) fn signed_at(d: [u8], at: u64, n: u64) -> i32 { let x = d[at].to_i8().to_i32(); for i in 1..n { x = x << 8 | d[at + i].to_i32() }; x }
+
+/// Typesets what the packet of character `c` says.
+@overflow(wrap) fn Tex.do_packet(mut t: Tex, vf: u64, c: u64) needs { Io } {
+    if t.pdf.depth == 10 { t.overflow("max level recursion of virtual fonts", 10) }
+    t.pdf.depth += 1
+    let v = t.pdf.fonts[vf].virtual
+    let packets = t.pdf.virtual[v].packets
+    let (from, to) = t.pdf.packets[packets].places[c]
+    let text = t.pdf.packets[packets].text[from.to_u64()..to.to_u64()].to_vec()
+    let scaler = Scaler.at(t.fonts[vf].size)
+    let start = (t.cur_h, t.cur_v)
+    let stack: Vec<Registers> = []
+    let r = Registers { h: 0, v: 0 }
+    let f = if t.pdf.virtual[v].locals.is_empty() { 0 } else { t.pdf.virtual[v].locals[0].1 }
+    let i: u64 = 0
+    while i < text.len() {
+        let cmd = text[i]
+        let size = operand_size(cmd) ?? 0
+        let at = i + 1
+        i = at + size
+        if cmd < SET_RULE || cmd >= PUT1 && cmd < PUT1 + 4 {
+            let code: u64 = if size == 0 { cmd.to_u64() } else { 0 }
+            for k in at..i { code = code << 8 | text[k].to_u64() }
+            if code > 255 || !t.chars[f << 8 | code].exists { t.char_warning(f, code); continue }
+            t.pdf_char(f, code)
+            if cmd < SET_RULE { t.cur_h += t.chars[f << 8 | code].width }
+            continue
+        }
+        if cmd >= FNT_NUM0 && cmd < XXX1 {
+            let k: i32 = if cmd < FNT1 { (cmd - FNT_NUM0).to_i32() } else { 0 }
+            for j in at..i { k = k << 8 | text[j].to_i32() }
+            for x in t.pdf.virtual[v].locals { if x.0 == k { f = x.1; break } }
+            continue
+        }
+        if cmd >= XXX1 {
+            let n: u64 = 0
+            for k in at..i { n = n << 8 | text[k].to_u64() }
+            t.literal(text[i..i + n], SCAN_SPECIAL, false)
+            i += n
+            continue
+        }
+        if cmd == PUSH { stack.push(Registers { h: t.cur_h, v: t.cur_v, ..r }); continue }
+        if cmd == POP { r = stack.try_pop() ?? r; t.cur_h = r.h; t.cur_v = r.v; continue }
+        if cmd == NOP { continue }
+        if cmd == SET_RULE || cmd == PUT_RULE {
+            let height = t.vf_scaled(scaler, signed_at(text, at, 4))
+            let width = t.vf_scaled(scaler, signed_at(text, at + 4, 4))
+            if width > 0 && height > 0 { t.pdf_rule(t.cur_h, t.cur_v, width, height); if cmd == SET_RULE { t.cur_h += width } }
+            continue
+        }
+        let d = if size > 0 { t.vf_scaled(scaler, signed_at(text, at, size)) } else { 0 }
+        if cmd < W0 { t.cur_h += d }
+        else if cmd < X0 { if size > 0 { r.w = d }; t.cur_h += r.w }
+        else if cmd < DOWN1 { if size > 0 { r.x = d }; t.cur_h += r.x }
+        else if cmd < Y0 { t.cur_v += d }
+        else if cmd < Z0 { if size > 0 { r.y = d }; t.cur_v += r.y }
+        else { if size > 0 { r.z = d }; t.cur_v += r.z }
+    }
+    t.cur_h = start.0
+    t.cur_v = start.1
+    t.pdf.depth -= 1
+}

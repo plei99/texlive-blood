@@ -1,0 +1,314 @@
+/// Writing the PDF file. Streams are compressed many at a time, long after they were begun, so an
+/// object's place is known by the part of the file it is in until all sizes before it are known.
+namespace engine
+
+/// A stretch of the file: text as it is, or a stream to be compressed at `level`.
+struct Part { data: Vec<u8>, level: u8 = 0, piece: u64 = PIECE }
+
+struct PdfFile {
+    /// What is being written: text of the file, the stream in hand, or objects for an object stream.
+    out: Vec<u8> = []
+    /// The file's text while objects go into an object stream, and those objects while they don't.
+    other: Vec<u8> = []
+    sink: Sink = Sink {}
+    /// What is still to go to the disk, and how many bytes of it are to be compressed.
+    parts: Vec<Part> = [], waiting: u64 = 0
+    /// Where the parts before those start, and the first of them.
+    starts: Vec<u64> = [0]
+    /// Whether objects may go into object streams, and whether one does now.
+    can_pack: bool = false, packing: bool = false
+    /// The object stream in hand, the objects in it with their places, and how many streams there were.
+    pack: u64 = 0, packed: Vec<(u64, u64)> = [], packs: u64 = 0
+    /// How many objects went into object streams, and the objects that the next streams are to be.
+    packed_count: u64 = 0, reserved: Vec<u64> = []
+    /// How many bytes of the stream in hand zlib gets at a time.
+    piece: u64 = PIECE
+    /// Where an uncompressed stream starts.
+    stream_at: u64 = 0
+}
+
+const PACK_SIZE: u64 = 100
+/// Enough to keep all processors busy for a moment, and as much as is kept in memory.
+const DRAIN_SIZE: u64 = 0x2000000
+/// How many bytes pdfTeX gives zlib at a time.
+const PIECE: u64 = 16384
+
+/// The next place in the file: the number of the part, and where in it.
+@inline fn PdfFile.here(f: PdfFile) -> i64 { ((f.starts.len() - 1 + f.parts.len()) << 36 | f.out.len()).to_i64() }
+
+/// Where a place is in bytes, once all before it is on the disk.
+fn PdfFile.offset(f: PdfFile, place: i64) -> u64 { let p = place.to_u64(); f.starts[p >> 36] + (p & 0xFFFFFFFFF) }
+
+/// Ends a part of the file.
+fn PdfFile.close_part(mut f: PdfFile, level: u8) {
+    if level > 0 { f.waiting += f.out.len() }
+    f.parts.push(Part { data: std.mem.take(mut f.out), level, piece: f.piece })
+    f.piece = PIECE
+}
+
+/// Turns to the object stream, or back to the file.
+fn PdfFile.switch(mut f: PdfFile, pack: bool) { if pack != f.packing { std.mem.swap(mut f.out, mut f.other); f.packing = pack } }
+
+fn pack(p: Part) -> Vec<u8> { if p.level == 0 { [] } else { let d = flate.Deflater.new(); d.run(p.data, p.level.to_u64(), p.piece) } }
+
+/// Compresses what waits, fills in the lengths and writes it all out.
+fn PdfFile.drain(mut f: PdfFile) needs { Io } {
+    let parts = std.mem.take(mut f.parts)
+    let packed: Vec<Vec<u8>> = if f.waiting > PIECE { std.tasks.par_map_dynamic(parts, 1, |p: Part| -> Vec<u8> { pack(p) }) } else { [pack(p) for p in parts] }
+    f.waiting = 0
+    let at = f.starts[f.starts.len() - 1]
+    for i in 0..parts.len() {
+        // the text before a stream ends with its length, `/Filter /FlateDecode`, `>>` and `stream`
+        if i + 1 < parts.len() && parts[i + 1].level > 0 { put_length(mut parts[i].data, parts[i].data.len() - 31, packed[i + 1].len()) }
+        let n = if parts[i].level > 0 { f.sink.waiting.push_bytes(packed[i]); packed[i].len() } else { f.sink.waiting.push_bytes(parts[i].data); parts[i].data.len() }
+        at += n
+        f.starts.push(at)
+        if f.sink.waiting.len() > SINK_SIZE { f.sink.flush() }
+    }
+    f.sink.flush()
+}
+
+const LENGTH: str = "/Length           \n"
+
+/// Fills in the length of a stream; `end` is the end of the line that has room for it.
+fn put_length(mut out: Vec<u8>, end: u64, n: u64) {
+    let digits: Vec<u8> = []
+    digits.push_u64(n)
+    out.copy_from_slice(end - 11, digits, 0, digits.len())
+}
+
+/// Settles `\pdfoutput` and `\pdfdraftmode`, or complains if they changed since.
+fn Tex.fix_pdf_output(mut t: Tex) needs { Io } {
+    let output = t.par(PDFOUTPUT)
+    match t.pdf.fixed.output {
+        .None => { t.pdf.fixed.output = .Some(output); t.pdf_mode = output > 0 }
+        .Some(x) => if x != output { t.pdf_error("setup", "\\pdfoutput can only be changed before anything is written to the output") }
+    }
+    let draft = t.par(PDFDRAFTMODE)
+    match t.pdf.fixed.draft {
+        .None => t.pdf.fixed.draft = .Some(draft)
+        .Some(x) => if x != draft { t.pdf_error("setup", "\\pdfdraftmode can only be changed before anything is written to the output") }
+    }
+    if t.pdf.drafting() { t.set_par(PDFCOMPRESSLEVEL, 0); t.pdf.fixed.objects = 0 }
+}
+
+/// Complains about a parameter out of range, and gives it another value.
+fn Tex.fix_version(mut t: Tex, p: u64, name: str, value: i32, range: str) needs { Io } {
+    t.err("pdfTeX error (invalid $name)")
+    t.print_ln()
+    t.help(["The $name must be $range.", "I changed this to $value."])
+    t.int_error(t.par(p))
+    t.set_par(p, value)
+}
+
+/// Writes the start of the file before its first object; the version can't change after that.
+fn Tex.check_pdf_version(mut t: Tex) needs { Io } {
+    if t.pdf.fixed.version {
+        if t.pdf.fixed.minor != t.par(PDFMINORVERSION) || t.pdf.fixed.major != t.par(PDFMAJORVERSION) { t.pdf_error("setup", "PDF version cannot be changed after data is written to the PDF file") }
+        return
+    }
+    t.pdf.fixed.version = true
+    if t.par(PDFMAJORVERSION) < 1 { t.fix_version(PDFMAJORVERSION, "pdfmajorversion", 1, "1 or greater") }
+    let minor = t.par(PDFMINORVERSION)
+    if minor < 0 || minor > 9 { t.fix_version(PDFMINORVERSION, "pdfminorversion", 4, "between 0 and 9") }
+    let (major, minor) = (t.par(PDFMAJORVERSION), t.par(PDFMINORVERSION))
+    let packs = std.num.clamp(t.par(PDFOBJCOMPRESSLEVEL), 0, 3)
+    if packs > 0 && major <= 1 && minor < 5 {
+        t.pdf_warning("Object streams", "\\pdfobjcompresslevel > 0 requires PDF-1.5 or greater. Object streams disabled now.", true, true)
+        packs = 0
+    }
+    t.pdf.fixed.major = major
+    t.pdf.fixed.minor = minor
+    t.pdf.fixed.objects = packs
+    t.pdf.file.can_pack = packs > 0
+    t.pdf.parts.set.major = major.to_i64()
+    t.pdf.parts.set.minor = minor.to_i64()
+    t.pdf.parts.set.gamma = std.num.clamp(t.par(PDFGAMMA), 0, 1000000).to_i64()
+    t.pdf.parts.set.image_gamma = std.num.clamp(t.par(PDFIMAGEGAMMA), 0, 1000000).to_i64()
+    t.pdf.parts.set.image_hicolor = std.num.clamp(t.par(PDFIMAGEHICOLOR), 0, 1).to_i64()
+    t.pdf.parts.set.image_apply_gamma = std.num.clamp(t.par(PDFIMAGEAPPLYGAMMA), 0, 1).to_i64()
+    t.pdf.parts.set.copy_fonts = std.num.clamp(t.par(PDFINCLUSIONCOPYFONTS), 0, 1).to_i64()
+    if t.output_name == 0 {
+        if t.job_name == 0 { t.open_log_file() }
+        if std.num.clamp(t.par(PDFDRAFTMODE), 0, 1) == 0 {
+            t.open_output(".pdf")
+            std.mem.swap(mut t.pdf.file.sink, mut t.dvi.sink)
+        } else { t.output_name = t.make_name_string(t.job_file(".pdf")) }
+    }
+    t.fix_pdf_output()
+    t.pdf.file.out.push_str("%PDF-$major.$minor\n%")
+    t.pdf.file.out.push_bytes([208u8, 212, 197, 216, 10])
+}
+
+/// Starts the text of object `n`, in an object stream if `\pdfobjcompresslevel` is at least `level`; 0 stands for never.
+fn Tex.begin_object(mut t: Tex, n: u64, level: u8) needs { Io } {
+    t.check_pdf_version()
+    t.pdf.file.switch(level > 0 && t.pdf.file.can_pack && t.pdf.fixed.objects >= level.to_i32())
+    if t.pdf.file.packing {
+        if t.pdf.file.pack == 0 {
+            if t.pdf.file.reserved.is_empty() { t.pdf.file.pack = t.new_object(); t.pdf.latest = t.pdf.file.pack - 1 } else { t.pdf.file.pack = t.pdf.file.reserved.remove(0) ?? 0 }
+            t.pdf.file.packs += 1
+            t.pdf.file.packed.clear()
+            t.pdf.file.out.clear()
+        }
+        t.pdf.objects[n].index = t.pdf.file.packed.len().to_i32()
+        t.pdf.objects[n].offset = t.pdf.file.pack.to_i64()
+        t.pdf.file.packed.push((n, t.pdf.file.out.len()))
+        t.pdf.file.packed_count += 1
+        if t.par(PDFCOMPRESSLEVEL) != 0 { return }
+        t.pdf.file.out.push_str("% ")
+    } else {
+        t.pdf.objects[n].index = -1
+        t.pdf.objects[n].offset = t.pdf.file.here()
+    }
+    t.pdf.file.out.push_u64(n)
+    t.pdf.file.out.push_str(" 0 obj\n")
+}
+
+fn Tex.end_object(mut t: Tex) needs { Io } {
+    if t.pdf.file.packing { if t.pdf.file.packed.len() == PACK_SIZE { t.write_pack() }; return }
+    t.pdf.file.out.push_str("endobj\n")
+    if t.pdf.drafting() { t.pdf.file.out.clear() }
+    else if t.pdf.file.out.len() + t.pdf.file.waiting > DRAIN_SIZE { t.pdf.file.close_part(0); t.pdf.file.drain() }
+}
+
+@inline fn Tex.begin_dict(mut t: Tex, n: u64, level: u8) needs { Io } { t.begin_object(n, level); t.pdf.file.out.push_str("<<\n") }
+@inline fn Tex.end_dict(mut t: Tex) needs { Io } { t.pdf.file.out.push_str(">>\n"); t.end_object() }
+
+/// Ends a dictionary; what is written next is the stream.
+fn Tex.begin_stream(mut t: Tex) needs { Io } {
+    t.pdf.file.out.push_str(LENGTH)
+    if t.par(PDFCOMPRESSLEVEL) > 0 { t.pdf.file.out.push_str("/Filter /FlateDecode\n") }
+    t.pdf.file.out.push_str(">>\nstream\n")
+    if t.par(PDFCOMPRESSLEVEL) > 0 { t.pdf.file.close_part(0); t.pdf.file.stream_at = 0 } else { t.pdf.file.stream_at = t.pdf.file.out.len() }
+}
+
+fn Tex.end_stream(mut t: Tex) needs { Io } {
+    let from = t.pdf.file.stream_at
+    if from == 0 { t.pdf.file.close_part(std.num.clamp(t.par(PDFCOMPRESSLEVEL), 1, 9).to_u8()) } else {
+        put_length(mut t.pdf.file.out, from - 10, t.pdf.file.out.len() - from)
+    }
+    t.pdf.file.out.push_str("\nendstream\n")
+    t.end_object()
+}
+
+/// Ends a dictionary with a stream of these bytes.
+fn Tex.write_stream_of(mut t: Tex, data: [u8]) needs { Io } { t.begin_stream(); t.pdf.file.out.push_bytes(data); t.end_stream() }
+
+/// Writes the object stream in hand.
+fn Tex.write_pack(mut t: Tex) needs { Io } {
+    if t.pdf.file.pack == 0 { return }
+    t.pdf.file.switch(false)
+    let body = std.mem.take(mut t.pdf.file.other)
+    let head: Vec<u8> = []
+    let packed = std.mem.take(mut t.pdf.file.packed)
+    for i in 0..packed.len() {
+        head.push_u64(packed[i].0)
+        head.push(' ')
+        head.push_u64(packed[i].1)
+        head.push(if i % 10 == 9 { 10 } else { ' ' })
+    }
+    head[head.len() - 1] = 10
+    t.begin_dict(t.pdf.file.pack, 0)
+    t.pdf.file.out.push_str("/Type /ObjStm\n/N ${packed.len()}\n/First ${head.len()}\n")
+    t.begin_stream()
+    t.pdf.file.out.push_bytes(head)
+    t.pdf.file.out.push_bytes(body)
+    t.end_stream()
+    t.pdf.file.pack = 0
+}
+
+// Entries of dictionaries.
+
+@inline fn Tex.put(mut t: Tex, s: str) { t.pdf.file.out.push_str(s) }
+
+/// The string `s`.
+fn Tex.put_text(mut t: Tex, s: u64) { t.pdf.file.out.push_bytes(t.pool[t.starts[s].to_u64()..t.starts[s + 1].to_u64()]) }
+
+fn Tex.put_link(mut t: Tex, key: str, n: u64) { t.put("/$key $n 0 R\n") }
+fn Tex.put_int(mut t: Tex, key: str, n: i32) { t.put("/$key $n\n") }
+
+/// Objects in a row, for an array.
+fn Tex.put_links(mut t: Tex, list: [u32]) { for n in list { t.put("$n 0 R ") } }
+
+fn Tex.put_tokens(mut t: Tex, p: u64) needs { Io } { let s = t.tokens_text(p); t.pdf.file.out.push_bytes(s) }
+
+/// The text of a token list and the end of the line, unless it is empty.
+fn Tex.put_tokens_line(mut t: Tex, p: u64) needs { Io } {
+    if p == 0 { return }
+    let s = t.tokens_text(p)
+    if s.len() > 0 { t.pdf.file.out.push_bytes(s); t.pdf.file.out.push(10) }
+}
+
+/// The same for a list that is not needed any more.
+fn Tex.spend_tokens_line(mut t: Tex, p: u64) needs { Io } { if p != 0 { t.put_tokens_line(p); t.delete_token_ref(p) } }
+
+fn hex_digit(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f' }
+
+/// A string, with parentheses unless it is one already.
+fn put_string(mut out: Vec<u8>, s: [u8]) {
+    let n = s.len
+    let whole = n > 0 && (s[0] == '(' && s[n - 1] == ')' || s[0] == '<' && s[n - 1] == '>' && n % 2 == 0 && s[1..n - 1].all({ c => hex_digit(c) }))
+    if whole { out.push_bytes(s); return }
+    out.push('(')
+    out.push_bytes(s)
+    out.push(')')
+}
+
+// Numbers.
+
+const TENS: [i64; 10] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000]
+/// 100bp and 1bp.
+const HUNDRED_BP: i32 = 6578176
+const ONE_BP: i32 = 65782
+
+/// `s / m` with `digits` decimal digits, and how much of `s` that stands for.
+@inline @overflow(wrap) fn split_scaled(s: i32, m: i32, digits: u64) -> (i32, i32) {
+    let (a, b) = (if s < 0 { 0 - s.to_i64() } else { s.to_i64() }, m.to_i64())
+    let whole = a * TENS[digits]
+    let q = whole / b
+    let r = whole - q * b
+    if 2 * r >= b { q += 1; r -= b }
+    let taken = a - r / TENS[digits]
+    if s < 0 { ((0 - q).to_i32(), (0 - taken).to_i32()) } else { (q.to_i32(), taken.to_i32()) }
+}
+
+/// `m / 10^digits` without zeros at the end.
+@overflow(wrap) fn put_real(mut out: Vec<u8>, value: i32, digits: u64) {
+    let m = value.to_i64()
+    if m < 0 { out.push('-'); m = 0 - m }
+    out.push_i64(m / TENS[digits])
+    m %= TENS[digits]
+    if m == 0 { return }
+    out.push('.')
+    let d = digits - 1
+    while m < TENS[d] { out.push('0'); d -= 1 }
+    while m % 10 == 0 { m /= 10 }
+    out.push_i64(m)
+}
+
+/// Writes a length in big points, and gives how much of it that stands for.
+@inline fn Tex.put_bp(mut t: Tex, s: i32) -> i32 {
+    let d = t.pdf.fixed.digits
+    let (q, taken) = split_scaled(s, HUNDRED_BP, d + 2)
+    put_real(mut t.pdf.file.out, q, d)
+    taken
+}
+
+/// The same after `\mag`.
+fn Tex.put_mag_bp(mut t: Tex, s: i32) needs { Io } {
+    t.prepare_mag()
+    let mag = t.par(MAG)
+    let _ = t.put_bp(if mag != 1000 { t.round_xn_over_d(s, mag, 1000) } else { s })
+}
+
+/// Takes away the space after the last item of an array.
+fn Tex.unput_space(mut t: Tex) { let n = t.pdf.file.out.len(); if n > 0 && t.pdf.file.out[n - 1] == ' ' { t.pdf.file.out.truncate(n - 1) } }
+
+/// Ends the file on the disk, removed if the run failed.
+fn Tex.remove_pdf(mut t: Tex) needs { Io } {
+    if t.output_name == 0 || t.pdf.drafting() { return }
+    t.pdf.file.sink.waiting.clear()
+    t.pdf.file.sink.close()
+    std.sys.Fs.remove(std.text.from_utf8_lossy(t.text(t.output_name))) catch { _ => {} }
+}

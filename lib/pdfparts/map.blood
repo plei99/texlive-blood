@@ -1,0 +1,423 @@
+/// The font map: which font file, encoding and name each TeX font has. From map files, `\pdfmapfile`
+/// and `\pdfmapline`.
+namespace pdfparts
+
+/// A piece of `Maps.text`.
+@derive(Copy) struct Span { from: u32 = 0, to: u32 = 0 }
+
+fn Span.len(s: Span) -> u64 { (s.to - s.from).to_u64() }
+fn Span.of(s: Span, d: [u8]) -> [u8] { d[s.from.to_u64()..s.to.to_u64()] }
+fn span(from: u64, to: u64) -> Span { Span { from: from.to_u32(), to: to.to_u32() } }
+
+@derive(Copy, Eq) enum FontKind { Type1, TrueType, OpenType, Bitmap }
+
+/// One line of the font map.
+@derive(Copy) struct Entry {
+    /// The font's name to TeX and to PostScript, its encoding file and its font file.
+    tfm: Span = Span {}
+    ps: Span = Span {}
+    encoding: Span = Span {}
+    file: Span = Span {}
+    kind: FontKind = .Type1
+    /// `<` or `<<` before the font file, and only `<`.
+    included: bool = false
+    subset: bool = false
+    /// One of the 14 fonts every PDF viewer has.
+    standard: bool = false
+    /// The descriptor's flags; -1 if not given.
+    flags: i32 = -1
+    /// `SlantFont` and `ExtendFont` in thousandths; 0 for none.
+    slant: i32 = 0
+    extend: i32 = 0
+    pid: i32 = -1
+    eid: i32 = -1
+    /// Which part of a big font this is.
+    subfont: Option<u32> = .None
+    /// How many PostScript names had been noted when the entry was first used; an entry in use is not replaced.
+    used_at: u32 = 0xFFFFFFFF
+}
+
+@derive(Copy, Eq) enum Update { Add, Replace, Delete }
+
+struct Maps {
+    /// The text of all map files and lines, which the entries point into.
+    text: Vec<u8> = []
+    entries: Vec<Entry> = []
+    by_tfm: Names = Names {}
+    /// Entries by PostScript name, slant and extension. Only included PDF files need this, so what
+    /// would change it is noted, and done when they ask.
+    by_ps: Names = Names {}
+    noted: Vec<(Update, u32)> = []
+    done: u64 = 0
+    /// The map file to be read before anything else.
+    first: Vec<u8> = []
+    subfonts: Vec<Subfont> = []
+    subfont_files: Names = Names {}
+    subfont_groups: Vec<(u64, u64)> = []
+    /// Where font files were found, by the name in the map.
+    font_files: Names = Names {}
+    font_paths: Vec<Option<str>> = []
+}
+
+/// The map file read when the first font is needed, unless a map item without `+`, `=` or `-` comes before.
+pub fn Parts.default_map(mut p: Parts, name: [u8]) { p.maps.first = name.to_vec() }
+
+/// `\pdfmapfile{item}`.
+pub fn Parts.map_file(mut p: Parts, mut k: kpath.Kpse, item: [u8], mut out: Output) needs { Io } fails { Stop } {
+    let (update, from) = p.map_mode(mut k, item, mut out)?
+    let to = std.bytes.find_byte(item, from, item.len, ' ')
+    if to > from { p.read_map(mut k, item[from..to], update, mut out)? }
+}
+
+/// `\pdfmapline{item}`.
+pub fn Parts.map_line(mut p: Parts, mut k: kpath.Kpse, item: [u8], mut out: Output) needs { Io } fails { Stop } {
+    let (update, from) = p.map_mode(mut k, item, mut out)?
+    if from == item.len { return }
+    let at = p.maps.text.len()
+    p.maps.text.push_bytes(item[from..])
+    out.file.clear()
+    p.add_lines(mut k, at, false, update, mut out)?
+}
+
+/// `\pdfmapline` for the font of `\pdffakespace`.
+pub fn Parts.map_space_font(mut p: Parts, mut k: kpath.Kpse, mut out: Output) needs { Io } fails { Stop } {
+    p.map_line(mut k, "=pdftexspace PdfTeX-Space <pdftexspace.pfb", mut out)?
+}
+
+/// Reads the sign a map item may start with, and where the item goes on. Without one the default map is dropped.
+fn Parts.map_mode(mut p: Parts, mut k: kpath.Kpse, item: [u8], mut out: Output) -> (Update, u64) needs { Io } fails { Stop } {
+    let at: u64 = if at_or_zero(item, 0) == ' ' { 1 } else { 0 }
+    let update: Update = .Add
+    match at_or_zero(item, at) {
+        '+' => at += 1
+        '=' => { at += 1; update = .Replace }
+        '-' => { at += 1; update = .Delete }
+        _ => p.maps.first.clear()
+    }
+    if at_or_zero(item, at) == ' ' { at += 1 }
+    p.read_first_map(mut k, mut out)?
+    (update, at)
+}
+
+fn Parts.read_first_map(mut p: Parts, mut k: kpath.Kpse, mut out: Output) needs { Io } fails { Stop } {
+    if p.maps.first.len() == 0 { return }
+    let name = std.mem.take(mut p.maps.first)
+    p.read_map(mut k, name, .Add, mut out)?
+}
+
+fn Parts.read_map(mut p: Parts, mut k: kpath.Kpse, name: [u8], update: Update, mut out: Output) needs { Io } fails { Stop } {
+    if p.open(mut k, name, .Fontmap, mut out) is .Some(data) {
+        out.say(phrase("{", out.file, ""))
+        let at = p.maps.text.len()
+        p.maps.text.push_bytes(data)
+        p.add_lines(mut k, at, true, update, mut out)?
+        out.say("}")
+    } else { out.warn("cannot open font map file") }
+    out.file.clear()
+}
+
+/// Takes in the map lines at the end of the text, from `start` on.
+fn Parts.add_lines(mut p: Parts, mut k: kpath.Kpse, start: u64, file: bool, update: Update, mut out: Output) needs { Io } fails { Stop } {
+    let at = start
+    let size = p.maps.text.len()
+    while at < size {
+        // lent out, so that entries can be filed while it is read
+        let text = std.mem.take(mut p.maps.text)
+        let group: Option<Entry> = .None
+        while at < size {
+            let to = if file { line_end(text, at, size) } else { size }
+            let line = MapLine { d: text[..to], at, runs: file }
+            at = to + 1
+            let .Some(e) = line.entry(mut out) else { continue }
+            if e.tfm.to > e.tfm.from + 2 && text[(e.tfm.to - 1).to_u64()] == '@' { group = .Some(e); break }
+            p.maps.file_entry(text, e, update, p.set.suppress_dup_map > 0, mut out)
+        }
+        p.maps.text = move text
+        if group is .Some(e) { p.add_group(mut k, e, update, mut out)? }
+    }
+}
+
+fn line_end(d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && d[i] != 10 && d[i] != 13 { i += 1 }
+    i
+}
+
+/// Files `e` under its TeX name, and notes that its PostScript name is to be filed.
+fn Maps.file_entry(mut m: Maps, text: [u8], e: Entry, update: Update, quiet: bool, mut out: Output) {
+    let name = e.tfm.of(text)
+    let i = m.entries.len().to_u32()
+    if !std.bytes.eq(name, "<nontfm>") {
+        if m.by_tfm.get(name) is .Some(old) {
+            if update == .Add {
+                if !quiet { out.warn(phrase("fontmap entry for `", name, "' already exists, duplicates ignored")) }
+                return
+            }
+            if m.entries[old.to_u64()].used_at != 0xFFFFFFFF {
+                out.warn(phrase("fontmap entry for `", name, "' has been used, replace/delete not allowed"))
+                return
+            }
+            m.by_tfm.remove(name)
+        }
+        if update != .Delete { m.by_tfm.put(name, i) }
+    }
+    m.entries.push(e)
+    if e.ps.len() > 0 { m.noted.push((update, i)) }
+}
+
+/// The key of a PostScript name: the name, slant and extension.
+fn ps_key(name: [u8], slant: i32, extend: i32) -> Vec<u8> {
+    let key = phrase("", name, " ")
+    key.push_i64(slant.to_i64())
+    key.push(' ')
+    key.push_i64(extend.to_i64())
+    key
+}
+
+fn Maps.catch_up(mut m: Maps) {
+    while m.done < m.noted.len() {
+        let (update, i) = m.noted[m.done]
+        let e = m.entries[i.to_u64()]
+        let key = ps_key(e.ps.of(m.text), e.slant, e.extend)
+        let old = m.by_ps.get(key)
+        let blocked = match old { .Some(o) => update == .Add || m.entries[o.to_u64()].used_at.to_u64() <= m.done, .None => false }
+        m.done += 1
+        if blocked { continue }
+        m.by_ps.remove(key)
+        if update != .Delete && e.kind == .Type1 && e.file.len() > 0 && e.included { m.by_ps.put(key, i) }
+    }
+}
+
+fn Maps.use_entry(mut m: Maps, i: u32) {
+    let e = m.entries[i.to_u64()]
+    if e.used_at == 0xFFFFFFFF { m.entries[i.to_u64()].used_at = m.noted.len().to_u32() }
+}
+
+/// The map entry of the TeX font `tfm`, which from now on stays as it is.
+fn Parts.look_up(mut p: Parts, mut k: kpath.Kpse, tfm: [u8], mut out: Output) -> Option<u32> needs { Io } fails { Stop } {
+    p.read_first_map(mut k, mut out)?
+    let .Some(i) = p.maps.by_tfm.get(tfm) else { return .None }
+    p.maps.use_entry(i)
+    .Some(i)
+}
+
+/// The entry of an included Type 1 font called `name`, perhaps with a subset tag, slant and extension.
+fn Parts.look_up_ps(mut p: Parts, mut k: kpath.Kpse, name: [u8], mut out: Output) -> Option<u32> needs { Io } fails { Stop } {
+    p.read_first_map(mut k, mut out)?
+    p.maps.catch_up()
+    let s = if subset_tagged(name) { name[7..] } else { name }
+    let (to, slant, extend) = transform_in(s)
+    let .Some(i) = p.maps.by_ps.get(ps_key(s[..to], slant, extend)) else { return .None }
+    let file = p.maps.entries[i.to_u64()].file.of(p.maps.text).to_vec()
+    if p.font_path(mut k, file, .Type1) is .Some(_) { .Some(i) } else { .None }
+}
+
+fn subset_tagged(name: [u8]) -> bool {
+    if name.len < 8 || name[6] != '+' { return false }
+    for c in name[..6] { if c < 'A' || c > 'Z' { return false } }
+    true
+}
+
+/// Where the name ends before `-Slant_n`, `-Extend_n` or both, and their numbers.
+fn transform_in(s: [u8]) -> (u64, i32, i32) {
+    let slanted = std.bytes.find(s, 0, s.len, "-Slant_")
+    if slanted < s.len {
+        let n = Scan { at: slanted + 7 }
+        let .Some(slant) = n.whole(s) else { return (s.len, 0, 0) }
+        if n.at == s.len { return (slanted, slant, 0) }
+        let extended = std.bytes.find(s, n.at, s.len, "-Extend_")
+        if extended == s.len { return (s.len, 0, 0) }
+        n.at = extended + 8
+        if n.whole(s) is .Some(extend) { if n.at == s.len { return (slanted, slant, extend) } }
+        return (s.len, 0, 0)
+    }
+    let extended = std.bytes.find(s, 0, s.len, "-Extend_")
+    if extended < s.len {
+        let n = Scan { at: extended + 8 }
+        if n.whole(s) is .Some(extend) { if n.at == s.len { return (extended, 0, extend) } }
+    }
+    (s.len, 0, 0)
+}
+
+/// Where the font file `name` is; looked up once.
+fn Parts.font_path(mut p: Parts, mut k: kpath.Kpse, name: [u8], kind: kpath.Format) -> Option<str> needs { Io } {
+    if p.maps.font_files.get(name) is .Some(i) { return p.maps.font_paths[i.to_u64()].clone() }
+    let path = k.find(std.text.from_utf8_lossy(name), kind, false)
+    p.maps.font_files.put(name, p.maps.font_paths.len().to_u32())
+    p.maps.font_paths.push(path.clone())
+    path
+}
+
+const STANDARD_FONTS: [str; 14] = [
+    "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"
+    "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"
+    "Symbol", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "ZapfDingbats"
+]
+
+fn standard_font(name: [u8]) -> Option<u64> {
+    if name.len > 21 { return .None }
+    for i in 0u64..14 { if std.bytes.eq(STANDARD_FONTS[i], name) { return .Some(i) } }
+    .None
+}
+
+/// Reads one map line, which ends where `d` does.
+struct MapLine {
+    d: [u8]
+    at: u64
+    /// In files a run of blanks counts as one.
+    runs: bool
+}
+
+fn MapLine.here(l: MapLine) -> u8 { if l.at < l.d.len { l.d[l.at] } else { 0 } }
+
+fn MapLine.space(l: MapLine) -> bool { let c = l.here(); c == ' ' || (l.runs && c == 9) }
+
+fn MapLine.skip(mut l: MapLine) { while l.space() { l.at += 1; if !l.runs { return } } }
+
+/// A name, up to a blank, `<` or `"`.
+fn MapLine.field(mut l: MapLine) -> Span {
+    let from = l.at
+    while l.at < l.d.len && !l.space() && l.d[l.at] != '<' && l.d[l.at] != '"' { l.at += 1 }
+    let s = span(from, l.at)
+    l.skip()
+    s
+}
+
+/// The entry the line holds, if it holds one and nothing is wrong with it.
+fn MapLine.entry(mut l: MapLine, mut out: Output) -> Option<Entry> {
+    if l.runs { l.skip() }
+    match l.here() { 0 | '*' | '#' | ';' | '%' | 10 => return .None, _ => {} }
+    let e = Entry { tfm: l.field() }
+    if l.here() != 0 && !digit(l.here()) { e.ps = l.field() }
+    if digit(l.here()) { l.flags(mut e) }
+    // `<` and what follows it may stand apart from the name
+    let sign: u8 = 0
+    let more: u8 = 0
+    loop {
+        l.skip()
+        let c = l.here()
+        if c == 0 { break }
+        if c == '"' {
+            sign = 0
+            more = 0
+            if !l.specials(mut e, mut out) { return .None }
+            continue
+        }
+        if c == 'P' { if l.pid_eid(mut e) { continue } }
+        let (a, b): (u8, u8) = (0, 0)
+        if c == '<' {
+            a = c
+            l.at += 1
+            if l.here() == '<' || l.here() == '[' { b = l.here(); l.at += 1 }
+        }
+        let name = l.field()
+        if name.len() == 0 { sign = a; more = b; continue }
+        if name.len() > 4 && ends_like(name.of(l.d), ".enc") { e.encoding = name } else {
+            if a == '<' || sign == '<' {
+                e.included = true
+                if if a == '<' { b == 0 } else { more == 0 } { e.subset = true }
+            }
+            e.file = name
+        }
+        sign = 0
+        more = 0
+    }
+    let file = e.file.of(l.d)
+    e.standard = standard_font(e.ps.of(l.d)) is .Some(_)
+    e.kind = if ends_like(file, ".ttf") || ends_like(file, ".ttc") { .TrueType } else if ends_like(file, ".otf") { .OpenType } else if file.len == 0 && e.ps.len() == 0 { .Bitmap } else { .Type1 }
+    if l.sound(mut e, mut out) { .Some(e) } else { .None }
+}
+
+/// Whether `s` ends in `end`, whatever its case.
+fn ends_like(s: [u8], end: str) -> bool {
+    if s.len < end.len() { return false }
+    let from = s.len - end.len()
+    for i in 0..end.len() { let c = s[from + i]; if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != end.byte(i) { return false } }
+    true
+}
+
+fn MapLine.flags(mut l: MapLine, mut e: Entry) {
+    let s = Scan { at: l.at }
+    let .Some(n) = s.whole(l.d) else { return }
+    let c = at_or_zero(l.d, s.at)
+    // not the start of a name, as in 8r.enc
+    if c == ' ' || c == '"' || c == '<' || c == 0 || (l.runs && c == 9) { e.flags = n; l.at = s.at }
+}
+
+/// `PidEid=3,1`.
+fn MapLine.pid_eid(mut l: MapLine, mut e: Entry) -> bool {
+    if !std.bytes.starts_with(l.d[l.at..], "PidEid=") { return false }
+    let s = Scan { at: l.at + 7 }
+    let .Some(pid) = s.number(l.d) else { return false }
+    if at_or_zero(l.d, s.at) != ',' { return false }
+    s.at += 1
+    let .Some(eid) = s.number(l.d) else { return false }
+    e.pid = pid
+    e.eid = eid
+    l.at = after_blanks(l.d, s.at)
+    true
+}
+
+fn thousandths(x: f32) -> i32 { let t: f32 = x * 1000.0; (if t > 0.0 { t.to_f64() + 0.5 } else { t.to_f64() - 0.5 }).to_i32() }
+
+/// The PostScript code between quotes; false if the closing one is missing.
+fn MapLine.specials(mut l: MapLine, mut e: Entry, mut out: Output) -> bool {
+    l.at += 1
+    loop {
+        l.skip()
+        let s = Scan { at: l.at }
+        if s.real(l.d) is .Some(x) {
+            l.at = after_blanks(l.d, s.at)
+            if std.bytes.starts_with(l.d[l.at..], "SlantFont") {
+                e.slant = thousandths(x)
+                l.at += 9
+            } else if std.bytes.starts_with(l.d[l.at..], "ExtendFont") {
+                e.extend = thousandths(x)
+                if e.extend == 1000 { e.extend = 0 }
+                l.at += 10
+            } else {
+                let from = l.at
+                l.to_blank()
+                let t = phrase("invalid entry for `", e.tfm.of(l.d), "': unknown name `")
+                t.push_bytes(l.d[from..l.at])
+                t.push_str("' ignored")
+                out.warn(t)
+            }
+        } else { l.to_blank() }
+        if !l.space() { break }
+    }
+    if l.here() != '"' { out.warn(phrase("invalid entry for `", e.tfm.of(l.d), "': closing quote missing")); return false }
+    l.at += 1
+    true
+}
+
+fn MapLine.to_blank(mut l: MapLine) { while l.at < l.d.len && !l.space() && l.here() != '"' { l.at += 1 } }
+
+/// Warns about whatever makes no sense in `e`; whether it can be used all the same.
+fn MapLine.sound(l: MapLine, mut e: Entry, mut out: Output) -> bool {
+    let ok = true
+    let name = e.tfm.of(l.d)
+    if e.file.len() > 0 && !e.included {
+        out.warn(phrase("ambiguous entry for `", name, "': font file present but not included, will be treated as font file not present"))
+        e.file = Span {}
+    }
+    if name.len == 0 { out.warn("invalid map entry: tfm missing"); ok = false }
+    let what: Vec<Vec<u8>> = []
+    if e.kind == .TrueType && e.encoding.len() > 0 && !e.subset { what.push(phrase("only subsetted TrueType fonts can be reencoded", "", "")) }
+    if (e.slant != 0 || e.extend != 0) && (name.len == 0 || !(e.file.len() > 0 && e.kind == .Type1 && e.included)) {
+        what.push(phrase("SlantFont/ExtendFont can be used only with embedded Type1 fonts", "", ""))
+    }
+    if e.slant.abs() > 1000 { what.push(too_big("SlantFont", e.slant)) }
+    if e.extend.abs() > 2000 { what.push(too_big("ExtendFont", e.extend)) }
+    if e.pid != -1 && !(e.kind == .TrueType && e.subset && e.encoding.len() == 0) {
+        what.push(phrase("PidEid can be used only with subsetted non-reencoded TrueType fonts", "", ""))
+    }
+    for w in what { let t = phrase("invalid entry for `", name, "': "); t.push_bytes(w); out.warn(t); ok = false }
+    ok
+}
+
+fn too_big(title: str, thousandths: i32) -> Vec<u8> {
+    let t = phrase(title, " value too big: ", "")
+    push_short(mut t, thousandths.to_f64() / 1000.0)
+    t
+}

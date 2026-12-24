@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Build the hand-written programs (lib/, cmd/) and install them for testing.
+
+usage: make.py [--quick] [--source DIR] [tl] [engine]     both when none is named
+  --quick       no profile-guided step for the engine
+  --source DIR  take lib/ and cmd/ from another checkout
+Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
+so that they find the same fonts and macros. The engine is built twice: the first build counts what the documents
+in tools/pgo do, the second is optimised for that.
+"""
+import os, re, shutil, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BLOOD = os.path.join(ROOT, '.toolchain/bin/blood')
+RELEASE = os.path.join(ROOT, 'texlive-release')
+TRAIN = os.path.join(ROOT, 'tools/pgo')
+SOURCE = ROOT
+NAMES = {
+    'tl': '''kpsewhich kpseaccess kpsestat kpsereadlink bibtex upbibtex pbibtex makeindex mendex tftopl ptftopl uptftopl
+             vftovp pltotf ppltotf uppltotf vptovf tangle weave mft wovp2ovf gftype gftopk gftodvi pktype pktogf dvicopy
+             updvitype pdvitype ptekf makejvf ttf2afm ttfdump t4ht synctex tex4ht dvips afm2tfm'''.split(),
+    'engine': 'tex initex etex pdftex pdfetex latex pdflatex'.split(),
+}
+PACKAGE = {'tl': 'tl', 'engine': 'engine_cmd'}
+# program, arguments, whether the run makes a format
+RUNS = [
+    ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
+    ('pdftex', ['-ini', '-etex', '-progname=latex', '-jobname=latex', 'latex.ini']),
+    ('tex', ['-fmt=plain', 'words']),
+    ('pdftex', ['-progname=latex', '-fmt=latex', '-output-format=dvi', 'article']),
+]
+
+
+def stage(name):
+    """A workspace with one program and the libraries it needs, so that nothing else has to be in order."""
+    ws = os.path.join(ROOT, 'build/ws', 'make-' + name)
+    want, todo = {}, ['cmd/' + PACKAGE[name]]
+    while todo:
+        d = todo.pop()
+        want[os.path.basename(d)] = d
+        with open(os.path.join(SOURCE, d, 'package.blood')) as f:
+            todo += ['lib/' + x for x in re.findall(r'Dep \{ name: "(\w+)"', f.read()) if x not in want]
+    os.makedirs(ws, exist_ok=True)
+    for x in os.listdir(ws):
+        if x not in ('.blood', 'workspace.blood'):
+            shutil.rmtree(os.path.join(ws, x))
+    for x, d in want.items():
+        shutil.copytree(os.path.join(SOURCE, d), os.path.join(ws, x))
+    with open(os.path.join(ws, 'workspace.blood'), 'w') as f:
+        f.write('Workspace { members: [%s] }\n' % ', '.join('"%s"' % x for x in sorted(want)))
+    return ws
+
+
+def compile(ws, name, out, *options):
+    p = subprocess.run([BLOOD, 'build', PACKAGE[name], '--release', '--lto', 'full', '-o', out, *options], cwd=ws,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if p.returncode:
+        sys.exit('%s: build failed\n%s' % (name, p.stdout[-4000:]))
+
+
+def install(out, where, names):
+    # a release build is stripped and signed; running `strip` on it breaks the signature, and macOS then hangs the program
+    subprocess.run(['codesign', '-v', out], check=True)
+    d = os.path.join(RELEASE, 'bin', where)
+    os.makedirs(d, exist_ok=True)
+    base = os.path.basename(out)
+    shutil.copy2(out, os.path.join(d, base + '.new'))
+    os.replace(os.path.join(d, base + '.new'), os.path.join(d, base))       # never write into a program that has run
+    for n in names:
+        p = os.path.join(d, n)
+        if os.path.lexists(p):
+            os.remove(p)
+        os.symlink(base, p)
+    return d
+
+
+def train(ws, tmp):
+    """Runs an instrumented engine on the training documents; gives the merged profile."""
+    raw = os.path.join(tmp, 'raw')
+    out = os.path.join(tmp, 'engine')
+    compile(ws, 'engine', out, '--opt', '3', '--pgo', 'generate=' + raw)
+    bins = install(out, 'gen', NAMES['engine'])
+    work = os.path.join(tmp, 'work')
+    shutil.copytree(TRAIN, work)
+    shutil.copy(os.path.join(RELEASE, 'texmf-dist/tex/plain/base/plain.tex'), work)
+    for i, (prog, args) in enumerate(RUNS):
+        env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work)
+        p = subprocess.run([os.path.join(bins, prog)] + args, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        if p.returncode:
+            sys.exit('training run failed: %s %s\n%s' % (prog, ' '.join(args), p.stdout[-2000:]))
+    tool = subprocess.run(['xcrun', '-f', 'llvm-profdata'], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    merged = os.path.join(tmp, 'engine.profdata')
+    subprocess.run([tool, 'merge', '-o', merged] + [os.path.join(raw, f) for f in sorted(os.listdir(raw)) if f.endswith('.profraw')], check=True)
+    return merged
+
+
+def main(argv):
+    if '-h' in argv or '--help' in argv:
+        return print(__doc__.strip())
+    global SOURCE
+    if '--source' in argv:
+        i = argv.index('--source')
+        SOURCE = os.path.abspath(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+    names = [a for a in argv if not a.startswith('-')] or list(NAMES)
+    for name in names:
+        ws = stage(name)
+        with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as tmp:
+            options = ['--opt', 's']
+            if name == 'engine':
+                options = ['--opt', '3'] + ([] if '--quick' in argv else ['--pgo', 'use=' + train(ws, tmp)])
+            out = os.path.join(tmp, name)
+            compile(ws, name, out, *options)
+            d = install(out, 'new', NAMES[name])
+            print('%s: %d bytes, %d programs in %s' % (name, os.path.getsize(out), len(NAMES[name]), os.path.relpath(d, ROOT)))
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

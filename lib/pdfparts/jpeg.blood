@@ -1,0 +1,110 @@
+/// JPEG images, which PDF files take as they are.
+namespace pdfparts
+
+/// Two bytes. What is missing at the end of the file counts as -1.
+@overflow(wrap) fn jpeg_pair(d: [u8], at: u64) -> u64 { ((jpeg_byte(d, at) << 8) + jpeg_byte(d, at + 1)).to_u16().to_u64() }
+
+fn jpeg_byte(d: [u8], at: u64) -> i64 { if at < d.len { d[at].to_i64() } else { -1 } }
+
+fn read_jpeg(d: [u8], set: Settings, mut out: Output) -> Image fails { Stop } {
+    if jpeg_pair(d, 0) != 0xFFD8 { fail out.fatal("reading JPEG image failed (no JPEG header found)") }
+    let image = Image { kind: .Jpeg, pages: 1 }
+    match jpeg_pair(d, 2) {
+        0xFFE0 => image.read_jfif(d)
+        0xFFE1 => {
+            let size = jpeg_pair(d, 4)
+            // the length counts itself
+            if size > 7 && d.len >= 11 && std.bytes.starts_with(d[6..], b"Exif\0") { image.read_exif(d[11..std.num.min(d.len, 4 + size)]) }
+        }
+        _ => {}
+    }
+    let at: u64 = 0
+    loop {
+        if jpeg_byte(d, at) != 255 { fail out.fatal("reading JPEG image failed (no marker found)") }
+        let mark = jpeg_byte(d, at + 1)
+        at += 2
+        // these stand alone
+        if mark == 1 || (mark >= 0xD0 && mark <= 0xD9) { continue }
+        if mark < 0xC0 || mark > 0xCF || mark == 0xC4 || mark == 0xC8 || mark == 0xCC { at += jpeg_pair(d, at); continue }
+        if mark > 0xC3 { fail out.fatal("unsupported type of compression") }
+        if mark == 0xC2 && set.major == 1 && set.minor <= 2 { fail out.fatal("cannot use progressive DCT with PDF-1.2") }
+        image.depth = jpeg_byte(d, at + 2)
+        image.height = jpeg_pair(d, at + 3).to_i64()
+        image.width = jpeg_pair(d, at + 5).to_i64()
+        image.channels = jpeg_byte(d, at + 7)
+        image.color = match image.channels { 1 => GRAY_IMAGE, 3 | 4 => COLOR_IMAGE, n => fail out.fatal(numbered("Unsupported color space ", n, "")) }
+        return image
+    }
+}
+
+fn Image.read_jfif(mut i: Image, d: [u8]) {
+    if d.len < 11 || !std.bytes.starts_with(d[6..], b"JFIF\0") { return }
+    i.x_res = jpeg_pair(d, 14).to_i64()
+    i.y_res = jpeg_pair(d, 16).to_i64()
+    match jpeg_byte(d, 13) {
+        1 => {}
+        2 => { i.x_res = (i.x_res.to_f64() * 2.54).to_i64(); i.y_res = (i.y_res.to_f64() * 2.54).to_i64() }
+        _ => { i.x_res = 0; i.y_res = 0 }
+    }
+    if i.x_res == 0 { i.x_res = i.y_res }
+    if i.y_res == 0 { i.y_res = i.x_res }
+}
+
+/// Numbers in the byte order a file has chosen. What lies outside is 0.
+@derive(Copy) struct Ordered { big: bool }
+
+fn Ordered.read(o: Ordered, d: [u8], at: u64, n: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..n { x = x << 8 | at_or_zero(d, if o.big { at + i } else { at + n - 1 - i }).to_u64() }
+    x
+}
+
+/// Finds the resolution in Exif data.
+@overflow(wrap) fn Image.read_exif(mut image: Image, d: [u8]) {
+    let i: u64 = 0
+    while i < d.len && d[i] == 0 { i += 1 }
+    let t = d[i..]
+    let o = Ordered { big: std.bytes.starts_with(t, "MM") }
+    if (!o.big && !std.bytes.starts_with(t, "II")) || o.read(t, 2, 2) != 42 { return }
+    let at = o.read(t, 4, 4)
+    let (x, y): (i64, i64) = (72, 72)
+    let unit: f64 = 1.0
+    let value: u64 = 0
+    let ratio: Option<i64> = .None
+    let left = o.read(t, at, 2)
+    at += 2
+    while left > 0 && at < t.len {
+        match o.read(t, at + 2, 2) {
+            1 | 7 => value = at_or_zero(t, at + 8).to_u64()
+            3 => value = o.read(t, at + 8, 2)
+            4 | 9 => value = o.read(t, at + 8, 4)
+            5 | 10 => {
+                value = o.read(t, at + 8, 4)
+                let below = o.read(t, value + 4, 4).to_u32().to_i32()
+                ratio = if below == 0 { .None } else { .Some((o.read(t, value, 4).to_u32().to_i32() / below).to_i64()) }
+            }
+            _ => {}
+        }
+        match o.read(t, at, 2) {
+            282 => x = ratio ?? x
+            283 => y = ratio ?? y
+            296 => { if value == 2 { unit = 1.0 } else if value == 3 { unit = 2.54 } }
+            _ => {}
+        }
+        at += 12
+        left -= 1
+    }
+    image.x_res = (x.to_f64() * unit).to_i64()
+    image.y_res = (y.to_f64() * unit).to_i64()
+}
+
+fn write_jpeg(image: Image, object: u64, move t: Vec<u8>, move data: Vec<u8>, mut out: Output) {
+    image.push_size(mut t, image.depth)
+    add_entry(mut t, "/Length ", data.len())
+    t.push_str("/ColorSpace ")
+    if image.colorspace != 0 { add_link(mut t, "", image.colorspace) } else {
+        t.push_str(match image.channels { 1 => "/DeviceGray\n", 3 => "/DeviceRGB\n", _ => "/DeviceCMYK\n/Decode [1 0 1 0 1 0 1 0]\n" })
+    }
+    t.push_str("/Filter /DCTDecode\n")
+    out.items.push(.Object(Object { number: object, body: move t, copied: .Some(move data) }))
+}
