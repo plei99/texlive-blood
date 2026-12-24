@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs a program from the official TeX Live and its Blood replacement on the same inputs, each in its
-own directory, and compares exit status, terminal output and every file written.
+own directory (a native build stands in for programs the release lacks, see refbin.sh), and compares exit status, terminal output and every file written.
 
 usage: run.py PROGRAM [-k SUBSTRING] [-v]
 
@@ -55,8 +55,10 @@ def main():
     o = ap.parse_args()
     cases = [c for c in importlib.import_module(o.program).cases() if o.k in c[0]]
 
+    bins = BINS if os.path.exists(os.path.join(BINS[0], o.program)) else [os.path.join(ROOT, 'texlive-release/bin/ref'), BINS[1]]
+
     def both(c):
-        return [run(b, o.program, *c[1:]) for b in BINS]
+        return [run(b, o.program, *c[1:]) for b in bins]
     bad = 0
     with ThreadPoolExecutor(8) as pool:
         for c, (a, b) in zip(cases, pool.map(both, cases)):
