@@ -1,0 +1,260 @@
+/// The inner loops, as functions that borrow just the tables they go through, so that nothing they
+/// write can change where those tables are.
+namespace engine
+
+/// Where the metric of the character in node word `w` is.
+@inline @overflow(wrap) fn metric_place(w: Word) -> u64 { ((w.a & 0xFFFF) << 8 | w.a >> 16).to_u64() }
+
+/// The size of a run of characters, and the node after it.
+@derive(Copy) struct RunSize { next: u64, width: i32 = 0, height: i32 = 0, depth: i32 = 0 }
+
+@inline @overflow(wrap) fn run_width(m: [Word], chars: [Metric], hi_mem: u64, from: u64) -> RunSize {
+    let r = RunSize { next: from }
+    loop {
+        let w = m[r.next]
+        r.width += chars[metric_place(w)].width
+        r.next = w.b.to_u64()
+        if r.next < hi_mem { return r }
+    }
+}
+
+@inline @overflow(wrap) fn run_size(m: [Word], chars: [Metric], hi_mem: u64, from: u64, height: i32, depth: i32) -> RunSize {
+    let r = RunSize { next: from, height, depth }
+    loop {
+        let w = m[r.next]
+        let c = chars[metric_place(w)]
+        r.width += c.width
+        r.height = std.num.max(r.height, c.height)
+        r.depth = std.num.max(r.depth, c.depth)
+        r.next = w.b.to_u64()
+        if r.next < hi_mem { return r }
+    }
+}
+
+/// How many codes were copied, their width, and the last node they are from and the next.
+@derive(Copy) struct Codes { count: u64, width: i32, last: u64, next: u64 }
+
+/// Copies the codes of characters from the run at `from` that font `f` has into `out`, as many as fit,
+/// up to the first that takes more than one byte in a DVI file.
+@overflow(wrap) fn run_codes(m: [Word], chars: [Metric], hi_mem: u64, from: u64, f: u64, mut out: [u8; 64]) -> Codes {
+    let (n, width, p, last) = (0u64, 0i32, from, from)
+    let limit = (128 << 16 | f).to_u32()
+    while p >= hi_mem && n < 64 {
+        let w = m[p]
+        if w.a >= limit || (w.a & 0xFFFF).to_u64() != f { break }
+        let c = chars[metric_place(w)]
+        if !c.exists { break }
+        out[n] = (w.a >> 16).to_u8()
+        width += c.width
+        last = p
+        p = w.b.to_u64()
+        n += 1
+    }
+    Codes { count: n, width, last, next: p }
+}
+
+/// The last node of the run of characters at `from`, and how many there are.
+@inline @overflow(wrap) fn run_end(m: [Word], hi_mem: u64, from: u64) -> (u64, i64) {
+    let (p, n) = (from, 1i64)
+    loop {
+        let next = m[p].b.to_u64()
+        if next < hi_mem { return (p, n) }
+        p = next
+        n += 1
+    }
+}
+
+/// Finds `s` words in the ring of free nodes from `rover` on, joining neighbours on the way. Gives the
+/// place, or 0 if there is none, and where to start the next search.
+@overflow(wrap) fn first_fit(mut m: [Word], rover: u64, s: u64) -> (u64, u64) {
+    let start = rover
+    let p = start
+    loop {
+        let size = m[p].a.to_u64()
+        let q = p + size
+        while m[q].b == EMPTY.to_u32() {
+            let ring = m[q + 1]
+            if q == start { start = ring.b.to_u64() }
+            m[ring.b.to_u64() + 1].a = ring.a
+            m[ring.a.to_u64() + 1].b = ring.b
+            q += m[q].a.to_u64()
+        }
+        // `q - s` may fall below zero for a request to tidy
+        if q > s + p + 1 {
+            m[p].a = (q - s - p).to_u32()
+            return (q - s, p)
+        }
+        let ring = m[p + 1]
+        if q == s + p && ring.b.to_u64() != p {
+            m[ring.b.to_u64() + 1].a = ring.a
+            m[ring.a.to_u64() + 1].b = ring.b
+            return (p, ring.b.to_u64())
+        }
+        if q - p != size { m[p].a = (q - p).to_u32() }
+        p = ring.b.to_u64()
+        if p == start { return (0, start) }
+    }
+}
+
+/// Puts the node at `p` in the ring of free nodes, before `rover`.
+@inline @overflow(wrap) fn free_words(mut m: [Word], rover: u64, p: u64, s: u64) {
+    let last = m[rover + 1].a
+    m[p] = Word { a: s.to_u32(), b: EMPTY.to_u32() }
+    m[p + 1] = Word { a: last, b: rover.to_u32() }
+    m[rover + 1].a = p.to_u32()
+    m[last.to_u64() + 1].b = p.to_u32()
+}
+
+/// Adds the sums in the delta node at `p` to `w`.
+@inline @overflow(wrap) fn add_sums(m: [Word], p: u64, terms: u64, mut w: [i32; 8]) {
+    let d = m[p + 1..p + 7]
+    for i in 0..6 { w[i] += d[i].b.to_i32() }
+    if terms == 8 { w[6] += m[p + 7].b.to_i32(); w[7] += m[p + 8].b.to_i32() }
+}
+
+/// What the run of plain letters in the input line comes to.
+@derive(Copy) struct Typed { avail: u64, tail: u64, before: u64, left: u64, loc: u64, count: i64 = 0, space_factor: i32 }
+
+/// Appends characters straight from the line as long as each has a node, exists in the font and has
+/// nothing to do with its neighbour. `run` starts at the last character appended.
+@overflow(wrap) fn type_run(mut m: [Word], codes: [Word], chars: [Metric], pairs: [u64], line: [u8], f: u64, hyphen: i32, bound: u64, from: Typed) -> Typed {
+    let r = from
+    let cats = codes[CAT_CODE_BASE..CAT_CODE_BASE + 256]
+    let factors = codes[SF_CODE_BASE..SF_CODE_BASE + 256]
+    let mine = chars[f << 8..(f << 8) + 256]
+    let tag = mine[r.left & 255].tag
+    while r.loc < line.len && r.avail != 0 {
+        let c = line[r.loc].to_u64()
+        let cat = cats[c].b.to_u64()
+        if cat != LETTER && cat != OTHER_CHAR { break }
+        if tag == LIG_TAG && pairs[r.left << 2 | c >> 6] >> (c & 63) & 1 != 0 { break }
+        let to = mine[c]
+        if !to.exists || r.left.to_i32() == hyphen || c == bound { break }
+        let s = factors[c].b.to_i32()
+        if s == 1000 { r.space_factor = 1000 } else if s < 1000 { if s > 0 { r.space_factor = s } }
+        else if r.space_factor < 1000 { r.space_factor = 1000 } else { r.space_factor = s }
+        let p = r.avail
+        r.avail = m[p].b.to_u64()
+        m[p] = Word { a: (f | c << 16).to_u32(), b: 0 }
+        m[r.tail].b = p.to_u32()
+        r.before = r.tail
+        r.tail = p
+        r.left = c
+        tag = to.tag
+        r.loc += 1
+        r.count += 1
+    }
+    r
+}
+
+/// Notes in `pairs`, for each character of a font, which others a step of its ligature program is for.
+/// Words 1024 on are for those that have none, so that a font without programs needs no table.
+fn Tex.note_pairs(mut t: Tex, f: u64) {
+    let at = t.pairs.len()
+    for _ in 0..1024 { t.pairs.push(0) }
+    for c in 0..256 {
+        let m = t.chars[f << 8 | c]
+        if m.tag != LIG_TAG { continue }
+        let k = t.lig_start(f, t.fonts[f].lig_base + m.rest.to_u64())
+        loop {
+            let w = t.font_info[k]
+            if lig_skip(w) <= STOP_FLAG { let r = lig_next(w); t.pairs[at + (c << 2 | r >> 6)] |= 1u64 << (r & 63) }
+            if lig_skip(w) >= STOP_FLAG { break }
+            k += lig_skip(w) + 1
+        }
+    }
+    t.fonts[f].pairs = at / 1024 + 1
+}
+
+/// Goes on with letters from the input line after the one just appended, as far as nothing needs a closer look.
+@inline fn Tex.type_ahead(mut t: Tex, mut run: Run) {
+    if t.input.state != MID_LINE || run.kerns || run.ligature || t.mltex || run.left > 255 { return }
+    if t.fonts[run.font].pairs == 0 { t.note_pairs(run.font) }
+    let at = (t.fonts[run.font].pairs - 1) * 1024
+    let from = Typed { avail: t.avail, tail: t.cur.tail, before: run.before, left: run.left, loc: t.input.loc, space_factor: t.cur.space_factor }
+    let r = type_run(mut t.mem, t.eqtb, t.chars, t.pairs[at..at + 1024], t.buffer[..t.input.limit + 1], run.font, run.hyphen, run.false_bchar, from)
+    if r.count == 0 { return }
+    t.avail = r.avail
+    t.dyn_used += r.count
+    t.input.loc = r.loc
+    t.cur.tail = r.tail
+    t.cur.space_factor = r.space_factor
+    run.before = r.before
+    run.left = r.left
+    run.metric = t.chars[run.font << 8 | r.left]
+}
+
+/// Which tokens can be copied without a closer look: those of commands up to `most`, except the tokens
+/// `stop` and `par`, the characters and names of command `special`, and names at all unless `names`.
+@derive(Copy) struct Plain { most: u64 = LONG_CALL, stop: u64 = 0, par: u64 = 0, special: u64 = EMPTY, names: bool = true }
+
+/// How far copying tokens has come: the next to read, the last written, and the braces that are open.
+@derive(Copy) struct Copying { loc: u64, tail: u64, avail: u64, count: i64 = 0, depth: u64, align: i32 }
+
+/// Copies tokens from one list after another as long as they are `plain` and the group does not end.
+/// Outside of braces, that is at depth 0, any brace ends it.
+@overflow(wrap) fn copy_tokens(mut m: [Word], codes: [Word], plain: Plain, from: Copying) -> Copying {
+    let r = from
+    while r.loc != 0 && r.avail != 0 {
+        let w = m[r.loc]
+        let token = w.a.to_u64()
+        if token == plain.stop || token == plain.par { break }
+        if token >= CS_FLAG {
+            let cmd = (codes[token - CS_FLAG].a & 0xFFFF).to_u64()
+            if cmd > plain.most || !plain.names || cmd == plain.special || cmd <= CAR_RET { break }
+        } else {
+            let cmd = token >> 8
+            if cmd <= CAR_RET {
+                if cmd == LEFT_BRACE { if r.depth == 0 { break }; r.depth += 1; r.align += 1 }
+                else if cmd == RIGHT_BRACE { if r.depth <= 1 { break }; r.depth -= 1; r.align -= 1 }
+                else if cmd == OUT_PARAM || r.align == 0 && cmd == TAB_MARK { break }
+            } else if cmd == plain.special { break }
+        }
+        let p = r.avail
+        r.avail = m[p].b.to_u64()
+        m[p] = Word { a: w.a, b: 0 }
+        m[r.tail].b = p.to_u32()
+        r.tail = p
+        r.count += 1
+        r.loc = w.b.to_u64()
+    }
+    r
+}
+
+/// Copies plain tokens from the list being read to the one that ends at `tail`; gives how many.
+@inline fn Tex.copy_plain(mut t: Tex, mut tail: u64, mut depth: u64, plain: Plain) -> i64 {
+    if t.input.state != TOKEN_LIST || t.input.loc == 0 { return 0 }
+    let r = copy_tokens(mut t.mem, t.eqtb, plain, Copying { loc: t.input.loc, tail, avail: t.avail, depth, align: t.align_state })
+    t.input.loc = r.loc
+    t.avail = r.avail
+    t.dyn_used += r.count
+    t.align_state = r.align
+    tail = r.tail
+    depth = r.depth
+    r.count
+}
+
+/// Skips tokens from `from` on until the `\else`, `\or` or `\fi` that belongs to depth 0, or one that needs
+/// a closer look. Gives where that is, the depth and the balance of braces.
+@overflow(wrap) fn skip_tokens(m: [Word], codes: [Word], from: u64, start: u64, open: i32) -> (u64, u64, i32) {
+    let (p, depth, align) = (from, start, open)
+    while p != 0 {
+        let w = m[p]
+        let token = w.a.to_u64()
+        if token >= CS_FLAG {
+            let code = codes[token - CS_FLAG]
+            let cmd = (code.a & 0xFFFF).to_u64()
+            if cmd == IF_TEST { depth += 1 }
+            else if cmd == FI_OR_ELSE {
+                if depth == 0 { break }
+                if code.b.to_u64() == FI_CODE { depth -= 1 }
+            } else if cmd >= OUTER_CALL || cmd <= CAR_RET { break }
+        } else if token < 0x600 {
+            let cmd = token >> 8
+            if cmd == LEFT_BRACE { align += 1 } else if cmd == RIGHT_BRACE { align -= 1 }
+            else if cmd == OUT_PARAM || cmd == TAB_MARK && align == 0 { break }
+        }
+        p = w.b.to_u64()
+    }
+    (p, depth, align)
+}
