@@ -1,30 +1,45 @@
 /* Statistical profiler for one process: DYLD_INSERT_LIBRARIES=sampler.dylib PROF_OUT=file prog ...
- * Writes the load slide of the main program, then one program counter (and system symbol) per millisecond of CPU time. */
+ * A second thread stops the main thread about once a millisecond and records where it is. (A SIGPROF
+ * timer will not do: macOS delivers it at the next kernel entry, so system calls get all the blame.)
+ * Writes the main program's load slide, then one line per sample: program counter, link register,
+ * and the system function if the counter lies outside the program. */
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
-#include <signal.h>
+#include <mach/mach.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/time.h>
-#include <sys/ucontext.h>
+#include <time.h>
 
-static unsigned long pcs[1 << 20];
-static unsigned long lrs[1 << 20];
-static volatile int n;
+#define MAX (1 << 20)
+static unsigned long pcs[MAX], lrs[MAX];
+static volatile int n, stop;
+static thread_t target;
+static pthread_t sampler;
 
-static void tick(int s, siginfo_t *i, void *c)
+static void *run(void *x)
 {
-  if (n < 1 << 20) {
-    pcs[n] = ((ucontext_t *)c)->uc_mcontext->__ss.__pc;
-    lrs[n] = ((ucontext_t *)c)->uc_mcontext->__ss.__lr;
-    n++;
+  struct timespec ms = {0, 1000000};
+  while (!stop && n < MAX) {
+    arm_thread_state64_t s;
+    mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+    nanosleep(&ms, 0);
+    if (thread_suspend(target)) break;
+    if (!thread_get_state(target, ARM_THREAD_STATE64, (thread_state_t)&s, &c)) {
+      pcs[n] = arm_thread_state64_get_pc(s);
+      lrs[n] = arm_thread_state64_get_lr(s);
+      n++;
+    }
+    thread_resume(target);
   }
+  return 0;
 }
 
 __attribute__((destructor)) static void done(void)
 {
-  struct itimerval z = {{0, 0}, {0, 0}};
-  setitimer(ITIMER_PROF, &z, 0);
+  stop = 1;
+  if (!sampler) return;
+  pthread_join(sampler, 0);
   FILE *f = fopen(getenv("PROF_OUT"), "w");
   if (!f) return;
   int m = 0;
@@ -41,10 +56,6 @@ __attribute__((destructor)) static void done(void)
 __attribute__((constructor)) static void start(void)
 {
   if (!getenv("PROF_OUT")) return;
-  struct sigaction a = {0};
-  a.sa_sigaction = tick;
-  a.sa_flags = SA_SIGINFO | SA_RESTART;
-  sigaction(SIGPROF, &a, 0);
-  struct itimerval t = {{0, 1000}, {0, 1000}};
-  setitimer(ITIMER_PROF, &t, 0);
+  target = mach_thread_self();
+  pthread_create(&sampler, 0, run, 0);
 }

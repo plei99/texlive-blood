@@ -128,6 +128,9 @@ CASES = {
     'tangle': ('tangle', [WEB + '/tex.web'], [], ['tex.web']),
     'weave': ('weave', [WEB + '/tex.web'], [], ['tex.web']),
     'gftopk': ('gftopk', ['cmr10.gf'], [], ['cmr10.gf', 'cmr10.pk']),
+    'startup-tex': ('tex', [], [], ['--version']),
+    'startup-luahbtex': ('luahbtex', [], [], ['--version']),
+    'startup-xetex': ('xetex', [], [], ['--version']),
     'dvicopy': ('dvicopy', ['plain.dvi'], [], ['plain.dvi', 'copy.dvi']),
 }
 FORMATS = {
@@ -200,6 +203,9 @@ def digest(d, skip):
                 with open(os.path.join(d, p), 'rb') as h:
                     # dvips records its own command line
                     out[p] = hashlib.md5(b''.join(l for l in h if not l.startswith(b'%+ '))).hexdigest()
+    if not out and os.path.exists(os.path.join(d, '.stdout')):      # programs that only print
+        with open(os.path.join(d, '.stdout'), 'rb') as h:
+            out['stdout'] = hashlib.md5(h.read()).hexdigest()
     return out
 
 
@@ -210,6 +216,7 @@ def main():
     ap.add_argument('-s', default='release,blood')
     ap.add_argument('case', nargs='*')
     a = ap.parse_args()
+    a.o = a.o and os.path.abspath(a.o)
     sides, src = a.s.split(','), corpus()
     names = [n for n in a.case or CASES if n != 'pdftex-paper' or os.path.isdir(os.path.join(src, A))]
     need = [x[5:] for n in names for x in CASES[n][3] if x.startswith('-fmt=')] + (['mf'] if 'mf' in names else [])

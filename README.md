@@ -32,6 +32,23 @@ tools/bench/profile.py CASE BINARY                   # where the time goes; need
 
 `bench.py` expects an official TeX Live 2026 installation in `texlive-release/`.
 
+## Speed
+
+Median of 15 runs against the official TeX Live 2026 binaries on an Apple M5 Pro, 20 workloads. Output is
+byte-identical except for the version date that `xdvipdfmx` embeds.
+
+| | Time compared with the release |
+|---|---|
+| Geometric mean | 1.14× |
+| pdfTeX | 1.09–1.25× |
+| XeTeX | 1.27× |
+| LuaHBTeX | 1.33× |
+| BibTeX, dvips, makeindex | 1.00–1.06× |
+| MetaPost | 2.03× |
+
+Blood checks every raw memory access for null and has no unchecked form. MetaPost's path intersection code
+pays most for that.
+
 ## How it works
 
 | Part | Role |
