@@ -1,0 +1,308 @@
+/// `\write` and its relatives: whatsits that act when a page is shipped, and `\write18`.
+namespace engine
+
+// Subtypes of whatsits all engines share.
+const OPEN_NODE: u64 = 0
+const WRITE_NODE: u64 = 1
+const CLOSE_NODE: u64 = 2
+const SPECIAL_NODE: u64 = 3
+const LATE_SPECIAL_NODE: u64 = 4
+const LANGUAGE_NODE: u64 = 5
+
+// Commands of the same family that make no node, or not one of that number.
+const IMMEDIATE_CODE: u64 = 5
+const SET_LANGUAGE_CODE: u64 = 6
+
+const WRITE_NODE_SIZE: u64 = 2
+const OPEN_NODE_SIZE: u64 = 3
+
+/// What `\write18` may do.
+@derive(Eq) enum Shell { Off, Restricted, On }
+
+@inline fn Tex.write_tokens(t: Tex, p: u64) -> u64 { t.link(p + 1) }
+/// The stream of a `\write` or `\openout`, where 16 and 17 are for numbers out of range.
+@inline fn Tex.write_stream(t: Tex, p: u64) -> u64 { t.typ(p + 1) }
+
+/// Starts a whatsit at the end of the current list.
+fn Tex.new_whatsit(mut t: Tex, sub: u64, size: u64) -> u64 needs { Io } {
+    let p = t.get_node(size)
+    t.set_kind(p, WHATSIT, sub)
+    t.append(p)
+    p
+}
+
+/// Expands the text of a `\write` when its page is shipped, and leaves it at `def_ref`.
+fn Tex.expand_write(mut t: Tex, p: u64) needs { Io } {
+    let q = t.get_avail()
+    t.set_info(q, RIGHT_BRACE_TOKEN + '}')
+    let r = t.get_avail()
+    t.set_link(q, r)
+    t.set_info(r, CS_FLAG + FROZEN_END_WRITE)
+    t.begin_token_list(q, INSERTED)
+    t.begin_token_list(t.write_tokens(p), WRITE_TEXT)
+    q = t.get_avail()
+    t.set_info(q, LEFT_BRACE_TOKEN + '{')
+    t.begin_token_list(q, INSERTED)
+    // no mode is right for the text, so commands that depend on it fail
+    let mode = t.cur.mode
+    t.cur.mode = 0
+    t.cur_cs = t.write_loc
+    let _ = t.scan_toks(false, true)
+    t.cur.mode = mode
+    t.get_token()
+    if t.cur_tok != CS_FLAG + FROZEN_END_WRITE {
+        t.complain("Unbalanced write command", ["On this page there's a \\write with fewer real {'s than }'s.", "I can't handle that very well; good luck."])
+        loop { t.get_token(); if t.cur_tok == CS_FLAG + FROZEN_END_WRITE { break } }
+    }
+    t.end_token_list()
+}
+
+fn Tex.write_out(mut t: Tex, p: u64) needs { Io } {
+    t.expand_write(p)
+    let kept = t.selector
+    let j = t.write_stream(p)
+    if j == 18 {
+        t.run_command()
+        t.selector = kept
+        return
+    }
+    if j < 16 && t.write_open[j] { t.selector = j } else {
+        // the terminal, unless the stream is negative
+        if j == 17 && t.selector == TERM_AND_LOG { t.selector = LOG_ONLY }
+        t.say_nl("")
+    }
+    t.token_show(t.def_ref)
+    t.print_ln()
+    t.flush_list(t.def_ref)
+    t.selector = kept
+}
+
+/// `\write18`: runs the text at `def_ref` as a command.
+fn Tex.run_command(mut t: Tex) needs { Io } {
+    let text = t.tokens_text(t.def_ref)
+    t.flush_list(t.def_ref)
+    t.selector = if !t.log_opened { TERM_ONLY } else if t.par(TRACINGONLINE) <= 0 { LOG_ONLY } else { TERM_AND_LOG }
+    t.say_nl("runsystem(")
+    for c in text { t.print(c.to_u64()) }
+    t.say(")...")
+    if t.shell == .Off { t.say("disabled") } else if std.bytes.find_byte(text, 0, text.len(), 0) < text.len() { t.say("clobbered") } else {
+        for k in 0..text.len() { text[k] = t.xchr[text[k].to_u64()] }
+        let command = std.text.from_utf8_lossy(text)
+        t.flush_terminal()
+        for i in 0..16 { if t.write_open[i] { t.write_files[i].flush() } }
+        match t.check_command(command) {
+            .Quoted => t.say("quotation error in system command")
+            .Refused => t.say("disabled (restricted)")
+            .Free => { run_shell(command); t.say("executed") }
+            .Safe(safe) => {
+                if safe.contains("|") { t.say("disabled (restricted)") } else { run_shell(safe); t.say("executed safely (allowed)") }
+            }
+        }
+    }
+    t.print_char('.')
+    t.say_nl("")
+    t.print_ln()
+}
+
+fn run_shell(command: str) needs { host.Darwin, std.sys.Stdio } {
+    let status = host.system(command)
+    if status != 0 { std.sys.Stdio.eprintln("system returned with code $status") }
+}
+
+/// Whether a command may run: as it is, or quoted so that only the one program does.
+enum Permit { Free, Safe(str), Refused, Quoted }
+
+fn Tex.check_command(mut t: Tex, command: str) -> Permit needs { Io } {
+    if t.shell == .On { return .Free }
+    let c: [u8] = command
+
+    let i: u64 = 0
+    while i < c.len && blank(c[i]) { i += 1 }
+    let from = i
+    while i < c.len && !blank(c[i]) { i += 1 }
+    let name = command[from..i]
+    let allowed = t.kpse.value("shell_escape_commands") ?? ""
+    if !allowed.split(",").any({ a => a == name }) { return .Refused }
+    let out: Vec<u8> = []
+    out.push_bytes(c[from..i])
+    // each word goes in single quotes; double quotes may only surround one
+    let outside = true
+    while i < c.len {
+        let b = c[i]
+        if b == '\'' { return .Quoted }
+        if b == '"' {
+            if !outside { out.push('\'') }
+            outside = false
+            out.push('\'')
+            i += 1
+            while i < c.len && c[i] != '"' {
+                if c[i] == '\'' { return .Quoted }
+                out.push(c[i])
+                i += 1
+            }
+            if i == c.len { return .Quoted }
+            i += 1
+            if i < c.len && !blank(c[i]) { return .Quoted }
+            continue
+        }
+        if outside && !blank(b) { outside = false; out.push('\'') } else if !outside && blank(b) { outside = true; out.push('\'') }
+        out.push(b)
+        i += 1
+    }
+    if !outside { out.push('\'') }
+    .Safe(std.text.from_utf8_lossy(out))
+}
+
+fn blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// The command to run for a pipe, or nothing if it may not be.
+fn Tex.allowed_command(mut t: Tex, command: str) -> Option<str> needs { Io } {
+    let first = command[..std.bytes.find_byte(command, 0, command.len(), ' ')]
+    match t.check_command(command) {
+        .Free => .Some(command.clone())
+        .Safe(s) => .Some(s.clone())
+        .Quoted => { std.sys.Stdio.eprintln("\nrunpopen quotation error in command line: $command"); .None }
+        .Refused => { std.sys.Stdio.eprintln("\nrunpopen command not allowed: $first"); .None }
+    }
+}
+
+/// Reads what a command prints, for a file name that starts with `|`.
+fn Tex.open_pipe(mut t: Tex, name: str) -> Option<Found> needs { Io } {
+    t.record("INPUT", name[1..])
+    let asked = name[1..].clone()
+    let command = t.allowed_command(asked) ?? return .None
+    t.flush_terminal()
+    let text = host.bytes_from(command) ?? return .None
+    .Some(Found { text, name: name.clone(), path: name.clone() })
+}
+
+/// Carries out a whatsit as the page it is on is shipped.
+fn Tex.out_what(mut t: Tex, p: u64) needs { Io } {
+    match t.sub(p) {
+        OPEN_NODE | WRITE_NODE | CLOSE_NODE => {
+            if t.doing_leaders { return }
+            if t.sub(p) == WRITE_NODE { t.write_out(p); return }
+            let j = t.write_stream(p)
+            if j >= 16 { return }
+            if t.write_open[j] { t.write_files[j].close(); t.write_open[j] = false }
+            if t.sub(p) == OPEN_NODE { t.open_write(p, j) }
+        }
+        SPECIAL_NODE | LATE_SPECIAL_NODE => if t.pdf_mode { t.pdf_special(p) } else { t.special_out(p) }
+        LANGUAGE_NODE => ()
+        k => {
+            if !t.pdftex { t.confusion("ext4") }
+            if k == PDF_SAVE_POS_NODE {
+                t.pdf.last_x = t.cur_h.wrapping_add(ONE_INCH)
+                t.pdf.last_y = t.page_height.wrapping_sub(t.cur_v).wrapping_sub(ONE_INCH)
+            } else if k >= 7 && k <= 50 { t.pdf_error("ext4", "pdf node ended up in DVI mode") } else { t.confusion("ext4") }
+        }
+    }
+}
+
+/// `\openout` of stream `j`.
+fn Tex.open_write(mut t: Tex, p: u64, j: u64) needs { Io } {
+    t.cur_name = t.link(p + 1)
+    t.cur_area = t.info(p + 2)
+    t.cur_ext = t.link(p + 2)
+    if t.cur_ext == EMPTY_STRING { t.cur_ext = t.intern(".tex") }
+    loop {
+        let name = t.cur_file_name()
+        if t.kpse.may_write(name, false, false) {
+            if t.open_out(name) is .Some(_) { std.mem.swap(mut t.write_files[j], mut t.opened); break }
+        }
+        t.prompt_file_name("output file name", ".tex")
+    }
+    t.write_open[j] = true
+    if !t.log_opened || !t.kpse.flag("log_openout") { return }
+    let kept = t.selector
+    t.selector = if t.par(TRACINGONLINE) <= 0 { LOG_ONLY } else { TERM_AND_LOG }
+    t.say_nl("\\openout")
+    t.unum(j)
+    t.say(" = `")
+    t.print_file_name(t.cur_name, t.cur_area, t.cur_ext)
+    t.say("'.")
+    t.say_nl("")
+    t.print_ln()
+    t.selector = kept
+}
+
+/// `\special` in a DVI file.
+fn Tex.special_out(mut t: Tex, p: u64) needs { Io } {
+    t.sync_h()
+    t.sync_v()
+    let late = t.sub(p) == LATE_SPECIAL_NODE
+    if late { t.expand_write(p) }
+    let text = t.tokens_text(if late { t.def_ref } else { t.write_tokens(p) })
+    if text.len() < 256 { t.dvi.put(XXX1); t.dvi.put(text.len().to_u8()) } else { t.dvi.put(XXX4); t.dvi.four(text.len().to_i32()) }
+    let how = t.typ(p + 1)
+    if how == 65 || how == 67 { for k in 0..text.len() { text[k] = t.xchr[text[k].to_u64()] } }
+    t.dvi.bytes.push_bytes(text)
+    if late { t.flush_list(t.def_ref) }
+}
+
+/// Makes the node for `\openout`, `\write`, `\closeout` and `\special`.
+fn Tex.do_extension(mut t: Tex) needs { Io } {
+    let k = t.cur_chr
+    match k {
+        OPEN_NODE => {
+            let p = t.new_write_whatsit(k, OPEN_NODE_SIZE)
+            t.scan_optional_equals()
+            t.scan_file_name()
+            t.set_link(p + 1, t.cur_name)
+            t.set_info(p + 2, t.cur_area)
+            t.set_link(p + 2, t.cur_ext)
+        }
+        WRITE_NODE => {
+            let cs = t.cur_cs
+            let p = t.new_write_whatsit(k, WRITE_NODE_SIZE)
+            t.cur_cs = cs
+            let _ = t.scan_toks(false, false)
+            t.set_link(p + 1, t.def_ref)
+        }
+        CLOSE_NODE => { let p = t.new_write_whatsit(k, WRITE_NODE_SIZE); t.set_link(p + 1, 0) }
+        SPECIAL_NODE => {
+            let late = t.pdftex && t.scan_keyword("shipout")
+            let p = t.new_whatsit(if late { LATE_SPECIAL_NODE } else { SPECIAL_NODE }, WRITE_NODE_SIZE)
+            t.mem[p + 1].a = (offset_byte(t.par(SPECIALOUT)) | offset_byte(t.par(MUBYTEOUT)) << 16).to_u32()
+            let _ = t.scan_toks(false, !late)
+            t.set_link(p + 1, t.def_ref)
+        }
+        IMMEDIATE_CODE => t.do_immediate()
+        SET_LANGUAGE_CODE => {
+            if t.cur.mode != HMODE && t.cur.mode != 0 - HMODE { t.report_illegal_case(); return }
+            t.scan_int()
+            t.append_language(if t.cur_val <= 0 || t.cur_val > 255 { 0 } else { t.val() })
+        }
+        _ => t.do_extension_beyond(k)
+    }
+}
+
+/// A small signed number as a whatsit keeps it.
+fn offset_byte(x: i32) -> u64 { std.num.clamp(x, -64, 63).wrapping_add(64).to_u64() }
+
+/// Starts a whatsit for the stream whose number follows.
+fn Tex.new_write_whatsit(mut t: Tex, sub: u64, size: u64) -> u64 needs { Io } {
+    let p = t.new_whatsit(sub, size)
+    if sub == WRITE_NODE {
+        t.scan_int()
+        if t.cur_val < 0 { t.cur_val = 17 } else if t.cur_val > 15 && t.cur_val != 18 { t.cur_val = 16 }
+    } else { t.scan_four_bit() }
+    t.mem[p + 1].a = (t.val() | offset_byte(t.par(MUBYTEOUT)) << 16).to_u32()
+    p
+}
+
+/// `\immediate`: carries out the next command now, if it can be.
+fn Tex.do_immediate(mut t: Tex) needs { Io } {
+    t.get_x_token()
+    if t.cur_cmd != EXTENSION { t.back_input(); return }
+    if t.cur_chr <= CLOSE_NODE {
+        let p = t.cur.tail
+        t.do_extension()
+        t.out_what(t.cur.tail)
+        t.flush_node_list(t.cur.tail)
+        t.cur.tail = p
+        t.set_link(p, 0)
+        return
+    }
+    if !t.pdf_immediate() { t.back_input() }
+}

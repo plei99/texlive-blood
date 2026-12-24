@@ -1,0 +1,516 @@
+/// The stack of input levels, lines and token lists alike, and `get_next`, which takes the next token.
+namespace engine
+
+// Scanner states. Between lines and in them the state plus a category code picks the action.
+const TOKEN_LIST: u64 = 0
+const MID_LINE: u64 = 1
+const SKIP_BLANKS: u64 = 17
+const NEW_LINE: u64 = 33
+
+// Kinds of token lists.
+const PARAMETER: u64 = 0
+const U_TEMPLATE: u64 = 1
+const V_TEMPLATE: u64 = 2
+const BACKED_UP: u64 = 3
+const INSERTED: u64 = 4
+const MACRO: u64 = 5
+const OUTPUT_TEXT: u64 = 6
+const EVERY_PAR_TEXT: u64 = 7
+const EVERY_MATH_TEXT: u64 = 8
+const EVERY_DISPLAY_TEXT: u64 = 9
+const EVERY_HBOX_TEXT: u64 = 10
+const EVERY_VBOX_TEXT: u64 = 11
+const EVERY_JOB_TEXT: u64 = 12
+const EVERY_CR_TEXT: u64 = 13
+const MARK_TEXT: u64 = 14
+const EVERY_EOF_TEXT: u64 = 19
+const WRITE_TEXT: u64 = 20
+
+// What the scanner is in the middle of.
+const NORMAL: u64 = 0
+const SKIPPING: u64 = 1
+const DEFINING: u64 = 2
+const MATCHING: u64 = 3
+const ALIGNING: u64 = 4
+const ABSORBING: u64 = 5
+
+/// One level of input. For a token list `limit` is where a macro's parameters start; for a file
+/// `index` is its place among the open files and `name` its name, 18 and 19 for `\scantokens`.
+@derive(Copy) struct Input { state: u64 = 0, index: u64 = 0, start: u64 = 0, loc: u64 = 0, limit: u64 = 0, name: u64 = 0, synctex_tag: i32 = 0 }
+
+/// An open file, or a line from the terminal, and what was open when it began.
+@derive(Default) struct Source { text: Vec<u8> = [], at: u64 = 0, pipe: bool = false, line: i32 = 0, name: u64 = 0, full_name: u64 = 0, eof_seen: bool = false, group: u64 = 0, cond: u64 = 0 }
+
+@inline fn Tex.push_input(mut t: Tex) needs { Io } {
+    if t.input_ptr > t.max_in_stack {
+        t.max_in_stack = t.input_ptr
+        if t.input_ptr == t.stack_size { t.overflow("input stack size", t.stack_size.to_i32()) }
+    }
+    if t.input_ptr == t.input_stack.len() { t.input_stack.push(t.input) } else { t.input_stack[t.input_ptr] = t.input }
+    t.input_ptr += 1
+}
+
+@inline fn Tex.pop_input(mut t: Tex) { t.input_ptr -= 1; t.input = t.input_stack[t.input_ptr] }
+
+/// Starts reading the token list `p`, which for kinds from `MACRO` on starts with a reference count.
+@inline fn Tex.begin_token_list(mut t: Tex, p: u64, kind: u64) needs { Io } {
+    t.push_input()
+    t.input.state = TOKEN_LIST
+    t.input.start = p
+    t.input.index = kind
+    if kind >= MACRO { t.begin_shared_list(p, kind) } else { t.input.loc = p }
+}
+
+fn Tex.begin_shared_list(mut t: Tex, p: u64, kind: u64) needs { Io } {
+    t.add_token_ref(p)
+    if kind == MACRO { t.input.limit = t.params.len(); return }
+    t.input.loc = t.link(p)
+    if t.par(TRACINGMACROS) > 1 {
+        t.begin_diagnostic()
+        t.say_nl("")
+        if kind == MARK_TEXT { t.esc("mark") } else if kind == WRITE_TEXT { t.esc("write") } else { t.print_cmd_chr(ASSIGN_TOKS, kind + OUTPUT - OUTPUT_TEXT) }
+        t.say("->")
+        t.token_show(p)
+        t.end_diagnostic(false)
+    }
+}
+
+fn Tex.end_token_list(mut t: Tex) needs { Io } {
+    let kind = t.input.index
+    if kind >= BACKED_UP {
+        if kind <= INSERTED { t.flush_list(t.input.start) } else {
+            t.delete_token_ref(t.input.start)
+            if kind == MACRO {
+                while t.params.len() > t.input.limit { let p = t.params.try_pop() ?? 0; t.flush_list(p.to_u64()) }
+            } else if kind == OUTPUT_TEXT && !t.output_can_end { t.fatal_error("Unbalanced output routine") }
+        }
+    } else if kind == U_TEMPLATE {
+        if t.align_state > 500000 { t.align_state = 0 } else { t.fatal_error("(interwoven alignment preambles are not allowed)") }
+    }
+    t.pop_input()
+}
+
+/// Leaves token lists that are used up, so the stack does not grow at each tail call.
+@inline fn Tex.drop_finished_lists(mut t: Tex) needs { Io } {
+    while t.input.state == TOKEN_LIST && t.input.loc == 0 && t.input.index != V_TEMPLATE && t.input.index != OUTPUT_TEXT { t.end_token_list() }
+}
+
+/// Puts `cur_tok` back in front of the input.
+fn Tex.back_input(mut t: Tex) needs { Io } {
+    t.drop_finished_lists()
+    let p = t.get_avail()
+    t.set_info(p, t.cur_tok)
+    if t.cur_tok < RIGHT_BRACE_LIMIT { if t.cur_tok < LEFT_BRACE_LIMIT { t.align_state -= 1 } else { t.align_state += 1 } }
+    t.push_input()
+    t.input.state = TOKEN_LIST
+    t.input.start = p
+    t.input.index = BACKED_UP
+    t.input.loc = p
+}
+
+/// Puts the token `x` in front of the list being read.
+fn Tex.prepend_token(mut t: Tex, x: u64) needs { Io } {
+    let p = t.get_avail()
+    t.set_info(p, x)
+    t.set_link(p, t.input.loc)
+    t.input.start = p
+    t.input.loc = p
+}
+
+/// Starts a level that reads lines.
+fn Tex.begin_file_reading(mut t: Tex) needs { Io } {
+    if t.in_open == t.max_in_open { t.overflow("text input levels", t.max_in_open.to_i32()) }
+    if t.first == t.buf_size { t.overflow("buffer size", t.buf_size.to_i32()) }
+    t.in_open += 1
+    t.push_input()
+    let i = t.in_open
+    t.sources[i] = Source { line: t.line, group: t.cur_boundary, cond: t.cond_ptr }
+    t.input.index = i
+    t.input.start = t.first
+    t.input.state = MID_LINE
+    t.input.name = 0
+    t.input.synctex_tag = 0
+}
+
+fn Tex.end_file_reading(mut t: Tex) needs { Io } {
+    t.first = t.input.start
+    t.line = t.sources[t.input.index].line
+    if t.input.name == 18 || t.input.name == 19 { t.pseudo_close() } else { t.sources[t.input.index].text = [] }
+    t.pop_input()
+    t.in_open -= 1
+}
+
+/// Copies the next line of `text` to `buffer[first..last]` without trailing blanks. False at the end.
+fn Tex.next_line(mut t: Tex, text: [u8], mut at: u64) -> bool needs { Io } {
+    t.last = t.first
+    if at >= text.len { return false }
+    let end = std.bytes.find_byte(text, at, text.len, '\n')
+    let cr = std.bytes.find_byte(text, at, end, '\r')
+    let next = end + 1
+    if cr < end { end = cr; if cr + 1 != next - 1 { next = cr + 1 } }
+    let n = end - at
+    if t.first + n >= t.buf_size {
+        t.flush_terminal()
+        std.sys.Stdio.eprintln("! Unable to read an entire line---bufsize=${t.buf_size}.\nPlease increase buf_size in texmf.cnf.")
+        std.sys.Process.exit(1)
+    }
+    t.last = t.first + n
+    t.buffer.copy_from_slice(t.first, text, at, end - at)
+    t.buffer[t.last] = ' '
+    at = next
+    if t.last > t.max_buf_stack { t.max_buf_stack = t.last }
+    while t.last > t.first && t.buffer[t.last - 1] == ' ' { t.last -= 1 }
+    if t.translated { for k in t.first..t.last + 1 { t.buffer[k] = t.xord[t.buffer[k]] } }
+    true
+}
+
+/// Reads the next line of source `i`.
+fn Tex.input_line(mut t: Tex, i: u64) -> bool needs { Io } {
+    let text = std.mem.take(mut t.sources[i].text)
+    let at = t.sources[i].at
+    let ok = t.next_line(text, mut at)
+    t.sources[i].text = move text
+    t.sources[i].at = at
+    ok
+}
+
+/// Reads the next line of a `\scantokens` text.
+fn Tex.pseudo_input(mut t: Tex) -> bool needs { Io } {
+    t.last = t.first
+    let p = t.info(t.pseudo_files)
+    if p == 0 { return false }
+    t.set_info(t.pseudo_files, t.link(p))
+    let size = t.info(p)
+    if 4 * size - 3 >= t.buf_size - t.last {
+        t.input.loc = t.first
+        t.input.limit = t.last - 1
+        t.overflow("buffer size", t.buf_size.to_i32())
+    }
+    for r in p + 1..p + size {
+        let w = t.mem[r]
+        t.buffer[t.last] = w.a.to_u8()
+        t.buffer[t.last + 1] = (w.a >> 16).to_u8()
+        t.buffer[t.last + 2] = w.b.to_u8()
+        t.buffer[t.last + 3] = (w.b >> 16).to_u8()
+        t.last += 4
+    }
+    if t.last >= t.max_buf_stack { t.max_buf_stack = t.last + 1 }
+    while t.last > t.first && t.buffer[t.last - 1] == ' ' { t.last -= 1 }
+    t.free_node(p, size)
+    true
+}
+
+fn Tex.pseudo_close(mut t: Tex) {
+    let p = t.link(t.pseudo_files)
+    let q = t.info(t.pseudo_files)
+    t.free_avail(t.pseudo_files)
+    t.pseudo_files = p
+    while q != 0 { let r = t.link(q); t.free_node(q, t.info(q)); q = r }
+}
+
+/// Handles an `\outer` control sequence, or the end of a file, where it is not allowed.
+fn Tex.check_outer_validity(mut t: Tex) needs { Io } {
+    if t.scanner_status == NORMAL { return }
+    t.deletions_allowed = false
+    if t.cur_cs != 0 {
+        if t.input.state == TOKEN_LIST || t.input.name < 1 || t.input.name > 17 {
+            let p = t.get_avail()
+            t.set_info(p, CS_FLAG + t.cur_cs)
+            t.begin_token_list(p, BACKED_UP)
+        }
+        t.cur_cmd = SPACER
+        t.cur_chr = ' '
+    }
+    if t.scanner_status > SKIPPING {
+        t.runaway()
+        if t.cur_cs == 0 { t.err("File ended") } else { t.cur_cs = 0; t.err("Forbidden control sequence found") }
+        let p = t.get_avail()
+        match t.scanner_status {
+            DEFINING => { t.say(" while scanning definition"); t.set_info(p, RIGHT_BRACE_TOKEN + '}') }
+            MATCHING => { t.say(" while scanning use"); t.set_info(p, t.par_token); t.long_state = OUTER_CALL }
+            ALIGNING => {
+                t.say(" while scanning preamble")
+                t.set_info(p, RIGHT_BRACE_TOKEN + '}')
+                let q = p
+                p = t.get_avail()
+                t.set_link(p, q)
+                t.set_info(p, CS_FLAG + FROZEN_CR)
+                t.align_state = -1000000
+            }
+            _ => { t.say(" while scanning text"); t.set_info(p, RIGHT_BRACE_TOKEN + '}') }
+        }
+        t.begin_token_list(p, INSERTED)
+        t.say(" of ")
+        t.sprint_cs(t.warning_index)
+        t.help(["I suspect you have forgotten a `}', causing me", "to read past where you wanted me to stop.", "I'll try to recover; but if the error is serious,", "you'd better type `E' or `X' now and fix your file."])
+        t.error()
+    } else {
+        t.err("Incomplete ")
+        t.print_cmd_chr(IF_TEST, t.cur_if)
+        t.say("; all text was ignored after line ")
+        t.num32(t.skip_line)
+        let first = if t.cur_cs != 0 { "A forbidden control sequence occurred in skipped text." } else { "The file ended while I was skipping conditional text." }
+        t.cur_cs = 0
+        t.help([first, "This kind of error happens when you say `\\if...' and forget", "the matching `\\fi'. I've inserted a `\\fi'; this might work."])
+        t.cur_tok = CS_FLAG + FROZEN_FI
+        t.ins_error()
+    }
+    t.deletions_allowed = true
+}
+
+/// Sets `cur_cmd` and `cur_chr` to the meaning of `cur_cs`.
+@inline fn Tex.look_up(mut t: Tex) needs { Io } {
+    let w = t.eqtb[t.cur_cs]
+    t.cur_cmd = (w.a & 0xFFFF).to_u64()
+    t.cur_chr = w.b.to_u64()
+}
+
+/// Takes the next token of the input, without expanding it.
+@overflow(wrap) fn Tex.get_next(mut t: Tex) needs { Io } {
+    loop {
+        t.cur_cs = 0
+        if t.input.state == TOKEN_LIST {
+            if t.input.loc == 0 { t.end_token_list(); continue }
+            let w = t.mem[t.input.loc]
+            t.input.loc = w.b.to_u64()
+            let token = w.a.to_u64()
+            if token >= CS_FLAG {
+                t.cur_cs = token - CS_FLAG
+                t.look_up()
+                if t.cur_cmd >= OUTER_CALL { t.outer_token() }
+            } else {
+                t.cur_cmd = token >> 8
+                t.cur_chr = token & 255
+                if t.cur_cmd <= OUT_PARAM {
+                    if t.cur_cmd == LEFT_BRACE { t.align_state += 1 } else if t.cur_cmd == RIGHT_BRACE { t.align_state -= 1 } else if t.cur_cmd == OUT_PARAM {
+                        t.begin_token_list(t.params[t.input.limit + t.cur_chr - 1].to_u64(), PARAMETER)
+                        continue
+                    }
+                }
+            }
+        } else if !t.next_in_line() { continue }
+        if t.cur_cmd <= CAR_RET && t.cur_cmd >= TAB_MARK && t.align_state == 0 { t.end_column(); continue }
+        return
+    }
+}
+
+/// Looks closer at a control sequence that is `\outer`, frozen or marked not to be expanded.
+fn Tex.outer_token(mut t: Tex) needs { Io } {
+    if t.cur_cmd == DONT_EXPAND {
+        t.cur_cs = t.info(t.input.loc) - CS_FLAG
+        t.input.loc = 0
+        t.look_up()
+        if t.cur_cmd > MAX_COMMAND { t.cur_cmd = RELAX; t.cur_chr = NO_EXPAND_FLAG }
+    } else {
+        if t.cur_cs == FROZEN_END_WRITE && t.cur.mode == 0 { t.fatal_error("Unbalanced write command") }
+        t.check_outer_validity()
+    }
+}
+
+/// Puts the `v` part of the template in at the end of an alignment entry.
+fn Tex.end_column(mut t: Tex) needs { Io } {
+    if t.scanner_status == ALIGNING || t.cur_align == 0 { t.fatal_error("(interwoven alignment preambles are not allowed)") }
+    t.cur_cmd = t.info(t.cur_align + 5)
+    t.set_info(t.cur_align + 5, t.cur_chr)
+    t.begin_token_list(if t.cur_cmd == OMIT { t.omit_template } else { t.link(t.cur_align + 2) }, V_TEMPLATE)
+    t.align_state = 1000000
+}
+
+@inline fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }
+@inline fn hex_value(c: u8) -> u64 { if c <= '9' { (c - '0').to_u64() } else { (c - 'a').to_u64() + 10 } }
+
+/// Takes the next token of the current line; false if the input level changed instead.
+@overflow(wrap) fn Tex.next_in_line(mut t: Tex) -> bool needs { Io } {
+    loop {
+        if t.input.loc > t.input.limit { return t.next_input_line() }
+        let c = t.buffer[t.input.loc].to_u64()
+        t.input.loc += 1
+        // `^^x` gives another character to look at
+        loop {
+            t.cur_chr = c
+            t.cur_cmd = t.cat_code(c)
+            match t.cur_cmd {
+                LETTER | OTHER_CHAR => { t.input.state = MID_LINE; return true }
+                SPACER => {
+                    if t.input.state != MID_LINE { break }
+                    t.input.state = SKIP_BLANKS
+                    t.cur_chr = ' '
+                    return true
+                }
+                0 => {
+                    if t.input.loc > t.input.limit { t.cur_cs = NULL_CS } else { t.scan_name() }
+                    t.look_up()
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                CAR_RET => {
+                    let state = t.input.state
+                    t.input.loc = t.input.limit + 1
+                    if state == MID_LINE { t.cur_cmd = SPACER; t.cur_chr = ' '; return true }
+                    if state == SKIP_BLANKS { break }
+                    t.cur_cs = t.par_loc
+                    t.look_up()
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                COMMENT => { t.input.loc = t.input.limit + 1; break }
+                IGNORE => break
+                LEFT_BRACE => { t.input.state = MID_LINE; t.align_state += 1; return true }
+                RIGHT_BRACE => { t.input.state = MID_LINE; t.align_state -= 1; return true }
+                ACTIVE_CHAR => {
+                    t.cur_cs = c + ACTIVE_BASE
+                    t.look_up()
+                    t.input.state = MID_LINE
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                SUP_MARK => {
+                    let at = t.input.loc
+                    if t.buffer[at].to_u64() == c && at < t.input.limit && t.buffer[at + 1] < 128 {
+                        let d = t.buffer[at + 1]
+                        t.input.loc = at + 2
+                        if is_hex(d) && at + 2 <= t.input.limit && is_hex(t.buffer[at + 2]) {
+                            t.input.loc = at + 3
+                            c = 16 * hex_value(d) + hex_value(t.buffer[at + 2])
+                        } else { c = (d ^ 64).to_u64() }
+                        continue
+                    }
+                    t.input.state = MID_LINE
+                    return true
+                }
+                INVALID_CHAR => {
+                    t.deletions_allowed = false
+                    t.complain("Text line contains an invalid character", ["A funny symbol that I can't read has just been input.", "Continue, and I'll forget that it ever happened."])
+                    t.deletions_allowed = true
+                    return false
+                }
+                _ => { t.input.state = MID_LINE; return true }
+            }
+        }
+    }
+}
+
+/// Reads the name after an escape character and leaves its place in `cur_cs`.
+@overflow(wrap) fn Tex.scan_name(mut t: Tex) needs { Io } {
+    loop {
+        let k = t.input.loc
+        let c = t.buffer[k].to_u64()
+        let cat = t.cat_code(c)
+        k += 1
+        t.input.state = if cat == LETTER || cat == SPACER { SKIP_BLANKS } else { MID_LINE }
+        if cat == LETTER && k <= t.input.limit {
+            loop {
+                c = t.buffer[k].to_u64()
+                cat = t.cat_code(c)
+                k += 1
+                if cat != LETTER || k > t.input.limit { break }
+            }
+            if cat == SUP_MARK && t.reduce_expanded_code(k, c) { continue }
+            if cat != LETTER { k -= 1 }
+            if k > t.input.loc + 1 {
+                t.cur_cs = t.id_lookup(t.input.loc, k - t.input.loc)
+                t.input.loc = k
+                return
+            }
+        } else if cat == SUP_MARK && t.reduce_expanded_code(k, c) { continue }
+        t.cur_cs = SINGLE_BASE + t.buffer[t.input.loc].to_u64()
+        t.input.loc += 1
+        return
+    }
+}
+
+/// Replaces `^^x` in the line, whose second character is at `k`, by what it stands for.
+fn Tex.reduce_expanded_code(mut t: Tex, at: u64, c: u64) -> bool {
+    if t.buffer[at].to_u64() != c || at >= t.input.limit { return false }
+    let x = t.buffer[at + 1]
+    if x >= 128 { return false }
+    let d: u64 = 2
+    if is_hex(x) && at + 2 <= t.input.limit && is_hex(t.buffer[at + 2]) {
+        d = 3
+        t.buffer[at - 1] = (16 * hex_value(x) + hex_value(t.buffer[at + 2])).to_u8()
+    } else { t.buffer[at - 1] = x ^ 64 }
+    t.input.limit -= d
+    t.first -= d
+    for k in at..t.input.limit + 1 { t.buffer[k] = t.buffer[k + d] }
+    true
+}
+
+/// Moves to the next line of the file or terminal. False if the level itself changed.
+fn Tex.next_input_line(mut t: Tex) -> bool needs { Io } {
+    t.input.state = NEW_LINE
+    if t.input.name > 17 {
+        t.line += 1
+        t.first = t.input.start
+        if !t.force_eof {
+            let ok = if t.input.name <= 19 { t.pseudo_input() } else { t.input_line(t.input.index) }
+            if ok { t.firm_up_line() } else if t.equiv(EVERYEOF) != 0 && !t.sources[t.input.index].eof_seen {
+                t.input.limit = t.first - 1
+                t.sources[t.input.index].eof_seen = true
+                t.begin_token_list(t.equiv(EVERYEOF), EVERY_EOF_TEXT)
+                return false
+            } else { t.force_eof = true }
+        }
+        if t.force_eof {
+            let s = t.in_open
+            if t.par(TRACINGNESTING) > 0 && (t.sources[s].group != t.cur_boundary || t.sources[s].cond != t.cond_ptr) { t.file_warning() }
+            if t.input.name >= 19 {
+                t.print_char(')')
+                t.open_parens -= 1
+                t.flush_terminal()
+            }
+            t.force_eof = false
+            t.end_file_reading()
+            t.check_outer_validity()
+            return false
+        }
+        t.end_the_line()
+        return false
+    }
+    if t.input.name != 0 { t.cur_cmd = 0; t.cur_chr = 0; return true }
+    if t.input_ptr > 0 { t.end_file_reading(); return false }
+    if t.selector < LOG_ONLY { t.open_log_file() }
+    if t.interaction <= NONSTOP_MODE { t.fatal_error("*** (job aborted, no legal \\end found)") }
+    if t.no_end_line() { t.input.limit += 1 }
+    if t.input.limit == t.input.start { t.say_nl("(Please type a command or say `\\end')") }
+    t.print_ln()
+    t.first = t.input.start
+    t.say("*")
+    t.term_input()
+    t.input.limit = t.last
+    t.end_the_line()
+    false
+}
+
+@inline fn Tex.no_end_line(t: Tex) -> bool { t.par(ENDLINECHAR) < 0 || t.par(ENDLINECHAR) > 255 }
+
+/// Puts `\endlinechar` at the end of the line and gets ready to read it.
+fn Tex.end_the_line(mut t: Tex) {
+    if t.no_end_line() { t.input.limit = t.input.limit.wrapping_sub(1) } else { t.buffer[t.input.limit] = t.par(ENDLINECHAR).to_u8() }
+    t.first = t.input.limit.wrapping_add(1)
+    t.input.loc = t.input.start
+}
+
+/// Lets the user change the line, for `\pausing`.
+fn Tex.firm_up_line(mut t: Tex) needs { Io } {
+    t.input.limit = t.last
+    if t.par(PAUSING) <= 0 || t.interaction <= NONSTOP_MODE { return }
+    t.print_ln()
+    for k in t.input.start..t.input.limit { t.print(t.buffer[k].to_u64()) }
+    t.first = t.input.limit
+    t.say("=>")
+    t.term_input()
+    if t.last > t.first {
+        for k in t.first..t.last { t.buffer[k + t.input.start - t.first] = t.buffer[k] }
+        t.input.limit = t.input.start + t.last - t.first
+    }
+}
+
+@inline fn Tex.set_cur_tok(mut t: Tex) { t.cur_tok = if t.cur_cs == 0 { t.cur_cmd << 8 | t.cur_chr } else { CS_FLAG + t.cur_cs } }
+
+/// Takes the next token, making a new control sequence if it names one.
+@inline fn Tex.get_token(mut t: Tex) needs { Io } {
+    t.no_new_cs = false
+    t.get_next()
+    t.no_new_cs = true
+    t.set_cur_tok()
+}
