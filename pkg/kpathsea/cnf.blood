@@ -1,0 +1,370 @@
+namespace kpathsea
+
+/// A parsed `texmf.cnf` configuration database with first-definition-wins semantics.
+pub struct CnfDb {
+    /// Variable assignments: key (e.g. "TEXINPUTS" or "TEXINPUTS.pdflatex") -> raw value.
+    pub vars: Map<str, str>
+    /// Built-in / fallback variables (SELFAUTOLOC, progname, engine, etc.).
+    pub builtins: Map<str, str>
+    /// Loaded cnf file paths (for diagnostics / -show-path).
+    pub loaded_files: Vec<str>
+}
+
+pub fn CnfDb.new() -> CnfDb {
+    CnfDb {
+        vars: Map.new()
+        builtins: Map.new()
+        loaded_files: []
+    }
+}
+
+pub fn CnfDb.set_builtin(mut db: CnfDb, key: str, val: str) {
+    db.builtins.insert(key.clone(), val.clone())
+}
+
+/// Parse a `texmf.cnf` text and merge into `db` (earlier assignments win, matching kpathsea).
+pub fn CnfDb.parse_cnf(mut db: CnfDb, content: str) {
+    let bytes: [u8] = content
+    let n = bytes.len()
+    let pos: u64 = 0
+    let line_buf = std.bytes.Bytes.with_capacity(256)
+
+    while pos < n {
+        line_buf.clear()
+        // Read logical line (handling trailing backslash continuation)
+        loop {
+            let line_start = pos
+            while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' {
+                pos += 1
+            }
+            let line_end = pos
+            if pos < n && bytes[pos] == '\r' { pos += 1 }
+            if pos < n && bytes[pos] == '\n' { pos += 1 }
+
+            // Check if this physical line ends with '\'
+            let continued = line_end > line_start && bytes[line_end - 1] == '\\'
+            let actual_end = if continued { line_end - 1 } else { line_end }
+            if actual_end > line_start {
+                line_buf.push_bytes(bytes[line_start..actual_end])
+            }
+            if !continued || pos >= n { break }
+        }
+
+        let raw = line_buf.view_of()
+        let len = raw.len()
+        // Skip leading whitespace
+        let i: u64 = 0
+        while i < len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+        if i >= len || raw[i] == '%' || raw[i] == '#' { continue }
+
+        // Parse variable name: [A-Za-z0-9_.-]+
+        let name_start = i
+        while i < len && is_var_char(raw[i]) { i += 1 }
+        if i == name_start { continue }
+        let name_end = i
+
+        // Skip spaces before '='
+        while i < len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+        if i >= len || raw[i] != '=' { continue }
+        i += 1
+
+        // Skip spaces after '='
+        while i < len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+
+        // Value runs until end of line or unescaped '%' comment; trim trailing whitespace
+        let val_start = i
+        let val_end = len
+        let j = val_start
+        while j < len {
+            if raw[j] == '%' {
+                // In texmf.cnf, % starts a comment unless preceded by a non-space? Actually
+                // kpathsea strips '%' comments only when preceded by whitespace or at start,
+                // because format specs like `%s`, `%m`, `%q` appear in paths!
+                if j == val_start || raw[j - 1] == ' ' || raw[j - 1] == '\t' {
+                    val_end = j
+                    break
+                }
+            }
+            j += 1
+        }
+        while val_end > val_start && (raw[val_end - 1] == ' ' || raw[val_end - 1] == '\t') {
+            val_end -= 1
+        }
+
+        let name = std.text.from_utf8_lossy(raw[name_start..name_end])
+        if !db.vars.contains(name) {
+            let val = std.text.from_utf8_lossy(raw[val_start..val_end])
+            db.vars.insert(move name, move val)
+        }
+    }
+}
+
+priv fn is_var_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Look up raw value of variable `name` (env -> name.progname -> name -> builtin).
+pub fn CnfDb.lookup_raw(db: CnfDb, name: str, progname: str) -> Option<str> needs { std.sys.Env } {
+    // 1. Environment variable overrides texmf.cnf (if non-empty)
+    if std.sys.Env.var(name) is .Some(ev) {
+        if !ev.is_empty() { return .Some(move ev) }
+    }
+    // 2. Program-qualified variable: VAR.progname
+    if !progname.is_empty() {
+        let qual = "$name.$progname"
+        if db.vars.get_view(qual) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    // 3. Unqualified variable in texmf.cnf
+    if db.vars.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    // 4. Builtin variable
+    if db.builtins.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// Recursively expand `$VAR` and `${VAR}` references (with cycle guard via depth).
+pub fn CnfDb.expand_vars(db: CnfDb, input: str, progname: str) -> str needs { std.sys.Env } {
+    expand_vars_depth(db, input, progname, 0)
+}
+
+priv fn expand_vars_depth(db: CnfDb, input: str, progname: str, depth: u64) -> str needs { std.sys.Env } {
+    if depth > 24 { return input.clone() }
+    let bytes: [u8] = input
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+
+    while i < n {
+        if bytes[i] == '$' && i + 1 < n {
+            if bytes[i + 1] == '$' {
+                out.push_byte('$')
+                i += 2
+            } else if bytes[i + 1] == '{' {
+                let start = i + 2
+                let j = start
+                while j < n && bytes[j] != '}' { j += 1 }
+                if j < n && bytes[j] == '}' {
+                    let var_name = std.text.from_utf8_lossy(bytes[start..j])
+                    if db.lookup_raw(var_name, progname) is .Some(val) {
+                        let expanded = expand_vars_depth(db, val, progname, depth + 1)
+                        out.push_str(expanded)
+                    }
+                    i = j + 1
+                } else {
+                    out.push_byte('$')
+                    i += 1
+                }
+            } else if is_ident_char(bytes[i + 1]) {
+                let start = i + 1
+                let j = start
+                while j < n && is_ident_char(bytes[j]) { j += 1 }
+                let var_name = std.text.from_utf8_lossy(bytes[start..j])
+                if db.lookup_raw(var_name, progname) is .Some(val) {
+                    let expanded = expand_vars_depth(db, val, progname, depth + 1)
+                    out.push_str(expanded)
+                }
+                i = j
+            } else {
+                out.push_byte('$')
+                i += 1
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Expand `~` at the start of a path element (or after `!!`).
+pub fn expand_tilde(elem: str) -> str needs { std.sys.Env } {
+    let bytes: [u8] = elem
+    let n = bytes.len()
+    if n == 0 { return "" }
+    let prefix_len: u64 = if n >= 2 && bytes[0] == '!' && bytes[1] == '!' { 2 } else { 0 }
+    if prefix_len < n && bytes[prefix_len] == '~' {
+        if prefix_len + 1 == n || bytes[prefix_len + 1] == '/' {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if !home.is_empty() {
+                let out = std.bytes.Bytes.with_capacity(home.len() + n)
+                if prefix_len > 0 { out.push_str("!!") }
+                out.push_str(home)
+                if prefix_len + 1 < n {
+                    out.push_bytes(bytes[(prefix_len + 1)..n])
+                }
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+        }
+    }
+    elem.clone()
+}
+
+/// Normalize `;` path separators outside braces into `:` (on Unix, texmf.cnf uses `;` and `:`).
+pub fn split_path_elements(path: str) -> Vec<str> {
+    let bytes: [u8] = path
+    let n = bytes.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == '{' {
+            depth += 1
+        } else if c == '}' && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && (c == ':' || c == ';') {
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= n {
+        out.push(std.text.from_utf8_lossy(bytes[start..n]))
+    }
+    out
+}
+
+/// Expand kpathsea-style braces `{a,b,c}` in a single path element into a list of elements.
+/// Also splits any `:` or `;` that appear inside brace alternatives!
+pub fn expand_braces_elem(elem: str) -> Vec<str> {
+    let bytes: [u8] = elem
+    let n = bytes.len()
+    // Find first '{' that has a matching '}'
+    let open_idx: u64 = n
+    let close_idx: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '{' {
+            let depth: u64 = 1
+            let j = i + 1
+            while j < n && depth > 0 {
+                if bytes[j] == '{' { depth += 1 }
+                else if bytes[j] == '}' { depth -= 1 }
+                if depth > 0 { j += 1 }
+            }
+            if depth == 0 {
+                open_idx = i
+                close_idx = j
+                break
+            }
+        }
+        i += 1
+    }
+
+    if open_idx == n {
+        // No balanced braces left; split on : or ; if any
+        return split_path_elements(elem)
+    }
+
+    let prefix = std.text.from_utf8_lossy(bytes[0..open_idx])
+    let suffix = std.text.from_utf8_lossy(bytes[(close_idx + 1)..n])
+
+    // Split top-level alternatives inside `{ ... }` on `,` (also `:` / `;` at depth 0)
+    let alts: Vec<str> = []
+    let alt_start = open_idx + 1
+    let depth: u64 = 0
+    let k = alt_start
+    while k < close_idx {
+        let c = bytes[k]
+        if c == '{' { depth += 1 }
+        else if c == '}' && depth > 0 { depth -= 1 }
+        else if depth == 0 && (c == ',' || c == ':' || c == ';') {
+            alts.push(std.text.from_utf8_lossy(bytes[alt_start..k]))
+            alt_start = k + 1
+        }
+        k += 1
+    }
+    alts.push(std.text.from_utf8_lossy(bytes[alt_start..close_idx]))
+
+    // Expand suffix once, then combine prefix + alt + suffix_part
+    let expanded_suffixes = expand_braces_elem(suffix)
+    let result: Vec<str> = []
+    for alt in alts {
+        let expanded_alts = expand_braces_elem(alt)
+        for ea in expanded_alts {
+            for es in expanded_suffixes {
+                let buf = std.bytes.Bytes.with_capacity(prefix.len() + ea.len() + es.len())
+                buf.push_str(prefix)
+                buf.push_str(ea)
+                buf.push_str(es)
+                let combined = std.text.from_utf8_lossy(buf.view_of())
+                // Handle any leftover `:` or `;`
+                let parts = split_path_elements(combined)
+                result.append_move(move parts)
+            }
+        }
+    }
+    result
+}
+
+/// Full path expansion: expand variables -> split elements -> expand braces -> expand tilde.
+/// Collapses redundant consecutive slashes except trailing `//` and leading `!!`.
+pub fn CnfDb.expand_path_list(db: CnfDb, raw_path: str, progname: str) -> Vec<str> needs { std.sys.Env } {
+    let vars_expanded = db.expand_vars(raw_path, progname)
+    let top_elems = split_path_elements(vars_expanded)
+    let out: Vec<str> = []
+    for elem in top_elems {
+        let expanded = expand_braces_elem(elem)
+        for e in expanded {
+            if !e.is_empty() {
+                let t = expand_tilde(e)
+                out.push(normalize_kpse_elem(t))
+            }
+        }
+    }
+    out
+}
+
+/// Normalize a kpathsea path element: collapse internal `//` into `/` while preserving
+/// leading `!!` and trailing `//` (recursive directory marker).
+pub fn normalize_kpse_elem(elem: str) -> str {
+    let bytes: [u8] = elem
+    let n = bytes.len()
+    if n == 0 { return "" }
+    let has_bang = n >= 2 && bytes[0] == '!' && bytes[1] == '!'
+    let start: u64 = if has_bang { 2 } else { 0 }
+    let recursive = n >= start + 2 && bytes[n - 1] == '/' && bytes[n - 2] == '/'
+    let end: u64 = if recursive { n - 2 } else { n }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    if has_bang { out.push_str("!!") }
+
+    let i = start
+    let prev_slash = false
+    while i < end {
+        let c = bytes[i]
+        if c == '/' {
+            if !prev_slash {
+                out.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_slash = false
+        }
+        i += 1
+    }
+
+    // Strip trailing single slash if not root "/"
+    let cur = out.view_of()
+    let min_len: u64 = if has_bang { 3 } else { 1 }
+    if cur.len() > min_len && cur[cur.len() - 1] == '/' {
+        out.truncate(cur.len() - 1)
+    }
+
+    if recursive {
+        out.push_str("//")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

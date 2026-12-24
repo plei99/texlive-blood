@@ -1,0 +1,1507 @@
+namespace tex
+
+/// Run TeX's main stomach loop until stopped (`\end` / `\dump`) or input exhausted!
+pub fn TexEngine.run(mut eng: TexEngine) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    // Push \everyjob tokens if any
+    let ej = eng.toks_params[TP_EVERYJOB.to_u64()].clone()
+    if ej.len() > 0 { eng.push_token_list(move ej) }
+
+    eng.run_until_input_depth(0)?
+
+    // Flush any remaining open paragraph or vertical list if not dump
+    if !eng.dump_requested {
+        if eng.cur_mode() == MODE_HMODE {
+            eng.end_paragraph()?
+        }
+        if eng.nest.len() == 1 && eng.nest[0].list.len() > 0 {
+            eng.nest[0].list.push(.Glue { spec: GlueSpec.fil(2), subtype: 0 })
+            eng.nest[0].list.push(.Penalty { value: EJECT_PENALTY })
+            build_page(mut eng)?
+        }
+    }
+}
+
+/// Execute commands until a `TOK_END_SUBRUN` sentinel is reached or `stopped`.
+pub fn TexEngine.run_subrun(mut eng: TexEngine) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    let prefix_flags: u8 = 0
+    while !eng.stopped {
+        if !eng.get_x_token()? { break }
+        let cmd = eng.cur_cmd
+        let chr = eng.cur_chr
+        if cmd == CMD_PREFIX {
+            prefix_flags = prefix_flags | chr.to_u8()
+            continue
+        }
+        let is_glob = (prefix_flags & 4) != 0
+        let mac_flags = prefix_flags & (MAC_LONG | MAC_OUTER | MAC_PROTECTED)
+        prefix_flags = 0
+        eng.dispatch_command(cmd, chr, is_glob, mac_flags)?
+    }
+    // Consume the persistent `TOK_END_SUBRUN` sentinel left by `get_next`!
+    if eng.input_stack.len() > 0 {
+        let top = eng.input_stack.len() - 1
+        if eng.input_stack[top] is .Single { tok } && tok == TOK_END_SUBRUN {
+            eng.input_stack.truncate(top)
+        }
+    }
+}
+
+/// Execute commands until `input_stack.len() <= min_depth` or `stopped`.
+pub fn TexEngine.run_until_input_depth(mut eng: TexEngine, min_depth: u64) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    let prefix_flags: u8 = 0
+    while !eng.stopped {
+        if eng.input_stack.len() <= min_depth { break }
+        if !eng.get_x_token()? { break }
+
+        let cmd = eng.cur_cmd
+        let chr = eng.cur_chr
+
+        // Collect prefixes: \long, \outer, \global, \protected
+        if cmd == CMD_PREFIX {
+            prefix_flags = prefix_flags | chr.to_u8()
+            continue
+        }
+
+        let is_glob = (prefix_flags & 4) != 0
+        let mac_flags = prefix_flags & (MAC_LONG | MAC_OUTER | MAC_PROTECTED)
+        prefix_flags = 0
+
+        eng.dispatch_command(cmd, chr, is_glob, mac_flags)?
+    }
+}
+
+/// Dispatch a single expanded command in TeX's stomach!
+priv fn TexEngine.dispatch_command(mut eng: TexEngine, cmd: u16, chr: i32, is_glob: bool, mac_flags: u8) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    // --- No-ops & spaces ---
+    if cmd == CMD_RELAX || cmd == CMD_END_CS_NAME { return }
+    if cmd == CMD_IGNORE_SPACES {
+        if eng.get_x_non_blank()? { eng.back_token(eng.cur_tok) }
+        return
+    }
+    if cmd == CMD_SET_INTERACTION {
+        eng.interaction = chr
+        return
+    }
+    if cmd == CMD_STOP {
+        if chr == 1 { eng.dump_requested = true }
+        // In horizontal mode, finish paragraph first!
+        if eng.cur_mode() == MODE_HMODE { eng.end_paragraph()? }
+        if !eng.dump_requested && eng.nest.len() == 1 && eng.nest[0].list.len() > 0 {
+            eng.nest[0].list.push(.Glue { spec: GlueSpec.fil(2), subtype: 0 })
+            eng.nest[0].list.push(.Penalty { value: EJECT_PENALTY })
+            build_page(mut eng)?
+        }
+        eng.stopped = true
+        return
+    }
+
+    // --- Grouping ---
+    if cmd == CMD_LEFT_BRACE {
+        let m = eng.cur_mode()
+        if m == MODE_MMODE || m == MODE_DISPLAY_MMODE {
+            eng.push_group(GRP_MATH)
+            eng.nest.push(NestFrame { mode: MODE_MMODE, list: [], prev_depth: 0, space_factor: 1000, prev_graf: 0 })
+        } else {
+            eng.push_group(GRP_SIMPLE)
+        }
+        return
+    }
+    if cmd == CMD_RIGHT_BRACE {
+        eng.close_group()?
+        return
+    }
+    if cmd == CMD_BEGIN_GROUP {
+        eng.push_group(GRP_SEMI_SIMPLE)
+        return
+    }
+    if cmd == CMD_END_GROUP {
+        let _ = eng.pop_group()
+        return
+    }
+    if cmd == CMD_AFTER_GROUP {
+        if eng.get_next() {
+            if eng.group_stack.len() > 0 {
+                eng.save_stack.push(.AfterGroup { tok: eng.cur_tok })
+            }
+        }
+        return
+    }
+    if cmd == CMD_AFTER_ASSIGN {
+        if eng.get_next() { eng.after_assign_tok = .Some(eng.cur_tok) }
+        return
+    }
+
+    // --- Assignments (trigger \afterassignment when done!) ---
+    if is_assignment_cmd(cmd) {
+        eng.do_assignment(cmd, chr, is_glob, mac_flags)?
+        if eng.after_assign_tok is .Some(at) {
+            eng.after_assign_tok = .None
+            eng.back_token(at)
+        }
+        return
+    }
+
+    // --- Characters, Spaces, Control Space, \char, \accent ---
+    if cmd == CMD_LETTER || cmd == CMD_OTHER_CHAR || cmd == CMD_CHAR_GIVEN || cmd == CMD_CHAR_NUM {
+        let ch: u8 = if cmd == CMD_CHAR_NUM { (eng.scan_int()? & 0xFF).to_u8() } else { (chr & 0xFF).to_u8() }
+        let m = eng.cur_mode()
+        if m == MODE_MMODE || m == MODE_DISPLAY_MMODE {
+            let mc = eng.mathcode[ch.to_u64()]
+            if mc == 0x8000 {
+                // Active in math mode!
+                let eq = eng.active_eq[ch.to_u64()]
+                if eq.cmd >= CMD_FIRST_EXPANDABLE {
+                    eng.cur_tok = make_char_tok(CAT_ACTIVE, ch.to_u32())
+                    eng.cur_cmd = eq.cmd; eng.cur_chr = eq.chr
+                    eng.expand()?
+                    return
+                }
+            }
+            eng.push_math_char(mc)
+        } else {
+            if m == MODE_VMODE || m == MODE_INTERNAL_VMODE {
+                eng.start_paragraph(true)?
+            }
+            let cnode = make_char_node(eng, eng.cur_font, ch)
+            eng.push_node(move cnode)
+            let sf = eng.sfcode[ch.to_u64()].to_i32()
+            let top = eng.nest.len() - 1
+            if sf == 0 {
+                // transparent
+            } else if eng.nest[top].space_factor < 1000 && sf > 1000 {
+                eng.nest[top].space_factor = 1000
+            } else {
+                eng.nest[top].space_factor = sf
+            }
+        }
+        return
+    }
+    if cmd == CMD_SPACER || cmd == CMD_EX_SPACE {
+        let m = eng.cur_mode()
+        if m == MODE_HMODE || m == MODE_RESTRICTED_HMODE {
+            let f = eng.fonts[eng.cur_font.to_u64()]
+            let sskip = eng.glue_params[GP_SPACESKIP.to_u64()]
+            let g = if sskip.width != 0 || sskip.stretch != 0 || sskip.shrink != 0 {
+                sskip
+            } else {
+                let sp_w = f.tfm.param_sp(2, f.at_size)
+                let sp_st = f.tfm.param_sp(3, f.at_size)
+                let sp_sh = f.tfm.param_sp(4, f.at_size)
+                let sf = eng.nest[eng.nest.len() - 1].space_factor
+                let w = if cmd == CMD_SPACER && sf >= 2000 { sp_w + f.tfm.param_sp(7, f.at_size) } else { sp_w }
+                let st = if cmd == CMD_SPACER && sf != 1000 { xn_over_d(sp_st, sf, 1000) } else { sp_st }
+                let sh = if cmd == CMD_SPACER && sf != 1000 && sf > 0 { xn_over_d(sp_sh, 1000, sf) } else { sp_sh }
+                GlueSpec { width: w, stretch: st, shrink: sh, stretch_order: 0, shrink_order: 0 }
+            }
+            eng.push_node(.Glue { spec: g, subtype: 0 })
+        } else if cmd == CMD_EX_SPACE && (m == MODE_VMODE || m == MODE_INTERNAL_VMODE) {
+            eng.start_paragraph(true)?
+            let f = eng.fonts[eng.cur_font.to_u64()]
+            eng.push_node(.Glue {
+                spec: GlueSpec { width: f.tfm.param_sp(2, f.at_size), stretch: f.tfm.param_sp(3, f.at_size), shrink: f.tfm.param_sp(4, f.at_size), stretch_order: 0, shrink_order: 0 }
+                subtype: 0
+            })
+        }
+        return
+    }
+    if cmd == CMD_ACCENT {
+        let acc = (eng.scan_int()? & 0xFF).to_u8()
+        if eng.cur_mode() == MODE_VMODE || eng.cur_mode() == MODE_INTERNAL_VMODE {
+            eng.start_paragraph(true)?
+        }
+        eng.push_node(make_char_node(eng, eng.cur_font, acc))
+        return
+    }
+    if cmd == CMD_ITAL_CORR {
+        let top = eng.nest.len() - 1
+        let n = eng.nest[top].list.len()
+        if n > 0 && eng.nest[top].list[n - 1] is .Char { italic, .. } {
+            if italic != 0 { eng.push_node(.Kern { width: italic, subtype: 0 }) }
+        }
+        return
+    }
+    if cmd == CMD_DISCRETIONARY {
+        if chr == 1 {
+            // \- discretionary hyphen
+            let hc = eng.fonts[eng.cur_font.to_u64()].hyphenchar
+            if hc >= 0 && hc <= 255 {
+                let hn = make_char_node(eng, eng.cur_font, hc.to_u8())
+                eng.push_node(.Disc { pre: [move hn], post: [], replace_count: 0 })
+            }
+        } else {
+            let pre_toks = eng.scan_balanced_toks(false)?
+            let post_toks = eng.scan_balanced_toks(false)?
+            let no_toks = eng.scan_balanced_toks(false)?
+            let _ = (pre_toks, post_toks, no_toks)
+            eng.push_node(.Disc { pre: [], post: [], replace_count: 0 })
+        }
+        return
+    }
+
+    // --- Paragraphs ---
+    if cmd == CMD_START_PAR {
+        let m = eng.cur_mode()
+        if m == MODE_VMODE || m == MODE_INTERNAL_VMODE {
+            eng.start_paragraph(chr == 1)?
+        } else if chr == 1 && (m == MODE_HMODE || m == MODE_RESTRICTED_HMODE) {
+            let pi = eng.dimen_params[DP_PARINDENT.to_u64()]
+            eng.push_node(.HList { width: pi, height: 0, depth: 0, shift: 0, glue_set: 0.0, glue_sign: 0, glue_order: 0, list: [] })
+        }
+        return
+    }
+    if cmd == CMD_PAR_END {
+        if eng.cur_mode() == MODE_HMODE {
+            eng.end_paragraph()?
+        }
+        return
+    }
+
+    // --- Glue, Kern, Penalty, Rules ---
+    if cmd == CMD_HSKIP || cmd == CMD_VSKIP {
+        let is_h = cmd == CMD_HSKIP
+        let m = eng.cur_mode()
+        if is_h && (m == MODE_VMODE || m == MODE_INTERNAL_VMODE) {
+            eng.start_paragraph(true)?
+        } else if !is_h && m == MODE_HMODE {
+            eng.end_paragraph()?
+        }
+        let g = if chr == 0 { GlueSpec.fil(1) }
+            else if chr == 1 { GlueSpec.fil(2) }
+            else if chr == 2 { GlueSpec.ss() }
+            else if chr == 3 { GlueSpec.filneg() }
+            else { eng.scan_glue(false)? }
+        eng.push_node(.Glue { spec: g, subtype: 0 })
+        if !is_h && eng.cur_mode() == MODE_VMODE { build_page(mut eng)? }
+        return
+    }
+    if cmd == CMD_MSKIP {
+        let g = eng.scan_glue(true)?
+        let sp = (g.width.to_i64() * 36_408 / 65536).to_i32()
+        eng.push_node(.Glue { spec: GlueSpec.fixed(sp), subtype: 0 })
+        return
+    }
+    if cmd == CMD_KERN {
+        let (d, _) = eng.scan_dimen(false, false)?
+        eng.push_node(.Kern { width: d, subtype: 1 })
+        return
+    }
+    if cmd == CMD_MKERN {
+        let (d, _) = eng.scan_dimen(true, false)?
+        let sp = (d.to_i64() * 36_408 / 65536).to_i32()
+        eng.push_node(.Kern { width: sp, subtype: 1 })
+        return
+    }
+    if cmd == CMD_BREAK_PENALTY {
+        let p = eng.scan_int()?
+        eng.push_node(.Penalty { value: p })
+        if eng.cur_mode() == MODE_VMODE { build_page(mut eng)? }
+        return
+    }
+    if cmd == CMD_HRULE || cmd == CMD_VRULE {
+        let is_hrule = cmd == CMD_HRULE
+        if is_hrule && eng.cur_mode() == MODE_HMODE { eng.end_paragraph()? }
+        if !is_hrule && (eng.cur_mode() == MODE_VMODE || eng.cur_mode() == MODE_INTERNAL_VMODE) {
+            eng.start_paragraph(true)?
+        }
+        let rw: i32 = if is_hrule { NULL_RULE_DIMEN } else { 26_214 } // 0.4pt
+        let rh: i32 = if is_hrule { 26_214 } else { NULL_RULE_DIMEN }
+        let rd: i32 = if is_hrule { 0 } else { NULL_RULE_DIMEN }
+        loop {
+            if eng.scan_keyword("width")? { let (d, _) = eng.scan_dimen(false, false)?; rw = d }
+            else if eng.scan_keyword("height")? { let (d, _) = eng.scan_dimen(false, false)?; rh = d }
+            else if eng.scan_keyword("depth")? { let (d, _) = eng.scan_dimen(false, false)?; rd = d }
+            else { break }
+        }
+        eng.push_node(.Rule { width: rw, height: rh, depth: rd })
+        if is_hrule { eng.nest[eng.nest.len() - 1].prev_depth = -65_536_000 }
+        return
+    }
+
+    // --- Boxes, Shipout, Unbox, Move, Remove ---
+    if cmd == CMD_MAKE_BOX {
+        eng.do_make_box(chr, -1, false, 0)?
+        return
+    }
+    if cmd == CMD_HMOVE || cmd == CMD_VMOVE {
+        let (d, _) = eng.scan_dimen(false, false)?
+        let shift = if chr == 1 { 0 - d } else { d }
+        if eng.get_x_non_blank()? && eng.cur_cmd == CMD_MAKE_BOX {
+            eng.do_make_box(eng.cur_chr, -1, false, shift)?
+        }
+        return
+    }
+    if cmd == CMD_UN_HBOX || cmd == CMD_UN_VBOX {
+        let reg = eng.scan_register_num()?
+        let bopt = if chr == 0 { eng.take_box(reg) } else { eng.peek_box(reg) }
+        if bopt is .Some(bnode) {
+            match bnode {
+                .HList { list, .. } | .VList { list, .. } => {
+                    for n in move list { eng.push_node(move n) }
+                }
+                _ => {}
+            }
+        }
+        return
+    }
+    if cmd == CMD_REMOVE_ITEM {
+        let top = eng.nest.len() - 1
+        let n = eng.nest[top].list.len()
+        if n > 0 {
+            let matches = (chr == 0 && eng.nest[top].list[n - 1] is .Penalty { .. })
+                || (chr == 1 && eng.nest[top].list[n - 1] is .Kern { .. })
+                || (chr == 2 && eng.nest[top].list[n - 1] is .Glue { .. })
+            if matches { eng.nest[top].list.truncate(n - 1) }
+        }
+        return
+    }
+    if cmd == CMD_LEADER_SHIP {
+        if chr == 0 {
+            // \shipout <box>
+            if eng.get_x_non_blank()? && eng.cur_cmd == CMD_MAKE_BOX {
+                eng.do_make_box(eng.cur_chr, -2, false, 0)? // -2 sentinel = shipout!
+            }
+        } else {
+            // \leaders / \cleaders / \xleaders <box or rule> <glue>
+            if eng.get_x_non_blank()? {
+                if eng.cur_cmd == CMD_HRULE || eng.cur_cmd == CMD_VRULE {
+                    eng.dispatch_command(eng.cur_cmd, eng.cur_chr, false, 0)?
+                } else if eng.cur_cmd == CMD_MAKE_BOX {
+                    eng.do_make_box(eng.cur_chr, -1, false, 0)?
+                }
+            }
+            if eng.get_x_non_blank()? && (eng.cur_cmd == CMD_HSKIP || eng.cur_cmd == CMD_VSKIP) {
+                eng.dispatch_command(eng.cur_cmd, eng.cur_chr, false, 0)?
+            }
+        }
+        return
+    }
+
+    // --- Alignments ---
+    if cmd == CMD_HALIGN || cmd == CMD_VALIGN {
+        do_halign(mut eng)?
+        return
+    }
+
+    // --- Math Mode ---
+    if cmd == CMD_MATH_SHIFT {
+        eng.do_math_shift()?
+        return
+    }
+    if cmd == CMD_SUP_MARK || cmd == CMD_SUB_MARK {
+        eng.do_math_script(cmd == CMD_SUP_MARK)?
+        return
+    }
+    if cmd == CMD_MATH_CHAR_NUM || cmd == CMD_MATH_GIVEN {
+        let mc: u32 = if cmd == CMD_MATH_CHAR_NUM { eng.scan_int()?.to_u32() } else { chr.to_u32() }
+        eng.push_math_char(mc)
+        return
+    }
+    if cmd == CMD_MATH_STYLE {
+        eng.push_node(.Noad {
+            kind: 12, nucleus: .Empty, sub: .Empty, sup: .Empty, num: [], den: [],
+            thickness: 0, style: chr.to_u8(), delim: 0,
+        })
+        return
+    }
+    if cmd == CMD_ABOVE {
+        let thickness: i32 = if chr == 0 || chr == 3 {
+            let (d, _) = eng.scan_dimen(false, false)?; d
+        } else if chr == 2 || chr == 5 { 0 } else { -1 }
+        if chr >= 3 {
+            let _ = eng.scan_delimiter()?
+            let _ = eng.scan_delimiter()?
+        }
+        // Take all nodes currently in math list as numerator; remaining up to end of group become denominator!
+        let top = eng.nest.len() - 1
+        let num_nodes = std.mem.replace(mut eng.nest[top].list, [])
+        eng.nest[top].list.push(.Noad {
+            kind: 11, nucleus: .Empty, sub: .Empty, sup: .Empty,
+            num: move num_nodes, den: [], thickness, style: 0, delim: 0,
+        })
+        return
+    }
+    if cmd == CMD_LEFT_RIGHT {
+        let delim = eng.scan_delimiter()?
+        let ch = ((delim >> 12) & 0xFF).to_u8()
+        let fam = ((delim >> 20) & 0x0F).to_u8()
+        if ch != 0 {
+            let kind: u8 = if chr == 0 { 4 } else if chr == 1 { 5 } else { 0 }
+            eng.push_node(.Noad {
+                kind, nucleus: .Char { fam, ch }, sub: .Empty, sup: .Empty,
+                num: [], den: [], thickness: 0, style: 0, delim,
+            })
+        }
+        return
+    }
+    if cmd == CMD_RADICAL {
+        let delim = eng.scan_delimiter()?
+        let field = eng.scan_math_field()?
+        eng.push_node(.Noad {
+            kind: 0, nucleus: move field, sub: .Empty, sup: .Empty,
+            num: [], den: [], thickness: 0, style: 0, delim,
+        })
+        return
+    }
+    if cmd == CMD_MATH_ACCENT {
+        let _ = eng.scan_int()?
+        let field = eng.scan_math_field()?
+        eng.push_node(.Noad {
+            kind: 0, nucleus: move field, sub: .Empty, sup: .Empty,
+            num: [], den: [], thickness: 0, style: 0, delim: 0,
+        })
+        return
+    }
+    if cmd == CMD_MATH_COMP {
+        let field = eng.scan_math_field()?
+        eng.push_node(.Noad {
+            kind: if chr < 8 { chr.to_u8() } else { 0 },
+            nucleus: move field, sub: .Empty, sup: .Empty,
+            num: [], den: [], thickness: 0, style: 0, delim: 0,
+        })
+        return
+    }
+    if cmd == CMD_MATH_CHOICE {
+        let d_toks = eng.scan_balanced_toks(false)?
+        let t_toks = eng.scan_balanced_toks(false)?
+        let s_toks = eng.scan_balanced_toks(false)?
+        let ss_toks = eng.scan_balanced_toks(false)?
+        let _ = (s_toks, ss_toks)
+        if eng.cur_mode() == MODE_DISPLAY_MMODE { eng.push_token_list(move d_toks) }
+        else { eng.push_token_list(move t_toks) }
+        return
+    }
+    if cmd == CMD_DELIM_NUM {
+        let d = eng.scan_int()?
+        let ch = ((d >> 12) & 0xFF).to_u8()
+        let fam = ((d >> 20) & 0x0F).to_u8()
+        if ch != 0 {
+            eng.push_node(.Noad {
+                kind: 0, nucleus: .Char { fam, ch }, sub: .Empty, sup: .Empty,
+                num: [], den: [], thickness: 0, style: 0, delim: d,
+            })
+        }
+        return
+    }
+    if cmd == CMD_VCENTER {
+        eng.do_make_box(5, -1, false, 0)?
+        return
+    }
+    if cmd == CMD_LIMIT_SWITCH || cmd == CMD_NON_SCRIPT || cmd == CMD_EQ_NO { return }
+
+    // --- Marks, Inserts, VAdjust, Case Shift, Messages, Xray, Extensions ---
+    if cmd == CMD_MARK {
+        if chr == 1 { let _ = eng.scan_int()? }
+        let toks = eng.scan_expanded_toks(false, true)?
+        if eng.first_mark.len() == 0 { eng.first_mark = toks.clone() }
+        eng.bot_mark = toks.clone()
+        eng.push_node(.Mark { tokens: move toks })
+        return
+    }
+    if cmd == CMD_INSERT {
+        let _ = eng.scan_register_num()?
+        let toks = eng.scan_balanced_toks(false)?
+        let _ = toks
+        return
+    }
+    if cmd == CMD_VADJUST {
+        let toks = eng.scan_balanced_toks(false)?
+        let _ = toks
+        return
+    }
+    if cmd == CMD_CASE_SHIFT {
+        let toks = eng.scan_balanced_toks(false)?
+        let shifted: Vec<u32> = Vec.with_capacity(toks.len())
+        for t in toks {
+            if tok_is_char(t) {
+                let c = (tok_char(t) & 0xFF).to_u64()
+                let mapped = if chr == 0 { eng.lccode[c] } else { eng.uccode[c] }
+                if mapped != 0 {
+                    shifted.push(make_char_tok(tok_cat(t), mapped.to_u32()))
+                } else {
+                    shifted.push(t)
+                }
+            } else {
+                shifted.push(t)
+            }
+        }
+        eng.push_token_list(move shifted)
+        return
+    }
+    if cmd == CMD_MESSAGE {
+        let toks = eng.scan_expanded_toks(false, true)?
+        let msg = eng.tokens_to_string(toks)
+        eng.log.push_str(msg)
+        eng.log.push_byte('\n')
+        return
+    }
+    if cmd == CMD_XRAY {
+        if chr == 0 { let _ = eng.get_next() }
+        else if chr == 1 { let _ = eng.scan_register_num()? }
+        else if chr == 2 { let _ = eng.expand_the_raw()? }
+        return
+    }
+    if cmd == CMD_IN_STREAM {
+        let stream = eng.scan_int()?
+        if chr == 0 {
+            if stream >= 0 && stream < 16 {
+                eng.read_streams[stream.to_u64()].open = false
+                eng.read_streams[stream.to_u64()].lines.clear()
+            }
+        } else {
+            eng.scan_optional_equals()?
+            let fname = eng.scan_file_name()?
+            if stream >= 0 && stream < 16 {
+                let p = eng.resolve_tex_file(fname)
+                let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+                if txt_opt is .Some(t) {
+                    eng.read_streams[stream.to_u64()] = ReadStream { open: true, lines: t.lines(), pos: 0 }
+                } else {
+                    eng.read_streams[stream.to_u64()].open = false
+                }
+            }
+        }
+        return
+    }
+    if cmd == CMD_EXTENSION {
+        eng.do_extension(chr, false)?
+        return
+    }
+}
+
+priv fn is_assignment_cmd(cmd: u16) -> bool {
+    (cmd >= 70 && cmd <= 104 && cmd != CMD_SET_INTERACTION)
+}
+
+/// Execute all TeX / e-TeX / pdfTeX assignments!
+priv fn TexEngine.do_assignment(mut eng: TexEngine, cmd: u16, chr: i32, is_glob: bool, mac_flags: u8) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if cmd == CMD_DEF {
+        let glob = is_glob || chr == 1 || chr == 3
+        let expand_body = chr == 2 || chr == 3
+        if !eng.get_next() { return }
+        let cs_tok = eng.cur_tok
+
+        // Parse parameter template up to explicit `{`
+        let params: Vec<u32> = []
+        let num_params: u8 = 0
+        let trailing_brace: u32 = 0
+        while eng.get_next() {
+            if tok_is_char(eng.cur_tok) && tok_cat(eng.cur_tok) == CAT_BGROUP { break }
+            if tok_is_char(eng.cur_tok) && tok_cat(eng.cur_tok) == CAT_PARAM {
+                if !eng.get_next() { break }
+                if tok_is_char(eng.cur_tok) && tok_cat(eng.cur_tok) == CAT_BGROUP {
+                    // #{ special trailing brace parameter: delimiter is `{`, and `{` is re-inserted at end of body!
+                    params.push(eng.cur_tok)
+                    trailing_brace = eng.cur_tok
+                    break
+                }
+                if tok_is_char(eng.cur_tok) && tok_char(eng.cur_tok) >= 49 && tok_char(eng.cur_tok) <= 57 {
+                    let pnum = tok_char(eng.cur_tok) - 49
+                    params.push(MATCH_FLAG | pnum)
+                    num_params += 1
+                }
+            } else {
+                params.push(eng.cur_tok)
+            }
+        }
+
+        // Parse replacement body
+        let raw_body = if expand_body {
+            eng.scan_expanded_toks(true, true)?
+        } else {
+            eng.scan_balanced_toks(true)?
+        }
+        if trailing_brace != 0 {
+            raw_body.push(trailing_brace)
+        }
+
+        // Convert `#1`..`#9` in body to `OUT_PARAM_FLAG | idx`, and `##` to single `#`
+        let body: Vec<u32> = Vec.with_capacity(raw_body.len())
+        let bi: u64 = 0
+        while bi < raw_body.len() {
+            let t = raw_body[bi]
+            if tok_is_char(t) && tok_cat(t) == CAT_PARAM && bi + 1 < raw_body.len() {
+                let nx = raw_body[bi + 1]
+                if tok_is_char(nx) && tok_cat(nx) == CAT_PARAM {
+                    body.push(t)
+                    bi += 2
+                    continue
+                }
+                if tok_is_char(nx) && tok_char(nx) >= '1' && tok_char(nx) <= '9' {
+                    let pidx = tok_char(nx) - '1'
+                    body.push(OUT_PARAM_FLAG | pidx)
+                    bi += 2
+                    continue
+                }
+            }
+            body.push(t)
+            bi += 1
+        }
+
+        let mid = eng.macros.len().to_i32()
+        eng.macros.push(MacroDef { flags: mac_flags, params, num_params, body })
+        eng.set_tok_eq(cs_tok, EqEntry { cmd: CMD_CALL, chr: mid }, glob)
+        return
+    }
+
+    if cmd == CMD_LET {
+        if !eng.get_next() { return }
+        let lhs = eng.cur_tok
+        if chr == 0 {
+            // \let <cs> [=] [ ] <rhs>
+            let saw_eq = false
+            loop {
+                if !eng.get_next() { return }
+                if eng.cur_cmd == CMD_SPACER { continue }
+                if !saw_eq && eng.cur_cmd == CMD_OTHER_CHAR && eng.cur_chr == 61 {
+                    saw_eq = true
+                    if eng.get_next() {
+                        if eng.cur_cmd == CMD_SPACER {
+                            if !eng.get_next() { return }
+                        }
+                    }
+                    break
+                }
+                break
+            }
+            let rhs_eq = eng.get_tok_eq(eng.cur_tok)
+            eng.set_tok_eq(lhs, rhs_eq, is_glob)
+        } else {
+            // \futurelet <cs> <tok1> <tok2>
+            if !eng.get_next() { return }
+            let t1 = eng.cur_tok
+            if !eng.get_next() { eng.back_token(t1); return }
+            let t2 = eng.cur_tok
+            let rhs_eq = eng.get_tok_eq(t2)
+            eng.set_tok_eq(lhs, rhs_eq, is_glob)
+            eng.back_token(t2)
+            eng.back_token(t1)
+        }
+        return
+    }
+
+    if cmd == CMD_SHORTHAND_DEF {
+        if !eng.get_next() { return }
+        let lhs = eng.cur_tok
+        eng.scan_optional_equals()?
+        let val = eng.scan_int()?
+        let target_cmd: u16 = match chr {
+            0 => CMD_CHAR_GIVEN
+            1 => CMD_MATH_GIVEN
+            2 => CMD_GIVEN_COUNT
+            3 => CMD_GIVEN_DIMEN
+            4 => CMD_GIVEN_SKIP
+            5 => CMD_GIVEN_MUSKIP
+            _ => CMD_GIVEN_TOKS
+        }
+        eng.set_tok_eq(lhs, EqEntry { cmd: target_cmd, chr: val }, is_glob)
+        return
+    }
+
+    if cmd == CMD_ASSIGN_INT {
+        eng.scan_optional_equals()?
+        let val = eng.scan_int()?
+        eng.set_int_param(chr.to_u16(), val, is_glob)
+        return
+    }
+    if cmd == CMD_ASSIGN_DIMEN {
+        eng.scan_optional_equals()?
+        let (val, _) = eng.scan_dimen(false, false)?
+        eng.set_dimen_param(chr.to_u16(), val, is_glob)
+        return
+    }
+    if cmd == CMD_ASSIGN_GLUE || cmd == CMD_ASSIGN_MU_GLUE {
+        eng.scan_optional_equals()?
+        let val = eng.scan_glue(cmd == CMD_ASSIGN_MU_GLUE)?
+        eng.set_glue_param(chr.to_u16(), val, is_glob)
+        return
+    }
+    if cmd == CMD_ASSIGN_TOKS {
+        eng.scan_optional_equals()?
+        let val = eng.scan_toks_rhs()?
+        eng.set_toks_param(chr.to_u16(), move val, is_glob)
+        return
+    }
+    if cmd == CMD_TOKS_REGISTER || cmd == CMD_GIVEN_TOKS {
+        let reg = if cmd == CMD_TOKS_REGISTER { eng.scan_register_num()? } else { chr.to_u32() }
+        eng.scan_optional_equals()?
+        let val = eng.scan_toks_rhs()?
+        eng.set_toks(reg, move val, is_glob)
+        return
+    }
+    if cmd == CMD_REGISTER || cmd == CMD_GIVEN_COUNT || cmd == CMD_GIVEN_DIMEN || cmd == CMD_GIVEN_SKIP || cmd == CMD_GIVEN_MUSKIP {
+        let kind: i32 = if cmd == CMD_REGISTER { chr }
+            else if cmd == CMD_GIVEN_COUNT { 0 }
+            else if cmd == CMD_GIVEN_DIMEN { 1 }
+            else if cmd == CMD_GIVEN_SKIP { 2 }
+            else { 3 }
+        let reg = if cmd == CMD_REGISTER { eng.scan_register_num()? } else { chr.to_u32() }
+        eng.scan_optional_equals()?
+        if kind == 0 {
+            eng.set_count(reg, eng.scan_int()?, is_glob)
+        } else if kind == 1 {
+            let (d, _) = eng.scan_dimen(false, false)?
+            eng.set_dimen(reg, d, is_glob)
+        } else if kind == 2 {
+            eng.set_skip(reg, eng.scan_glue(false)?, is_glob)
+        } else {
+            eng.set_muskip(reg, eng.scan_glue(true)?, is_glob)
+        }
+        return
+    }
+    if cmd == CMD_ADVANCE || cmd == CMD_MULTIPLY || cmd == CMD_DIVIDE {
+        eng.do_arith(cmd, is_glob)?
+        return
+    }
+    if cmd == CMD_DEF_CODE {
+        let ch = (eng.scan_int()? & 0xFF).to_u8()
+        eng.scan_optional_equals()?
+        let val = eng.scan_int()?
+        let idx = ch.to_u64()
+        let g = eng.is_global(is_glob)
+        if chr == 0 {
+            if !g { eng.save_stack.push(.Catcode { ch, old: eng.catcode[idx] }) }
+            eng.catcode[idx] = (val & 15).to_u8()
+        } else if chr == 1 {
+            if !g { eng.save_stack.push(.Lccode { ch, old: eng.lccode[idx] }) }
+            eng.lccode[idx] = (val & 255).to_u8()
+        } else if chr == 2 {
+            if !g { eng.save_stack.push(.Uccode { ch, old: eng.uccode[idx] }) }
+            eng.uccode[idx] = (val & 255).to_u8()
+        } else if chr == 3 {
+            if !g { eng.save_stack.push(.Sfcode { ch, old: eng.sfcode[idx] }) }
+            eng.sfcode[idx] = (val & 32767).to_u16()
+        } else if chr == 4 {
+            if !g { eng.save_stack.push(.Mathcode { ch, old: eng.mathcode[idx] }) }
+            eng.mathcode[idx] = val.to_u32()
+        } else {
+            if !g { eng.save_stack.push(.Delcode { ch, old: eng.delcode[idx] }) }
+            eng.delcode[idx] = val
+        }
+        return
+    }
+    if cmd == CMD_DEF_FONT {
+        if !eng.get_next() { return }
+        let lhs = eng.cur_tok
+        eng.scan_optional_equals()?
+        let fname = eng.scan_file_name()?
+        let at_size: i32 = 0
+        let scale_factor: i32 = 1000
+        if eng.scan_keyword("at")? {
+            let (d, _) = eng.scan_dimen(false, false)?
+            at_size = d
+        } else if eng.scan_keyword("scaled")? {
+            scale_factor = eng.scan_int()?
+        }
+        let fid = eng.load_font(fname, at_size, scale_factor)?
+        eng.set_tok_eq(lhs, EqEntry { cmd: CMD_SET_FONT, chr: fid.to_i32() }, is_glob)
+        return
+    }
+    if cmd == CMD_SET_FONT {
+        if !eng.is_global(is_glob) { eng.save_stack.push(.CurFont { old: eng.cur_font }) }
+        eng.cur_font = chr.to_u32()
+        return
+    }
+    if cmd == CMD_DEF_FAMILY {
+        let fam = (eng.scan_int()? & 15).to_u8()
+        eng.scan_optional_equals()?
+        let fid = eng.scan_font_ident()?
+        let slot = (chr.to_u8() * 16) + fam
+        if !eng.is_global(is_glob) { eng.save_stack.push(.MathFont { slot, old: eng.math_fonts[slot.to_u64()] }) }
+        eng.math_fonts[slot.to_u64()] = fid
+        return
+    }
+    if cmd == CMD_ASSIGN_FONT_DIMEN {
+        let n = eng.scan_int()?.to_u64()
+        let fid = eng.scan_font_ident()?
+        eng.scan_optional_equals()?
+        let (d, _) = eng.scan_dimen(false, false)?
+        if n > 0 && fid.to_u64() < eng.fonts.len() {
+            let at_sz = eng.fonts[fid.to_u64()].at_size
+            let fw: i32 = if n == 1 { d << 4 } else if at_sz > 0 { ((d.to_i64() * 1_048_576) / at_sz.to_i64()).to_i32() } else { 0 }
+            while eng.fonts[fid.to_u64()].tfm.params.len() < n { eng.fonts[fid.to_u64()].tfm.params.push(0) }
+            eng.fonts[fid.to_u64()].tfm.params[n - 1] = fw
+        }
+        return
+    }
+    if cmd == CMD_ASSIGN_FONT_INT {
+        let fid = eng.scan_font_ident()?
+        eng.scan_optional_equals()?
+        let v = eng.scan_int()?
+        if fid.to_u64() < eng.fonts.len() {
+            if chr == 0 { eng.fonts[fid.to_u64()].hyphenchar = v }
+            else { eng.fonts[fid.to_u64()].skewchar = v }
+        }
+        return
+    }
+    if cmd == CMD_SET_BOX {
+        let reg = eng.scan_register_num()?
+        eng.scan_optional_equals()?
+        if eng.get_x_non_blank()? && eng.cur_cmd == CMD_MAKE_BOX {
+            eng.do_make_box(eng.cur_chr, reg.to_i32(), is_glob, 0)?
+        }
+        return
+    }
+    if cmd == CMD_SET_BOX_DIMEN {
+        let reg = eng.scan_register_num()?
+        eng.scan_optional_equals()?
+        let (d, _) = eng.scan_dimen(false, false)?
+        if eng.peek_box(reg) is .Some(bnode) {
+            let updated: Node = match bnode {
+                .HList { width, height, depth, shift, glue_set, glue_sign, glue_order, list } => {
+                    .HList {
+                        width: if chr == 0 { d } else { width }
+                        height: if chr == 1 { d } else { height }
+                        depth: if chr == 2 { d } else { depth }
+                        shift, glue_set, glue_sign, glue_order, list,
+                    }
+                }
+                .VList { width, height, depth, shift, glue_set, glue_sign, glue_order, list } => {
+                    .VList {
+                        width: if chr == 0 { d } else { width }
+                        height: if chr == 1 { d } else { height }
+                        depth: if chr == 2 { d } else { depth }
+                        shift, glue_set, glue_sign, glue_order, list,
+                    }
+                }
+                other => other
+            }
+            eng.set_box(reg, .Some(move updated), is_glob)
+        }
+        return
+    }
+    if cmd == CMD_SET_AUX {
+        eng.scan_optional_equals()?
+        let top = eng.nest.len() - 1
+        if chr == 0 { eng.nest[top].space_factor = eng.scan_int()? }
+        else { let (d, _) = eng.scan_dimen(false, false)?; eng.nest[top].prev_depth = d }
+        return
+    }
+    if cmd == CMD_SET_PREV_GRAF {
+        eng.scan_optional_equals()?
+        eng.nest[eng.nest.len() - 1].prev_graf = eng.scan_int()?
+        return
+    }
+    if cmd == CMD_SET_PAGE_DIMEN {
+        eng.scan_optional_equals()?
+        let (d, _) = eng.scan_dimen(false, false)?
+        if chr == 0 { eng.page_goal = d }
+        else if chr == 1 { eng.page_total = d }
+        else if chr == 2 { eng.page_stretch = d }
+        else if chr == 3 { eng.page_shrink = d }
+        else { eng.page_depth = d }
+        return
+    }
+    if cmd == CMD_SET_PAGE_INT {
+        eng.scan_optional_equals()?
+        let v = eng.scan_int()?
+        if chr == 0 { eng.dead_cycles = v }
+        else if chr == 1 { eng.insert_penalties = v }
+        else { eng.interaction = v }
+        return
+    }
+    if cmd == CMD_SET_SHAPE {
+        eng.scan_optional_equals()?
+        let n = eng.scan_int()?
+        eng.parshape.clear()
+        if n > 0 {
+            for _ in 0..n.to_u64() {
+                let (ind, _) = eng.scan_dimen(false, false)?
+                let (w, _) = eng.scan_dimen(false, false)?
+                eng.parshape.push((ind, w))
+            }
+        }
+        return
+    }
+    if cmd == CMD_HYPH_DATA {
+        let toks = eng.scan_expanded_toks(false, true)?
+        let text = eng.tokens_to_string(toks)
+        let parts = text.split(" ")
+        for p in parts {
+            let t = p.trim()
+            if !t.is_empty() {
+                if chr == 1 { eng.hyph.add_pattern(t) } else { eng.hyph.add_exception(t) }
+            }
+        }
+        return
+    }
+    if cmd == CMD_READ_TO_CS {
+        let stream = eng.scan_int()?
+        let _ = eng.scan_keyword("to")?
+        // Skip optional spaces before target control sequence
+        loop {
+            if !eng.get_next() { return }
+            if eng.cur_cmd != CMD_SPACER { break }
+        }
+        let cs_tok = eng.cur_tok
+        let line_toks: Vec<u32> = []
+        if stream >= 0 && stream < 16 && eng.read_streams[stream.to_u64()].open {
+            let sidx = stream.to_u64()
+            let cur_pos = eng.read_streams[sidx].pos
+            if cur_pos < eng.read_streams[sidx].lines.len() {
+                let raw = eng.read_streams[sidx].lines[cur_pos].clone()
+                eng.read_streams[sidx].pos = cur_pos + 1
+                if chr == 1 {
+                    line_toks = string_to_tokens(raw)
+                } else {
+                    line_toks = eng.tokenize_raw_line(raw)
+                }
+            } else {
+                eng.read_streams[sidx].open = false
+                line_toks = [make_cs_tok(eng.cs_par)]
+            }
+        }
+        let mid = eng.macros.len().to_i32()
+        eng.macros.push(MacroDef { flags: 0, params: [], num_params: 0, body: move line_toks })
+        eng.set_tok_eq(cs_tok, EqEntry { cmd: CMD_CALL, chr: mid }, is_glob)
+        return
+    }
+}
+
+priv fn TexEngine.scan_toks_rhs(mut eng: TexEngine) -> Vec<u32> needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if !eng.get_x_non_blank()? { return [] }
+    if eng.cur_cmd == CMD_LEFT_BRACE {
+        return eng.scan_balanced_toks(true)?
+    }
+    if eng.cur_cmd == CMD_TOKS_REGISTER {
+        let reg = eng.scan_register_num()?
+        return eng.get_toks(reg)
+    }
+    if eng.cur_cmd == CMD_GIVEN_TOKS {
+        return eng.get_toks(eng.cur_chr.to_u32())
+    }
+    if eng.cur_cmd == CMD_ASSIGN_TOKS {
+        return eng.toks_params[eng.cur_chr.to_u64()].clone()
+    }
+    eng.back_token(eng.cur_tok)
+    []
+}
+
+priv fn TexEngine.do_arith(mut eng: TexEngine, op: u16, is_glob: bool) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if !eng.get_x_non_blank()? { return }
+    let tcmd = eng.cur_cmd
+    let tchr = eng.cur_chr
+
+    let kind: u8 = 0 // 0=int, 1=dimen, 2=skip, 3=muskip, 4=int_param, 5=dimen_param, 6=glue_param
+    let idx: u32 = 0
+
+    if tcmd == CMD_GIVEN_COUNT { kind = 0; idx = tchr.to_u32() }
+    else if tcmd == CMD_GIVEN_DIMEN { kind = 1; idx = tchr.to_u32() }
+    else if tcmd == CMD_GIVEN_SKIP { kind = 2; idx = tchr.to_u32() }
+    else if tcmd == CMD_GIVEN_MUSKIP { kind = 3; idx = tchr.to_u32() }
+    else if tcmd == CMD_REGISTER { kind = tchr.to_u8(); idx = eng.scan_register_num()? }
+    else if tcmd == CMD_ASSIGN_INT { kind = 4; idx = tchr.to_u32() }
+    else if tcmd == CMD_ASSIGN_DIMEN { kind = 5; idx = tchr.to_u32() }
+    else if tcmd == CMD_ASSIGN_GLUE || tcmd == CMD_ASSIGN_MU_GLUE { kind = 6; idx = tchr.to_u32() }
+    else { return }
+
+    let _ = eng.scan_keyword("by")?
+
+    if op == CMD_ADVANCE {
+        if kind == 0 { eng.set_count(idx, eng.get_count(idx) + eng.scan_int()?, is_glob) }
+        else if kind == 1 { let (d, _) = eng.scan_dimen(false, false)?; eng.set_dimen(idx, eng.get_dimen(idx) + d, is_glob) }
+        else if kind == 2 {
+            let g = eng.scan_glue(false)?; let cur = eng.get_skip(idx)
+            eng.set_skip(idx, add_glue(cur, g), is_glob)
+        } else if kind == 3 {
+            let g = eng.scan_glue(true)?; let cur = eng.get_muskip(idx)
+            eng.set_muskip(idx, add_glue(cur, g), is_glob)
+        } else if kind == 4 { eng.set_int_param(idx.to_u16(), eng.int_params[idx.to_u64()] + eng.scan_int()?, is_glob) }
+        else if kind == 5 { let (d, _) = eng.scan_dimen(false, false)?; eng.set_dimen_param(idx.to_u16(), eng.dimen_params[idx.to_u64()] + d, is_glob) }
+        else { let g = eng.scan_glue(false)?; eng.set_glue_param(idx.to_u16(), add_glue(eng.glue_params[idx.to_u64()], g), is_glob) }
+    } else {
+        let factor = eng.scan_int()?
+        let is_div = op == CMD_DIVIDE
+        if is_div && factor == 0 { return }
+        if kind == 0 {
+            let cur = eng.get_count(idx)
+            eng.set_count(idx, if is_div { cur / factor } else { cur * factor }, is_glob)
+        } else if kind == 1 {
+            let cur = eng.get_dimen(idx)
+            eng.set_dimen(idx, if is_div { cur / factor } else { cur * factor }, is_glob)
+        } else if kind == 2 {
+            eng.set_skip(idx, scale_glue(eng.get_skip(idx), factor, is_div), is_glob)
+        } else if kind == 3 {
+            eng.set_muskip(idx, scale_glue(eng.get_muskip(idx), factor, is_div), is_glob)
+        } else if kind == 4 {
+            let cur = eng.int_params[idx.to_u64()]
+            eng.set_int_param(idx.to_u16(), if is_div { cur / factor } else { cur * factor }, is_glob)
+        } else if kind == 5 {
+            let cur = eng.dimen_params[idx.to_u64()]
+            eng.set_dimen_param(idx.to_u16(), if is_div { cur / factor } else { cur * factor }, is_glob)
+        } else {
+            eng.set_glue_param(idx.to_u16(), scale_glue(eng.glue_params[idx.to_u64()], factor, is_div), is_glob)
+        }
+    }
+}
+
+priv fn add_glue(a: GlueSpec, b: GlueSpec) -> GlueSpec {
+    GlueSpec {
+        width: a.width + b.width
+        stretch: if a.stretch_order == b.stretch_order { a.stretch + b.stretch } else if b.stretch_order > a.stretch_order { b.stretch } else { a.stretch }
+        shrink: if a.shrink_order == b.shrink_order { a.shrink + b.shrink } else if b.shrink_order > a.shrink_order { b.shrink } else { a.shrink }
+        stretch_order: if b.stretch_order > a.stretch_order { b.stretch_order } else { a.stretch_order }
+        shrink_order: if b.shrink_order > a.shrink_order { b.shrink_order } else { a.shrink_order }
+    }
+}
+
+priv fn scale_glue(g: GlueSpec, f: i32, is_div: bool) -> GlueSpec {
+    GlueSpec {
+        width: if is_div { g.width / f } else { g.width * f }
+        stretch: if is_div { g.stretch / f } else { g.stretch * f }
+        shrink: if is_div { g.shrink / f } else { g.shrink * f }
+        stretch_order: g.stretch_order
+        shrink_order: g.shrink_order
+    }
+}
+
+/// Start a paragraph in horizontal mode (adding `\parskip` to vertical list + indent box + `\everypar`!).
+priv fn TexEngine.start_paragraph(mut eng: TexEngine, indented: bool) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    let pskip = eng.glue_params[GP_PARSKIP.to_u64()]
+    eng.push_node(.Glue { spec: pskip, subtype: 3 })
+    eng.nest.push(NestFrame {
+        mode: MODE_HMODE
+        list: []
+        prev_depth: 0
+        space_factor: 1000
+        prev_graf: 0
+    })
+    if indented {
+        let pi = eng.dimen_params[DP_PARINDENT.to_u64()]
+        if pi != 0 {
+            eng.push_node(.HList { width: pi, height: 0, depth: 0, shift: 0, glue_set: 0.0, glue_sign: 0, glue_order: 0, list: [] })
+        }
+    }
+    let ep = eng.toks_params[TP_EVERYPAR.to_u64()].clone()
+    if ep.len() > 0 { eng.push_token_list(move ep) }
+}
+
+/// End the current horizontal paragraph via Knuth-Plass `line_break` and append lines to enclosing vertical list!
+priv fn TexEngine.end_paragraph(mut eng: TexEngine) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if eng.cur_mode() != MODE_HMODE || eng.nest.len() < 2 { return }
+    let hf = eng.nest.pop() catch { _ => return }
+    let vnodes = line_break(mut eng, move hf.list)
+    for vn in move vnodes { eng.push_node(move vn) }
+    if eng.cur_mode() == MODE_VMODE { build_page(mut eng)? }
+}
+
+/// Handle `\box`, `\copy`, `\lastbox`, `\vsplit`, `\hbox`, `\vbox`, `\vtop`.
+/// `dest_reg`: `-1` = append to current list; `-2` = shipout; `>= 0` = store in `\box<dest_reg>`.
+priv fn TexEngine.do_make_box(mut eng: TexEngine, sub: i32, dest_reg: i32, dest_glob: bool, shift: i32) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if sub == 0 || sub == 1 {
+        // \box N / \copy N
+        let reg = eng.scan_register_num()?
+        let bopt = if sub == 0 { eng.take_box(reg) } else { eng.peek_box(reg) }
+        if bopt is .Some(bnode) {
+            let shifted = if shift != 0 { shift_box(move bnode, shift) } else { bnode }
+            eng.deliver_box(move shifted, dest_reg, dest_glob)?
+        }
+        return
+    }
+    if sub == 2 {
+        // \lastbox
+        let top = eng.nest.len() - 1
+        let n = eng.nest[top].list.len()
+        if n > 0 && (eng.nest[top].list[n - 1] is .HList { .. } || eng.nest[top].list[n - 1] is .VList { .. }) {
+            let bnode = eng.nest[top].list.pop() catch { _ => return }
+            eng.deliver_box(move bnode, dest_reg, dest_glob)?
+        }
+        return
+    }
+    if sub == 3 {
+        // \vsplit N to <dimen>
+        let reg = eng.scan_register_num()?
+        let _ = eng.scan_keyword("to")?
+        let (target_h, _) = eng.scan_dimen(false, false)?
+        if eng.take_box(reg) is .Some(.VList { list, .. }) {
+            let cut: u64 = 0
+            let h_acc: i64 = 0
+            while cut < list.len() {
+                let (_, ch, cd) = node_dims(list[cut])
+                if h_acc + ch.to_i64() > target_h.to_i64() && cut > 0 { break }
+                h_acc += ch.to_i64() + cd.to_i64()
+                cut += 1
+            }
+            let head: Vec<Node> = []
+            let tail: Vec<Node> = []
+            for k in 0..cut { head.push(list[k].clone()) }
+            for k in cut..list.len() { tail.push(list[k].clone()) }
+            if tail.len() > 0 {
+                let rem = vpack(mut eng, move tail, 0, false, false, false)
+                eng.set_box(reg, .Some(move rem), false)
+            }
+            let split_box = vpack(mut eng, move head, target_h, true, false, false)
+            eng.deliver_box(move split_box, dest_reg, dest_glob)?
+        }
+        return
+    }
+
+    // \vtop (4), \vbox (5), \hbox (6)
+    let target: i32 = 0
+    let exactly = false
+    let spread = false
+    if eng.scan_keyword("to")? {
+        let (d, _) = eng.scan_dimen(false, false)?
+        target = d; exactly = true
+    } else if eng.scan_keyword("spread")? {
+        let (d, _) = eng.scan_dimen(false, false)?
+        target = d; spread = true
+    }
+
+    // Consume opening `{` (expanding tokens until `{`)
+    loop {
+        if !eng.get_x_token()? { return }
+        if eng.cur_cmd == CMD_LEFT_BRACE { break }
+        if eng.cur_cmd != CMD_SPACER && eng.cur_cmd != CMD_RELAX {
+            eng.back_token(eng.cur_tok)
+            return
+        }
+    }
+
+    let gkind: u8 = if sub == 6 { GRP_HBOX } else if sub == 5 { GRP_VBOX } else { GRP_VTOP }
+    let mode: i8 = if sub == 6 { MODE_RESTRICTED_HMODE } else { MODE_INTERNAL_VMODE }
+    eng.group_stack.push(GroupFrame {
+        kind: gkind
+        save_mark: eng.save_stack.len()
+        box_target: target
+        box_exactly: exactly
+        box_spread: spread
+        setbox_reg: dest_reg
+        setbox_global: dest_glob
+        box_shift: shift
+        math_display: false
+        is_left_right: false
+        left_delim: 0
+    })
+    eng.nest.push(NestFrame { mode, list: [], prev_depth: -65_536_000, space_factor: 1000, prev_graf: 0 })
+    let ev_idx = if sub == 6 { TP_EVERYHBOX } else { TP_EVERYVBOX }
+    let ev = eng.toks_params[ev_idx.to_u64()].clone()
+    if ev.len() > 0 { eng.push_token_list(move ev) }
+}
+
+priv fn TexEngine.deliver_box(mut eng: TexEngine, move bnode: Node, dest_reg: i32, dest_glob: bool) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if dest_reg == -2 {
+        shipout_box(mut eng, bnode)?
+    } else if dest_reg >= 0 {
+        eng.set_box(dest_reg.to_u32(), .Some(move bnode), dest_glob)
+    } else {
+        let m = eng.cur_mode()
+        if m == MODE_MMODE || m == MODE_DISPLAY_MMODE {
+            eng.push_node(.Noad {
+                kind: 0, nucleus: .SubBox { node: Box.new(move bnode) }, sub: .Empty, sup: .Empty,
+                num: [], den: [], thickness: 0, style: 0, delim: 0,
+            })
+        } else {
+            let (_, bh, bd) = node_dims(bnode)
+            if m == MODE_VMODE || m == MODE_INTERNAL_VMODE {
+                let top = eng.nest.len() - 1
+                let pd = eng.nest[top].prev_depth
+                if pd > -65_536_000 {
+                    let bskip = eng.glue_params[GP_BASELINESKIP.to_u64()]
+                    let gap = bskip.width - pd - bh
+                    if gap < eng.dimen_params[DP_LINESKIPLIMIT.to_u64()] {
+                        eng.push_node(.Glue { spec: eng.glue_params[GP_LINESKIP.to_u64()], subtype: 1 })
+                    } else {
+                        eng.push_node(.Glue {
+                            spec: GlueSpec { width: gap, stretch: bskip.stretch, shrink: bskip.shrink, stretch_order: bskip.stretch_order, shrink_order: bskip.shrink_order }
+                            subtype: 1
+                        })
+                    }
+                }
+                eng.nest[top].prev_depth = bd
+            }
+            eng.push_node(move bnode)
+            if m == MODE_VMODE { build_page(mut eng)? }
+        }
+    }
+}
+
+/// Close current group (`}`), finalizing `\hbox`/`\vbox`/`\vtop`/math sublists!
+priv fn TexEngine.close_group(mut eng: TexEngine) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    let .Some(frame) = eng.pop_group() else { return }
+
+    if frame.kind == GRP_HBOX || frame.kind == GRP_VBOX || frame.kind == GRP_VTOP {
+        if eng.cur_mode() == MODE_HMODE && frame.kind != GRP_HBOX {
+            eng.end_paragraph()?
+        }
+        if eng.nest.len() <= 1 { return }
+        let nf = eng.nest.pop() catch { _ => return }
+        let packed = if frame.kind == GRP_HBOX {
+            let ligged = apply_lig_kern(eng, move nf.list)
+            hpack(mut eng, move ligged, frame.box_target, frame.box_exactly, frame.box_spread)
+        } else {
+            vpack(mut eng, move nf.list, frame.box_target, frame.box_exactly, frame.box_spread, frame.kind == GRP_VTOP)
+        }
+        let shifted = if frame.box_shift != 0 { shift_box(move packed, frame.box_shift) } else { packed }
+        eng.deliver_box(move shifted, frame.setbox_reg, frame.setbox_global)?
+    } else if frame.kind == GRP_MATH {
+        let mf = eng.nest.pop() catch { _ => return }
+        let finalized = finalize_math_fraction(move mf.list)
+        eng.push_node(.Noad {
+            kind: 0, nucleus: .SubList { nodes: move finalized }, sub: .Empty, sup: .Empty,
+            num: [], den: [], thickness: 0, style: 0, delim: 0,
+        })
+    }
+}
+
+/// Handle `$` and `$$` (entering & exiting inline/display math mode!).
+priv fn TexEngine.do_math_shift(mut eng: TexEngine) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    let m = eng.cur_mode()
+    if m == MODE_MMODE || m == MODE_DISPLAY_MMODE {
+        // Exiting math mode!
+        if m == MODE_DISPLAY_MMODE {
+            // Consume second '$'
+            if eng.get_next() && eng.cur_cmd != CMD_MATH_SHIFT {
+                eng.back_token(eng.cur_tok)
+            }
+        }
+        let _ = eng.pop_group()
+        let mf = eng.nest.pop() catch { _ => return }
+        let finalized = finalize_math_fraction(move mf.list)
+        let init_st: u8 = if m == MODE_DISPLAY_MMODE { 0 } else { 1 }
+        let hnodes = mlist_to_hlist(mut eng, move finalized, init_st)
+
+        if m == MODE_DISPLAY_MMODE {
+            let eq_box = hpack(mut eng, move hnodes, 0, false, false)
+            let hsize = eng.dimen_params[DP_HSIZE.to_u64()]
+            let centered = center_in_width(mut eng, move eq_box, hsize)
+            if eng.cur_mode() == MODE_HMODE { eng.end_paragraph()? }
+            eng.push_node(.Glue { spec: eng.glue_params[GP_ABOVEDISPLAYSKIP.to_u64()], subtype: 0 })
+            eng.push_node(move centered)
+            eng.push_node(.Glue { spec: eng.glue_params[GP_BELOWDISPLAYSKIP.to_u64()], subtype: 0 })
+            if eng.cur_mode() == MODE_VMODE { build_page(mut eng)? }
+        } else {
+            let ms = eng.dimen_params[DP_MATHSURROUND.to_u64()]
+            eng.push_node(.MathSwitch { on: true, surround: ms })
+            for hn in move hnodes { eng.push_node(move hn) }
+            eng.push_node(.MathSwitch { on: false, surround: ms })
+        }
+    } else {
+        // Entering math mode! Check if next token is also `$` -> display math `$$`!
+        let is_display = false
+        if eng.get_next() {
+            if eng.cur_cmd == CMD_MATH_SHIFT {
+                is_display = true
+            } else {
+                eng.back_token(eng.cur_tok)
+            }
+        }
+        if !is_display && (m == MODE_VMODE || m == MODE_INTERNAL_VMODE) {
+            eng.start_paragraph(true)?
+        }
+        eng.push_group(GRP_MATH_SHIFT)
+        let mm = if is_display { MODE_DISPLAY_MMODE } else { MODE_MMODE }
+        eng.nest.push(NestFrame { mode: mm, list: [], prev_depth: 0, space_factor: 1000, prev_graf: 0 })
+        let ev_idx = if is_display { TP_EVERYDISPLAY } else { TP_EVERYMATH }
+        let ev = eng.toks_params[ev_idx.to_u64()].clone()
+        if ev.len() > 0 { eng.push_token_list(move ev) }
+    }
+}
+
+priv fn finalize_math_fraction(move list: Vec<Node>) -> Vec<Node> {
+    if list.len() == 0 { return list }
+    if list[0] is .Noad { kind: 11, num, thickness, style, delim, .. } {
+        let den: Vec<Node> = []
+        for i in 1..list.len() { den.push(list[i].clone()) }
+        return [.Noad { kind: 11, nucleus: .Empty, sub: .Empty, sup: .Empty, num: num.clone(), den, thickness, style, delim }]
+    }
+    list
+}
+
+priv fn TexEngine.push_math_char(mut eng: TexEngine, mc: u32) {
+    let cls = ((mc >> 12) & 7).to_u8()
+    let raw_fam = ((mc >> 8) & 15).to_u8()
+    let cur_fam = eng.int_params[IP_FAM.to_u64()]
+    let fam: u8 = if cls == 7 && cur_fam >= 0 && cur_fam < 16 { cur_fam.to_u8() } else { raw_fam }
+    let actual_cls: u8 = if cls == 7 { 0 } else { cls }
+    let ch = (mc & 0xFF).to_u8()
+    eng.push_node(.Noad {
+        kind: actual_cls, nucleus: .Char { fam, ch }, sub: .Empty, sup: .Empty,
+        num: [], den: [], thickness: 0, style: 0, delim: 0,
+    })
+}
+
+priv fn TexEngine.do_math_script(mut eng: TexEngine, is_sup: bool) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    let field = eng.scan_math_field()?
+    let top = eng.nest.len() - 1
+    let n = eng.nest[top].list.len()
+    if n == 0 {
+        let node: Node = if is_sup {
+            .Noad { kind: 0, nucleus: .Empty, sub: .Empty, sup: move field, num: [], den: [], thickness: 0, style: 0, delim: 0 }
+        } else {
+            .Noad { kind: 0, nucleus: .Empty, sub: move field, sup: .Empty, num: [], den: [], thickness: 0, style: 0, delim: 0 }
+        }
+        eng.push_node(move node)
+        return
+    }
+    let last = eng.nest[top].list.pop() catch { _ => return }
+    match move last {
+        .Noad { kind, nucleus, sub, sup, num, den, thickness, style, delim } => {
+            let updated: Node = if is_sup {
+                .Noad { kind, nucleus, sub, sup: move field, num, den, thickness, style, delim }
+            } else {
+                .Noad { kind, nucleus, sub: move field, sup, num, den, thickness, style, delim }
+            }
+            eng.nest[top].list.push(move updated)
+        }
+        other => {
+            eng.nest[top].list.push(move other)
+            let node: Node = if is_sup {
+                .Noad { kind: 0, nucleus: .Empty, sub: .Empty, sup: move field, num: [], den: [], thickness: 0, style: 0, delim: 0 }
+            } else {
+                .Noad { kind: 0, nucleus: .Empty, sub: move field, sup: .Empty, num: [], den: [], thickness: 0, style: 0, delim: 0 }
+            }
+            eng.nest[top].list.push(move node)
+        }
+    }
+}
+
+priv fn TexEngine.scan_math_field(mut eng: TexEngine) -> MathField needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if !eng.get_x_non_blank()? { return .Empty }
+    if eng.cur_cmd == CMD_LEFT_BRACE {
+        let toks = eng.scan_balanced_toks(true)?
+        eng.nest.push(NestFrame { mode: MODE_MMODE, list: [], prev_depth: 0, space_factor: 1000, prev_graf: 0 })
+        eng.push_group(GRP_MATH)
+        eng.push_subrun_tokens(move toks)
+        eng.run_subrun()?
+        let _ = eng.pop_group()
+        let mf = eng.nest.pop() catch { _ => return .Empty }
+        return .SubList { nodes: finalize_math_fraction(move mf.list) }
+    }
+    if eng.cur_cmd == CMD_LETTER || eng.cur_cmd == CMD_OTHER_CHAR || eng.cur_cmd == CMD_CHAR_GIVEN {
+        let ch = (eng.cur_chr & 0xFF).to_u8()
+        let mc = eng.mathcode[ch.to_u64()]
+        let fam = ((mc >> 8) & 15).to_u8()
+        return .Char { fam, ch: (mc & 0xFF).to_u8() }
+    }
+    if eng.cur_cmd == CMD_MATH_GIVEN {
+        let mc = eng.cur_chr.to_u32()
+        return .Char { fam: ((mc >> 8) & 15).to_u8(), ch: (mc & 0xFF).to_u8() }
+    }
+    .Empty
+}
+
+priv fn TexEngine.scan_delimiter(mut eng: TexEngine) -> i32 needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if !eng.get_x_non_blank()? { return 0 }
+    if eng.cur_cmd == CMD_DELIM_NUM { return eng.scan_int()? }
+    if eng.cur_cmd == CMD_LETTER || eng.cur_cmd == CMD_OTHER_CHAR {
+        return eng.delcode[(eng.cur_chr & 0xFF).to_u64()]
+    }
+    0
+}
+
+/// Handle `\openout`, `\write`, `\closeout`, `\special`, `\immediate`, `\pdfliteral`, `\pdfobj`, etc.
+priv fn TexEngine.do_extension(mut eng: TexEngine, sub: i32, immediate: bool) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if sub == 4 {
+        // \immediate <extension>
+        if eng.get_x_token()? && eng.cur_cmd == CMD_EXTENSION {
+            eng.do_extension(eng.cur_chr, true)?
+        }
+        return
+    }
+    if sub == 0 {
+        // \openout <stream> = <filename>
+        let s = eng.scan_int()?
+        eng.scan_optional_equals()?
+        let fname = eng.scan_file_name()?
+        if s >= 0 && s < 16 {
+            eng.write_streams[s.to_u64()] = WriteStream { open: true, path: fname, buf: std.bytes.Bytes.new() }
+        }
+        return
+    }
+    if sub == 1 {
+        // \write <stream> { ... }
+        let s = eng.scan_int()?
+        let toks = if immediate { eng.scan_expanded_toks(false, true)? } else { eng.scan_balanced_toks(false)? }
+        if immediate {
+            let text = eng.tokens_to_string(toks)
+            if s >= 0 && s < 16 && eng.write_streams[s.to_u64()].open {
+                eng.write_streams[s.to_u64()].buf.push_str(text)
+                eng.write_streams[s.to_u64()].buf.push_byte('\n')
+            } else {
+                eng.log.push_str(text)
+                eng.log.push_byte('\n')
+            }
+        } else {
+            eng.push_node(.WriteWhatsit { stream: s, tokens: move toks })
+        }
+        return
+    }
+    if sub == 2 {
+        // \closeout <stream>
+        let s = eng.scan_int()?
+        if s >= 0 && s < 16 && eng.write_streams[s.to_u64()].open {
+            let p = eng.write_streams[s.to_u64()].path.clone()
+            let _ = try write_bytes_fast(p, eng.write_streams[s.to_u64()].buf.view_of())
+            eng.write_streams[s.to_u64()].open = false
+        }
+        return
+    }
+    if sub == 3 {
+        // \special{...}
+        let toks = eng.scan_expanded_toks(false, true)?
+        eng.push_node(.Special { text: eng.tokens_to_string(toks) })
+        return
+    }
+    if sub == 5 {
+        let v = eng.scan_int()?
+        eng.int_params[IP_LANGUAGE.to_u64()] = v
+        return
+    }
+    if sub == 10 {
+        // \pdfliteral [direct|page] {...}
+        let _ = eng.scan_keyword("direct")?
+        let _ = eng.scan_keyword("page")?
+        let toks = eng.scan_expanded_toks(false, true)?
+        eng.push_node(.PdfLiteral { text: eng.tokens_to_string(toks) })
+        return
+    }
+    if sub == 11 {
+        // \pdfobj
+        let _ = eng.scan_keyword("stream")?
+        let toks = eng.scan_expanded_toks(false, true)?
+        let _ = toks
+        eng.last_obj += 1
+        return
+    }
+    if sub == 12 || sub == 14 {
+        let _ = eng.scan_int()?
+        return
+    }
+    if sub == 13 {
+        let _ = eng.scan_file_name()?
+        eng.last_ximage += 1
+        return
+    }
+    if sub == 20 || sub == 21 {
+        // \pdfmapfile{...} / \pdfmapline{...}
+        let toks = eng.scan_expanded_toks(false, true)?
+        let _ = toks
+        return
+    }
+    if sub == 22 {
+        // \pdfglyphtounicode{glyph}{unicode}
+        let _ = eng.scan_expanded_toks(false, true)?
+        let _ = eng.scan_expanded_toks(false, true)?
+        return
+    }
+}
+
+/// Flush all open write streams and return final output bytes `(is_pdf, bytes)`!
+pub fn TexEngine.finish_output(mut eng: TexEngine) -> (bool, Vec<u8>) needs { std.sys.Fs } {
+    for i in 0..16u64 {
+        if eng.write_streams[i].open {
+            let p = eng.write_streams[i].path.clone()
+            let _ = try write_bytes_fast(p, eng.write_streams[i].buf.view_of())
+            eng.write_streams[i].open = false
+        }
+    }
+    let pw = std.mem.replace(mut eng.pdf_writer, .None)
+    if pw is .Some(w) {
+        return (true, w.finish())
+    }
+    let dw = std.mem.replace(mut eng.dvi_writer, .None)
+    if dw is .Some(w) {
+        return (false, w.finish())
+    }
+    (false, [])
+}

@@ -1,0 +1,538 @@
+namespace pdf
+
+/// Registered font inside a PDF document.
+pub struct PdfFont {
+    /// Resource name, e.g. "F1", "F2".
+    pub res_name: str
+    /// TFM name, e.g. "cmr10".
+    pub tfm_name: str
+    /// PostScript font name, e.g. "CMR10" or "Helvetica".
+    pub ps_name: str
+    /// PDF object number assigned to the `/Font` dictionary.
+    pub obj_num: u32
+    /// First and last character codes.
+    pub first_char: u8
+    pub last_char: u8
+    /// Glyph widths in 1/1000 of em space.
+    pub widths: Vec<i32>
+    /// Embedded Type 1 font (if found via pdftex.map + kpathsea).
+    pub type1: Option<Type1Font>
+    /// Custom encoding differences (256 glyph names) if non-empty.
+    pub encoding: Vec<str>
+}
+
+/// A finished page ready for inclusion in the PDF `/Pages` tree.
+pub struct PdfPage {
+    pub width_bp: f64
+    pub height_bp: f64
+    pub content_obj: u32
+    pub annots: Vec<str>
+}
+
+/// Bookmark / outline entry.
+pub struct PdfOutline {
+    pub title: str
+    pub page_idx: u64
+    pub y_bp: f64
+}
+
+/// Complete, self-contained PDF 1.5 writer with Flate compression and Type 1 font embedding.
+pub struct PdfWriter {
+    pub compress_level: u8
+    pub pdf_minor: u8
+    pub buf: std.bytes.Bytes
+    pub obj_offsets: Vec<u64>
+    pub next_obj: u32
+    pub pages: Vec<PdfPage>
+    pub fonts: Vec<PdfFont>
+    pub font_by_tfm: Map<str, u64>
+    pub info_entries: Vec<(str, str)>
+    pub catalog_extra: str
+    pub outlines: Vec<PdfOutline>
+    pub scratch: std.compress.deflate.CompressScratch
+}
+
+pub fn PdfWriter.new(compress_level: u8) -> PdfWriter {
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    buf.push_bytes(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+    // Object 0 is unused; Object 1 = Catalog, Object 2 = Pages, Object 3 = Info (allocated at finalize)
+    let offsets: Vec<u64> = [0, 0, 0, 0]
+    PdfWriter {
+        compress_level
+        pdf_minor: 5
+        buf
+        obj_offsets: offsets
+        next_obj: 4
+        pages: []
+        fonts: []
+        font_by_tfm: Map.new()
+        info_entries: []
+        catalog_extra: ""
+        outlines: []
+        scratch: std.compress.deflate.CompressScratch.new()
+    }
+}
+
+/// Reserve a fresh PDF object number (written later via `write_obj_at`).
+pub fn PdfWriter.alloc_obj(mut w: PdfWriter) -> u32 {
+    let num = w.next_obj
+    w.next_obj += 1
+    w.obj_offsets.push(0)
+    num
+}
+
+/// Write raw object body at a previously allocated object number.
+pub fn PdfWriter.write_obj_at(mut w: PdfWriter, num: u32, body: [u8]) {
+    let idx = num.to_u64()
+    while w.obj_offsets.len() <= idx { w.obj_offsets.push(0) }
+    w.obj_offsets[idx] = w.buf.len()
+    w.buf.push_u64(idx)
+    w.buf.push_str(" 0 obj\n")
+    w.buf.push_bytes(body)
+    w.buf.push_str("\nendobj\n")
+}
+
+/// Allocate and write an object immediately, returning its object number.
+pub fn PdfWriter.add_obj(mut w: PdfWriter, body: [u8]) -> u32 {
+    let num = w.alloc_obj()
+    w.write_obj_at(num, body)
+    num
+}
+
+/// Allocate and write a stream object (applying FlateDecode compression when `compress_level > 0`).
+pub fn PdfWriter.add_stream(mut w: PdfWriter, extra_dict: str, raw: [u8]) -> u32 {
+    let num = w.alloc_obj()
+    w.write_stream_at(num, extra_dict, raw)
+    num
+}
+
+pub fn PdfWriter.write_stream_at(mut w: PdfWriter, num: u32, extra_dict: str, raw: [u8]) {
+    let idx = num.to_u64()
+    while w.obj_offsets.len() <= idx { w.obj_offsets.push(0) }
+    w.obj_offsets[idx] = w.buf.len()
+    w.buf.push_u64(idx)
+    w.buf.push_str(" 0 obj\n<<")
+    if !extra_dict.is_empty() {
+        w.buf.push_byte(' ')
+        w.buf.push_str(extra_dict)
+    }
+    if w.compress_level > 0 && raw.len() > 32 {
+        let compressed: Vec<u8> = Vec.with_capacity(raw.len() + 64)
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+            raw, w.compress_level, mut w.scratch, mut compressed,
+        )
+        w.buf.push_str(" /Filter /FlateDecode /Length ")
+        w.buf.push_u64(compressed.len())
+        w.buf.push_str(" >>\nstream\n")
+        w.buf.push_bytes(compressed.view_of())
+        w.buf.push_str("\nendstream\nendobj\n")
+    } else {
+        w.buf.push_str(" /Length ")
+        w.buf.push_u64(raw.len())
+        w.buf.push_str(" >>\nstream\n")
+        w.buf.push_bytes(raw)
+        w.buf.push_str("\nendstream\nendobj\n")
+    }
+}
+
+/// Register a TFM font (if not already registered), optionally embedding its Type 1 `.pfb`.
+/// Returns its PDF resource name (e.g. "F1").
+pub fn PdfWriter.register_font(
+    mut w: PdfWriter,
+    tfm_name: str,
+    font: tfm.TfmFont,
+    font_map: Map<str, FontMapEntry>,
+    mut kpse: kpathsea.Kpse,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    if w.font_by_tfm.get_view(tfm_name) is .Some(idx_v) {
+        return w.fonts[idx_v.to_owned()].res_name.clone()
+    }
+
+    let font_idx = w.fonts.len()
+    let res_name = "F${font_idx + 1}"
+    let obj_num = w.alloc_obj()
+
+    let ps_name = tfm_name.clone()
+    let type1: Option<Type1Font> = .None
+    let encoding: Vec<str> = []
+
+    if font_map.get_view(tfm_name) is .Some(me) {
+        ps_name = me.ps_name.clone()
+        if !me.pfb_file.is_empty() {
+            if kpse.find_file(me.pfb_file, .Type1) is .Some(pfb_path) {
+                let bytes_opt: Option<Vec<u8>> = try {
+                    .Some(std.sys.Fs.read(pfb_path)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if bytes_opt is .Some(pfb_bytes) {
+                    type1 = parse_pfb(pfb_bytes, ps_name)
+                }
+            }
+        }
+        if !me.enc_file.is_empty() {
+            if kpse.find_file(me.enc_file, .Enc) is .Some(enc_path) {
+                let text_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(enc_path)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                    std.Malformed { .. } => .None
+                }
+                if text_opt is .Some(et) {
+                    encoding = parse_enc_file(et)
+                }
+            }
+        }
+    }
+
+    // Build /Widths array in 1/1000 em units (fix_word * 1000 / 2^20)
+    let first_char: u8 = if font.bc <= font.ec { font.bc.to_u8() } else { 0 }
+    let last_char: u8 = if font.bc <= font.ec { font.ec.to_u8() } else { 0 }
+    let widths: Vec<i32> = Vec.with_capacity((last_char.to_u64() - first_char.to_u64()) + 1)
+    for c in first_char.to_u64()..=last_char.to_u64() {
+        let ci = font.char_info(c.to_u8())
+        let w_1000: i32 = if ci.width_idx != 0 && ci.width_idx.to_u64() < font.widths.len() {
+            let fw = font.widths[ci.width_idx.to_u64()].to_i64()
+            ((fw * 1000 + 524_288) / 1_048_576).to_i32()
+        } else {
+            0
+        }
+        widths.push(w_1000)
+    }
+
+    w.font_by_tfm.insert(tfm_name.clone(), font_idx)
+    w.fonts.push(PdfFont {
+        res_name: res_name.clone()
+        tfm_name: tfm_name.clone()
+        ps_name
+        obj_num
+        first_char
+        last_char
+        widths
+        type1
+        encoding
+    })
+    res_name
+}
+
+/// Add a page whose content stream bytes are in `content`.
+pub fn PdfWriter.add_page(mut w: PdfWriter, width_bp: f64, height_bp: f64, content: [u8]) {
+    let content_obj = w.add_stream("", content)
+    w.pages.push(PdfPage { width_bp, height_bp, content_obj, annots: [] })
+}
+
+/// Add a page with link annotations.
+pub fn PdfWriter.add_page_with_annots(mut w: PdfWriter, width_bp: f64, height_bp: f64, content: [u8], move annots: Vec<str>) {
+    let content_obj = w.add_stream("", content)
+    w.pages.push(PdfPage { width_bp, height_bp, content_obj, annots })
+}
+
+/// Finalize all fonts, pages, catalog, xref table, and trailer, returning the complete `.pdf` bytes!
+pub fn PdfWriter.finish(mut w: PdfWriter) -> Vec<u8> {
+    // 1. Emit all Font objects (with embedded Type 1 streams + FontDescriptors + Encodings)
+    let n_fonts = w.fonts.len()
+    for fi in 0..n_fonts {
+        emit_font_object(mut w, fi)
+    }
+
+    // 2. Build shared /Resources dictionary referencing all fonts
+    let res_buf = std.bytes.Bytes.with_capacity(256)
+    res_buf.push_str("<< /ProcSet [/PDF /Text /ImageB /ImageC /ImageI]")
+    if n_fonts > 0 {
+        res_buf.push_str(" /Font <<")
+        for fi in 0..n_fonts {
+            res_buf.push_str(" /")
+            res_buf.push_str(w.fonts[fi].res_name)
+            res_buf.push_byte(' ')
+            res_buf.push_u64(w.fonts[fi].obj_num.to_u64())
+            res_buf.push_str(" 0 R")
+        }
+        res_buf.push_str(" >>")
+    }
+    res_buf.push_str(" >>")
+    let resources_obj = w.add_obj(res_buf.view_of())
+
+    // 3. Emit each /Page object
+    let page_objs: Vec<u32> = Vec.with_capacity(w.pages.len())
+    for pi in 0..w.pages.len() {
+        let p_obj = w.alloc_obj()
+        page_objs.push(p_obj)
+        let pb = std.bytes.Bytes.with_capacity(256)
+        pb.push_str("<< /Type /Page /Parent 2 0 R /Resources ")
+        pb.push_u64(resources_obj.to_u64())
+        pb.push_str(" 0 R /MediaBox [0 0 ")
+        push_pdf_num(mut pb, w.pages[pi].width_bp)
+        pb.push_byte(' ')
+        push_pdf_num(mut pb, w.pages[pi].height_bp)
+        pb.push_str("] /Contents ")
+        pb.push_u64(w.pages[pi].content_obj.to_u64())
+        pb.push_str(" 0 R")
+        if w.pages[pi].annots.len() > 0 {
+            pb.push_str(" /Annots [")
+            for ai in 0..w.pages[pi].annots.len() {
+                pb.push_byte(' ')
+                pb.push_str(w.pages[pi].annots[ai])
+            }
+            pb.push_str(" ]")
+        }
+        pb.push_str(" >>")
+        w.write_obj_at(p_obj, pb.view_of())
+    }
+
+    // 4. Emit /Pages (obj 2)
+    let pages_buf = std.bytes.Bytes.with_capacity(128 + page_objs.len() * 10)
+    pages_buf.push_str("<< /Type /Pages /Count ")
+    pages_buf.push_u64(page_objs.len())
+    pages_buf.push_str(" /Kids [")
+    for po in page_objs {
+        pages_buf.push_byte(' ')
+        pages_buf.push_u64(po.to_u64())
+        pages_buf.push_str(" 0 R")
+    }
+    pages_buf.push_str(" ] >>")
+    w.write_obj_at(2, pages_buf.view_of())
+
+    // 5. Emit /Catalog (obj 1)
+    let cat_buf = std.bytes.Bytes.with_capacity(128)
+    cat_buf.push_str("<< /Type /Catalog /Pages 2 0 R")
+    if !w.catalog_extra.is_empty() {
+        cat_buf.push_byte(' ')
+        cat_buf.push_str(w.catalog_extra)
+    }
+    cat_buf.push_str(" >>")
+    w.write_obj_at(1, cat_buf.view_of())
+
+    // 6. Emit /Info (obj 3)
+    let info_buf = std.bytes.Bytes.with_capacity(256)
+    info_buf.push_str("<< /Producer (Blood-pdfTeX 0.1)")
+    for ei in 0..w.info_entries.len() {
+        info_buf.push_str(" /")
+        info_buf.push_str(w.info_entries[ei].0)
+        info_buf.push_str(" (")
+        push_pdf_escaped(mut info_buf, w.info_entries[ei].1)
+        info_buf.push_byte(')')
+    }
+    info_buf.push_str(" >>")
+    w.write_obj_at(3, info_buf.view_of())
+
+    // 7. Emit xref table & trailer
+    let xref_offset = w.buf.len()
+    let total_objs = w.next_obj.to_u64()
+    w.buf.push_str("xref\n0 ")
+    w.buf.push_u64(total_objs)
+    w.buf.push_str("\n0000000000 65535 f \n")
+    for oi in 1..total_objs {
+        let off = if oi < w.obj_offsets.len() { w.obj_offsets[oi] } else { 0 }
+        push_padded_10(mut w.buf, off)
+        w.buf.push_str(" 00000 n \n")
+    }
+    w.buf.push_str("trailer\n<< /Size ")
+    w.buf.push_u64(total_objs)
+    w.buf.push_str(" /Root 1 0 R /Info 3 0 R >>\nstartxref\n")
+    w.buf.push_u64(xref_offset)
+    w.buf.push_str("\n%%EOF\n")
+
+    // Move out buffer bytes
+    let out: Vec<u8> = Vec.with_capacity(w.buf.len())
+    let view = w.buf.view_of()
+    for i in 0..view.len() { out.push(view[i]) }
+    out
+}
+
+priv fn emit_font_object(mut w: PdfWriter, fi: u64) {
+    let f_obj = w.fonts[fi].obj_num
+    let ps_name = w.fonts[fi].ps_name.clone()
+    let first_char = w.fonts[fi].first_char
+    let last_char = w.fonts[fi].last_char
+
+    let fontfile_obj: Option<u32> = .None
+    let desc_obj: Option<u32> = .None
+    let enc_obj: Option<u32> = .None
+
+    // Embed Type 1 FontFile + FontDescriptor if present
+    let has_t1 = w.fonts[fi].type1 is .Some(_)
+    if has_t1 {
+        let l1: u64 = 0
+        let l2: u64 = 0
+        let l3: u64 = 0
+        let bbox = [-100i32, -250i32, 1000i32, 900i32]
+        let italic_angle: i32 = 0
+        let ascent: i32 = 750
+        let descent: i32 = -250
+        let cap_height: i32 = 683
+        let stem_v: i32 = 80
+        let stream_copy: Vec<u8> = []
+        let t1_enc: Vec<str> = []
+
+        if w.fonts[fi].type1 is .Some(t1) {
+            l1 = t1.length1
+            l2 = t1.length2
+            l3 = t1.length3
+            bbox = t1.bbox
+            italic_angle = t1.italic_angle
+            ascent = t1.ascent
+            descent = t1.descent
+            cap_height = t1.cap_height
+            stem_v = t1.stem_v
+            stream_copy = t1.stream_data.clone()
+            t1_enc = t1.encoding.clone()
+        }
+
+        let extra = "/Length1 $l1 /Length2 $l2 /Length3 $l3"
+        let ff = w.add_stream(extra, stream_copy.view_of())
+        fontfile_obj = .Some(ff)
+
+        let db = std.bytes.Bytes.with_capacity(256)
+        db.push_str("<< /Type /FontDescriptor /FontName /")
+        db.push_str(ps_name)
+        db.push_str(" /Flags 4 /FontBBox [")
+        db.push_i64(bbox[0].to_i64()); db.push_byte(' ')
+        db.push_i64(bbox[1].to_i64()); db.push_byte(' ')
+        db.push_i64(bbox[2].to_i64()); db.push_byte(' ')
+        db.push_i64(bbox[3].to_i64())
+        db.push_str("] /ItalicAngle ")
+        db.push_i64(italic_angle.to_i64())
+        db.push_str(" /Ascent ")
+        db.push_i64(ascent.to_i64())
+        db.push_str(" /Descent ")
+        db.push_i64(descent.to_i64())
+        db.push_str(" /CapHeight ")
+        db.push_i64(cap_height.to_i64())
+        db.push_str(" /StemV ")
+        db.push_i64(stem_v.to_i64())
+        db.push_str(" /FontFile ")
+        db.push_u64(ff.to_u64())
+        db.push_str(" 0 R >>")
+        desc_obj = .Some(w.add_obj(db.view_of()))
+
+        // Emit /Encoding if custom .enc or Type1 internal encoding has non-notdef entries
+        let active_enc = if w.fonts[fi].encoding.len() == 256 {
+            w.fonts[fi].encoding.clone()
+        } else {
+            t1_enc
+        }
+        if active_enc.len() == 256 {
+            let eb = std.bytes.Bytes.with_capacity(1024)
+            eb.push_str("<< /Type /Encoding /Differences [")
+            let in_run = false
+            let any_glyph = false
+            for code in 0..256u64 {
+                let g = active_enc[code]
+                if g != ".notdef" && !g.is_empty() {
+                    if !in_run {
+                        eb.push_byte(' ')
+                        eb.push_u64(code)
+                        in_run = true
+                    }
+                    eb.push_str(" /")
+                    eb.push_str(g)
+                    any_glyph = true
+                } else {
+                    in_run = false
+                }
+            }
+            eb.push_str(" ] >>")
+            if any_glyph {
+                enc_obj = .Some(w.add_obj(eb.view_of()))
+            }
+        }
+    }
+
+    let fb = std.bytes.Bytes.with_capacity(512)
+    fb.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /")
+    if has_t1 {
+        fb.push_str(ps_name)
+    } else {
+        // Fallback to standard PDF Base-14 font when no PFB is available
+        fb.push_str(fallback_base14(ps_name))
+    }
+    if desc_obj is .Some(d_obj) {
+        fb.push_str(" /FirstChar ")
+        fb.push_u64(first_char.to_u64())
+        fb.push_str(" /LastChar ")
+        fb.push_u64(last_char.to_u64())
+        fb.push_str(" /Widths [")
+        for wi in 0..w.fonts[fi].widths.len() {
+            fb.push_byte(' ')
+            fb.push_i64(w.fonts[fi].widths[wi].to_i64())
+        }
+        fb.push_str(" ] /FontDescriptor ")
+        fb.push_u64(d_obj.to_u64())
+        fb.push_str(" 0 R")
+    }
+    if enc_obj is .Some(e_obj) {
+        fb.push_str(" /Encoding ")
+        fb.push_u64(e_obj.to_u64())
+        fb.push_str(" 0 R")
+    }
+    let _ = fontfile_obj
+    fb.push_str(" >>")
+    w.write_obj_at(f_obj, fb.view_of())
+}
+
+priv fn fallback_base14(name: str) -> str {
+    if name.contains("bx") || name.contains("Bold") { return "Times-Bold" }
+    if name.contains("ti") || name.contains("sl") || name.contains("Italic") { return "Times-Italic" }
+    if name.contains("tt") || name.contains("Courier") { return "Courier" }
+    if name.contains("ss") || name.contains("Helv") { return "Helvetica" }
+    "Times-Roman"
+}
+
+/// Format a floating-point coordinate in PDF big points (2 decimal places, compact).
+pub fn push_pdf_num(mut out: std.bytes.Bytes, val: f64) {
+    let scaled = (val * 100.0 + (if val >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    if scaled < 0 {
+        out.push_byte('-')
+        let pos = (0i64 - scaled).to_u64()
+        push_scaled_100(mut out, pos)
+    } else {
+        push_scaled_100(mut out, scaled.to_u64())
+    }
+}
+
+priv fn push_scaled_100(mut out: std.bytes.Bytes, v: u64) {
+    let whole = v / 100
+    let frac = v % 100
+    out.push_u64(whole)
+    if frac != 0 {
+        out.push_byte('.')
+        if frac % 10 == 0 {
+            out.push_byte((48u64 + frac / 10).to_u8())
+        } else {
+            out.push_byte((48u64 + frac / 10).to_u8())
+            out.push_byte((48u64 + frac % 10).to_u8())
+        }
+    }
+}
+
+/// Push a PDF literal string byte (escaping `(`, `)`, `\`, and non-printable bytes as `\ooo`).
+pub fn push_pdf_char_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == '(' || b == ')' || b == '\\' {
+        out.push_byte('\\')
+        out.push_byte(b)
+    } else if b >= 32 && b <= 126 {
+        out.push_byte(b)
+    } else {
+        out.push_byte('\\')
+        out.push_byte((48u8 + ((b >> 6) & 7)))
+        out.push_byte((48u8 + ((b >> 3) & 7)))
+        out.push_byte((48u8 + (b & 7)))
+    }
+}
+
+priv fn push_pdf_escaped(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() { push_pdf_char_byte(mut out, b[i]) }
+}
+
+priv fn push_padded_10(mut out: std.bytes.Bytes, v: u64) {
+    let digits = [48u8; 10]
+    let x = v
+    let i: u64 = 10
+    while i > 0 {
+        i -= 1
+        digits[i] = (48u64 + (x % 10)).to_u8()
+        x /= 10
+    }
+    out.push_bytes(digits)
+}

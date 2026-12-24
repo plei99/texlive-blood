@@ -1,0 +1,459 @@
+namespace tex
+
+/// Check the main vertical list and fire `\output` when `\pagetotal >= \pagegoal` or an eject penalty occurs!
+pub fn build_page(mut eng: TexEngine) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if eng.output_active || eng.nest.len() != 1 { return }
+    let vsize = eng.dimen_params[DP_VSIZE.to_u64()]
+    if vsize <= 0 { return }
+
+    let total: i64 = 0
+    let prev_d: i32 = 0
+    let best_break: i64 = -1
+    let break_pen: i32 = 0
+    let list_len = eng.nest[0].list.len()
+
+    for i in 0..list_len {
+        let should_fire = false
+        match eng.nest[0].list[i] {
+            .HList { height, depth, .. } | .VList { height, depth, .. } => {
+                total += prev_d.to_i64() + height.to_i64()
+                prev_d = depth
+                if total >= vsize.to_i64() && best_break >= 0 {
+                    should_fire = true
+                }
+            }
+            .Rule { height, depth, .. } => {
+                let rh = if height == NULL_RULE_DIMEN { 26_214 } else { height }
+                let rd = if depth == NULL_RULE_DIMEN { 0 } else { depth }
+                total += prev_d.to_i64() + rh.to_i64()
+                prev_d = rd
+            }
+            .Glue { spec, .. } => {
+                if i > 0 { best_break = i.to_i64(); break_pen = 0 }
+                total += prev_d.to_i64() + spec.width.to_i64()
+                prev_d = 0
+            }
+            .Kern { width, .. } => {
+                total += prev_d.to_i64() + width.to_i64()
+                prev_d = 0
+            }
+            .Penalty { value } => {
+                if value <= EJECT_PENALTY {
+                    best_break = i.to_i64()
+                    break_pen = value
+                    should_fire = true
+                } else if value < INF_PENALTY {
+                    best_break = i.to_i64()
+                    break_pen = value
+                }
+            }
+            _ => {}
+        }
+
+        if should_fire && best_break >= 0 {
+            let cut = best_break.to_u64()
+            let page_nodes: Vec<Node> = []
+            let rest_nodes: Vec<Node> = []
+            for k in 0..cut { page_nodes.push(eng.nest[0].list[k].clone()) }
+            for k in (cut + 1)..list_len { rest_nodes.push(eng.nest[0].list[k].clone()) }
+            eng.nest[0].list = move rest_nodes
+            eng.page_total = 0
+            eng.page_depth = 0
+
+            // Pack page into \box255 and invoke \output!
+            let page_box = vpack(mut eng, move page_nodes, vsize, true, false, false)
+            eng.set_box(255, .Some(move page_box), true)
+            eng.int_params[IP_OUTPUTPENALTY.to_u64()] = break_pen
+
+            let out_toks = eng.toks_params[TP_OUTPUT.to_u64()].clone()
+            if out_toks.len() > 0 {
+                eng.output_active = true
+                eng.dead_cycles += 1
+                eng.push_group(GRP_OUTPUT)
+                eng.push_subrun_tokens(move out_toks)
+                eng.run_subrun()?
+                let _ = eng.pop_group()
+                eng.output_active = false
+            } else {
+                // Default output routine (plain/empty): shipout \box255 and advance \count0
+                if eng.take_box(255) is .Some(b255) {
+                    shipout_box(mut eng, b255)?
+                    let pg = eng.get_count(0)
+                    eng.set_count(0, pg + 1, true)
+                }
+            }
+            // Recursively check if remaining vertical list also fills another page
+            if eng.nest[0].list.len() > 0 {
+                build_page(mut eng)?
+            }
+            return
+        }
+    }
+
+    eng.page_total = total.to_i32()
+    eng.page_depth = prev_d
+    eng.page_goal = vsize
+}
+
+/// Ship out a typeset box (`\shipout`) to EITHER DVI (`\pdfoutput=0`) OR direct PDF (`\pdfoutput=1`)!
+pub fn shipout_box(mut eng: TexEngine, box_node: Node) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    eng.dead_cycles = 0
+    eng.total_pages += 1
+    let use_pdf = eng.is_pdftex && eng.int_params[IP_PDFOUTPUT.to_u64()] > 0
+    if use_pdf {
+        shipout_to_pdf(mut eng, box_node)?
+    } else {
+        shipout_to_dvi(mut eng, box_node)?
+    }
+}
+
+// ============================================================================
+// DVI Output Backend (`\pdfoutput = 0` or `tex` / `etex` / `latex`)
+// ============================================================================
+
+priv fn shipout_to_dvi(mut eng: TexEngine, box_node: Node) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if eng.dvi_writer is .None {
+        let mag = eng.int_params[IP_MAG.to_u64()]
+        let m_u32: u32 = if mag > 0 { mag.to_u32() } else { 1000 }
+        eng.dvi_writer = .Some(dvi.DviWriter.new(m_u32, " Blood TeX output"))
+    }
+
+    let counts = [0i32; 10]
+    for i in 0..10u64 { counts[i] = eng.get_count(i.to_u32()) }
+    let h_off = eng.dimen_params[DP_HOFFSET.to_u64()]
+    let v_off = eng.dimen_params[DP_VOFFSET.to_u64()]
+    let (_, bh, _) = node_dims(box_node)
+
+    let dw = std.mem.replace(mut eng.dvi_writer, .None)
+    if dw is .Some(w) {
+        w.begin_page(counts)
+        let cur_f: u32 = 999_999
+        w.push()
+        if h_off != 0 { w.right(h_off) }
+        if v_off + bh != 0 { w.down(v_off + bh) }
+        dvi_emit_node(eng, mut w, box_node, mut cur_f, h_off, v_off + bh)
+        w.pop()
+        w.end_page()
+        eng.dvi_writer = .Some(move w)
+    }
+}
+
+priv fn dvi_emit_node(eng: TexEngine, mut w: dvi.DviWriter, node: Node, mut cur_f: u32, cur_h: i32, cur_v: i32) {
+    match node {
+        .HList { height, depth, shift, glue_set, glue_sign, glue_order, list, .. } => {
+            w.push()
+            let base_v = cur_v + shift
+            if shift != 0 { w.down(shift) }
+            let h = cur_h
+            for i in 0..list.len() {
+                let child = list[i]
+                match child {
+                    .Char { font, ch, width, .. } => {
+                        if cur_f != font {
+                            let f = eng.fonts[font.to_u64()]
+                            w.define_font(dvi.DviFontDef {
+                                font_num: font
+                                checksum: f.tfm.checksum
+                                scale_size: f.at_size
+                                design_size: f.tfm.design_size_sp()
+                                area: ""
+                                name: f.name.clone()
+                            })
+                            w.select_font(font)
+                            cur_f = font
+                        }
+                        w.set_char(ch.to_u32())
+                        h += width
+                    }
+                    .Rule { width, height: rh, depth: rd } => {
+                        let rw = if width == NULL_RULE_DIMEN { 26_214 } else { width }
+                        let eff_h = if rh == NULL_RULE_DIMEN { height } else { rh }
+                        let eff_d = if rd == NULL_RULE_DIMEN { depth } else { rd }
+                        if eff_d != 0 { w.down(eff_d) }
+                        w.set_rule(eff_h + eff_d, rw)
+                        if eff_d != 0 { w.down(0 - eff_d) }
+                        h += rw
+                    }
+                    .Glue { spec, .. } => {
+                        let adv = effective_glue(spec, glue_set, glue_sign, glue_order)
+                        if adv != 0 { w.right(adv); h += adv }
+                    }
+                    .Kern { width, .. } => {
+                        if width != 0 { w.right(width); h += width }
+                    }
+                    .MathSwitch { surround, .. } => {
+                        if surround != 0 { w.right(surround); h += surround }
+                    }
+                    .Special { text } => { w.special(text) }
+                    .HList { width, .. } | .VList { width, .. } => {
+                        dvi_emit_node(eng, mut w, child, mut cur_f, h, base_v)
+                        if width != 0 { w.right(width); h += width }
+                    }
+                    _ => {}
+                }
+            }
+            w.note_bounds(h, base_v + depth)
+            w.pop()
+        }
+        .VList { width, height, shift, glue_set, glue_sign, glue_order, list, .. } => {
+            w.push()
+            let base_h = cur_h + shift
+            if shift != 0 { w.right(shift) }
+            // Move up from reference point to top of vbox
+            if height != 0 { w.down(0 - height) }
+            let v = cur_v - height
+            for i in 0..list.len() {
+                let child = list[i]
+                match child {
+                    .HList { height: ch, depth: cd, .. } | .VList { height: ch, depth: cd, .. } => {
+                        if ch != 0 { w.down(ch); v += ch }
+                        dvi_emit_node(eng, mut w, child, mut cur_f, base_h, v)
+                        if cd != 0 { w.down(cd); v += cd }
+                    }
+                    .Rule { width: rw, height: rh, depth: rd } => {
+                        let ew = if rw == NULL_RULE_DIMEN { width } else { rw }
+                        let eh = if rh == NULL_RULE_DIMEN { 26_214 } else { rh }
+                        let ed = if rd == NULL_RULE_DIMEN { 0 } else { rd }
+                        let tot = eh + ed
+                        if tot != 0 { w.down(tot); v += tot }
+                        w.put_rule(tot, ew)
+                    }
+                    .Glue { spec, .. } => {
+                        let adv = effective_glue(spec, glue_set, glue_sign, glue_order)
+                        if adv != 0 { w.down(adv); v += adv }
+                    }
+                    .Kern { width: kw, .. } => {
+                        if kw != 0 { w.down(kw); v += kw }
+                    }
+                    .Special { text } => { w.special(text) }
+                    _ => {}
+                }
+            }
+            w.note_bounds(base_h + width, v)
+            w.pop()
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Direct PDF 1.5 Output Backend (`\pdfoutput = 1` or `pdftex` / `pdflatex`)
+// ============================================================================
+
+struct PdfStreamCtx {
+    stream: std.bytes.Bytes
+    in_text: bool
+    run_open: bool
+    cur_font: u32
+    text_x: f64
+    text_y: f64
+    sp_to_bp: f64
+    page_h_bp: f64
+}
+
+priv fn shipout_to_pdf(mut eng: TexEngine, box_node: Node) needs { std.sys.Fs, std.sys.Env } fails { TexError } {
+    if !eng.font_map_loaded {
+        eng.font_map = dvi.load_font_map(mut eng.kpse)
+        eng.font_map_loaded = true
+    }
+    if eng.pdf_writer is .None {
+        let cl = eng.int_params[IP_PDFCOMPRESSLEVEL.to_u64()]
+        let cl_u8: u8 = if cl < 0 { 0 } else if cl > 9 { 9 } else { cl.to_u8() }
+        eng.pdf_writer = .Some(pdf.PdfWriter.new(cl_u8))
+    }
+
+    // Ensure all fonts referenced in this box are registered in PdfWriter!
+    let used_fonts: Vec<u32> = []
+    collect_used_fonts(box_node, mut used_fonts)
+    let pw = std.mem.replace(mut eng.pdf_writer, .None)
+    if pw is .Some(w) {
+        for fi in 0..used_fonts.len() {
+            let fid = used_fonts[fi]
+            if !eng.pdf_font_res.contains(fid) && fid.to_u64() < eng.fonts.len() {
+                let f = eng.fonts[fid.to_u64()]
+                let res = w.register_font(f.name, f.tfm, eng.font_map, mut eng.kpse)
+                eng.pdf_font_res.insert(fid, move res)
+            }
+        }
+
+        let sp_to_bp = (72.0 / 72.27) / 65536.0
+        let page_w_sp = eng.dimen_params[DP_PDFPAGEWIDTH.to_u64()]
+        let page_h_sp = eng.dimen_params[DP_PDFPAGEHEIGHT.to_u64()]
+        let page_w_bp = if page_w_sp > 0 { page_w_sp.to_f64() * sp_to_bp } else { 612.0 }
+        let page_h_bp = if page_h_sp > 0 { page_h_sp.to_f64() * sp_to_bp } else { 792.0 }
+
+        let h_origin = eng.dimen_params[DP_PDFHORIGIN.to_u64()] + eng.dimen_params[DP_HOFFSET.to_u64()]
+        let v_origin = eng.dimen_params[DP_PDFVORIGIN.to_u64()] + eng.dimen_params[DP_VOFFSET.to_u64()]
+        let (_, bh, _) = node_dims(box_node)
+
+        let ctx = PdfStreamCtx {
+            stream: std.bytes.Bytes.with_capacity(16_384)
+            in_text: false
+            run_open: false
+            cur_font: 999_999
+            text_x: 0.0
+            text_y: 0.0
+            sp_to_bp
+            page_h_bp
+        }
+
+        pdf_emit_node(eng, mut ctx, box_node, h_origin, v_origin + bh)
+        if ctx.run_open { ctx.stream.push_str(")Tj\n") }
+        if ctx.in_text { ctx.stream.push_str("ET\n") }
+
+        w.add_page(page_w_bp, page_h_bp, ctx.stream.view_of())
+        eng.pdf_writer = .Some(move w)
+    }
+}
+
+priv fn collect_used_fonts(node: Node, mut out: Vec<u32>) {
+    match node {
+        .Char { font, .. } => {
+            if !out.contains(font) { out.push(font) }
+        }
+        .HList { list, .. } | .VList { list, .. } => {
+            for i in 0..list.len() { collect_used_fonts(list[i], mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn pdf_emit_node(eng: TexEngine, mut ctx: PdfStreamCtx, node: Node, cur_h: i32, cur_v: i32) {
+    match node {
+        .HList { height, depth, shift, glue_set, glue_sign, glue_order, list, .. } => {
+            let base_v = cur_v + shift
+            let h = cur_h
+            for i in 0..list.len() {
+                let child = list[i]
+                match child {
+                    .Char { font, ch, width, .. } => {
+                        let x_bp = h.to_f64() * ctx.sp_to_bp
+                        let y_bp = ctx.page_h_bp - base_v.to_f64() * ctx.sp_to_bp
+                        let w_bp = width.to_f64() * ctx.sp_to_bp
+                        let dx = x_bp - ctx.text_x
+                        let dy = y_bp - ctx.text_y
+                        let can_cont = ctx.in_text && ctx.run_open && ctx.cur_font == font
+                            && dx >= -0.05 && dx <= 0.05 && dy >= -0.05 && dy <= 0.05
+                        if !can_cont {
+                            if ctx.run_open { ctx.stream.push_str(")Tj\n"); ctx.run_open = false }
+                            if !ctx.in_text { ctx.stream.push_str("BT\n"); ctx.in_text = true }
+                            if ctx.cur_font != font {
+                                ctx.cur_font = font
+                                let res = if eng.pdf_font_res.get_view(font) is .Some(r) { r.to_owned() } else { "F1" }
+                                let sz_bp = if font.to_u64() < eng.fonts.len() {
+                                    eng.fonts[font.to_u64()].at_size.to_f64() * ctx.sp_to_bp
+                                } else { 10.0 }
+                                ctx.stream.push_byte('/')
+                                ctx.stream.push_str(res)
+                                ctx.stream.push_byte(' ')
+                                pdf.push_pdf_num(mut ctx.stream, sz_bp)
+                                ctx.stream.push_str(" Tf\n")
+                            }
+                            ctx.stream.push_str("1 0 0 1 ")
+                            pdf.push_pdf_num(mut ctx.stream, x_bp)
+                            ctx.stream.push_byte(' ')
+                            pdf.push_pdf_num(mut ctx.stream, y_bp)
+                            ctx.stream.push_str(" Tm (")
+                            ctx.run_open = true
+                            ctx.text_x = x_bp
+                            ctx.text_y = y_bp
+                        }
+                        pdf.push_pdf_char_byte(mut ctx.stream, ch)
+                        ctx.text_x += w_bp
+                        h += width
+                    }
+                    .Rule { width: rw_raw, height: rh_raw, depth: rd_raw } => {
+                        let rw = if rw_raw == NULL_RULE_DIMEN { 26_214 } else { rw_raw }
+                        let rh = if rh_raw == NULL_RULE_DIMEN { height } else { rh_raw }
+                        let rd = if rd_raw == NULL_RULE_DIMEN { depth } else { rd_raw }
+                        if rw > 0 && rh + rd > 0 {
+                            if ctx.run_open { ctx.stream.push_str(")Tj\n"); ctx.run_open = false }
+                            if ctx.in_text { ctx.stream.push_str("ET\n"); ctx.in_text = false }
+                            let x_bp = h.to_f64() * ctx.sp_to_bp
+                            let y_bp = ctx.page_h_bp - (base_v + rd).to_f64() * ctx.sp_to_bp
+                            let w_bp = rw.to_f64() * ctx.sp_to_bp
+                            let h_bp = (rh + rd).to_f64() * ctx.sp_to_bp
+                            pdf.push_pdf_num(mut ctx.stream, x_bp); ctx.stream.push_byte(' ')
+                            pdf.push_pdf_num(mut ctx.stream, y_bp); ctx.stream.push_byte(' ')
+                            pdf.push_pdf_num(mut ctx.stream, w_bp); ctx.stream.push_byte(' ')
+                            pdf.push_pdf_num(mut ctx.stream, h_bp); ctx.stream.push_str(" re f\n")
+                        }
+                        h += rw
+                    }
+                    .Glue { spec, .. } => {
+                        h += effective_glue(spec, glue_set, glue_sign, glue_order)
+                    }
+                    .Kern { width, .. } => { h += width }
+                    .MathSwitch { surround, .. } => { h += surround }
+                    .PdfLiteral { text } => {
+                        if ctx.run_open { ctx.stream.push_str(")Tj\n"); ctx.run_open = false }
+                        if ctx.in_text { ctx.stream.push_str("ET\n"); ctx.in_text = false }
+                        ctx.stream.push_str(text)
+                        ctx.stream.push_byte('\n')
+                    }
+                    .HList { width, .. } | .VList { width, .. } => {
+                        pdf_emit_node(eng, mut ctx, child, h, base_v)
+                        h += width
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .VList { width, height, shift, glue_set, glue_sign, glue_order, list, .. } => {
+            let base_h = cur_h + shift
+            let v = cur_v - height
+            for i in 0..list.len() {
+                let child = list[i]
+                match child {
+                    .HList { height: ch, depth: cd, .. } | .VList { height: ch, depth: cd, .. } => {
+                        v += ch
+                        pdf_emit_node(eng, mut ctx, child, base_h, v)
+                        v += cd
+                    }
+                    .Rule { width: rw_raw, height: rh_raw, depth: rd_raw } => {
+                        let rw = if rw_raw == NULL_RULE_DIMEN { width } else { rw_raw }
+                        let rh = if rh_raw == NULL_RULE_DIMEN { 26_214 } else { rh_raw }
+                        let rd = if rd_raw == NULL_RULE_DIMEN { 0 } else { rd_raw }
+                        let tot = rh + rd
+                        v += tot
+                        if rw > 0 && tot > 0 {
+                            if ctx.run_open { ctx.stream.push_str(")Tj\n"); ctx.run_open = false }
+                            if ctx.in_text { ctx.stream.push_str("ET\n"); ctx.in_text = false }
+                            let x_bp = base_h.to_f64() * ctx.sp_to_bp
+                            let y_bp = ctx.page_h_bp - v.to_f64() * ctx.sp_to_bp
+                            let w_bp = rw.to_f64() * ctx.sp_to_bp
+                            let h_bp = tot.to_f64() * ctx.sp_to_bp
+                            pdf.push_pdf_num(mut ctx.stream, x_bp); ctx.stream.push_byte(' ')
+                            pdf.push_pdf_num(mut ctx.stream, y_bp); ctx.stream.push_byte(' ')
+                            pdf.push_pdf_num(mut ctx.stream, w_bp); ctx.stream.push_byte(' ')
+                            pdf.push_pdf_num(mut ctx.stream, h_bp); ctx.stream.push_str(" re f\n")
+                        }
+                    }
+                    .Glue { spec, .. } => {
+                        v += effective_glue(spec, glue_set, glue_sign, glue_order)
+                    }
+                    .Kern { width: kw, .. } => { v += kw }
+                    .PdfLiteral { text } => {
+                        if ctx.run_open { ctx.stream.push_str(")Tj\n"); ctx.run_open = false }
+                        if ctx.in_text { ctx.stream.push_str("ET\n"); ctx.in_text = false }
+                        ctx.stream.push_str(text)
+                        ctx.stream.push_byte('\n')
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn effective_glue(spec: GlueSpec, glue_set: f64, glue_sign: u8, glue_order: u8) -> i32 {
+    let w = spec.width
+    if glue_sign == 1 && spec.stretch_order == glue_order {
+        w + (spec.stretch.to_f64() * glue_set).to_i32()
+    } else if glue_sign == 2 && spec.shrink_order == glue_order {
+        w - (spec.shrink.to_f64() * glue_set).to_i32()
+    } else {
+        w
+    }
+}
