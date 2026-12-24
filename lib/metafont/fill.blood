@@ -1,0 +1,356 @@
+/// Filling: the edges of a contour, and of the envelope of a pen that moves along a path.
+namespace metafont
+
+// Which way points just on a grid line go, by octant.
+const X_CORR: [i64; 9] = [0, 0, 1, -1, 0, 0, -1, 1, 0]
+const Y_CORR: [i64; 9] = [0, 0, 0, 1, 1, 0, 1, 0, 1]
+const XY_CORR: [i64; 9] = [0, 0, 1, 0, 1, 1, 0, 1, 0]
+const HALF_UNIT: i64 = 32768
+
+/// A point of the raster near a point of a curve, and whether the curve goes on to its right.
+@derive(Copy) struct Lattice { x: i64 = 0, y: i64 = 0, right: i64 = 0 }
+
+@overflow(wrap) fn end_round(x0: i64, y0: i64, octant: u64) -> Lattice {
+    let y = y0 + HALF_UNIT - Y_CORR[octant]
+    let x = x0 + y - X_CORR[octant];
+    let right = (x & 65535) >= (y & 65535) + XY_CORR[octant] - X_CORR[octant]
+    Lattice { x: floor_unscaled(x), y: floor_unscaled(y), right: if right { 1 } else { 0 } }
+}
+
+/// The last knot of the piece that begins at `p`.
+fn Meta.end_of_octant(m: Meta, p: u64) -> u64 {
+    let q = p
+    while m.right_type(q) != ENDPOINT { q = m.link(q) }
+    q
+}
+
+/// The moves along the cubic from `r` to `s`, with everything moved by `(dx, dy)`.
+@overflow(wrap) fn Meta.move_along(mut m: Meta, r: u64, s: u64, dx: i64, dy0: i64, octant: u64) needs { Io } {
+    let dy = dy0 + HALF_UNIT
+    m.make_moves([m.x(r) + dx, m.right_x(r) + dx, m.left_x(s) + dx, m.x(s) + dx], [m.y(r) + dy, m.right_y(r) + dy, m.left_y(s) + dy, m.y(s) + dy], XY_CORR[octant], Y_CORR[octant])
+}
+
+/// Fills the contour `h`, which has been through `make_spec` and is used up.
+fn Meta.fill_spec(mut m: Meta, h: u64) needs { Io } {
+    let tracing = m.on(TRACING_EDGES)
+    if tracing { m.begin_edge_tracing() }
+    let p = h
+    loop {
+        let octant = m.left_octant(p)
+        let q = m.end_of_octant(p)
+        if q != p {
+            let a = end_round(m.x(p), m.y(p), octant)
+            let b = end_round(m.x(q), m.y(q), octant)
+            m.moves.clear()
+            m.moves.push(a.right)
+            let r = p
+            while r != q {
+                let s = m.link(r)
+                m.move_along(r, s, 0, 0, octant)
+                r = s
+            }
+            let last = m.moves.len() - 1
+            m.moves[last] -= b.right
+            if m.on(SMOOTHING) { m.smooth_moves(0, last.to_i64()) }
+            m.move_to_edges(octant, a.x, a.y, b.x, b.y)
+        }
+        p = m.link(q)
+        if p == h { break }
+    }
+    m.toss_knot_list(h)
+    if tracing { m.end_edge_tracing() }
+}
+
+fn Meta.split_for_offset(mut m: Meta, p: u64, t: i64) needs { Io } {
+    let q = m.link(p)
+    let r = m.split_cubic(p, t, m.x(q), m.y(q))
+    for k in 1u64..3 {
+        let (low, high) = (m.at(p + k), m.at(q + k))
+        if m.at(r + k) < low { m.put(r + k, low) } else if m.at(r + k) > high { m.put(r + k, high) }
+    }
+}
+
+/// The derivative of a cubic: a quadratic for each coordinate.
+@derive(Copy) struct Slopes { x: [i64; 3], y: [i64; 3] }
+
+@overflow(wrap) fn Slopes.reversed(a: Slopes) -> Slopes { Slopes { x: negated(a.x), y: negated(a.y) } }
+
+/// The parts of a quadratic before and after `t`.
+fn Meta.halves(mut m: Meta, a: [i64; 3], t: i64) -> ([i64; 3], [i64; 3]) {
+    let b = m.between(a[0], a[1], t)
+    let c = m.between(a[1], a[2], t)
+    let d = m.between(b, c, t);
+    ([a[0], b, d], [d, c, a[2]])
+}
+
+fn Meta.split_slopes(mut m: Meta, a: Slopes, t: i64) -> (Slopes, Slopes) {
+    let (xl, xr) = m.halves(a.x, t)
+    let (yl, yr) = m.halves(a.y, t);
+    (Slopes { x: xl, y: yl }, Slopes { x: xr, y: yr })
+}
+
+/// A quadratic that is positive where a cubic is less steep than the edge of the pen from `w` to `next`.
+@overflow(wrap) fn Meta.against_edge(mut m: Meta, a: Slopes, w: u64, next: u64) -> [i64; 3] {
+    let (du, dv) = (m.x(next) - m.x(w), m.y(next) - m.y(w))
+    let t: [i64; 3] = [0, 0, 0]
+    if magnitude(du) >= magnitude(dv) {
+        let s = m.div_frac(dv, du)
+        for i in 0u64..3 { t[i] = m.mul_frac(a.x[i], s) - a.y[i] }
+    } else {
+        let s = m.div_frac(du, dv)
+        for i in 0u64..3 { t[i] = a.x[i] - m.mul_frac(a.y[i], s) }
+    }
+    t
+}
+
+/// Cuts the path from `c` to the end of its octant so that each cubic goes with one corner of the pen, whose
+/// list for this octant is at `h`. The right type of each knot becomes the number of the corner.
+@overflow(wrap) fn Meta.offset_prep(mut m: Meta, c: u64, h: u64) needs { Io } {
+    let n = m.info(h)
+    let p = c
+    while m.right_type(p) != ENDPOINT {
+        let q = m.link(p)
+        if n <= 1 { m.set_right_type(p, 1) } else { m.split_by_corners(p, q, h, n) }
+        loop {
+            let r = m.link(p)
+            if m.x(p) == m.right_x(p) && m.y(p) == m.right_y(p) && m.x(p) == m.left_x(r) && m.y(p) == m.left_y(r) && m.x(p) == m.x(r) && m.y(p) == m.y(r) {
+                m.remove_cubic(p)
+                if r == q { q = p }
+                r = p
+            }
+            p = r
+            if p == q { break }
+        }
+    }
+}
+
+@overflow(wrap) fn Meta.split_by_corners(mut m: Meta, p: u64, q: u64, h: u64, n: u64) needs { Io } {
+    let a = Slopes { x: [m.right_x(p) - m.x(p), m.left_x(q) - m.right_x(p), m.x(q) - m.left_x(q)], y: [m.right_y(p) - m.y(p), m.left_y(q) - m.right_y(p), m.y(q) - m.left_y(q)] }
+    let max: i64 = 0
+    for i in 0u64..3 { max = std.num.max(max, std.num.max(magnitude(a.x[i]), magnitude(a.y[i]))) }
+    if max == 0 { return }
+    while max < FRAC_HALF { max += max; for i in 0u64..3 { a.x[i] += a.x[i]; a.y[i] += a.y[i] } }
+    let first = m.link(h)
+    // the slope at the start
+    let i: u64 = 0
+    while i < 2 && a.x[i] == 0 && a.y[i] == 0 { i += 1 }
+    let (dx, dy) = (a.x[i], a.y[i])
+    if dx == 0 { m.follow_corners(p, n, m.knil(m.knil(first)), a.reversed(), false, n); return }
+    let k: u64 = 1
+    let w = m.link(first)
+    while k < n {
+        let next = m.link(w)
+        if compare_products(dy, magnitude(m.x(next) - m.x(w)), dx, magnitude(m.y(next) - m.y(w))) < 0 { break }
+        k += 1
+        w = next
+    }
+    if k == 1 { m.follow_corners(p, k, w, a, true, n); return }
+    let below = m.knil(w)
+    let c = m.against_edge(a, w, below)
+    let t = crossing_point(0 - c[0], 0 - c[1], 0 - c[2])
+    if t >= FRAC_ONE { m.follow_corners(p, k, w, a, true, n); return }
+    // the slope falls below that of the edge before
+    m.split_for_offset(p, t)
+    let r = m.link(p)
+    let (left, rest) = m.split_slopes(a, t)
+    m.follow_corners(p, k, w, left, true, n)
+    t = crossing_point(0, std.num.max(m.between(c[1], c[2], t), 0), c[2])
+    if t < FRAC_ONE {
+        m.split_for_offset(r, t)
+        let (middle, right) = m.split_slopes(rest, t)
+        m.follow_corners(m.link(r), k, w, right, true, n)
+        rest = middle
+    }
+    m.follow_corners(r, k - 1, below, rest.reversed(), false, n)
+}
+
+/// Cuts the cubic after `p0`, which starts at corner `k0`, wherever its slope passes that of the next edge of
+/// the pen; the slope only rises, or only falls.
+fn Meta.follow_corners(mut m: Meta, p0: u64, k0: u64, w0: u64, slopes: Slopes, rising: bool, n: u64) needs { Io } {
+    let (p, k, w) = (p0, k0, w0)
+    let a = slopes
+    loop {
+        m.set_right_type(p, k)
+        if k == if rising { n } else { 1 } { return }
+        let next = if rising { m.link(w) } else { m.knil(w) }
+        let c = m.against_edge(a, w, next)
+        let t = crossing_point(c[0], c[1], c[2])
+        if t >= FRAC_ONE { return }
+        m.split_for_offset(p, t)
+        m.set_right_type(p, k)
+        p = m.link(p)
+        a = m.split_slopes(a, t).1
+        t = crossing_point(0, 0 - std.num.min(m.between(c[1], c[2], t), 0), 0 - c[2])
+        if t < FRAC_ONE {
+            m.split_for_offset(p, t)
+            m.set_right_type(m.link(p), k)
+            a = m.split_slopes(a, t).0
+        }
+        k = if rising { k + 1 } else { k - 1 }
+        w = next
+    }
+}
+
+/// The edge of an envelope within one octant: for each row the last column it reaches. In the octants where
+/// the pen lies on the other side of the path, `dual`, it is the first column.
+struct Envelope { columns: Vec<i64>, octant: u64, dual: bool, row: u64 = 0, column: i64 = 0 }
+
+@inline fn Envelope.note(mut e: Envelope) {
+    let c = e.columns[e.row]
+    if if e.dual { e.column < c } else { e.column > c } { e.columns[e.row] = e.column }
+}
+
+/// Fills the envelope of the current pen along path `head`, which has been through `make_spec` and is used up.
+@overflow(wrap) fn Meta.fill_envelope(mut m: Meta, head: u64) needs { Io } {
+    let tracing = m.on(TRACING_EDGES)
+    if tracing { m.begin_edge_tracing() }
+    let p = head
+    loop {
+        let octant = m.left_octant(p)
+        let h = m.cur_pen + octant
+        let q = m.end_of_octant(p)
+        let w = m.link(h)
+        if m.left_transition(p) == DIAGONAL { w = m.knil(w) }
+        if m.par(TRACING_EDGES) > ONE { m.introduce_octant(h, p, q, w, octant) }
+        let dual = OCTANT_NUMBER[octant] & 1 == 0
+        let first = m.link(h)
+        let start = if dual { m.knil(first) } else { first }
+        let end = if dual { first } else { m.knil(first) }
+        if w != start { m.skew_line_edges(p, w, start, octant) }
+        let a = end_round(m.x(p) + m.x(start), m.y(p) + m.y(start), octant)
+        let b = end_round(m.x(q) + m.x(end), m.y(q) + m.y(end), octant)
+        m.offset_prep(p, h)
+        q = m.end_of_octant(p)
+        m.envelope_moves(p, q, h, octant, a, b)
+        m.set_right_type(q, ENDPOINT)
+        p = m.link(q)
+        if p == head { break }
+    }
+    if tracing { m.end_edge_tracing() }
+    m.toss_knot_list(head)
+}
+
+fn Meta.introduce_octant(mut m: Meta, h: u64, p: u64, q: u64, w: u64, octant: u64) needs { Io } {
+    m.say_nl("@ Octant ")
+    m.say(OCTANT_NAMES[octant])
+    m.say(" (")
+    m.unum(m.info(h))
+    m.say(if m.info(h) != 1 { " offsets" } else { " offset" })
+    m.say("), from ")
+    m.print_true(m.x(p) + m.x(w), m.y(p) + m.y(w), octant)
+    let end = m.link(h)
+    if m.right_transition(q) == DIAGONAL { end = m.knil(end) }
+    m.say(" to ")
+    m.print_true(m.x(q) + m.x(end), m.y(q) + m.y(end), octant)
+}
+
+/// The line from corner `w` to corner `next` of the pen at knot `p`.
+@overflow(wrap) fn Meta.skew_line_edges(mut m: Meta, p: u64, w: u64, next: u64, octant: u64) needs { Io } {
+    if m.x(w) == m.x(next) && m.y(w) == m.y(next) { return }
+    let (x0, y0) = unskew(m.x(p) + m.x(w), m.y(p) + m.y(w), octant)
+    let (x1, y1) = unskew(m.x(p) + m.x(next), m.y(p) + m.y(next), octant)
+    if m.par(TRACING_EDGES) > ONE {
+        m.say_nl("@ retrograde line from ")
+        m.print_two(x0, y0)
+        m.say(" to ")
+        m.print_two(x1, y1)
+        m.fresh_line()
+    }
+    m.line_edges(x0, y0, x1, y1)
+}
+
+/// The edges of the envelope from `p` to `q`, between the raster points `a` and `b`.
+@overflow(wrap) fn Meta.envelope_moves(mut m: Meta, p: u64, q: u64, h: u64, octant: u64, a: Lattice, b: Lattice) needs { Io } {
+    let dual = OCTANT_NUMBER[octant] & 1 == 0
+    let xy_corr = XY_CORR[octant]
+    let rows = (b.y - a.y).to_u64()
+    let k: u64 = 0
+    let w = m.link(h)
+    let end = m.knil(w)
+    if dual { k = m.info(h) + 1; end = w; w = m.knil(w) } else { m.set_right_type(q, m.info(h) + 1) }
+    let left = floor_unscaled(m.x(p) + m.x(w) - xy_corr)
+    let right = floor_unscaled(m.x(q) + m.x(end) - xy_corr)
+    let e = Envelope { columns: std.mem.take(mut m.columns), octant, dual, column: left }
+    e.columns.clear()
+    while e.columns.len() < rows + 2 { e.columns.push(if dual { right } else { left }) }
+    if dual { e.columns[0] = left } else { e.columns[rows] = right }
+    let (bottom, top) = (0u64, 0u64)
+    let r = p
+    loop {
+        if r == q { top = e.row }
+        while m.right_type(r) != k { m.change_corner(mut e, r, mut k, mut w, a.y) }
+        if r == p { bottom = e.row }
+        if r == q { break }
+        let s = m.link(r)
+        m.moves.clear()
+        m.moves.push(1)
+        m.move_along(r, s, m.x(w), m.y(w), octant)
+        for i in 0..m.moves.len() {
+            if i > 0 { e.row += 1 }
+            if dual { e.note() }
+            e.column += m.moves[i] - 1
+            if !dual { e.note() }
+        }
+        r = s
+    }
+    let shift: u64 = if dual { 1 } else { 0 }
+    m.moves.clear()
+    m.moves.push(a.right + e.columns[shift] - left)
+    for i in 1..e.row + 1 { m.moves.push(e.columns[i + shift] - e.columns[i + shift - 1] + 1) }
+    m.moves[e.row] -= b.right
+    m.columns = move e.columns
+    if m.on(SMOOTHING) { m.smooth_moves(bottom.to_i64(), top.to_i64()) }
+    m.move_to_edges(octant, a.x, a.y, b.x, b.y)
+    w = m.link(h)
+    if m.right_transition(q) == (if dual { DIAGONAL } else { AXIS }) { if dual { m.skew_line_edges(q, w, m.knil(w), octant) } else { m.skew_line_edges(q, m.knil(w), w, octant) } }
+}
+
+/// Goes from corner `w`, number `k`, one corner nearer to the one that goes with knot `r`.
+@overflow(wrap) fn Meta.change_corner(mut m: Meta, mut e: Envelope, r: u64, mut k: u64, mut w: u64, bottom: i64) needs { Io } {
+    let octant = e.octant
+    let tracing = m.par(TRACING_EDGES) > ONE
+    let x0 = m.x(r) + m.x(w)
+    let y0 = m.y(r) + m.y(w) + HALF_UNIT
+    if tracing {
+        m.say_nl("@ transition line ")
+        m.unum(k)
+        m.say(", from ")
+        m.print_true(x0, y0 - HALF_UNIT, octant)
+    }
+    let forward = m.right_type(r) > k
+    if forward { k += 1; w = m.link(w) } else { k -= 1; w = m.knil(w) }
+    let x1 = m.x(r) + m.x(w)
+    let y1 = m.y(r) + m.y(w) + HALF_UNIT
+    if forward != e.dual && y1 != y0 { m.envelope_line(mut e, x0, y0, x1, y1) }
+    if tracing {
+        m.say(" to ")
+        m.print_true(x1, y1 - HALF_UNIT, octant)
+        m.fresh_line()
+    }
+    e.column = floor_unscaled(x1 - XY_CORR[octant])
+    e.row = (floor_unscaled(y1 - Y_CORR[octant]) - bottom).to_u64()
+    e.note()
+}
+
+@overflow(wrap) fn Meta.envelope_line(mut m: Meta, mut e: Envelope, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let corr = Y_CORR[e.octant]
+    let below = floor_scaled(y0 - corr)
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let left = y1 - corr - below
+    if left < ONE { return }
+    let y = ONE - (y0 - below)
+    loop {
+        if e.dual { e.note() }
+        let tx = m.mul_frac(dx, m.div_frac(y, dy))
+        if compare_products(tx, dy, dx, y) + XY_CORR[e.octant] > 0 { tx -= 1 }
+        e.column = floor_unscaled(x0 + tx)
+        if !e.dual { e.note() }
+        left -= ONE
+        if left < ONE {
+            if e.dual { e.row += 1; e.note() }
+            return
+        }
+        e.row += 1
+        y += ONE
+    }
+}

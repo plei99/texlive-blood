@@ -1,0 +1,472 @@
+/// Font metrics that a program makes: the commands that describe them and the TFM file they go to.
+namespace metapost
+
+@derive(Copy, Eq) enum Tag { None, Ligature, List, Extensible }
+
+/// What is known of one character. `skip` is the last step waiting for a local label.
+@derive(Copy) struct CharInfo {
+    exists: bool = false, width: Num = ZERO, height: Num = ZERO, depth: Num = ZERO, italic: Num = ZERO
+    tag: Tag = .None, rest: u64 = 0, skip: u64 = NO_LABEL
+}
+
+/// A step of a ligature program; `skip` is `STOP_FLAG` for the last one.
+@derive(Copy) struct Step { skip: u64 = 0, next: u64 = 0, op: u64 = 0, rest: u64 = 0 }
+
+/// Where in the program a character's steps start.
+@derive(Copy) struct Label { at: i64, char: u64 }
+
+struct Metrics {
+    chars: Vec<CharInfo> = Vec.filled(256, CharInfo {}), first: u64 = 255, last: u64 = 0
+    steps: Vec<Step> = [], kerns: Vec<Num> = [], recipes: Vec<[u64; 4]> = [], params: Vec<Num> = [], header: Vec<u8> = Vec.filled(8, 0)
+    labels: Vec<Label> = [], left_label: u64 = NO_LABEL
+    // how large a dimension may be, and how many were larger
+    limit: Num = ZERO, changed: u64 = 0
+}
+
+const NO_LABEL: u64 = 0xFFFFFFFF
+const STOP_FLAG: u64 = 128
+/// Marks a kern in a step.
+const KERN_STEP: u64 = 128
+/// The code that stands for the invisible character at the left of a word.
+const LEFT_BOUNDARY: u64 = 256
+
+/// A dimension of the character being shipped out, cut back if it is enormous.
+fn Mp.tfm_check(mut m: Mp, q: u64) -> Num needs { Io } {
+    let v = m.par(q)
+    if m.less(m.abs(v), m.k.f_half) { return v }
+    let name = std.text.from_utf8_lossy(m.text(m.internals[q].name))
+    m.put_get_error("Enormous $name has been reduced", ["Font metric dimensions must be less than 2048pt."])
+    let most = m.nudge(m.k.f_half, -1)
+    if m.on(q) { most } else { m.neg(most) }
+}
+
+/// Keeps the dimensions of the character that is about to be shipped out.
+fn Mp.set_char_info(mut m: Mp) needs { Io } {
+    let c = (m.rounded(m.par(CHAR_CODE)) % 256).to_u8().to_u64()
+    m.metrics.first = std.num.min(m.metrics.first, c)
+    m.metrics.last = std.num.max(m.metrics.last, c)
+    if !m.metrics.chars[c].exists { for _ in 0..4 { m.usage.take(SPARE_VALUE) } }
+    m.metrics.chars[c].exists = true
+    m.metrics.chars[c].width = m.tfm_check(CHAR_WD)
+    m.metrics.chars[c].height = m.tfm_check(CHAR_HT)
+    m.metrics.chars[c].depth = m.tfm_check(CHAR_DP)
+    m.metrics.chars[c].italic = m.tfm_check(CHAR_IC)
+}
+
+/// Reads a character code: a number or a string of one character.
+fn Mp.get_code(mut m: Mp) -> u64 needs { Io } {
+    m.get_x_next()
+    m.scan_expression()
+    if m.cur_type == KNOWN {
+        let c = m.rounded(m.exp_num())
+        if c >= 0 && c < 256 { return c.to_u64() }
+    } else if m.cur_type == STRING && m.length(m.exp_node()) == 1 { return m.text(m.exp_node())[0].to_u64() }
+    m.replace_exp("Invalid code has been replaced by 0", ["I was looking for a number between 0 and 255, or for a", "string of length 1. Didn't find it; will use 0 instead."], ZERO)
+    0
+}
+
+fn Mp.set_tag(mut m: Mp, c: u64, tag: Tag, rest: u64) needs { Io } {
+    let old = m.metrics.chars[c].tag
+    if old == .None {
+        m.metrics.chars[c].tag = tag
+        m.metrics.chars[c].rest = rest
+        if tag == .Ligature { m.metrics.labels.push(Label { at: rest.to_i64(), char: c }) }
+        return
+    }
+    let who = if c > ' ' && c < 127 { std.text.from_utf8_lossy([c.to_u8()]) } else if c == LEFT_BOUNDARY { "||" } else { "code $c" }
+    let what = match old { .Ligature => "in a ligtable", .List => "in a charlist", _ => "extensible" }
+    m.put_get_error("Character $who is already $what", ["It's not legal to label a character more than once.", "So I'll not change anything just now."])
+}
+
+fn Mp.do_tfm_command(mut m: Mp, what: u64) needs { Io } {
+    match what {
+        CHAR_LIST_CODE => {
+            let c = m.get_code()
+            while m.cur.cmd == COLON { let next = m.get_code(); m.set_tag(c, .List, next); c = next }
+        }
+        LIG_TABLE_CODE => m.do_lig_table()
+        EXTENSIBLE_CODE => {
+            let n = m.metrics.recipes.len()
+            if n == 256 { m.fatal_error("too many extensible recipes") }
+            let c = m.get_code()
+            m.set_tag(c, .Extensible, n)
+            let recipe: [u64; 4] = [0; 4]
+            for i in 0u64..4 {
+                if m.cur.cmd != (if i == 0 { COLON } else { COMMA }) {
+                    let what = if i == 0 { ":" } else { "," }
+                    m.back_error("Missing $what has been inserted", ["I'm processing `extensible c: t,m,b,r'."])
+                }
+                recipe[i] = m.get_code()
+            }
+            m.metrics.recipes.push(recipe)
+        }
+        _ => m.set_font_values(what == HEADER_BYTE_CODE)
+    }
+}
+
+/// As many kerns or parameters as a TFM file has room for.
+const TFM_LIMIT: u64 = 32510
+
+/// `headerbyte` and `fontdimen`: a place, a colon and the values from there on.
+fn Mp.set_font_values(mut m: Mp, header: bool) needs { Io } {
+    m.get_x_next()
+    m.scan_expression()
+    if m.cur_type != KNOWN || m.less(m.exp_num(), m.k.half) {
+        m.disp_err(0)
+        m.put_get_error("Improper location", ["I was looking for a known, positive number.", "For safety's sake I'll ignore the present command."])
+        return
+    }
+    let j = m.rounded(m.exp_num()).to_u64()
+    if m.cur.cmd != COLON { m.missing(":", ["A colon should follow a headerbyte or fontinfo location."]) }
+    loop {
+        if header {
+            let c = m.get_code().to_u8()
+            while j > m.metrics.header.len() { m.metrics.header.push(0) }
+            m.metrics.header[j - 1] = c
+        } else {
+            if j > TFM_LIMIT { m.fatal_error("too many fontdimens") }
+            while j > m.metrics.params.len() { m.metrics.params.push(ZERO) }
+            m.get_x_next()
+            m.scan_expression()
+            if m.cur_type != KNOWN { m.replace_exp("Improper font parameter", ["I'm zeroing this one. Proceed, with fingers crossed."], ZERO) }
+            m.metrics.params[j - 1] = m.exp_num()
+        }
+        j += 1
+        if m.cur.cmd != COMMA { return }
+    }
+}
+
+fn Mp.do_lig_table(mut m: Mp) needs { Io } {
+    // a `skipto` needs a step to belong to
+    let started = false
+    loop {
+        m.get_x_next()
+        if m.cur.cmd == SKIP_TO && started { m.do_skip(); return }
+        let c = LEFT_BOUNDARY
+        if m.cur.cmd == BCHAR_LABEL { m.cur.cmd = COLON } else { m.back_input(); c = m.get_code() }
+        if m.cur.cmd == COLON || m.cur.cmd == DOUBLE_COLON { m.do_label(c, m.cur.cmd == DOUBLE_COLON); continue }
+        if m.cur.cmd == LIG_KERN_TOKEN { m.add_step(c); started = true } else {
+            m.back_error("Illegal ligtable step", ["I was looking for `=:' or `kern' here."])
+            m.metrics.steps.push(Step { skip: STOP_FLAG + 1 })
+        }
+        let n = m.metrics.steps.len()
+        if m.cur.cmd == COMMA { continue }
+        if m.metrics.steps[n - 1].skip < STOP_FLAG { m.metrics.steps[n - 1].skip = STOP_FLAG }
+        return
+    }
+}
+
+/// `skipto`: the last step is followed by the one after a later local label.
+fn Mp.do_skip(mut m: Mp) needs { Io } {
+    let c = m.get_code()
+    let n = m.metrics.steps.len()
+    let waiting = m.metrics.chars[c].skip
+    if waiting != NO_LABEL && n - waiting > 128 { m.skip_error(waiting); waiting = NO_LABEL }
+    m.metrics.steps[n - 1].skip = if waiting == NO_LABEL { 0 } else { n - waiting - 1 }
+    m.metrics.chars[c].skip = n - 1
+}
+
+fn Mp.do_label(mut m: Mp, c: u64, local: bool) needs { Io } {
+    let n = m.metrics.steps.len()
+    if !local {
+        if c == LEFT_BOUNDARY { m.metrics.left_label = n } else { m.set_tag(c, .Ligature, n) }
+        return
+    }
+    let at = m.metrics.chars[c].skip
+    if at == NO_LABEL { return }
+    m.metrics.chars[c].skip = NO_LABEL
+    loop {
+        let back = m.metrics.steps[at].skip
+        if n - at > 128 { m.skip_error(at); return }
+        m.metrics.steps[at].skip = n - at - 1
+        if back == 0 { return }
+        at -= back
+    }
+}
+
+fn Mp.skip_error(mut m: Mp, at: u64) needs { Io } {
+    m.complain("Too far to skip", ["At most 127 lig/kern steps can separate skipto1 from 1::."])
+    m.cancel_skips(at)
+}
+
+/// Makes the steps that wait for the same local label as `at` the last ones.
+fn Mp.cancel_skips(mut m: Mp, from: u64) {
+    let at = from
+    loop {
+        let back = m.metrics.steps[at].skip
+        m.metrics.steps[at].skip = STOP_FLAG
+        if back == 0 { return }
+        at -= back
+    }
+}
+
+/// Reads a ligature or a kern with character `c`.
+fn Mp.add_step(mut m: Mp, c: u64) needs { Io } {
+    let op = m.cur.held()
+    if op < 128 { let rest = m.get_code(); m.metrics.steps.push(Step { next: c, op, rest }); return }
+    m.get_x_next()
+    m.scan_expression()
+    if m.cur_type != KNOWN { m.replace_exp("Improper kern", ["The amount of kern should be a known numeric value.", "I'm zeroing this one. Proceed, with fingers crossed."], ZERO) }
+    let v = m.exp_num()
+    let k: u64 = 0
+    while k < m.metrics.kerns.len() && !m.same(m.metrics.kerns[k], v) { k += 1 }
+    if k == m.metrics.kerns.len() {
+        if k == TFM_LIMIT { m.fatal_error("too many TFM kerns") }
+        m.metrics.kerns.push(v)
+    }
+    m.metrics.steps.push(Step { next: c, op: KERN_STEP + k / 256, rest: k % 256 })
+}
+
+/// One kind of dimension after near values were made equal: the values the file will list, for each
+/// character the number of its value, and by how much a value moved.
+struct Squeezed { values: Vec<Num>, index: Vec<u64>, moved: Num }
+
+/// How many intervals of length `d` cover the sorted `values`, and the least that would cover fewer.
+fn Mp.min_cover(mut m: Mp, values: Vec<Num>, d: Num) -> (u64, Num) {
+    let (n, least) = (0u64, m.k.inf)
+    let p: u64 = 0
+    while p < values.len() {
+        n += 1
+        let low = values[p]
+        let high = m.add(low, d)
+        while p < values.len() && !m.greater(values[p], high) { p += 1 }
+        let gap = m.sub(if p < values.len() { values[p] } else { m.k.f_four }, low)
+        if m.less(gap, least) { least = gap }
+    }
+    (n, least)
+}
+
+/// Makes at most `most` different values of those in `of`, one for each character that exists.
+/// With `keep_zero`, 0 needs no place in the list.
+fn Mp.squeeze(mut m: Mp, of: Vec<Option<Num>>, most: u64, keep_zero: bool) -> Squeezed {
+    let sorted: Vec<Num> = []
+    for o in of {
+        if o is .Some(v) && !(keep_zero && m.zero(v)) {
+            let i = sorted.len()
+            while i > 0 && m.less(v, sorted[i - 1]) { i -= 1 }
+            if i == 0 || m.less(sorted[i - 1], v) { sorted.insert(i, v) catch { _ => () } }
+        }
+    }
+    let (n, least) = m.min_cover(sorted, ZERO)
+    let excess = if n > most { n - most } else { 0 }
+    let d = ZERO
+    if excess > 0 {
+        loop {
+            d = least
+            let (k, next) = m.min_cover(sorted, m.twice(d))
+            least = next
+            if k <= most { break }
+        }
+        loop {
+            let (k, next) = m.min_cover(sorted, d)
+            if k <= most { break }
+            d = next
+        }
+    }
+    let out = Squeezed { values: [], index: Vec.filled(of.len(), 0), moved: ZERO }
+    let ends: Vec<Num> = []
+    let p: u64 = 0
+    while p < sorted.len() {
+        let low = sorted[p]
+        let high = m.add(low, d)
+        let v = low
+        if p + 1 < sorted.len() && !m.greater(sorted[p + 1], high) {
+            loop {
+                p += 1
+                excess -= 1
+                if excess == 0 { high = low; d = ZERO }
+                if p + 1 == sorted.len() || m.greater(sorted[p + 1], high) { break }
+            }
+            v = m.add(low, m.halve(m.sub(sorted[p], low)))
+            out.moved = m.larger(out.moved, m.sub(sorted[p], v))
+        }
+        out.values.push(v)
+        ends.push(sorted[p])
+        p += 1
+    }
+    for c in 0..of.len() {
+        if of[c] is .Some(v) && !(keep_zero && m.zero(v)) {
+            let i: u64 = 0
+            while m.less(ends[i], v) { i += 1 }
+            out.index[c] = i + 1
+        }
+    }
+    out
+}
+
+/// Squeezes the dimension that internal quantity `q` sets, and warns if that moved it noticeably.
+fn Mp.squeeze_dimension(mut m: Mp, q: u64) -> Squeezed needs { Io } {
+    let of: Vec<Option<Num>> = [
+        if !c.exists { .None } else { .Some(match q { CHAR_WD => c.width, CHAR_HT => c.height, CHAR_DP => c.depth, _ => c.italic }) } for c in m.metrics.chars
+    ]
+    let s = m.squeeze(of, match q { CHAR_WD => 255, CHAR_IC => 63, _ => 15 }, q != CHAR_WD)
+    if !m.less(s.moved, m.k.tfm_warn_threshold) {
+        m.say_nl("(some ")
+        m.print(m.internals[q].name)
+        m.say(" values had to be adjusted by as much as ")
+        m.print_num(s.moved)
+        m.say("pt)")
+    }
+    s
+}
+
+fn Mp.fix_design_size(mut m: Mp) needs { Io } {
+    let d = m.par(DESIGN_SIZE)
+    if m.less(d, m.k.unity) || !m.less(d, m.k.f_half) {
+        if !m.zero(d) { m.say_nl("(illegal design size has been changed to 128pt)") }
+        d = m.int(128)
+        m.internals[DESIGN_SIZE].value = d
+    }
+    if m.metrics.header[4..8] == [0u8; 4] {
+        let v = m.to_scaled(d)
+        m.metrics.header[4] = (v / 1048576).to_u8()
+        m.metrics.header[5] = (v / 4096).to_u8()
+        m.metrics.header[6] = (v / 16).to_u8()
+        m.metrics.header[7] = (v % 16 * 16).to_u8()
+    }
+    let part = m.over(d, 2097152)
+    let limit = m.nudge(m.times(d, 16), -1)
+    limit = m.sub(limit, part)
+    m.metrics.limit = if m.less(limit, m.k.f_half) { limit } else { m.nudge(m.k.f_half, -1) }
+}
+
+/// A dimension in units of the design size, as the file has it.
+fn Mp.dimen_out(mut m: Mp, x: Num) -> i64 needs { Io } {
+    let v = x
+    if m.greater(m.abs(x), m.metrics.limit) {
+        m.metrics.changed += 1
+        v = if m.positive(x) { m.metrics.limit } else { m.neg(m.metrics.limit) }
+    }
+    v = m.times(v, 16)
+    m.to_scaled(m.div_scaled(v, m.par(DESIGN_SIZE)))
+}
+
+/// Computes a check sum from the codes and the widths, unless the font gives one.
+fn Mp.fix_check_sum(mut m: Mp, widths: Squeezed) needs { Io } {
+    if m.metrics.header[0..4] != [0u8; 4] { return }
+    let (low, high) = (m.metrics.first.to_i64(), m.metrics.last.to_i64())
+    let sum: [i64; 4] = [low, high, low, high]
+    let mods: [i64; 4] = [255, 253, 251, 247]
+    for k in m.metrics.first..m.metrics.last + 1 {
+        if !m.metrics.chars[k].exists { continue }
+        let x = m.dimen_out(widths.values[widths.index[k] - 1]) + (k.to_i64() + 4) * 0x400000
+        for i in 0u64..4 { sum[i] = (sum[i] + sum[i] + x) % mods[i] & 255 }
+    }
+    for i in 0u64..4 { m.metrics.header[i] = sum[i].to_u8() }
+}
+
+fn put_2(mut out: Vec<u8>, x: u64) { out.push((x >> 8).to_u8()); out.push(x.to_u8()) }
+fn put_4(mut out: Vec<u8>, x: i64) { let v = x.to_u32(); out.push((v >> 24).to_u8()); out.push((v >> 16).to_u8()); out.push((v >> 8).to_u8()); out.push(v.to_u8()) }
+
+/// Writes the metrics.
+fn Mp.write_tfm(mut m: Mp, widths: Squeezed) needs { Io } {
+    let heights = m.squeeze_dimension(CHAR_HT)
+    let depths = m.squeeze_dimension(CHAR_DP)
+    let italics = m.squeeze_dimension(CHAR_IC)
+    m.internals[FONTMAKING].value = ZERO
+    if !m.named { m.open_log_file() }
+    let name = FileName { name: m.job_name.clone(), ext: ".tfm" }
+    let file = Sink {}
+    let path = ""
+    loop {
+        if m.open_out(mut file, name.joined()) is .Some(p) { path = p; break }
+        name = m.prompt_file_name(name, "file name for font metrics", ".tfm")
+    }
+    let out: Vec<u8> = []
+    let lh = (m.metrics.header.len() + 3) / 4
+    if m.metrics.first > m.metrics.last { m.metrics.first = 1 }
+    let (low, high) = (m.metrics.first, m.metrics.last)
+    let boundary = m.rounded(m.par(BOUNDARY_CHAR))
+    let has_boundary = boundary >= 0 && boundary <= 255
+    let (offset, long) = m.reach_labels(if has_boundary { 1 } else { 0 })
+    if m.metrics.left_label != NO_LABEL {
+        let at = m.metrics.left_label + offset
+        m.metrics.steps.push(Step { skip: 255, next: 0, op: at / 256, rest: at % 256 })
+    }
+    let steps = m.metrics.steps.len() + offset
+    let sizes: [u64; 4] = [widths.values.len() + 1, heights.values.len() + 1, depths.values.len() + 1, italics.values.len() + 1]
+    let (nk, ne, np) = (m.metrics.kerns.len(), m.metrics.recipes.len(), m.metrics.params.len())
+    let codes = high + 1 - low
+    for n in [6 + lh + codes + sizes[0] + sizes[1] + sizes[2] + sizes[3] + steps + nk + ne + np, lh, low, high, sizes[0], sizes[1], sizes[2], sizes[3], steps, nk, ne, np] { put_2(mut out, n) }
+    for k in 0..4 * lh { out.push(m.metrics.header.get(k) ?? 0) }
+    for k in low..high + 1 {
+        let c = m.metrics.chars[k]
+        if !c.exists { put_4(mut out, 0); continue }
+        out.push(widths.index[k].to_u8())
+        out.push((heights.index[k] * 16 + depths.index[k]).to_u8())
+        out.push((italics.index[k] * 4 + match c.tag { .None => 0, .Ligature => 1, .List => 2, .Extensible => 3 }).to_u8())
+        out.push(c.rest.to_u8())
+    }
+    m.metrics.changed = 0
+    for list in [widths.values.clone(), heights.values.clone(), depths.values.clone(), italics.values.clone()] {
+        put_4(mut out, 0)
+        for v in list { put_4(mut out, m.dimen_out(v)) }
+    }
+    for k in 0u64..256 {
+        if m.metrics.chars[k].skip == NO_LABEL { continue }
+        m.say_nl("(local label ")
+        m.unum(k)
+        m.say(":: was missing)")
+        m.cancel_skips(m.metrics.chars[k].skip)
+    }
+    m.put_steps(mut out, offset, if has_boundary { .Some(boundary.to_u8()) } else { .None }, long)
+    for k in 0..nk { put_4(mut out, m.dimen_out(m.metrics.kerns[k])) }
+    for r in m.metrics.recipes { for c in r { out.push(c.to_u8()) } }
+    for k in 0..np {
+        let v = m.metrics.params[k]
+        // the slant is a number, not a dimension
+        if k > 0 { put_4(mut out, m.dimen_out(v)) } else if m.less(m.abs(v), m.k.f_half) { put_4(mut out, m.to_scaled(v) * 16) } else {
+            m.metrics.changed += 1
+            put_4(mut out, if m.positive(v) { 0x7FFFFFFF } else { 0 - 0x7FFFFFFF })
+        }
+    }
+    if m.metrics.changed > 0 {
+        if m.metrics.changed == 1 { m.say_nl("(a font metric dimension") } else { m.say_nl("("); m.unum(m.metrics.changed); m.say(" font metric dimensions") }
+        m.say(" had to be decreased)")
+    }
+    if m.on(TRACING_STATS) {
+        let nl = m.metrics.steps.len() - if m.metrics.left_label != NO_LABEL { 1 } else { 0 }
+        m.log.waiting.push_str("\n \n(You used ${sizes[0]}w,${sizes[1]}h,${sizes[2]}d,${sizes[3]}i,${nl}l,${nk}k,${ne}e,${np}p metric file positions)")
+    }
+    m.say_nl("Font metrics written on ")
+    m.say(path)
+    m.print_char('.')
+    file.waiting = move out
+    file.close()
+    (move file).end()
+}
+
+/// A character can only point at one of the first 256 steps; labels further on are reached by way of extra
+/// steps at the start. Gives how many of those there must be, and if they are for that; `offset` is how
+/// many there are anyway.
+fn Mp.reach_labels(mut m: Mp, given: u64) -> (u64, bool) {
+    let offset = given
+    let long = false
+    let k = m.metrics.labels.len()
+    if k > 0 && m.metrics.labels[k - 1].at + offset.to_i64() > 255 {
+        offset = 0
+        long = true
+        loop {
+            // labels at the same step share the way there
+            let here = m.metrics.labels[k - 1].at
+            while k > 0 && m.metrics.labels[k - 1].at == here { k -= 1; m.metrics.chars[m.metrics.labels[k].char].rest = offset }
+            offset += 1
+            if k == 0 || offset.to_i64() + m.metrics.labels[k - 1].at < 256 { break }
+        }
+    }
+    if offset > 0 { while k > 0 { k -= 1; m.metrics.chars[m.metrics.labels[k].char].rest += offset } }
+    (offset, long)
+}
+
+fn Mp.put_steps(mut m: Mp, mut out: Vec<u8>, offset: u64, boundary: Option<u8>, long: bool) {
+    if !long && boundary is .Some(b) { out.push(255); out.push(b); put_2(mut out, 0) } else {
+        let k = m.metrics.labels.len()
+        for _ in 0..offset {
+            let at = m.metrics.labels[k - 1].at
+            if boundary is .Some(b) { out.push(255); out.push(b) } else { out.push(254); out.push(0) }
+            put_2(mut out, at.to_u64() + offset)
+            while k > 0 && m.metrics.labels[k - 1].at >= at { k -= 1 }
+        }
+    }
+    for s in m.metrics.steps { out.push(s.skip.to_u8()); out.push(s.next.to_u8()); out.push(s.op.to_u8()); out.push(s.rest.to_u8()) }
+}

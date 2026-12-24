@@ -49,6 +49,8 @@ RUNS = {
     'gsftopk': ('tfm', ['-t S', 'S 600']),
     'mf-nowin': ('mf', ['-interaction=nonstopmode \\mode:=ljfour;input F', '-interaction=nonstopmode \\mode:=proof;mag:=2;input F']),
     'mpost': ('mp', ['-interaction=nonstopmode F', '-interaction=nonstopmode -s prologues=3 F']),
+    'pmpost': ('mp', ['-interaction=nonstopmode F']),
+    'upmpost': ('mp', ['-interaction=nonstopmode -s prologues=3 F']),
     'pk2bm': ('pk', ['-c 65 F', '-b -c 65 F', '-h -c 97 F', '-W80 -H80 -c 65 F']),
 }
 

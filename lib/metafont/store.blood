@@ -1,0 +1,278 @@
+/// The arena every token, variable, path and equation lives in, and Knuth's allocator over it.
+///
+/// A node is named by the index of its first word; 0 names no node. One-word nodes hold one symbolic
+/// token each; they sit at the top of the arena and grow down. All others sit at the bottom and grow up.
+namespace metafont
+
+/// What the engine asks of the system.
+pub bundle Io = { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, host.Darwin }
+
+/// Two halves. `a` holds a type and a name type, or `info`; `b` holds a link. A number fills both.
+@derive(Copy) struct Word { a: u32 = 0, b: u32 = 0 }
+
+/// Marks a free node.
+const EMPTY: u64 = 0xFFFFFFF
+/// More than any node needs; asks the allocator only to tidy up.
+const TIDY: u64 = 0x40000000
+
+// Permanent nodes: a pen that is one point, the ends of lists that hold sorted keys, spare values.
+const NULL_COORDS: u64 = 0
+const NULL_PEN: u64 = 3
+const DEP_HEAD: u64 = 13
+const ZERO_VAL: u64 = 15
+const TEMP_VAL: u64 = 17
+const END_ATTR: u64 = 17
+const INF_VAL: u64 = 19
+const BAD_VARDEF: u64 = 21
+const FIRST_NODE: u64 = 23
+
+/// The key of the node that ends every list of edges.
+const SENTINEL_KEY: u64 = 0x0FFFFFFF
+
+const TOKEN_SIZE: u64 = 2
+const VALUE_SIZE: u64 = 2
+
+@inline fn Meta.link(m: Meta, p: u64) -> u64 { m.mem[p].b.to_u64() }
+@inline fn Meta.info(m: Meta, p: u64) -> u64 { m.mem[p].a.to_u64() }
+@inline fn Meta.set_link(mut m: Meta, p: u64, x: u64) { m.mem[p].b = x.to_u32() }
+@inline fn Meta.set_info(mut m: Meta, p: u64, x: u64) { m.mem[p].a = x.to_u32() }
+@inline fn Meta.typ(m: Meta, p: u64) -> u64 { (m.mem[p].a & 0xFFFF).to_u64() }
+@inline fn Meta.name_type(m: Meta, p: u64) -> u64 { (m.mem[p].a >> 16).to_u64() }
+@inline fn Meta.set_typ(mut m: Meta, p: u64, x: u64) { m.mem[p].a = m.mem[p].a & 0xFFFF0000 | x.to_u32() }
+@inline fn Meta.set_name_type(mut m: Meta, p: u64, x: u64) { m.mem[p].a = m.mem[p].a & 0xFFFF | x.to_u32() << 16 }
+/// Sets a node's type and name type.
+@inline fn Meta.set_kind(mut m: Meta, p: u64, typ: u64, name: u64) { m.mem[p].a = (typ | name << 16).to_u32() }
+
+/// The number that fills word `p`.
+@inline fn Meta.at(m: Meta, p: u64) -> i64 { let w = m.mem[p]; (w.a.to_u64() | w.b.to_u64() << 32).to_i64() }
+@inline fn Meta.put(mut m: Meta, p: u64, x: i64) { m.mem[p] = Word { a: x.to_u32(), b: (x >> 32).to_u32() } }
+
+/// The value of a token or variable node.
+@inline @overflow(wrap) fn Meta.value(m: Meta, p: u64) -> i64 { m.at(p + 1) }
+@inline @overflow(wrap) fn Meta.set_value(mut m: Meta, p: u64, x: i64) { m.put(p + 1, x) }
+/// The same where the value is a node or a string.
+@inline @overflow(wrap) fn Meta.held(m: Meta, p: u64) -> u64 { m.at(p + 1).to_u64() }
+@inline @overflow(wrap) fn Meta.hold(mut m: Meta, p: u64, x: u64) { m.put(p + 1, x.to_i64()) }
+
+// Three one-word nodes at the very top: the ends of lists that are being built, and of those of edges.
+@inline fn Meta.hold_head(m: Meta) -> u64 { m.mem_top - 2 }
+@inline fn Meta.temp_head(m: Meta) -> u64 { m.mem_top - 1 }
+@inline fn Meta.sentinel(m: Meta) -> u64 { m.mem_top }
+
+/// True for a one-word node.
+@inline fn Meta.is_single(m: Meta, p: u64) -> bool { p >= m.hi_mem }
+
+/// A new one-word node with no link.
+@inline fn Meta.get_avail(mut m: Meta) -> u64 needs { Io } {
+    let p = m.avail
+    if p == 0 { return m.more_avail() }
+    m.avail = m.link(p)
+    m.set_link(p, 0)
+    m.dyn_used += 1
+    p
+}
+
+/// A one-word node that holds `info`.
+@inline fn Meta.single(mut m: Meta, info: u64) -> u64 needs { Io } {
+    let p = m.get_avail()
+    m.mem[p] = Word { a: info.to_u32(), b: 0 }
+    p
+}
+
+@inline(never) fn Meta.more_avail(mut m: Meta) -> u64 needs { Io } {
+    let p: u64 = 0
+    if m.mem_end < m.mem_max { m.mem_end += 1; p = m.mem_end } else {
+        m.hi_mem -= 1
+        p = m.hi_mem
+        if m.hi_mem <= m.lo_mem_max {
+            m.runaway()
+            m.overflow("main memory size", (m.mem_max + 1).to_i64())
+        }
+    }
+    m.set_link(p, 0)
+    m.dyn_used += 1
+    p
+}
+
+@inline fn Meta.free_avail(mut m: Meta, p: u64) {
+    m.set_link(p, m.avail)
+    m.avail = p
+    m.dyn_used -= 1
+}
+
+/// Frees a list of one-word nodes.
+@overflow(wrap) fn Meta.flush_list(mut m: Meta, p: u64) {
+    if p < m.hi_mem || p == m.mem_top { return }
+    m.dyn_used -= splice(mut m.mem.slice_mut(0, m.mem.len()), p, m.hi_mem, m.mem_top, m.avail)
+    m.avail = p
+}
+
+/// Links the last one-word node from `p` on to `after`, and counts them.
+@overflow(wrap) fn splice(mut mem: [Word], p: u64, low: u64, top: u64, after: u64) -> u64 {
+    let q = p
+    let n: u64 = 1
+    loop {
+        let r = mem[q].b.to_u64()
+        if r < low || r == top { break }
+        q = r
+        n += 1
+    }
+    mem[q].b = after.to_u32()
+    n
+}
+
+/// Frees a list of nodes of one or two words.
+fn Meta.flush_node_list(mut m: Meta, from: u64) {
+    let p = from
+    while p != 0 {
+        let q = p
+        p = m.link(p)
+        if m.is_single(q) { m.free_avail(q) } else { m.free_node(q, 2) }
+    }
+}
+
+/// A new node of `s` words, found by going around the ring of free nodes.
+@inline fn Meta.get_node(mut m: Meta, s: u64) -> u64 needs { Io } {
+    let f = first_fit(mut m.mem.slice_mut(0, m.mem.len()), m.rover, s)
+    if f.node == 0 { return m.get_node_slowly(f.rover, s) }
+    m.rover = f.rover
+    m.var_used += s
+    f.node
+}
+
+@inline(never) fn Meta.get_node_slowly(mut m: Meta, rover: u64, s: u64) -> u64 needs { Io } {
+    m.rover = rover
+    if s == TIDY { return EMPTY }
+    if !m.grow_low() { m.overflow("main memory size", (m.mem_max + 1).to_i64()) }
+    m.get_node(s)
+}
+
+/// A node that was found, or 0, and where the next search starts.
+@derive(Copy) struct Fit { node: u64, rover: u64 }
+
+/// Finds `s` words in the ring from `rover` on, joining neighbours on the way.
+@overflow(wrap) fn first_fit(mut mem: [Word], rover: u64, s: u64) -> Fit {
+    let start = rover
+    let p = rover
+    loop {
+        let q = p + mem[p].a.to_u64()
+        while mem[q].b == 0xFFFFFFF {
+            let ring = mem[q + 1]
+            if q == start { start = ring.b.to_u64() }
+            mem[ring.b.to_u64() + 1].a = ring.a
+            mem[ring.a.to_u64() + 1].b = ring.b
+            q += mem[q].a.to_u64()
+        }
+        // a request to tidy asks for more than there can be
+        if q > p + s + 1 {
+            mem[p].a = (q - s - p).to_u32()
+            mem[q - s].b = 0
+            return Fit { node: q - s, rover: p }
+        }
+        let ring = mem[p + 1]
+        if q == s + p && ring.b.to_u64() != p {
+            mem[ring.b.to_u64() + 1].a = ring.a
+            mem[ring.a.to_u64() + 1].b = ring.b
+            mem[p].b = 0
+            return Fit { node: p, rover: ring.b.to_u64() }
+        }
+        mem[p].a = (q - p).to_u32()
+        p = ring.b.to_u64()
+        if p == start { return Fit { node: 0, rover: start } }
+    }
+}
+
+/// Moves the boundary of the low part of the arena up.
+@overflow(wrap) fn Meta.grow_low(mut m: Meta) -> bool {
+    if m.lo_mem_max + 2 >= m.hi_mem || m.lo_mem_max + 2 > EMPTY { return false }
+    let top = if m.hi_mem - m.lo_mem_max >= 1998 { m.lo_mem_max + 1000 } else { m.lo_mem_max + 1 + (m.hi_mem - m.lo_mem_max) / 2 }
+    if top > EMPTY { top = EMPTY }
+    let q = m.lo_mem_max
+    let last = m.info(m.rover + 1)
+    m.set_link(last + 1, q)
+    m.set_info(m.rover + 1, q)
+    m.mem[q + 1] = Word { a: last.to_u32(), b: m.rover.to_u32() }
+    m.mem[q] = Word { a: (top - q).to_u32(), b: 0xFFFFFFF }
+    m.lo_mem_max = top
+    m.mem[top] = Word {}
+    m.rover = q
+    true
+}
+
+@inline fn Meta.free_node(mut m: Meta, p: u64, s: u64) {
+    release(mut m.mem.slice_mut(0, m.mem.len()), m.rover, p, s)
+    m.var_used -= s
+}
+
+/// Puts the `s` words at `p` into the ring, in front of `rover`.
+@overflow(wrap) fn release(mut mem: [Word], rover: u64, p: u64, s: u64) {
+    let q = mem[rover + 1].a
+    mem[p] = Word { a: s.to_u32(), b: 0xFFFFFFF }
+    mem[p + 1] = Word { a: q, b: rover.to_u32() }
+    mem[rover + 1].a = p.to_u32()
+    mem[q.to_u64() + 1].b = p.to_u32()
+}
+
+/// Sorts the ring of free nodes by address, for a compact base file.
+fn Meta.sort_avail(mut m: Meta) needs { Io } {
+    let _ = m.get_node(TIDY)
+    let p = m.link(m.rover + 1)
+    m.set_link(m.rover + 1, EMPTY)
+    let old = m.rover
+    while p != old {
+        if p < m.rover {
+            let q = p
+            p = m.link(q + 1)
+            m.set_link(q + 1, m.rover)
+            m.rover = q
+        } else {
+            let q = m.rover
+            while m.link(q + 1) < p { q = m.link(q + 1) }
+            let r = m.link(p + 1)
+            m.set_link(p + 1, m.link(q + 1))
+            m.set_link(q + 1, p)
+            p = r
+        }
+    }
+    p = m.rover
+    while m.link(p + 1) != EMPTY {
+        let next = m.link(p + 1)
+        m.set_info(next + 1, p)
+        p = next
+    }
+    m.set_link(p + 1, m.rover)
+    m.set_info(m.rover + 1, p)
+}
+
+/// Makes one free node of all the memory between the permanent nodes and the one-word nodes.
+fn Meta.clear_store(mut m: Meta) {
+    m.rover = FIRST_NODE
+    m.lo_mem_max = std.num.min(m.hi_mem - 1, EMPTY + m.rover)
+    m.mem[m.rover] = Word { a: (m.lo_mem_max - m.rover).to_u32(), b: 0xFFFFFFF }
+    m.mem[m.rover + 1] = Word { a: m.rover.to_u32(), b: m.rover.to_u32() }
+    m.mem[m.lo_mem_max] = Word {}
+}
+
+/// Sets up an empty arena of `size` words, for a run without a base file.
+fn Meta.init_store(mut m: Meta, size: u64) {
+    m.mem_top = size - 1
+    m.mem_max = m.mem_top
+    m.mem = Vec.filled(size, Word {})
+    m.rover = FIRST_NODE
+    m.lo_mem_max = m.rover + 1000
+    m.mem[m.rover] = Word { a: 1000, b: 0xFFFFFFF }
+    m.mem[m.rover + 1] = Word { a: m.rover.to_u32(), b: m.rover.to_u32() }
+    m.mem_end = m.mem_top
+    m.hi_mem = m.mem_top - 2
+    m.var_used = FIRST_NODE
+    m.dyn_used = 3
+    // these keys are larger than any other
+    m.set_info(END_ATTR + 2, LAST_KEY)
+    m.put(INF_VAL + 1, FRAC_FOUR)
+    m.set_info(m.sentinel(), SENTINEL_KEY)
+    for k in 1u64..9 { m.set_info(NULL_PEN + k, 1) }
+    m.set_link(DEP_HEAD, DEP_HEAD)
+    m.set_link(DEP_HEAD + 1, 0)
+    m.set_info(DEP_HEAD + 1, DEP_HEAD)
+    m.set_name_type(TEMP_VAL, CAPSULE)
+}
