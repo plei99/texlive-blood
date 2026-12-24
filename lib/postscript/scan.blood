@@ -1,0 +1,380 @@
+/// The first reading of the document: which pages to print, which characters they need, and how many pages fit the
+/// printer's memory at a time.
+namespace postscript
+
+/// What things cost in the printer's memory.
+const OVERHEAD: i64 = 30000
+const FONT_COST: i64 = 298
+const PS_FONT_COST: i64 = 1100
+const PS_CHAR_COST: i64 = 20
+const CHAR_COST: i64 = 15
+const BIG_CHAR_COST: i64 = 43
+
+/// The characters of a font that a section uses.
+@derive(Copy) struct Use { font: u64, chars: CharSet, included: bool }
+
+/// Pages that are printed together, with all their fonts sent before.
+struct Section { start: u64, pages: i64, uses: Vec<Use> }
+
+@derive(Copy) struct Frame { place: Span, font: Option<u64>, numbers: Option<u64> }
+
+/// How deep virtual fonts may use each other.
+const DEPTH: u64 = 50
+
+/// The bytes that follow the movements, from right1 (143) on.
+const MOVES: [i64; 28] = [1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4]
+
+@derive(Copy, Eq) enum Fits { No, Yes, Hardly }
+
+/// Reads the start of the document.
+fn Job.read_preamble(mut j: Job, noting: bool) fails { Quit } {
+    j.r.seek(0)
+    if j.r.byte() != 247 { fail j.tell.fatal(if j.r.cut { CUT } else { "Bad DVI file: first byte not preamble" }) }
+    if j.r.byte() != 2 { fail j.tell.fatal(if j.r.cut { CUT } else { "Bad DVI file: id byte not 2" }) }
+    let u = j.units
+    u.num = j.r.signed(4).to_f64()
+    u.den = j.r.signed(4).to_f64()
+    let mag = j.r.signed(4).to_f64()
+    match j.o.scale { .None => u.mag = mag, .Some(s) => { if !s.1 { u.mag = u.mag * mag / 1000.0 } } }
+    u.across = u.num * j.o.dpi.to_f64() * u.mag / (u.den * 254000000.0)
+    u.down = u.num * j.o.v_dpi.to_f64() * u.mag / (u.den * 254000000.0)
+    u.design = ((u.den / 7227.0) / 1048576.0) * (25400000.0 / u.num)
+    u.slack = 1 + (j.o.dpi.to_f64() / (72270.0 * u.across)).to_i32().to_i64()
+    j.units = u
+    let n = j.r.byte()
+    let from = j.r.at
+    j.r.skip(n)
+    if j.r.cut { fail j.tell.fatal(CUT) }
+    if noting { return }
+    let end = std.bytes.find_byte(j.r.b, from, j.r.at, 0)
+    j.comment = j.r.b[from..end].to_vec()
+    if j.tell.quiet { return }
+    j.tell.note("'")
+    j.tell.err.push_bytes(j.comment)
+    j.tell.note("' -> ${j.o.output}\n")
+}
+
+/// Reads what may stand between pages, up to a command that means something.
+fn Job.next_command(mut j: Job) -> i64 fails { Quit } {
+    loop {
+        let c = j.r.byte()
+        if c >= 239 && c <= 242 { let n = j.r.whole(c - 238); j.r.skip(n) }
+        else if c >= 243 && c <= 246 { j.define_font(c - 242)? }
+        else if c != 138 || j.r.cut {
+            if j.r.cut { fail j.tell.fatal(CUT) }
+            return c
+        }
+    }
+}
+
+fn Job.expect_page(mut j: Job, c: i64) fails { Quit } { if c != 139 { fail j.tell.fatal("Bad DVI file: expected bop") } }
+
+fn Job.is_chosen(j: Job, page: i64) -> bool {
+    if j.o.even_only && page % 2 != 0 || j.o.odd_only && page % 2 == 0 { return false }
+    if !j.o.by_list { return true }
+    for (low, high) in j.o.ranges { if page >= low && page <= high { return true } }
+    false
+}
+
+/// Which pages are wanted, counted while they are read.
+struct Choice { first: i64 = -1, last: i64 = -1, started: bool = false, count: i64 = 0 }
+
+fn is_place(p: Option<Place>, page: i64) -> bool { match p { .Some(q) => q.page == page, .None => false } }
+
+/// Reads up to the first wanted page.
+fn Job.find_start(mut j: Job, mut w: Choice, noting: bool) needs { Io } fails { Quit } {
+    w.started = j.o.first is .None
+    loop {
+        let c = j.next_command()?
+        if c == 248 { fail j.tell.fatal("End of document before first specified page") }
+        j.expect_page(c)?
+        j.page_at = j.r.at
+        if !noting && j.tell.shows(SHOW_PAGES) { j.tell.note("bop at ${j.page_at}\n") }
+        j.page = j.r.signed(4)
+        w.count += 1
+        let number = if j.o.by_position { w.count } else { j.page }
+        if !w.started && is_place(j.o.first, number) {
+            w.first += 1
+            if j.o.first is .Some(p) { if w.first == p.seq { w.started = true } }
+        }
+        let is_last = is_place(j.o.last, number)
+        if w.started && j.is_chosen(j.page) { return }
+        if is_last { w.last += 1 }
+        j.r.skip(40)
+        j.skip_page(noting)?
+    }
+}
+
+/// Whether the page just read is the last one that is wanted.
+fn Job.is_done(j: Job, mut w: Choice, number: i64) -> bool {
+    let .Some(p) = j.o.last else { return false }
+    if p.page != number { return false }
+    w.last += 1
+    w.last == p.seq
+}
+
+/// Notes the characters of all wanted pages without loading bitmaps, so that only the needed ones are loaded later.
+fn Job.note_pages(mut j: Job) needs { Io } fails { Quit } {
+    j.read_preamble(true)?
+    let w = Choice {}
+    j.find_start(mut w, true)?
+    let left = j.o.max_pages
+    j.r.skip(40)
+    while left > 0 {
+        if j.is_chosen(j.page) { let _ = j.scan_page(true)?; left -= 1 } else { j.skip_page(true)? }
+        if j.is_done(mut w, if j.o.by_position { w.count } else { j.page }) { left = -1 }
+        let c = j.next_command()?
+        if c == 248 { break }
+        j.expect_page(c)?
+        j.page = j.r.signed(4)
+        j.r.skip(40)
+        w.count += 1
+    }
+}
+
+/// Reads all wanted pages, and divides them into sections.
+fn Job.scan_pages(mut j: Job) -> Vec<Section> needs { Io } fails { Quit } {
+    j.read_preamble(false)?
+    let w = Choice {}
+    j.find_start(mut w, false)?
+    let sections: Vec<Section> = []
+    let left = j.o.max_pages
+    let c: i64 = 139
+    while left > 0 && c != 248 {
+        for i in 0..j.fonts.len() { j.fonts[i].selected = false; if j.fonts[i].load == .Real { j.fonts[i].page = CharSet {}; j.fonts[i].section = CharSet {} } }
+        j.font_memory = j.o.memory - OVERHEAD
+        if j.font_memory <= 1000 { fail j.tell.fatal("Too little VM in printer") }
+        j.page_count = 0
+        j.r.seek(j.page_at)
+        j.page = j.r.signed(4)
+        j.r.skip(40)
+        let start = j.page_at
+        let used: i64 = 0
+        while left > 0 {
+            let fits = Fits.Yes
+            if j.is_chosen(j.page) {
+                fits = j.scan_page(false)?
+                if fits == .No { break }
+                j.page_count += 1
+                left -= 1
+            } else { j.skip_page(false)? }
+            used = j.o.memory - j.font_memory - OVERHEAD
+            let number = if j.o.by_position { w.count } else { j.page }
+            w.count += 1
+            if j.is_done(mut w, number) { left = -1 }
+            if j.o.reverse { start = j.page_at }
+            for i in 0..j.fonts.len() {
+                if j.fonts[i].load != .Real { continue }
+                if j.fonts[i].there_now { j.fonts[i].there_before = true; j.fonts[i].there_now = false }
+                j.fonts[i].section.join(j.fonts[i].page)
+                j.fonts[i].page = CharSet {}
+            }
+            c = j.next_command()?
+            if c == 248 { break }
+            j.expect_page(c)?
+            j.page_at = j.r.at
+            if j.tell.shows(SHOW_PAGES) { j.tell.note("bop at ${j.page_at}\n") }
+            j.page = j.r.signed(4)
+            j.r.skip(40)
+            if fits == .Hardly || j.o.section_size != 0 && j.page_count >= j.o.section_size { break }
+        }
+        if j.page_count == 0 { continue }
+        if j.tell.shows(SHOW_PAGES) { j.tell.note("Have a section: ${j.page_count} pages at $start fontmem $used\n") }
+        sections.push(Section { start, pages: j.page_count, uses: j.uses_of_section() })
+    }
+    if j.o.reverse { sections.reverse() }
+    sections
+}
+
+/// The fonts that the section uses, from the last one defined to the first.
+fn Job.uses_of_section(mut j: Job) -> Vec<Use> {
+    let uses: Vec<Use> = []
+    let i = j.fonts.len()
+    while i > 0 {
+        i -= 1
+        if j.fonts[i].load != .Real || !j.fonts[i].selected { continue }
+        uses.push(Use { font: i, chars: j.fonts[i].section, included: j.fonts[i].there_before })
+        j.fonts[i].there_now = false
+        j.fonts[i].there_before = false
+    }
+    uses
+}
+
+/// Reads over a page that isn't wanted, for its fonts and specials.
+fn Job.skip_page(mut j: Job, noting: bool) needs { Io } fails { Quit } {
+    if j.tell.shows(SHOW_PAGES) { j.tell.note("Skipping page ${j.page}\n") }
+    j.colors.start_page(j.r.at)
+    loop {
+        let c = j.r.byte()
+        if j.r.cut { fail j.tell.fatal(CUT) }
+        if c == END { return }
+        if c < 128 || c >= 171 && c < 235 { continue }
+        if c >= 143 && c <= 170 { j.r.skip(MOVES[(c - 143).to_u64()]) }
+        else if c <= 131 { j.r.skip(c - 127) }
+        else if c == 132 || c == 137 { j.r.skip(8) }
+        else if c <= 136 { j.r.skip(c - 132) }
+        else if c >= 235 && c <= 238 { j.r.skip(c - 234) }
+        else if c >= 239 && c <= 242 { let n = j.special_size(c)?; j.note_special(n, false, noting)? }
+        else if c >= 243 && c <= 246 { j.define_font(c - 242)? }
+        else if c == 255 && !j.o.no_ptex { j.r.skip(1) }
+        else if c == 139 || c >= 247 { fail j.tell.fatal("DVI file contains unexpected command ($c)") }
+    }
+}
+
+fn Job.special_size(mut j: Job, c: i64) -> i64 fails { Quit } {
+    let n = j.r.whole(c - 238)
+    if n > 1073741323 { fail j.tell.fatal("Integer overflow in predospecial") }
+    n
+}
+
+/// The font with this number, in the document or in a virtual font.
+fn Job.numbered(j: Job, numbers: Option<u64>, n: i64) -> Option<u64> {
+    match numbers { .None => j.numbers.find(n), .Some(f) => j.fonts[f].locals.find(n) }
+}
+
+/// Makes sure that a font is loaded, and counts what it costs. Says whether there is memory left.
+fn Job.select(mut j: Job, i: u64, noting: bool) -> bool needs { Io } fails { Quit } {
+    if noting {
+        if j.fonts[i].load != .No || j.load_resident(i)? || j.load_virtual(i)? { return true }
+        j.fonts[i].load = .Noted
+        return true
+    }
+    if j.fonts[i].load == .No || j.fonts[i].load == .Noted { j.load(i)? }
+    if j.fonts[i].selected { return true }
+    j.fonts[i].selected = true
+    if j.fonts[i].load == .Real { j.font_memory -= if j.fonts[i].entry is .Some(_) { PS_FONT_COST } else { FONT_COST + j.fonts[i].limit + (if j.fonts[i].loaded_dpi != j.fonts[i].dpi { 48 } else { 0 }) } }
+    j.font_memory > j.page_cost || j.page_count == 0
+}
+
+/// Counts what a character costs if it is new in the section. Says whether there is memory left.
+fn Job.use_char(mut j: Job, i: u64, code: i64) -> bool fails { Quit } {
+    let c = code.to_u64()
+    if c < 256 {
+        if j.fonts[i].page.has(c) || j.fonts[i].section.has(c) { return true }
+    } else {
+        while j.fonts[i].others.len() <= c / 64 { j.fonts[i].others.push(0) }
+        if j.fonts[i].others[c / 64] >> (c % 64) & 1 == 1 { return true }
+    }
+    let cost: i64 = 0
+    if j.fonts[i].entry is .Some(_) { cost = PS_CHAR_COST }
+    else {
+        let g = j.fonts[i].glyph(code)
+        if !g.drawn { return j.font_memory > j.page_cost || j.page_count == 0 }
+        if j.o.compress && !g.repacked { g = j.repack(g)?; j.fonts[i].glyphs[c] = g }
+        let box = bounds(j.r.b, g)
+        cost = CHAR_COST + (if g.big { BIG_CHAR_COST } else { 0 }) + (if j.o.compress { big_quad(j.r.b, box.at) } else { box.height.wrapping_mul((box.width + 7) >> 3) })
+    }
+    if c < 256 { j.fonts[i].page.add(c) } else { j.fonts[i].others[c / 64] |= 1 << (c % 64) }
+    j.font_memory -= cost
+    j.font_memory > j.page_cost || j.page_count == 0
+}
+
+/// Packs a character the way the printer can undo; its packet moves to the end.
+fn Job.repack(mut j: Job, g: Glyph) -> Glyph fails { Quit } {
+    let box = bounds(j.r.b, g)
+    let rows = j.unpacked(g, box)?
+    let at = j.r.b.len()
+    for i in g.at.to_u64()..box.at { j.r.b.push(j.r.b[i]) }
+    let length_at = j.r.b.len()
+    for _ in 0..4 { j.r.b.push(0) }
+    if rows.len() > 0 { j.r.b = compress(std.mem.take(mut j.r.b), rows, ((box.width + 7) / 8).to_u64()) }
+    let length = (j.r.b.len() - length_at - 4).to_u32()
+    for k in 0u64..4 { j.r.b[length_at + k] = (length >> (24 - 8 * k).to_u32()).to_u8() }
+    if j.tell.shows(SHOW_REPACKING) {
+        j.tell.note("PK ${g.size.to_u64() + 1} bytes, unpacked ${rows.len()}, compressed ${length.to_u64() + (if g.big { 0 } else { 5 })}\n")
+    }
+    Glyph { at: at.to_u32(), size: (j.r.b.len() - at).to_u32(), repacked: true, ..g }
+}
+
+fn Job.unpacked(mut j: Job, g: Glyph, box: Bounds) -> Vec<u8> fails { Quit } {
+    unpack(j.r.b, g, box) catch { BadBits { why } => { fail j.tell.fatal(why) } }
+}
+
+/// Reads a page for its fonts and characters.
+fn Job.scan_page(mut j: Job, noting: bool) -> Fits needs { Io } fails { Quit } {
+    let me = if noting { "pscanpage" } else { "scanpage" }
+    if j.tell.shows(SHOW_PAGES) { j.tell.note("${if noting { "PPrescanning" } else { "Scanning" }} page ${j.page}\n") }
+    if !noting { if j.first_page == 0 { j.first_page = j.r.at }; j.page_cost = 0 }
+    j.colors.start_page(j.r.at)
+    let frames: Vec<Frame> = []
+    let font: Option<u64> = .None
+    let numbers: Option<u64> = .None
+    loop {
+        let c = j.r.byte()
+        if c >= 128 {
+            if j.r.cut { fail j.tell.fatal(CUT) }
+            if c == END {
+                let .Some(back) = frames.try_pop() else { break }
+                j.r.back_to(back.place)
+                font = back.font
+                numbers = back.numbers
+                continue
+            }
+            if c >= 171 && c <= 238 {
+                let n = if c < 235 { c - 171 } else { j.font_number(c - 234) }
+                font = j.numbered(numbers, n)
+                let .Some(f) = font else {
+                    if !noting { j.tell.flush(); std.sys.Stdio.write_out("Font number $n not found\n") catch { _ => {} } }
+                    fail j.tell.fatal("no font selected")
+                }
+                if !j.select(f, noting)? { return .No }
+                continue
+            }
+            if c >= 143 && c <= 170 { j.r.skip(MOVES[(c - 143).to_u64()]); continue }
+            if c >= 239 && c <= 242 { let n = j.special_size(c)?; j.note_special(n, true, noting)?; continue }
+            if c >= 243 && c <= 246 { j.define_font(c - 242)?; continue }
+            if c == 138 || c == 141 || c == 142 { continue }
+            if c == 132 || c == 137 { j.r.skip(8); continue }
+            if c == 255 && !j.o.no_ptex { j.r.skip(1); continue }
+            if c > 135 || c == 131 || j.o.no_ptex && (j.o.no_omega && (c == 129 || c == 134)) { fail j.tell.fatal("DVI file contains unexpected command ($c)") }
+            if j.o.no_ptex && (c == 130 || c == 135) { fail j.tell.fatal("DVI file contains unexpected pTeX command ($c)") }
+        }
+        let code = if c < 128 { c } else { j.r.whole(if c < 133 { c - 127 } else { c - 132 }) }
+        let .Some(f) = font else { fail j.tell.fatal("Bad DVI file: no font selected") }
+        let load = j.fonts[f].load
+        let fallback = load == .Virtual && j.fonts[f].family == .Ptex && !j.o.no_ptex
+        if code >= j.fonts[f].limit && !fallback { let name = j.fonts[f].name.clone(); fail j.tell.fatal("[$me] invalid char $code from font $name") }
+        if load == .Noted { j.fonts[f].noted.add(code.to_u64()); continue }
+        if load == .Real {
+            if noting { continue }
+            j.page_cost += 1
+            if !j.use_char(f, code)? { return .No }
+            continue
+        }
+        if frames.len() == DEPTH - 1 { fail j.tell.fatal("virtual recursion stack overflow") }
+        let g = j.fonts[f].glyph(code)
+        let first = j.fonts[f].locals.first
+        if !g.drawn {
+            if !fallback {
+                j.tell.note("Wrong char code: ${hex_code(code, 4, true)}\n")
+                fail j.tell.fatal("a non-existent virtual character is being used; check vf/tfm files")
+            }
+            let .Some(other) = first else { continue }
+            if j.tell.shows(SHOW_FONTS) { j.tell.note("We will fallback pTeX vf:${j.fonts[f].name} to ${j.metrics_kind(other)}:${j.fonts[other].name}\n") }
+            if !j.select(other, noting)? { return .No }
+            continue
+        }
+        frames.push(Frame { place: j.r.place(), font, numbers })
+        j.r.enter(g)
+        numbers = font
+        font = first
+        if first is .Some(other) { if !j.select(other, noting)? { return .No } }
+    }
+    if noting || j.font_memory > j.page_cost { return .Yes }
+    if j.page_count > 0 { return .No }
+    j.tell.note("Page ${j.page} may be too complex to print\n")
+    .Hardly
+}
+
+fn Job.font_number(mut j: Job, bytes: i64) -> i64 { let n = j.r.whole(bytes); if bytes == 4 { n.to_i32().to_i64() } else { n } }
+
+fn Job.metrics_kind(j: Job, i: u64) -> str { if j.fonts[i].load == .Real && j.fonts[i].family == .Omega { "ofm" } else { "tfm" } }
+
+/// A number in base 16 with at least `width` digits.
+fn hex_code(n: i64, width: u64, upper: bool) -> str {
+    let out = ""
+    let digits: [u8] = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let i: u64 = 8
+    while i > 0 { i -= 1; let d = (n >> (4 * i).to_i64() & 15).to_u64(); if d > 0 || i < width || !out.is_empty() { out.push(text_of(digits[d..d + 1])) } }
+    out
+}

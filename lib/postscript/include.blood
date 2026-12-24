@@ -1,0 +1,203 @@
+/// Copying files into the output: headers, fonts and figures.
+namespace postscript
+
+const NEWLINE: i64 = 10
+const DENIED: str = "\nNote that an absolute path or a relative path with .. are denied in -R2 mode."
+
+/// What a copied file is called in the comments around it.
+@derive(Copy, Eq) enum Part { ProcSet, Font, Document, Silent }
+
+fn Job.show_path(mut j: Job, path: str) { if !j.tell.quiet { j.tell.progress("<$path>", path.len(), path.len() + 2) } }
+
+/// Copies a figure, or what a command gives if that is allowed.
+fn Job.include(mut j: Job, name: str, command: bool) needs { Io } fails { Quit } {
+    let data: Option<Vec<u8>> = .None
+    let why = ""
+    if command {
+        if j.files.trust == .Open {
+            j.tell.flush()
+            data = host.bytes_from(name)
+            why = "Execution of <$name> failed "
+        } else { why = "Secure mode is ${if j.files.trust == .Closed { "2" } else { "1" }} so execute <$name> will not run" }
+    } else {
+        data = j.files.open(mut j.tell, .Pict, name)?
+        if data is .None { data = j.files.open(mut j.tell, .TexPsHeader, name)? }
+        why = "Could not find figure file $name; continuing.${if j.files.trust == .Closed { DENIED } else { "" }}"
+    }
+    let .Some(b) = data else { j.failed = true; j.tell.error(why); return }
+    let path = j.files.last.clone()
+    j.show_path(path)
+    j.copy_in(b, name, .Document, [], [])?
+}
+
+fn Job.send_headers(mut j: Job) needs { Io } fails { Quit } {
+    for i in 0..j.headers.list.len() {
+        let h = std.mem.take(mut j.headers.list[i].data)
+        let name = j.headers.list[i].name.clone()
+        if j.tell.shows(SHOW_HEADERS) { j.tell.note("Sending header file \"$name\"\n") }
+        j.show_path(j.headers.list[i].path.clone())
+        let font = j.headers.list[i].font.clone()
+        // Code that is meant for one copy only goes with the first.
+        let before = std.mem.take(mut j.headers.list[i].before)
+        let after = std.mem.take(mut j.headers.list[i].after)
+        let is_font = font is .Some(_) && !name.contains(".enc")
+        if j.o.hyper && name == "target.dct" { j.no_procset = true }
+        let part = if is_font { Part.Font } else if j.no_procset { Part.Silent } else { Part.ProcSet }
+        j.copy_in(h, if is_font { font ?? "" } else { name }, part, before, after)?
+        j.headers.list[i].data = h
+    }
+}
+
+/// Copies a file, with comments around it.
+fn Job.copy_in(mut j: Job, b: [u8], name: str, part: Part, before: [u8], after: [u8]) fails { Quit } {
+    if j.ink.column != 0 { j.ink.out.push('\n') }
+    let what = match part { .ProcSet => "ProcSet", .Font => "Font", .Document => "Document", .Silent => "" }
+    let comments = !j.o.no_comments && part != .Silent
+    if comments { j.ink.raw("%%Begin$what: $name${if part == .ProcSet { " 0 0" } else { "" }}\n") }
+    if before.len > 0 { j.ink.out.push_bytes(before); j.ink.raw("\n") }
+    let last = if b.len > 0 && b[0] == 0x80 { j.copy_font_file(b); 0 } else { j.copy_text(b)? }
+    if last != NEWLINE { j.ink.raw("\n") }
+    j.ink.column = 0
+    if after.len > 0 { j.ink.raw("\n"); j.ink.out.push_bytes(after) }
+    if comments { j.ink.raw("\n%%End$what\n") }
+}
+
+/// Copies a font file made of segments, with the binary ones in hexadecimal.
+fn Job.copy_font_file(mut j: Job, b: [u8]) {
+    let at: u64 = 0
+    while at < b.len {
+        if b[at] != 0x80 { j.tell.error("saw non-MSDOS header in MSDOS font file"); return }
+        let kind = if at + 1 < b.len { b[at + 1] } else { 0 }
+        if kind == 3 { return }
+        if kind != 1 && kind != 2 { j.tell.error("saw type other than 1, 2, or 3 in MS-DOS font file"); at += 2; continue }
+        if at + 6 > b.len { j.tell.error("premature EOF in MS-DOS font file"); return }
+        let length = b[at + 2].to_u64() | b[at + 3].to_u64() << 8 | b[at + 4].to_u64() << 16 | b[at + 5].to_u64() << 24
+        at += 6
+        let end = std.num.min(at + length, b.len)
+        if kind == 1 { for i in at..end {
+            if b[i] == '\r' { j.ink.out.push('\n') } else if b[i] != '\n' || i == at || b[i - 1] != '\r' { j.ink.out.push(b[i]) }
+        } }
+        else {
+            j.ink.out.push('\n')
+            for i in at..end {
+                j.ink.out.push(HEX[(b[i] >> 4).to_u64()])
+                j.ink.out.push(HEX[(b[i] & 15).to_u64()])
+                if (i - at) % 38 == 37 { j.ink.out.push('\n') }
+            }
+        }
+        at += length
+        if at > b.len { j.tell.error("premature EOF in MS-DOS font file") }
+    }
+}
+
+const TOO_SHORT: str = "premature end of file in binary section"
+
+fn le_quad(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24 }
+
+/// Copies text, or the PostScript part of an EPS file with a preview, with line ends made regular and control-D left out.
+/// Binary data that comments announce is copied as it is. Gives the last character, or `\n` if there is none.
+fn Job.copy_text(mut j: Job, b: [u8]) -> i64 fails { Quit } {
+    let at: u64 = 0
+    let end = b.len
+    if b.len >= 12 && b[0] == 0xc5 && b[1] == 0xd0 && b[2] == 0xd3 && b[3] == 0xc6 {
+        at = std.num.min(le_quad(b, 4), b.len)
+        let length = le_quad(b, 8)
+        if length > 0 { end = std.num.min(at + length, b.len) }
+    }
+    if at >= end { return NEWLINE }
+    // While the end of announced data is looked for, nothing is taken out.
+    let until = ""
+    let in_font = false
+    let last: i64 = NEWLINE
+    let first = at
+    while at < end {
+        let to = std.bytes.find_byte(b, at, end, '\n')
+        if !in_font { to = std.bytes.find_byte(b, if at == first && b[at] == '\r' { at + 1 } else { at }, to, '\r') }
+        let line = b[at..to]
+        let drop = j.o.strip_comments && until.is_empty() && line.len > 0 && line[0] == '%' && at + 1 < b.len && (b[at + 1] == '%' || b[at + 1] == '!')
+        if !drop { if in_font || std.bytes.find_byte(line, 0, line.len, 4) == line.len { j.ink.out.push_bytes(line) } else { for c in line { if c != 4 { j.ink.out.push(c) } } } }
+        if to == end { return b[to - 1].to_i64() }
+        last = NEWLINE
+        at = to + 1
+        if b[to] == '\r' && at < b.len && b[at] == '\n' { at += 1; if !drop { j.ink.out.push('\r') } }
+        let known = line[..std.num.min(line.len, 80)]
+        let is_font = known.starts_with("%%BeginFont:")
+        let is_binary = known.starts_with("%%BeginBinary:")
+        if is_font || is_binary || known.starts_with("%%BeginData:") {
+            if until.is_empty() && j.o.strip_comments { j.ink.out.push_bytes(known); j.ink.out.push('\n') }
+            in_font = is_font
+            if is_font { until = "%%EndFont" } else {
+                j.ink.out.push('\n')
+                let size = data_size(known)
+                until = if size is .Some(_) { "" } else if is_binary { "%%EndBinary" } else { "%%EndData" }
+                if size is .Some((n, lines)) {
+                    last = j.copy_data(b, mut at, n, lines)?
+                    if at > end { end = b.len }
+                    continue
+                }
+            }
+        } else if !until.is_empty() && known.starts_with(until) { until = ""; in_font = false }
+        if !drop { j.ink.out.push('\n') }
+    }
+    last
+}
+
+/// How much data a comment announces, and whether in lines. Gives nothing if it doesn't say, or for hexadecimal digits,
+/// of which the number is often wrong.
+fn data_size(line: [u8]) -> Option<(u64, bool)> {
+    let i = std.bytes.find_byte(line, 0, line.len, ':') + 1
+    i = after_blanks(line, i)
+    if i >= line.len || !type1.is_digit(line[i]) { return .None }
+    let n: u64 = 0
+    while i < line.len && type1.is_digit(line[i]) { n = std.num.min(n * 10 + (line[i] - '0').to_u64(), 1 << 40); i += 1 }
+    i = after_blanks(line, i)
+    if i < line.len && (line[i] | 32) == 'h' { return .None }
+    i = after_blanks(line, after_word(line, i))
+    .Some((n, line[i..].starts_with("lines") || line[i..].starts_with("Lines")))
+}
+
+/// Copies binary data, the comment that ends it, and the character after that. Gives the last character.
+fn Job.copy_data(mut j: Job, b: [u8], mut at: u64, size: u64, lines: bool) -> i64 fails { Quit } {
+    let from = at
+    if !lines { at += size; if at > b.len { j.ink.out.push_bytes(b[from..]); fail j.tell.fatal(TOO_SHORT) } }
+    else {
+        let feeds: u64 = 0
+        let returns: u64 = 0
+        while feeds < size && returns < size {
+            if at == b.len { j.ink.out.push_bytes(b[from..]); fail j.tell.fatal(TOO_SHORT) }
+            if b[at] == '\n' { feeds += 1 } else if b[at] == '\r' { returns += 1 }
+            at += 1
+        }
+        if returns == feeds + 1 && at < b.len && b[at] == '\n' { at += 1 }
+    }
+    // The line end that belongs to the data's end comment, if it comes first.
+    if at < b.len && b[at] == '\r' { at += 1; if at < b.len && b[at] == '\n' { at += 1 } }
+    else if at < b.len && b[at] == '\n' { at += 1 }
+    j.ink.out.push_bytes(b[from..at])
+    if at >= b.len || b[at] != '%' {
+        j.tell.error(" expected to see %%EndBinary at end of data; struggling on")
+        let start = at
+        loop {
+            if at >= b.len { j.ink.out.push_bytes(b[std.num.min(start, b.len)..]); fail j.tell.fatal(TOO_SHORT) }
+            if b[at] == '\r' || b[at] == '\n' || b[start..at + 1].ends_with("%%EndData") || b[start..at + 1].ends_with("%%EndBinary") { break }
+            at += 1
+        }
+        j.ink.out.push_bytes(b[start..at])
+        // A line end that comes instead of the comment is written twice.
+        if b[at] == '\r' || b[at] == '\n' {
+            j.ink.out.push(b[at])
+            if b[at] == '\r' && at + 1 < b.len { at += 1 }
+        }
+    }
+    let rest = at
+    while at < b.len && b[at] != '\n' && b[at] != '\r' { at += 1 }
+    if at == b.len { j.ink.out.push_bytes(b[rest..]); fail j.tell.fatal(TOO_SHORT) }
+    at += 1
+    if b[at - 1] == '\r' && at < b.len && b[at] == '\n' { at += 1 }
+    j.ink.out.push_bytes(b[rest..at])
+    // At the end of the file this has always written the number that stands for the end.
+    let c = if at < b.len { b[at] } else { 255 }
+    at += 1
+    if c != 4 { j.ink.out.push(c) }
+    if at > b.len { -1 } else { c.to_i64() }
+}

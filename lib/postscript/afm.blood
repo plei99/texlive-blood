@@ -1,0 +1,306 @@
+/// Adobe's font metrics: reading them, and giving their characters new codes.
+namespace postscript
+
+struct Ligature { next: str, makes: str, op: u64 = 0, at_boundary: bool = false }
+
+@derive(Copy) struct Box4 { llx: i64, lly: i64, urx: i64, ury: i64 }
+
+struct Kern { next: str, amount: i64 }
+
+struct Piece { name: str, x: i64 = 0, y: i64 = 0 }
+
+/// A character of the font. Ligatures and kerns are kept oldest first, but count newest first.
+struct Letter {
+    name: str
+    /// The code in the PostScript font, if it has one.
+    code: Option<u64> = .None
+    /// The first code TeX gives it, if any.
+    tex: Option<u64> = .None
+    width: i64 = -1
+    shape: Box4 = Box4 { llx: -1, lly: -1, urx: -1, ury: -1 }
+    ligatures: Vec<Ligature> = []
+    kerns: Vec<Kern> = []
+    /// Characters without kerns of their own that kern like this one.
+    alike: Vec<u64> = []
+    pieces: Vec<Piece> = []
+}
+
+/// How a font is to be changed, and what of it to write.
+@derive(Copy) pub struct Wishes {
+    pub extend: f32 = 1.0
+    pub slant: f32 = 0.0
+    pub small_caps: f32 = 0.8
+    pub all_octal: bool = false
+    pub keep_heights: bool = false
+    /// Only characters of the given encodings, nothing extra.
+    pub strict: bool = false
+}
+
+/// The input is beyond use; what is wrong has been said.
+@derive(Copy, Eq) pub enum Stop { Bad }
+
+/// The name of the character that stands for the edge of a word.
+const EDGE: str = "||"
+
+pub struct Metrics {
+    pub name: str = "Unknown"
+    scheme: str = "Unspecified"
+    angle: f32 = 0.0
+    fixed: bool = false
+    x_height: i64 = 400
+    space: i64 = 0
+    wishes: Wishes
+    /// The edge of a word comes first.
+    letters: Vec<Letter> = []
+    /// Where to find a name. The last of several namesakes counts, until `assign` has set the order right.
+    names: Map<str, u64> = Map.new()
+    /// The character at each code of the PostScript font.
+    slots: Vec<Option<u64>> = Vec.filled(256, .None)
+    /// The character at each code TeX uses.
+    codes: Vec<Option<u64>> = Vec.filled(256, .None)
+    /// The next code for the character at a code.
+    others: Vec<Option<u64>> = Vec.filled(256, .None)
+    /// The character that is the edge of a word for TeX.
+    edge: Option<u64> = .None
+    /// The input line being read, for messages.
+    line: Line = Line {}
+    pub err: Vec<u8> = []
+}
+
+/// One line of input. Anything but the visible characters of ASCII is white space.
+struct Line { text: Vec<u8> = [], at: u64 = 0, end: u64 = 0 }
+
+fn Line.new(text: [u8]) -> Line {
+    let end = std.bytes.find_byte(text, 0, text.len, 0)
+    Line { text: text[..end].to_vec(), at: 0, end }
+}
+
+fn visible(c: u8) -> bool { c > ' ' && c < 128 }
+
+fn Line.word(mut l: Line) -> str {
+    let from = l.at
+    while l.at < l.end && visible(l.text[l.at]) { l.at += 1 }
+    let word = std.text.from_utf8_lossy(l.text[from..l.at])
+    l.skip()
+    word
+}
+
+fn Line.skip(mut l: Line) { while l.at < l.end && !visible(l.text[l.at]) { l.at += 1 } }
+
+fn Line.peek(l: Line) -> u8 { if l.at < l.end { l.text[l.at] } else { 0 } }
+
+/// The lines of a file, which may end as they do on any system.
+struct Lines { data: Vec<u8>, at: u64 = 0 }
+
+const LONGEST_LINE: u64 = 1024
+
+/// Goes to the next line, if there is one.
+fn Metrics.next_line(mut m: Metrics, mut f: Lines) -> bool fails { Stop } {
+    let from = f.at
+    let size = f.data.len()
+    while f.at < size {
+        let c = f.data[f.at]
+        if f.at - from >= LONGEST_LINE { m.line.at = 0; fail m.stop("input line too long; perhaps input file is malformed?") }
+        f.at += 1
+        if c == '\n' { break }
+        if c == '\r' { if f.at < size && f.data[f.at] == '\n' { f.at += 1 }; break }
+    }
+    m.line = Line.new(f.data[from..f.at])
+    f.at > from
+}
+
+/// Complains, and shows how far the input line has been read.
+fn Metrics.complain(mut m: Metrics, what: str) {
+    m.err.push_str("$what\n")
+    if m.line.text.len() == 0 { return }
+    m.err.push_bytes(m.line.text)
+    m.err.push('\n')
+    for _ in 0..m.line.at { m.err.push(' ') }
+    m.err.push_str("^\n")
+}
+
+fn Metrics.stop(mut m: Metrics, what: str) -> Stop {
+    m.complain("! $what")
+    .Bad
+}
+
+fn Metrics.expect(mut m: Metrics, word: str) fails { Stop } {
+    if m.line.word() != word {
+        m.err.push_str("$word expected: ")
+        fail m.stop("syntax error")
+    }
+}
+
+fn Metrics.int(mut m: Metrics) -> i64 fails { Stop } {
+    let at: u64 = 0
+    match type1.scan_int(m.line.word(), mut at) { .Some(n) => n.to_i32().to_i64(), .None => { fail m.stop("integer expected") } }
+}
+
+/// Where a point goes when the font is extended and slanted.
+fn Metrics.moved(m: Metrics, x: i64, y: i64) -> i64 {
+    let to = (m.wishes.extend * x.to_f32() + m.wishes.slant * y.to_f32()).to_f64()
+    (if to >= 0.0 { std.f64.floor(to + 0.5) } else { std.f64.ceil(to - 0.5) }).to_i32().to_i64()
+}
+
+fn Metrics.find(m: Metrics, name: str) -> Option<u64> { m.names.get_cloned(name) }
+
+fn Metrics.add(mut m: Metrics, move l: Letter) -> u64 {
+    m.names.insert(l.name.clone(), m.letters.len())
+    m.letters.push(l)
+    m.letters.len() - 1
+}
+
+/// Reads a whole metric file.
+pub fn Metrics.read(mut m: Metrics, move data: Vec<u8>) fails { Stop } {
+    let _ = m.add(Letter { name: EDGE })
+    let f = Lines { data }
+    while m.next_line(mut f)? {
+        let word = m.line.word()
+        if word == "C" { m.read_letter()? }
+        else if word == "KPX" { m.read_kern()? }
+        else if word == "CC" { m.read_composite()? }
+        else if word == "FontName" { m.name = m.line.word() }
+        else if word == "EncodingScheme" { m.scheme = m.line.word() }
+        else if word == "XHeight" { m.x_height = m.int()? }
+        else if word == "IsFixedPitch" { m.fixed = m.line.peek() | 32 == 't' }
+        else if word == "ItalicAngle" {
+            let at: u64 = 0
+            m.angle = type1.scan_single(m.line.word(), mut at) ?? { fail m.stop("number expected") }
+        }
+    }
+    m.space = match (if m.find("space") is .Some(i) { Option.Some(i) } else { m.slots[32] }) { .Some(i) => m.letters[i].width, .None => m.moved(500, 0) }
+}
+
+fn Metrics.read_letter(mut m: Metrics) fails { Stop } {
+    let code = m.int()?
+    m.expect(";")?
+    m.expect("WX")?
+    let width = m.moved(m.int()?, 0)
+    m.expect(";")?
+    if m.line.peek() == 'W' && m.line.at + 1 < m.line.end && m.line.text[m.line.at + 1] == 'Y' {
+        m.expect("WY")?
+        let _ = m.int()?
+        m.expect(";")?
+    }
+    m.expect("N")?
+    let l = Letter { name: m.line.word(), width, code: if code >= 0 { .Some(code.to_u64()) } else { .None } }
+    m.expect(";")?
+    m.expect("B")?
+    let llx = m.int()?
+    let lly = m.int()?
+    let urx = m.int()?
+    let ury = m.int()?
+    // Negative heights or depths would break accents in formulas.
+    l.shape = Box4 { llx: m.moved(llx, lly), lly: std.num.min(lly, 0), urx: m.moved(urx, ury), ury: std.num.max(ury, 0) }
+    m.expect(";")?
+    while m.line.peek() == 'L' && !m.fixed {
+        m.expect("L")?
+        let next = m.line.word()
+        l.ligatures.push(Ligature { next, makes: m.line.word() })
+        m.expect(";")?
+    }
+    let i = m.add(l)
+    if code >= 0 && code < 256 { m.slots[code.to_u64()] = .Some(i) }
+}
+
+fn Metrics.read_kern(mut m: Metrics) fails { Stop } {
+    let .Some(i) = m.find(m.line.word()) else { m.complain("kern char not found"); return }
+    let next = m.line.word()
+    let amount = m.moved(m.int()?, 0)
+    m.letters[i].kerns.push(Kern { next, amount })
+}
+
+fn Metrics.read_composite(mut m: Metrics) fails { Stop } {
+    let .Some(i) = m.find(m.line.word()) else { fail m.stop("composite character name not found") }
+    let n = m.int()?
+    m.expect(";")?
+    let first = true
+    while n != 0 {
+        if m.line.word() != "PCC" { return }
+        let name = m.line.word()
+        if m.find(name) is .None { return }
+        let x = m.int()?
+        let y = m.int()?
+        if first { m.letters[i].pieces.clear(); first = false }
+        m.letters[i].pieces.push(Piece { name, x: m.moved(x, y), y })
+        m.expect(";")?
+        n -= 1
+    }
+}
+
+/// Gives the PostScript font the encoding `e`.
+pub fn Metrics.reencode(mut m: Metrics, e: Encoding) {
+    for s in mut m.slots { if s is .Some(i) { m.letters[i].code = .None }; s = .None }
+    for code in 0u64..256 {
+        if e.names[code] != ".notdef" { if m.find(e.names[code]) is .Some(i) { m.letters[i].code = .Some(code); m.slots[code] = .Some(i) } }
+    }
+    m.scheme = e.name.clone()
+}
+
+/// Whether a character can be set: it has a code, or is made of pieces.
+fn Letter.usable(l: Letter) -> bool { l.code is .Some(_) || l.pieces.len() > 0 }
+
+/// Gives every character the codes TeX is to use for it.
+fn Metrics.assign(mut m: Metrics, e: Encoding) {
+    for code in 0u64..256 {
+        if e.names[code] == ".notdef" { continue }
+        let .Some(i) = m.find(e.names[code]) else { continue }
+        if !m.letters[i].usable() { continue }
+        m.others[code] = m.letters[i].tex
+        m.letters[i].tex = .Some(code)
+        m.codes[code] = .Some(i)
+    }
+    if m.wishes.strict { return }
+    let last = m.letters.len()
+    for back in 0..last {
+        let i = last - 1 - back
+        if m.letters[i].tex is .Some(_) { continue }
+        let .Some(code) = m.letters[i].code else { continue }
+        if code < 256 && m.codes[code] is .None { m.letters[i].tex = .Some(code); m.codes[code] = .Some(i) }
+    }
+    // From now on the first of several namesakes counts.
+    for back in 0..last { m.names.insert(m.letters[last - 1 - back].name.clone(), last - 1 - back) }
+    m.fill_free_codes()
+    m.drop_broken()
+    m.turn_chains()
+}
+
+/// Puts the characters that have no code yet into free places, from 128 on.
+fn Metrics.fill_free_codes(mut m: Metrics) {
+    let free: u64 = 128
+    for i in 0..m.letters.len() {
+        if m.letters[i].tex is .Some(_) || !m.letters[i].usable() { continue }
+        while m.codes[free] is .Some(_) {
+            free = (free + 1) % 256
+            if free == 128 { return }
+        }
+        m.letters[i].tex = .Some(free)
+        m.codes[free] = .Some(i)
+    }
+}
+
+/// Takes out composite characters whose pieces have no code.
+fn Metrics.drop_broken(mut m: Metrics) {
+    for code in 0u64..256 {
+        let .Some(i) = m.codes[code] else { continue }
+        let .Some(at) = m.letters[i].tex else { continue }
+        let whole = true
+        for p in m.letters[i].pieces { if m.find(p.name) is .Some(k) && m.letters[k].tex is .Some(_) { continue }; whole = false }
+        if !whole { m.codes[at] = .None; m.letters[i].tex = .None }
+    }
+}
+
+/// Makes the first code of a character the lowest one: the chains were built from the end.
+fn Metrics.turn_chains(mut m: Metrics) {
+    for i in 0..m.letters.len() {
+        let .Some(code) = m.letters[i].tex else { continue }
+        let after: Option<u64> = .None
+        while m.others[code] is .Some(next) {
+            m.others[code] = after
+            after = .Some(code)
+            code = next
+        }
+        m.others[code] = after
+        m.letters[i].tex = .Some(code)
+    }
+}
