@@ -2,11 +2,11 @@
 """Build the hand-written programs (lib/, cmd/) and install them for testing.
 
 usage: make.py [--quick] [--source DIR] [BINARY...]     all of NAMES when none is named
-  --quick       no profile-guided step for the engine
+  --quick       no profile-guided step
   --source DIR  take lib/ and cmd/ from another checkout
 Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
-so that they find the same fonts and macros. The engine is built twice: the first build counts what the documents
-in tools/pgo do, the second is optimised for that.
+so that they find the same fonts and macros. The engine and METAFONT are built twice: the first build counts what the
+files in tools/pgo do, the second is optimised for that.
 """
 import os, re, shutil, subprocess, sys, tempfile
 
@@ -30,11 +30,13 @@ NAMES = {
     'texttools': '''autosp axohelp bg5conv bibtex8 cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
                   msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc upmendex vlna xml2pmx'''.split(),
     'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
+    'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp
+                   updvitomp'''.split(),
     'engine': 'tex initex etex pdftex pdfetex latex pdflatex'.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # program, arguments, whether the run makes a format
-RUNS = [
+RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
     ('pdftex', ['-ini', '-etex', '-progname=latex', '-jobname=latex', 'latex.ini']),
     ('tex', ['-fmt=plain', 'words']),
@@ -45,7 +47,16 @@ RUNS = [
     ('pdftex', ['-fmt=pdfplain', '-output-format=pdf', 'prose']),
     ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'article']),
     ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'report']),
-]
+], 'metafont': [
+    ('mf-nowin', ['-ini', r'\input mf; dump']),
+    *[('mf-nowin', ['-base=mf', '-progname=mf', r'\mode=%s; mag=%s; batchmode; input %s' % x]) for x in
+      (('supre', 3, 'cmbx12'), ('ljfour', 1, 'cmti9'), ('ljfour', 2, 'cmssdc10'), ('supre', 2, 'cmfib8'), ('cx', 1, 'cmcsc10'), ('proof', 1, 'cmsy7'))],
+    ('mpost', ['-interaction=batchmode', 'figures']),
+    ('mpost', ['-interaction=batchmode', '-s', 'outputformat="svg"', 'figures']),
+    ('mpost', ['-interaction=batchmode', '-numbersystem=double', 'figures']),
+    ('mpost', ['-interaction=batchmode', 'connections']),
+    ('mpost', ['-interaction=batchmode', 'garrigues']),
+]}
 
 
 def stage(name):
@@ -91,26 +102,27 @@ def install(out, where, names):
     return d
 
 
-def train(ws, tmp):
-    """Runs an instrumented engine on the training documents; gives the merged profile."""
+def train(name, ws, tmp):
+    """Runs an instrumented build on the training documents; gives the merged profile."""
     raw = os.path.join(tmp, 'raw')
-    out = os.path.join(tmp, 'engine')
-    compile(ws, 'engine', out, '--opt', 's', '--pgo', 'generate=' + raw)       # at the level the profile is used with
-    bins = install(out, 'gen', NAMES['engine'])
+    out = os.path.join(tmp, name)
+    compile(ws, name, out, '--opt', 's', '--pgo', 'generate=' + raw)       # at the level the profile is used with
+    bins = install(out, 'gen', NAMES[name])
     work = os.path.join(tmp, 'work')
     shutil.copytree(TRAIN, work)
     shutil.copy(os.path.join(RELEASE, 'texmf-dist/tex/plain/base/plain.tex'), work)
     for doc, kind in (('prose', 'plain'), ('report', 'latex')):
         with open(os.path.join(work, doc + '.tex'), 'w') as f:
             subprocess.run([sys.executable, os.path.join(TRAIN, 'prose.py'), kind], stdout=f, check=True)
-    for i, (prog, args) in enumerate(RUNS):
-        env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work)
+    for i, (prog, args) in enumerate(RUNS[name]):
+        env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work,
+                   TEX=os.path.join(RELEASE, 'bin/universal-darwin/tex'))       # for the labels of MetaPost
         p = subprocess.run([os.path.join(bins, prog)] + args, cwd=work, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
         if p.returncode:
             sys.exit('training run failed: %s %s\n%s' % (prog, ' '.join(args), p.stdout[-2000:]))
     tool = subprocess.run(['xcrun', '-f', 'llvm-profdata'], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
-    merged = os.path.join(ROOT, 'build/engine.profdata')
+    merged = os.path.join(ROOT, 'build/%s.profdata' % name)
     subprocess.run([tool, 'merge', '-o', merged] + [os.path.join(raw, f) for f in sorted(os.listdir(raw)) if f.endswith('.profraw')], check=True)
     return merged
 
@@ -128,8 +140,8 @@ def main(argv):
         ws = stage(name)
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as tmp:
             options = ['--opt', 's']
-            if name == 'engine':
-                options += ([] if '--quick' in argv else ['--pgo', 'use=' + train(ws, tmp)])
+            if name in RUNS:
+                options += ([] if '--quick' in argv else ['--pgo', 'use=' + train(name, ws, tmp)])
             out = os.path.join(tmp, name)
             compile(ws, name, out, *options)
             d = install(out, 'new', NAMES[name])
