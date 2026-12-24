@@ -32,7 +32,8 @@ NAMES = {
     'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp
                    updvitomp'''.split(),
-    'engine': 'tex initex etex pdftex pdfetex latex pdflatex'.split(),
+    'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
+                 uplatex-dev'''.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # program, arguments, whether the run makes a format
@@ -47,6 +48,10 @@ RUNS = {'engine': [
     ('pdftex', ['-fmt=pdfplain', '-output-format=pdf', 'prose']),
     ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'article']),
     ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'report']),
+    ('platex', ['-ini', '-etex', '-jobname=platex', 'platex.ini']),
+    ('uplatex', ['-ini', '-etex', '-jobname=uplatex', 'uplatex.ini']),
+    ('platex', ['-fmt=platex', 'japanese']),
+    ('uplatex', ['-fmt=uplatex', 'japanese']),
 ], 'metafont': [
     ('mf-nowin', ['-ini', r'\input mf; dump']),
     *[('mf-nowin', ['-base=mf', '-progname=mf', r'\mode=%s; mag=%s; batchmode; input %s' % x]) for x in
@@ -111,7 +116,7 @@ def train(name, ws, tmp):
     work = os.path.join(tmp, 'work')
     shutil.copytree(TRAIN, work)
     shutil.copy(os.path.join(RELEASE, 'texmf-dist/tex/plain/base/plain.tex'), work)
-    for doc, kind in (('prose', 'plain'), ('report', 'latex')):
+    for doc, kind in (('prose', 'plain'), ('report', 'latex'), ('japanese', 'japanese')):
         with open(os.path.join(work, doc + '.tex'), 'w') as f:
             subprocess.run([sys.executable, os.path.join(TRAIN, 'prose.py'), kind], stdout=f, check=True)
     for i, (prog, args) in enumerate(RUNS[name]):
@@ -123,7 +128,9 @@ def train(name, ws, tmp):
             sys.exit('training run failed: %s %s\n%s' % (prog, ' '.join(args), p.stdout[-2000:]))
     tool = subprocess.run(['xcrun', '-f', 'llvm-profdata'], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
     merged = os.path.join(ROOT, 'build/%s.profdata' % name)
-    subprocess.run([tool, 'merge', '-o', merged] + [os.path.join(raw, f) for f in sorted(os.listdir(raw)) if f.endswith('.profraw')], check=True)
+    # most documents are not Japanese: their runs count four times
+    subprocess.run([tool, 'merge', '-o', merged] + ['-weighted-input=%d,%s' % (1 if 'platex' in prog else 4, os.path.join(raw, '%d.profraw' % i))
+                                                    for i, (prog, _) in enumerate(RUNS[name])], check=True)
     return merged
 
 

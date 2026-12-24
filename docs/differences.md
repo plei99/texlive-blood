@@ -28,6 +28,25 @@ these groups.
 | `histretch` | One case reads uninitialised memory. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. |
 
+## Japanese TeXs (`ptex`, `eptex`, `uptex`, `euptex`, `platex`, `uplatex`)
+
+What the release does in these cases depends on stale or unrelated memory; here the value is the one it means to have.
+
+| Input | What the original does |
+|---|---|
+| `\/` after a Japanese character that came from an unboxed list | Reads the character code as a font. No correction here. |
+| A reversed box that begins with a baseline shift (`\TeXXeTstate=1`) | Adds the width of a rule set before. |
+| An insertion after the error about a box of another direction | Is split by a height that was never set. |
+| `\showbox` of a Latin character above 255 of an OFM font | Prints a control sequence name with that number. |
+| `\show` of an active Latin character of e-upTeX; match characters above 255 in messages | Print unrelated text. |
+| An error right after a Japanese character that was read again | The log shows the rest of an old input line. |
+| `\Uchar`, `\Ucharcat` with codes that EUC or Shift JIS does not have | Make tokens of categories 0 and 1. |
+| Math codes and `\delcode` of Latin characters above 255 | Are read from outside of the table. |
+| Improper discretionary lists with a kinsoku penalty | Links the rest of the list to a freed node. |
+| `^^` before a byte above 127 in a file name | Never ends. |
+
+A Japanese character takes one word of memory instead of two, so that memory figures differ.
+
 ## Versions
 
 - `upmendex` sorts with the system's ICU, so its log names another version of ICU. The index is the same.
