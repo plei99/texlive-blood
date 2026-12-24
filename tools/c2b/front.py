@@ -547,6 +547,7 @@ def parse_unit(cwd, args, path):
     u = Unit(os.path.normpath(os.path.join(cwd, path)))
     u.cwd = cwd
     state = ['', 0]
+    local = set()               # functions some declaration calls static: later ones need not repeat it
     for r in raw['inner']:
         n = slim(r, state)
         r.clear()
@@ -557,6 +558,8 @@ def parse_unit(cwd, args, path):
             add_typedef(u, n)
         elif k == 'FunctionDecl':
             name = n['name']
+            if n.get('storageClass') == 'static':
+                local.add(name)
             body = [c for c in n.get('inner', []) if c['kind'] == 'CompoundStmt']
             asm = [c for c in n.get('inner', []) if c['kind'] == 'AsmLabelAttr']
             if name not in u.protos or '()' in u.protos[name] or body:
@@ -564,7 +567,7 @@ def parse_unit(cwd, args, path):
             if body:
                 local_types(u, body[0])
                 u.funcs[name] = {
-                    'name': name, 'type': n['type'], 'static': n.get('storageClass') == 'static',
+                    'name': name, 'type': n['type'], 'static': name in local,
                     'inline': bool(n.get('inline')), 'body': body[0], 'pos': n.get('pos'),
                     'params': [c for c in n['inner'] if c['kind'] == 'ParmVarDecl'],
                     'noreturn': any('NoReturn' in c['kind'] for c in n['inner'])}

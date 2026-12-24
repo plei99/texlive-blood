@@ -269,14 +269,18 @@ class Package:
                     self.noreturn.add(name)
             for name, f in u.funcs.items():
                 if not f['static'] and not (f['inline'] and self.header(f, u)):
-                    if name in self.funcs:
+                    if name in self.funcs and name == 'main' and self.kind == 'lib':     # test programs
                         continue
+                    if name in self.funcs:
+                        raise Err('%s is defined in both %s and %s' % (name, self.funcs[name].unit.path, u.path))
                     self.funcs[name] = Sym(name, u.types.parse(f['type']), self.global_name(name, u), unit=u, f=f, key=name)
         for u in units:
             for name, v in u.vars.items():
                 if v['static'] or v['extern']:
                     continue
                 old = self.vars.get(name)
+                if old and old['init'] and v['init']:
+                    raise Err('%s is initialised in both %s and %s' % (name, old['unit'].path, u.path))
                 if old is None or (v['init'] and not old['init']) or (not old['init'] and '[]' in old['type']):
                     self.vars[name] = dict(v, unit=u, bname=old['bname'] if old else self.global_name(name, u))
 
@@ -933,15 +937,50 @@ def write(path, text):
         f.write(text)
 
 
+def c_entry(s):
+    """Parameter and return types, by value, of a translated function as C sees it."""
+    t = s.type
+    ps = [bt(x) for x in (t[2] or ())]
+    if t[1][0] == 'rec':
+        ps = ['u64'] + ps
+    if t[3]:
+        ps.append('u64')
+    return ps, 'v' if t[1][0] in ('void', 'rec') else t[1][1] if t[1][0] == 'struct' else bt(t[1])
+
+
+def direct_calls(p):
+    """Functions of matching type that an indirect call in this package may reach: op -> [(id, slot, call)].
+    A C entry point costs several thread-local lookups, so such calls look the function up instead."""
+    ops, n = {}, (p.base >> 32 & 0xff) + 1 << 16
+    for op, sig in p.ind_used.items():
+        ops[tuple(sig)] = op
+    out = {}
+    for f, s in p.fps.values():
+        if not s.libc and s.call and not (s.ir and s.f and any('fpos' in str(a.get('sret')) for _, _, a in s.f['params'])):
+            ps, r = c_entry(s)
+            if (r, *ps) in ops:
+                out.setdefault(ops[(r, *ps)], []).append((f, s.call))
+    for op in sorted(out):
+        for i, x in enumerate(out[op]):
+            out[op][i] = (n + i, *x)
+        n += len(out[op])
+    return out
+
+
 def emit_package(p, files, outdir):
     addr, names, datas, image, stores, seg = p.place()
+    direct = direct_calls(p)
+    ids = {f: i for v in direct.values() for i, f, _ in v}
+
+    def local(line):
+        return re.sub(r'\brt\.I\.(\w+)\(', lambda m: ('call_%s(' if m.group(1) in direct else 'rt.I.%s(') % m.group(1), line)
     ns = p.ns
     if os.path.isdir(outdir):
         for f in os.listdir(outdir):
             if f.endswith('.blood') and f != 'package.blood':
                 os.remove(os.path.join(outdir, f))
     for stem, fns in files.items():
-        write(os.path.join(outdir, stem + '.blood'), 'namespace %s;\n\n' % ns + '\n\n'.join('\n'.join(f) for f in fns) + '\n')
+        write(os.path.join(outdir, stem + '.blood'), 'namespace %s;\n\n' % ns + local('\n\n'.join('\n'.join(f) for f in fns)) + '\n')
     L = ['namespace %s;' % ns, '', '// String literals.']
     for n, a, data in names:
         L.append('pub const %s: u64 = %#x // "%s"' % (n, a, comment(data)))
@@ -965,12 +1004,7 @@ def emit_package(p, files, outdir):
             csym = s.name
         else:
             csym = 'tl_%s_%s' % (ns, n[3:])
-            t = s.type
-            ps = [bt(x) for x in (t[2] or ())]
-            if t[1][0] == 'rec':
-                ps = ['u64'] + ps
-            if t[3]:
-                ps.append('u64')
+            t, (ps, _) = s.type, c_entry(s)
             args = ['a%d' % i for i in range(len(ps))]
             ret = '' if t[1][0] in ('void', 'rec') else ' -> rt.' + t[1][1] if t[1][0] == 'struct' else ' -> ' + bt(t[1])
             x8 = next((s.unit.types.size(a['sret']) for _, _, a in s.f['params'] if 'fpos' in str(a.get('sret'))), 0) if s.ir and s.f else 0
@@ -987,7 +1021,7 @@ def emit_package(p, files, outdir):
                 csym, n[3:], ', '.join('%s: %s' % x for x in zip(args, ps)), ret, s.call, ', '.join(args)))
         symbols.append(csym)
         syms.append('    @c_symbol("%s") fn %s() -> std.ffi.CFn<u64>;' % (csym, n))
-        fills.append('    rt.wr_u64(%s, Syms.%s().raw())' % (n, n))
+        fills.append(('    rt.name_fn(%s, Syms.%s().raw(), %#x)' % (n, n, ids[n])) if n in ids else '    rt.wr_u64(%s, Syms.%s().raw())' % (n, n))
     for c, n in p.data_syms.items():
         symbols.append(c)
         syms.append('    @c_symbol("%s") fn %s() -> std.ffi.CFn<u64>;' % (c, n))
@@ -996,6 +1030,15 @@ def emit_package(p, files, outdir):
     if has:
         L += ['/// C addresses this package hands out or reads.', 'pub shareable extern service Syms {'] + syms + ['}', '']
     L += cbs + ['']
+    for op, fs in sorted(direct.items()):
+        sig = p.ind_used[op]
+        ps = ['a%d' % i for i in range(len(sig) - 1)]
+        L += ['/// A call through a C function pointer: straight to the functions this package knows, else by address.',
+              '@inline(never) fn call_%s(%s)%s needs { rt.M } {' % (
+                  op, ', '.join(['fp: u64'] + ['%s: %s' % x for x in zip(ps, sig[1:])]),
+                  '' if sig[0] == 'v' else ' -> ' + ('rt.' if sig[0][0] in 'RB' else '') + sig[0]), '    match rt.fn_id(fp) {']
+        L += ['        %#xu32 => %s(%s)' % (i, call, ', '.join(ps)) for i, _, call in fs]
+        L += ['        _ => rt.I.%s(%s)' % (op, ', '.join(['fp'] + ps)), '    }', '}', '']
     CH = 32768
     chunks = [image[i:i + CH] for i in range(0, len(image), CH)]
     for i, c in enumerate(chunks):
@@ -1058,6 +1101,16 @@ def plain(t, u):
     return t
 
 
+def in_system(sym, libs=[]):
+    """Whether macOS defines `sym`. Dead calls in a few libraries name functions nothing defines."""
+    if not libs:
+        import ctypes
+        fw = '/System/Library/Frameworks/%s.framework/%s'
+        libs += [ctypes.CDLL(x) for x in [None, '/usr/lib/libc++.1.dylib', '/usr/lib/libobjc.A.dylib'] + [
+            fw % (f, f) for f in ('CoreFoundation', 'CoreGraphics', 'CoreText', 'ApplicationServices', 'AppKit')]]
+    return any(hasattr(x, sym) for x in libs)
+
+
 def emit_runtime():
     """Union of the libc functions and indirect signatures used by every translated package."""
     libc, ind, structs = {}, {}, {'R_u64_u64': ['u64', 'u64']}
@@ -1079,6 +1132,8 @@ def emit_runtime():
         libc.setdefault(n, t)
     for k, v in sorted(libc.items()):
         sym = v[3] if len(v) > 3 else k
+        if not in_system(sym):
+            sym = 'abort'
         names.add(sym)
         fn = k if len(v) > 3 else ('u' + k if k.startswith('_') else k) + ('_' if k in KEYWORDS else '')
         def ct(t):

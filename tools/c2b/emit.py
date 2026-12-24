@@ -1,5 +1,6 @@
 """Blood back end: translate one C function body, given a `world` that resolves global names."""
 import re
+import struct
 
 from front import BOOL, CHAR, DOUBLE, Err, INT, LONG, UINT, ULONG, VOID
 
@@ -35,11 +36,12 @@ def is_int(t):
 
 
 class X:
-    """A Blood expression: text, binding strength, C type, and its value when it is a literal."""
-    __slots__ = ('s', 'p', 't', 'lit')
+    """A Blood expression: text, binding strength, C type, its value when it is a literal, and for a
+    floating product its factors and sign, which an enclosing sum contracts into an fma as clang does."""
+    __slots__ = ('s', 'p', 't', 'lit', 'mul')
 
-    def __init__(self, s, p, t, lit=None):
-        self.s, self.p, self.t, self.lit = s, p, t, lit
+    def __init__(self, s, p, t, lit=None, mul=None):
+        self.s, self.p, self.t, self.lit, self.mul = s, p, t, lit, mul
 
     def at(self, p):
         return self.s if self.p >= p else '(' + self.s + ')'
@@ -76,6 +78,8 @@ def flit(v, t):
         if '.' not in m:
             m += '.0'
         s = m + 'e' + str(int(e))
+    if t[1] == 32:              # widened later, it keeps single precision
+        v = struct.unpack('f', struct.pack('f', v))[0]
     return X(s + 'f%d' % t[1], 90 if v < 0 or s[0] == '-' else 100, t, v)
 
 
@@ -95,7 +99,7 @@ def conv(x, to):
         return X('(if %s != %s { 1u8 } else { 0u8 })' % (x.at(36), zero), 100, BOOL)
     a, b = bt(f), bt(to)
     if a == b:
-        return X(x.s, x.p, to, x.lit)
+        return X(x.s, x.p, to, x.lit, x.mul)
     if x.lit is not None:
         if to[0] == 'flt':
             return flit(float(x.lit), to) if to[1] == 64 else X(x.at(95) + '.to_f32()', 100, to)
@@ -707,7 +711,8 @@ class Fn:
             v = conv(self.rv(c), t)
             if v.lit is not None:
                 return lit(-v.lit, t) if t[0] != 'flt' else flit(-v.lit, t)
-            return X('0 - ' + v.at(71), 70, t) if bt(t)[0] == 'u' else X('-' + v.at(91), 90, t)
+            return X('0 - ' + v.at(71), 70, t) if bt(t)[0] == 'u' else X(
+                '-' + v.at(91), 90, t, None, (*v.mul[:2], not v.mul[2]) if v.mul else None)
         if op == '~':
             v = conv(self.rv(c), t)
             return lit(~v.lit, t) if v.lit is not None else X('~' + v.at(91), 90, t)
@@ -741,6 +746,8 @@ class Fn:
             v = self.fold(op, a.lit, b.lit)
             if v is not None:
                 return lit(v, t)
+        if t[0] == 'flt' and op in '+-' and (a.mul or b.mul):
+            return self.fma(a, b, op == '-', t)
         p = OPP[op]
         rhs = b.at(p + 1)
         if b.lit is not None and a.lit is None and b.p != 70:
@@ -750,7 +757,23 @@ class Fn:
                     op, rhs = '-' if op == '+' else '+', rhs[1:]
                 else:
                     rhs = '(' + rhs + ')'
-        return X('%s %s %s' % (a.at(p), op, rhs), p, t)
+        return X('%s %s %s' % (a.at(p), op, rhs), p, t, None, (
+            a, b, False) if op == '*' and t[0] == 'flt' and (a.lit is None or b.lit is None) else None)
+
+    @staticmethod
+    def fma(a, b, sub, t):
+        """a + b or a - b where one side, the left if both, is a product."""
+        (x, y, neg), c = a.mul or b.mul, b if a.mul else a
+        neg_c = sub and bool(a.mul)
+        neg ^= sub and not a.mul
+        pre = ''
+        if impure(a.s + b.s):               # keep the operands' order
+            pre = 'let c_: %s = %s; ' % (bt(t), c.s)
+            m = 'let x_: %s = %s; let y_: %s = %s; ' % (bt(t), x.s, bt(t), y.s)
+            pre = m + pre if a.mul else pre + m
+            x, y, c = X('x_', 100, t), X('y_', 100, t), X('c_', 100, t)
+        call = 'std.%s.fma(%s, %s, %s)' % (bt(t), '-' + x.at(91) if neg else x.s, y.s, '-' + c.at(91) if neg_c else c.s)
+        return X('{ %s%s }' % (pre, call), 5, t) if pre else X(call, 100, t)
 
     @staticmethod
     def fold(op, a, b):
@@ -815,8 +838,13 @@ class Fn:
         pre, lv = self.stabilise(self.lv(l))
         old, rhs = self.read(lv), self.rv(r)
         if impure(rhs.s):               # clang evaluates the right-hand side first
-            pre = ['let r_: %s = %s' % (bt(rhs.t), rhs.bare())] + pre
-            rhs = X('r_', 100, rhs.t)
+            if rhs.mul:
+                pre = ['let r_: %s = %s' % (bt(rhs.t), rhs.mul[0].s), 'let q_: %s = %s' % (bt(rhs.t), rhs.mul[1].s)] + pre
+                r, q = X('r_', 100, rhs.t), X('q_', 100, rhs.t)
+                rhs = X('r_ * q_' if not rhs.mul[2] else '-(r_ * q_)', 80, rhs.t, None, (r, q, rhs.mul[2]))
+            else:
+                pre = ['let r_: %s = %s' % (bt(rhs.t), rhs.bare())] + pre
+                rhs = X('r_', 100, rhs.t)
         if lv.t[0] == 'ptr':
             return pre, lv, self.index(Addr(old), rhs, lv.t[1], 1 if op == '+' else -1).x()
         ct = self.ty.parse(n['computeLHSType'])
