@@ -27,7 +27,9 @@ RUNS = [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
     ('pdftex', ['-ini', '-etex', '-progname=latex', '-jobname=latex', 'latex.ini']),
     ('tex', ['-fmt=plain', 'words']),
+    ('tex', ['-fmt=plain', 'prose']),
     ('pdftex', ['-progname=latex', '-fmt=latex', '-output-format=dvi', 'article']),
+    ('pdftex', ['-progname=latex', '-fmt=latex', '-output-format=dvi', 'report']),
 ]
 
 
@@ -83,6 +85,9 @@ def train(ws, tmp):
     work = os.path.join(tmp, 'work')
     shutil.copytree(TRAIN, work)
     shutil.copy(os.path.join(RELEASE, 'texmf-dist/tex/plain/base/plain.tex'), work)
+    for doc, kind in (('prose', 'plain'), ('report', 'latex')):
+        with open(os.path.join(work, doc + '.tex'), 'w') as f:
+            subprocess.run([sys.executable, os.path.join(TRAIN, 'prose.py'), kind], stdout=f, check=True)
     for i, (prog, args) in enumerate(RUNS):
         env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work)
         p = subprocess.run([os.path.join(bins, prog)] + args, cwd=work, env=env, stdin=subprocess.DEVNULL,
@@ -90,7 +95,7 @@ def train(ws, tmp):
         if p.returncode:
             sys.exit('training run failed: %s %s\n%s' % (prog, ' '.join(args), p.stdout[-2000:]))
     tool = subprocess.run(['xcrun', '-f', 'llvm-profdata'], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
-    merged = os.path.join(tmp, 'engine.profdata')
+    merged = os.path.join(ROOT, 'build/engine.profdata')
     subprocess.run([tool, 'merge', '-o', merged] + [os.path.join(raw, f) for f in sorted(os.listdir(raw)) if f.endswith('.profraw')], check=True)
     return merged
 
