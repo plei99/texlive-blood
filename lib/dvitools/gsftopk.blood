@@ -1,0 +1,937 @@
+/// gsftopk: render PostScript fonts to PK via Ghostscript, plus map/config/TFM/PK encoding.
+namespace dvitools
+
+pub struct GsToPkOpts {
+    pub test_only: bool = false
+    pub fontname: str = ""
+    pub dpi: f64 = 0.0
+    pub mapline: Option<str> = .None
+    pub mapfile: Option<str> = .None
+    pub gspath: str = "gs"
+    pub dosnames: bool = false
+    pub quiet: bool = false
+}
+
+pub struct GsToPkResult {
+    pub stdout: Vec<u8> = []
+    pub stderr: Vec<u8> = []
+    pub pk_name: str = ""
+    pub pk_bytes: Vec<u8> = []
+    pub status: u8 = 0
+}
+
+@derive(Copy, Eq) enum GsStop { Fail }
+
+fn gs_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0B || b == 0x0C
+}
+
+fn gs_get_one_arg(s: [u8], start: u64) -> str {
+    let p = start
+    while p < s.len && s[p] != ' ' && s[p] != '\t' && s[p] != '\n' && s[p] != '\r' { p += 1 }
+    std.text.from_utf8_lossy(s[start..p])
+}
+
+fn gs_match_font(line: [u8], fname: [u8]) -> bool {
+    if line.len < fname.len { return false }
+    let i: u64 = 0
+    while i < fname.len { if line[i] != fname[i] { return false }; i += 1 }
+    line.len == fname.len || gs_is_space(line[fname.len])
+}
+
+fn gs_shell_quote(s: str) -> str {
+    let out: Vec<u8> = []
+    out.push('\'')
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '\'' { out.push_str("'\\''") }
+        else { out.push(b[i]) }
+        i += 1
+    }
+    out.push('\'')
+    std.text.from_utf8_lossy(out)
+}
+
+fn gs_find_executable(cmd: str) -> bool needs { std.sys.Env, host.Darwin } {
+    if cmd.is_empty() { return false }
+    if std.bytes.find_byte(cmd, 0, cmd.len(), '/') < cmd.len() {
+        let ok = false
+        provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(cmd) ?? c""
+            ok = host.Darwin.access(cs, 1) == 0
+        }
+        return ok
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        let cand = if dir.is_empty() { cmd.clone() } else { "$dir/$cmd" }
+        let ok = false
+        provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(cand) ?? c""
+            ok = host.Darwin.access(cs, 1) == 0
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn gs_put_short(mut out: Vec<u8>, w: i64) {
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push((w & 0xFF).to_u8())
+}
+
+fn gs_put_med(mut out: Vec<u8>, w: i64) {
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push((w & 0xFF).to_u8())
+}
+
+fn gs_put_long(mut out: Vec<u8>, w: i64) {
+    out.push(((w >> 24) & 0xFF).to_u8())
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push((w & 0xFF).to_u8())
+}
+
+fn gs_put_specl(mut pk: Vec<u8>, s1: str, s2: str) {
+    let l1 = s1.len()
+    let l2 = s2.len()
+    if l1 + l2 > 255 { return }
+    pk.push(240)
+    pk.push((l1 + l2).to_u8())
+    pk.push_str(s1)
+    if l2 > 0 { pk.push_str(s2) }
+}
+
+fn gs_parse_i64_prefix(s: [u8], mut p: u64) -> Option<i64> {
+    while p < s.len && gs_is_space(s[p]) { p += 1 }
+    let neg = false
+    if p < s.len && (s[p] == '-' || s[p] == '+') { neg = s[p] == '-'; p += 1 }
+    let st = p
+    let v: i64 = 0
+    while p < s.len && s[p] >= '0' && s[p] <= '9' { v = v * 10 + (s[p] - '0').to_i64(); p += 1 }
+    if p == st { return .None }
+    .Some(if neg { -v } else { v })
+}
+
+fn gs_parse_f64_prefix(s: [u8], mut p: u64) -> Option<f64> {
+    while p < s.len && gs_is_space(s[p]) { p += 1 }
+    let neg = false
+    if p < s.len && (s[p] == '-' || s[p] == '+') { neg = s[p] == '-'; p += 1 }
+    let st = p
+    let whole: f64 = 0.0
+    while p < s.len && s[p] >= '0' && s[p] <= '9' { whole = whole * 10.0 + (s[p] - '0').to_f64(); p += 1 }
+    let has = p > st
+    let frac: f64 = 0.0
+    let sc: f64 = 0.1
+    if p < s.len && s[p] == '.' {
+        p += 1
+        while p < s.len && s[p] >= '0' && s[p] <= '9' {
+            has = true
+            frac += (s[p] - '0').to_f64() * sc
+            sc *= 0.1
+            p += 1
+        }
+    }
+    if !has { return .None }
+    let v = whole + frac
+    if p < s.len && (s[p] == 'e' || s[p] == 'E') {
+        p += 1
+        let eneg = false
+        if p < s.len && (s[p] == '-' || s[p] == '+') { eneg = s[p] == '-'; p += 1 }
+        let exp: i64 = 0
+        while p < s.len && s[p] >= '0' && s[p] <= '9' { exp = exp * 10 + (s[p] - '0').to_i64(); p += 1 }
+        let k: i64 = 0
+        while k < exp { if eneg { v /= 10.0 } else { v *= 10.0 }; k += 1 }
+    }
+    .Some(if neg { -v } else { v })
+}
+
+struct GsCtx {
+    opts: GsToPkOpts
+    stdout: Vec<u8> = []
+    stderr: Vec<u8> = []
+    pk: Vec<u8> = []
+    col: i64 = 0
+    // gs stdout stream
+    gs_data: Vec<u8> = []
+    gs_pos: u64 = 0
+    line: Vec<u8> = []
+    // TFM data
+    bc: u64 = 0
+    ec: u64 = 0
+    checksum: i64 = 0
+    design: i64 = 0
+    width_index: Vec<u8> = []
+    tfm_widths: Vec<i64> = []
+    // Current glyph bitmap state
+    have_first_line: bool = false
+    fl_i: i64 = 0
+    fl_llx: i64 = 0
+    fl_lly: i64 = 0
+    fl_urx: i64 = 0
+    fl_ury: i64 = 0
+    fl_char_width: f64 = 0.0
+    first_glyph_printed: bool = false
+    // PK encoder scratch
+    flag: u8 = 0
+    pk_dyn_f: i64 = 0
+    pk_dyn_g: i64 = 0
+    base: i64 = 0
+    deltas: [i64; 13] = [0; 13]
+    odd: bool = false
+    part: u8 = 0
+}
+
+fn GsCtx.oops(mut c: GsCtx, msg: str) -> GsStop needs { std.sys.Stdio } {
+    if c.col != 0 && std.sys.Stdio.is_tty(1) { c.stdout.push('\n') }
+    c.stderr.push_str("$msg\n")
+    GsStop.Fail
+}
+
+fn GsCtx.data_getc(mut c: GsCtx) -> i64 {
+    if c.gs_pos >= c.gs_data.len() { return -1 }
+    let b = c.gs_data[c.gs_pos].to_i64()
+    c.gs_pos += 1
+    b
+}
+
+fn GsCtx.data_gets(mut c: GsCtx) needs { std.sys.Stdio } fails { GsStop } {
+    if c.gs_pos >= c.gs_data.len() { fail c.oops("Premature end of file") }
+    let nl = std.bytes.find_byte(c.gs_data, c.gs_pos, c.gs_data.len(), '\n')
+    let end = if nl < c.gs_data.len() { nl + 1 } else { c.gs_data.len() }
+    c.line.clear()
+    c.line.push_bytes(c.gs_data[c.gs_pos..end])
+    c.gs_pos = end
+}
+
+fn GsCtx.expect(mut c: GsCtx, prefix: str) needs { std.sys.Stdio } fails { GsStop } {
+    let pb: [u8] = prefix
+    while true {
+        c.data_gets()?
+        if c.line.len() >= pb.len && std.bytes.eq(c.line[0..pb.len], pb) { return }
+        c.stdout.push_str("gs: ")
+        c.stdout.push_bytes(c.line)
+    }
+}
+
+fn GsCtx.whitespace(mut c: GsCtx) {
+    while c.gs_pos < c.gs_data.len() {
+        let ch = c.gs_data[c.gs_pos]
+        if ch == '#' {
+            c.gs_pos += 1
+            while c.gs_pos < c.gs_data.len() && c.gs_data[c.gs_pos] != '\n' { c.gs_pos += 1 }
+            if c.gs_pos < c.gs_data.len() { c.gs_pos += 1 }
+        } else if gs_is_space(ch) {
+            c.gs_pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn GsCtx.getint(mut c: GsCtx) -> i64 needs { std.sys.Stdio } fails { GsStop } {
+    while c.gs_pos < c.gs_data.len() && gs_is_space(c.gs_data[c.gs_pos]) { c.gs_pos += 1 }
+    if c.gs_pos >= c.gs_data.len() || c.gs_data[c.gs_pos] < '0' || c.gs_data[c.gs_pos] > '9' {
+        fail c.oops("digit expected")
+    }
+    let v: i64 = 0
+    while c.gs_pos < c.gs_data.len() && c.gs_data[c.gs_pos] >= '0' && c.gs_data[c.gs_pos] <= '9' {
+        v = v * 10 + (c.gs_data[c.gs_pos] - '0').to_i64()
+        c.gs_pos += 1
+    }
+    v
+}
+
+fn GsCtx.tallyup(mut c: GsCtx, n_in: i64) {
+    let n = n_in
+    if n > 208 {
+        c.base += 1
+        n -= 192
+        let m: i64 = 0x100
+        while m != 0 && m < n { c.base += 2; m = m << 4 }
+        if m != 0 {
+            let idx = (m - n) / 15
+            if idx >= 0 && idx < 13 { c.deltas[idx.to_u64()] += 2 }
+        }
+    } else if n > 13 {
+        c.deltas[((208 - n) / 15).to_u64()] += 1
+    } else if n >= 1 {
+        c.deltas[(n - 1).to_u64()] -= 1
+    }
+}
+
+fn GsCtx.pk_put_nyb(mut c: GsCtx, mut dst: Vec<u8>, n: i64) {
+    if c.odd {
+        dst.push(((c.part << 4) | (n & 0xF).to_u8()))
+        c.odd = false
+    } else {
+        c.part = (n & 0xF).to_u8()
+        c.odd = true
+    }
+}
+
+fn GsCtx.pk_put_long(mut c: GsCtx, mut dst: Vec<u8>, n: i64) {
+    if n >= 16 {
+        c.pk_put_nyb(mut dst, 0)
+        c.pk_put_long(mut dst, n / 16)
+    }
+    c.pk_put_nyb(mut dst, n % 16)
+}
+
+fn GsCtx.pk_put_count(mut c: GsCtx, mut dst: Vec<u8>, n: i64) {
+    if n > c.pk_dyn_f {
+        if n > c.pk_dyn_g {
+            c.pk_put_long(mut dst, n - c.pk_dyn_g + 15)
+        } else {
+            c.pk_put_nyb(mut dst, c.pk_dyn_f + (n - c.pk_dyn_f + 15) / 16)
+            c.pk_put_nyb(mut dst, (n - c.pk_dyn_f - 1) % 16)
+        }
+    } else {
+        c.pk_put_nyb(mut dst, n)
+    }
+}
+
+fn GsCtx.pk_rll_cvt(mut c: GsCtx, bm: [u8], bm_start: u64, bm_end: u64, bytes_wide: u64, width: u64, height: u64, skip: u64) -> Option<Vec<u8>> {
+    let ncounts = (width * height + 3) / 4
+    let counts: Vec<i64> = Vec.with_capacity(ncounts + 2)
+    c.base = 0
+    let di: u64 = 0
+    while di < 13 { c.deltas[di] = 0; di += 1 }
+    let rowdup: i64 = -1
+    let rowptr = bm_start
+    let p = rowptr
+    let mask: u8 = (0x80u64 >> skip).to_u8()
+    c.flag = 0
+    let paint_switch: u8 = 0
+    if (bm[p] & mask) != 0 { c.flag = 8; paint_switch = 0xFF }
+    let bits_left = width.to_i64()
+
+    while rowptr < bm_end {
+        let shift_count = bits_left
+        while true {
+            if bits_left == 0 {
+                rowptr += bytes_wide
+                p = rowptr
+                if p >= bm_end { break }
+                mask = (0x80u64 >> skip).to_u8()
+                bits_left = width.to_i64()
+                shift_count += width.to_i64()
+            }
+            if (((bm[p] ^ paint_switch) & mask) != 0) { break }
+            bits_left -= 1
+            mask = mask >> 1
+            if mask == 0 {
+                p += 1
+                while p < bm_end && bm[p] == paint_switch && bits_left >= 8 {
+                    p += 1
+                    bits_left -= 8
+                }
+                mask = 0x80
+            }
+        }
+        if counts.len() >= ncounts { return .None }
+        shift_count -= bits_left
+        counts.push(shift_count)
+        c.tallyup(shift_count)
+        if rowptr.to_i64() != rowdup && bits_left != width.to_i64() {
+            let p1 = rowptr
+            let q = rowptr + bytes_wide
+            while q < bm_end && bm[p1] == bm[q] { p1 += 1; q += 1 }
+            let repeat_count = ((p1 - rowptr) / bytes_wide).to_i64()
+            if repeat_count > 0 {
+                counts.push(-repeat_count)
+                if repeat_count == 1 { c.base -= 1 }
+                else { c.base += 1; c.tallyup(repeat_count) }
+                rowptr += repeat_count.to_u64() * bytes_wide
+            }
+            rowdup = rowptr.to_i64()
+        }
+        paint_switch = paint_switch ^ 0xFF
+    }
+
+    c.pk_dyn_f = 0
+    c.base += 2 * counts.len().to_i64()
+    let cost = c.base
+    let i: i64 = 1
+    while i < 14 {
+        c.base += c.deltas[(i - 1).to_u64()]
+        if c.base < cost { c.pk_dyn_f = i; cost = c.base }
+        i += 1
+    }
+    if cost * 4 > (width * height).to_i64() { return .None }
+
+    c.pk_dyn_g = 208 - 15 * c.pk_dyn_f
+    c.flag = c.flag | (c.pk_dyn_f.to_u8() << 4)
+    c.odd = false
+    let packed: Vec<u8> = Vec.with_capacity((cost / 2 + 2).to_u64())
+    let ci: u64 = 0
+    while ci < counts.len() {
+        let v = counts[ci]
+        if v > 0 { c.pk_put_count(mut packed, v) }
+        else if v == -1 { c.pk_put_nyb(mut packed, 15) }
+        else { c.pk_put_nyb(mut packed, 14); c.pk_put_count(mut packed, -v) }
+        ci += 1
+    }
+    if c.odd { c.pk_put_nyb(mut packed, 0) }
+    .Some(move packed)
+}
+
+fn GsCtx.pk_bm_cvt(mut c: GsCtx, bm: [u8], bm_start: u64, bm_end: u64, bytes_wide: u64, width: u64, skip: u64) -> Vec<u8> {
+    c.flag = 14 << 4
+    let out: Vec<u8> = []
+    let blib2: i64 = 8
+    let nextbyte: u8 = 0
+    let rowptr = bm_start
+    while rowptr < bm_end {
+        let p = rowptr
+        let blib1: i64 = 8 - skip.to_i64()
+        let bits_left = width.to_i64()
+        if blib2 != 8 {
+            let n: i64 = 0
+            if blib1 < blib2 {
+                nextbyte = nextbyte | ((bm[p].to_u64() << (blib2 - blib1).to_u64()) & 0xFF).to_u8()
+                n = blib1
+            } else {
+                nextbyte = nextbyte | (bm[p] >> (blib1 - blib2).to_u8())
+                n = blib2
+            }
+            blib2 -= n
+            bits_left -= n
+            if bits_left < 0 {
+                blib2 -= bits_left
+                rowptr += bytes_wide
+                continue
+            }
+            blib1 -= n
+            if blib1 == 0 {
+                blib1 = 8
+                p += 1
+                if blib2 > 0 {
+                    let bp: u8 = if p < bm_end { bm[p] } else { 0 }
+                    nextbyte = nextbyte | (bp >> (8 - blib2).to_u8())
+                    blib1 -= blib2
+                    bits_left -= blib2
+                    if bits_left < 0 {
+                        blib2 = -bits_left
+                        rowptr += bytes_wide
+                        continue
+                    }
+                }
+            }
+            out.push(nextbyte)
+        }
+        while bits_left >= 8 {
+            let b0: u8 = if p < bm_end { bm[p] } else { 0 }
+            p += 1
+            let b1: u8 = if p < bm_end { bm[p] } else { 0 }
+            let hi = ((b0.to_u64() << (8 - blib1).to_u64()) & 0xFF).to_u8()
+            let lo = if blib1 == 8 { 0u8 } else { b1 >> blib1.to_u8() }
+            out.push(hi | lo)
+            bits_left -= 8
+        }
+        let b0: u8 = if p < bm_end { bm[p] } else { 0 }
+        nextbyte = ((b0.to_u64() << (8 - blib1).to_u64()) & 0xFF).to_u8()
+        if bits_left > blib1 && p + 1 < bm_end {
+            nextbyte = nextbyte | (bm[p + 1] >> blib1.to_u8())
+        }
+        blib2 = 8 - bits_left
+        rowptr += bytes_wide
+    }
+    if blib2 != 8 { out.push(nextbyte) }
+    out
+}
+
+fn GsCtx.putglyph(mut c: GsCtx, cc: u64) needs { std.sys.Stdio } fails { GsStop } {
+    if !c.opts.quiet {
+        let wid: i64 = (if cc >= 100 { 1 } else { 0 }) + (if cc >= 10 { 1 } else { 0 }) + 4
+        let sep = if !c.first_glyph_printed { "" } else { " " }
+        if c.col + wid > 80 { sep = "\n"; c.col = 0 }
+        c.stdout.push_str("$sep[$cc")
+        c.col += wid
+        c.first_glyph_printed = true
+    }
+    if !c.have_first_line {
+        c.expect("#^")?
+        let p: u64 = 2
+        let o0 = gs_parse_i64_prefix(c.line, mut p)
+        let o1 = gs_parse_i64_prefix(c.line, mut p)
+        let o2 = gs_parse_i64_prefix(c.line, mut p)
+        let o3 = gs_parse_i64_prefix(c.line, mut p)
+        let o4 = gs_parse_i64_prefix(c.line, mut p)
+        let o5 = gs_parse_f64_prefix(c.line, mut p)
+        match (o0, o1, o2, o3, o4, o5) {
+            (.Some(v0), .Some(v1), .Some(v2), .Some(v3), .Some(v4), .Some(v5)) => {
+                c.fl_i = v0; c.fl_llx = v1; c.fl_lly = v2; c.fl_urx = v3; c.fl_ury = v4; c.fl_char_width = v5
+            }
+            _ => { fail c.oops("Cannot scanf first line") }
+        }
+    }
+    if c.fl_i < cc.to_i64() { fail c.oops("Character ${c.fl_i} received, $cc expected") }
+    if c.fl_i > cc.to_i64() {
+        c.stderr.push_str("Character $cc is missing.\n")
+        c.have_first_line = true
+        return
+    }
+    c.have_first_line = false
+    let hoff = -c.fl_llx + 2
+    let voff = c.fl_ury + 2 - 1
+    c.expect("P4\n")?
+    c.whitespace()
+    let width = c.getint()?
+    c.whitespace()
+    let height = c.getint()?
+    let _ = c.data_getc()
+    if width != c.fl_urx - c.fl_llx + 4 || height != c.fl_ury - c.fl_lly + 4 {
+        fail c.oops("Dimensions do not match:  ${c.fl_llx} ${c.fl_lly} ${c.fl_urx} ${c.fl_ury} $width $height")
+    }
+    let bytes_wide = ((width + 7) / 8).to_u64()
+    let bm_size = bytes_wide * height.to_u64()
+    let area: Vec<u8> = Vec.filled(bm_size, 0)
+    // GS P4 rows come bottom-to-top
+    let row = height
+    while row > 0 {
+        row -= 1
+        let dst_off = row.to_u64() * bytes_wide
+        if c.gs_pos + bytes_wide > c.gs_data.len() {
+            fail c.oops("Cannot read bitmap of size $bm_size")
+        }
+        let bi: u64 = 0
+        while bi < bytes_wide {
+            area[dst_off + bi] = c.gs_data[c.gs_pos + bi]
+            bi += 1
+        }
+        c.gs_pos += bytes_wide
+    }
+
+    // trim_bitmap
+    let masks: [u8; 9] = [0, 1, 3, 7, 15, 31, 63, 127, 255]
+    let bm_start: u64 = 0
+    let bm_end = bm_size
+    if (width % 8) != 0 {
+        let m: u8 = 0xFFu8 ^ masks[(8 - (width % 8)).to_u64()]
+        let p = bytes_wide - 1
+        while p < bm_end { area[p] = area[p] & m; p += bytes_wide }
+    }
+    // Trim top
+    let top_skip: i64 = 0
+    let empty = false
+    while true {
+        if bm_start >= bm_end {
+            width = 0; height = 0; hoff = 0; voff = 0; empty = true; break
+        }
+        let m: u8 = 0
+        let p = bm_start
+        while p < bm_start + bytes_wide { m = m | area[p]; p += 1 }
+        if m != 0 { break }
+        top_skip += 1
+        bm_start += bytes_wide
+    }
+    let skip: u64 = 0
+    if !empty {
+        height -= top_skip
+        voff -= top_skip
+        // Trim bottom
+        let bot_skip: i64 = 0
+        while bm_end > bm_start {
+            let m: u8 = 0
+            let p = bm_end - bytes_wide
+            while p < bm_end { m = m | area[p]; p += 1 }
+            if m != 0 { break }
+            bot_skip += 1
+            bm_end -= bytes_wide
+        }
+        height -= bot_skip
+        // Trim right
+        let w1 = width - 1
+        while w1 >= 0 {
+            let m: u8 = 0
+            let col_b = (w1 / 8).to_u64()
+            let p = bm_start + col_b
+            while p < bm_end { m = m | area[p]; p += bytes_wide }
+            if (m & (0x80u64 >> (w1 % 8).to_u64()).to_u8()) != 0 { break }
+            w1 -= 1
+        }
+        width = w1 + 1
+        // Trim left
+        let lskip: i64 = 0
+        while true {
+            let m: u8 = 0
+            let col_b = (lskip / 8).to_u64()
+            let p = bm_start + col_b
+            while p < bm_end { m = m | area[p]; p += bytes_wide }
+            if (m & (0x80u64 >> (lskip % 8).to_u64()).to_u8()) != 0 { break }
+            lskip += 1
+        }
+        width -= lskip
+        hoff -= lskip
+        bm_start += (lskip / 8).to_u64()
+        skip = (lskip % 8).to_u64()
+    }
+
+    let packed: Vec<u8> = if height == 0 {
+        c.flag = 14 << 4
+        []
+    } else {
+        match c.pk_rll_cvt(area, bm_start, bm_end, bytes_wide, width.to_u64(), height.to_u64(), skip) {
+            .Some(v) => v
+            .None => c.pk_bm_cvt(area, bm_start, bm_end, bytes_wide, width.to_u64(), skip)
+        }
+    }
+    let pk_len = packed.len().to_i64()
+    let tfm_wid = c.tfm_widths[c.width_index[cc].to_u64()]
+    let dm = (c.fl_char_width + 0.5).to_i64() - (if c.fl_char_width < -0.5 { 1 } else { 0 })
+    if pk_len + 8 < 4 * 256 && tfm_wid < (1 << 24) && dm >= 0 && dm < 256 && width < 256 && height < 256 && hoff >= -128 && hoff < 128 && voff >= -128 && voff < 128 {
+        c.pk.push(c.flag | (((pk_len + 8) >> 8) & 0xFF).to_u8())
+        c.pk.push(((pk_len + 8) & 0xFF).to_u8())
+        c.pk.push(cc.to_u8())
+        gs_put_med(mut c.pk, tfm_wid)
+        c.pk.push(dm.to_u8())
+        c.pk.push(width.to_u8())
+        c.pk.push(height.to_u8())
+        c.pk.push((hoff & 0xFF).to_u8())
+        c.pk.push((voff & 0xFF).to_u8())
+    } else if pk_len + 13 < 3 * 65536 && tfm_wid < (1 << 24) && dm >= 0 && dm < 65536 && width < 65536 && height < 65536 && hoff >= -65536 && hoff < 65536 && voff >= -65536 && voff < 65536 {
+        c.pk.push(c.flag | 4 | (((pk_len + 13) >> 16) & 0xFF).to_u8())
+        gs_put_short(mut c.pk, pk_len + 13)
+        c.pk.push(cc.to_u8())
+        gs_put_med(mut c.pk, tfm_wid)
+        gs_put_short(mut c.pk, dm)
+        gs_put_short(mut c.pk, width)
+        gs_put_short(mut c.pk, height)
+        gs_put_short(mut c.pk, hoff)
+        gs_put_short(mut c.pk, voff)
+    } else {
+        c.pk.push(c.flag | 7)
+        gs_put_long(mut c.pk, pk_len + 28)
+        gs_put_long(mut c.pk, cc.to_i64())
+        gs_put_long(mut c.pk, tfm_wid)
+        let dm_long = (c.fl_char_width * 65536.0 + 0.5).to_i64() - (if c.fl_char_width < -0.5 { 1 } else { 0 })
+        gs_put_long(mut c.pk, dm_long)
+        gs_put_long(mut c.pk, 0)
+        gs_put_long(mut c.pk, width)
+        gs_put_long(mut c.pk, height)
+        gs_put_long(mut c.pk, hoff)
+        gs_put_long(mut c.pk, voff)
+    }
+    c.pk.push_bytes(packed)
+    if !c.opts.quiet { c.stdout.push(']') }
+}
+
+fn gs_read_defaults(name: str, mut kp: kpath.Kpse, mut map_files: Vec<str>, mut header_path: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let .Some(path) = kp.find(name, .DvipsConfig, false) else { return }
+    let bytes = std.sys.Fs.read(path) catch { _ => return }
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+        let end = if nl < bytes.len() { nl } else { bytes.len() }
+        let line = bytes[pos..end]
+        pos = if nl < bytes.len() { nl + 1 } else { bytes.len() }
+        let p: u64 = 0
+        while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+        if p >= line.len { continue }
+        let ch = line[p]
+        p += 1
+        while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+        if ch == 'H' {
+            header_path = .Some(gs_get_one_arg(line, p))
+        } else if ch == 'p' {
+            if p < line.len && line[p] == '+' {
+                p += 1
+                while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+            } else {
+                map_files.clear()
+            }
+            map_files.push(gs_get_one_arg(line, p))
+        }
+    }
+}
+
+fn gs_scan_map(path: str, fname: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    let fb: [u8] = fname
+    if fb.len == 0 {
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+            let end = if nl < bytes.len() { nl } else { bytes.len() }
+            if pos == end || gs_is_space(bytes[pos]) { return .Some(std.text.from_utf8_lossy(bytes[pos..end])) }
+            pos = if nl < bytes.len() { nl + 1 } else { bytes.len() }
+        }
+        return .None
+    }
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let hit = std.bytes.find(bytes, pos, bytes.len(), fb)
+        if hit >= bytes.len() { return .None }
+        let at_bol = hit == 0 || bytes[hit - 1] == '\n'
+        let after = hit + fb.len
+        if at_bol && (after == bytes.len() || gs_is_space(bytes[after])) {
+            let nl = std.bytes.find_byte(bytes, after, bytes.len(), '\n')
+            let end = if nl < bytes.len() { nl } else { bytes.len() }
+            return .Some(std.text.from_utf8_lossy(bytes[hit..end]))
+        }
+        pos = hit + 1
+    }
+    .None
+}
+
+/// Runs `gsftopk` using kpathsea `kp`.
+pub fn run_gsftopk(move opts: GsToPkOpts, mut kp: kpath.Kpse) -> GsToPkResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let c = GsCtx {
+        opts,
+        width_index: Vec.filled(256, 0),
+        tfm_widths: Vec.filled(256, 0),
+    }
+
+    let map_files: Vec<str> = ["psfonts.map"]
+    let header_path: Option<str> = .None
+    gs_read_defaults("config.ps", mut kp, mut map_files, mut header_path)
+    let dvipsrc = kp.value("DVIPSRC") ?? "$$HOME/.dvipsrc"
+    gs_read_defaults(dvipsrc, mut kp, mut map_files, mut header_path)
+    gs_read_defaults("config.gsftopk", mut kp, mut map_files, mut header_path)
+    if header_path is .Some(hp) { kp.set_path(.TexPsHeader, hp) }
+
+    let mapline = ""
+    let status: u8 = 0
+    let pk_name = ""
+
+    try {
+        match c.opts.mapline {
+            .Some(ml) => {
+                if !gs_match_font(ml, c.opts.fontname) {
+                    fail c.oops("font name does not match --mapline argument")
+                }
+                mapline = ml.clone()
+            }
+            .None => {
+                let found_line: Option<str> = .None
+                match c.opts.mapfile {
+                    .Some(mf) => {
+                        match kp.find(mf, .Fontmap, true) {
+                            .Some(p) => { found_line = gs_scan_map(p, c.opts.fontname) }
+                            .None => {
+                                c.stderr.push_str("$mf: No such file or directory\n")
+                                fail GsStop.Fail
+                            }
+                        }
+                    }
+                    .None => {
+                        let mi: u64 = 0
+                        while mi < map_files.len() {
+                            if kp.find(map_files[mi], .Fontmap, true) is .Some(p) {
+                                if gs_scan_map(p, c.opts.fontname) is .Some(ln) {
+                                    found_line = .Some(ln)
+                                    break
+                                }
+                            }
+                            mi += 1
+                        }
+                    }
+                }
+                match found_line {
+                    .Some(ln) => { mapline = ln }
+                    .None => {
+                        if c.opts.test_only { fail GsStop.Fail }
+                        fail c.oops("Cannot find font ${c.opts.fontname} in map file(s).")
+                    }
+                }
+            }
+        }
+
+        if c.opts.test_only {
+            return GsToPkResult { stdout: c.stdout, stderr: c.stderr, status: 0 }
+        }
+
+        if !c.opts.quiet {
+            c.stdout.push_str("gsftopk(k) version 1.19.2")
+            c.col = 1
+        }
+
+        // Parse map line
+        let psname = ""
+        let dlstring: Vec<u8> = []
+        let specinfo: Vec<u8> = []
+        let mlb: [u8] = mapline
+        let p = c.opts.fontname.len()
+        while p < mlb.len {
+            if gs_is_space(mlb[p]) { p += 1; continue }
+            if mlb[p] == '<' {
+                p += 1
+                if p < mlb.len && mlb[p] == '<' { p += 1 }
+                if p < mlb.len && mlb[p] == '[' { p += 1 }
+                let qs = p
+                while p < mlb.len && !gs_is_space(mlb[p]) { p += 1 }
+                let q = std.text.from_utf8_lossy(mlb[qs..p])
+                let .Some(fpath) = kp.find(q, .TexPsHeader, true) else {
+                    fail c.oops("Cannot find font file $q")
+                }
+                let fdata = std.sys.Fs.read(fpath) catch {
+                    _ => { fail c.oops("Cannot find font file $q") }
+                }
+                dlstring.push_str(" ($fpath")
+                let b0: u8 = if fdata.len() > 0 { fdata[0] } else { 0xFF }
+                if b0 == 0 { dlstring.push_str(") ttload") }
+                else if b0 == 0x80 { dlstring.push_str(") brun") }
+                else { dlstring.push_str(") run") }
+            } else if mlb[p] == '"' {
+                if specinfo.len() > 0 { specinfo.push(' ') }
+                p += 1
+                let qs = p
+                while p < mlb.len && mlb[p] != '"' { p += 1 }
+                specinfo.push_bytes(mlb[qs..p])
+                if p < mlb.len { p += 1 }
+            } else {
+                let ps = p
+                while p < mlb.len && !gs_is_space(mlb[p]) { p += 1 }
+                psname = std.text.from_utf8_lossy(mlb[ps..p])
+            }
+        }
+        if psname.is_empty() { psname = c.opts.fontname.clone() }
+
+        let .Some(render_ps) = kp.find("render.ps", .TexPsHeader, true) else {
+            fail c.oops("Cannot find PS driver file \"render.ps\".")
+        }
+
+        // Check if Ghostscript executable exists BEFORE reading TFM (matches fork + execlp failure)
+        let have_gs = gs_find_executable(c.opts.gspath)
+        if !have_gs {
+            if c.col != 0 { c.stderr.push('\n'); c.col = 0 }
+            c.stderr.push_str("${c.opts.gspath}: No such file or directory\n")
+            c.stderr.push_str("gs terminated abnormally with status 1\n\n")
+            fail GsStop.Fail
+        }
+
+        // Open and read TFM file
+        let .Some(tfm_path) = kp.find(c.opts.fontname, .Tfm, true) else {
+            fail c.oops("Cannot find tfm file.")
+        }
+        let tfm_data = std.sys.Fs.read(tfm_path) catch {
+            _ => { fail c.oops("Cannot find tfm file.") }
+        }
+        if tfm_data.len() < 32 { fail c.oops("Cannot find tfm file.") }
+        let lh = lj_be_u16(tfm_data, 2)
+        c.bc = lj_be_u16(tfm_data, 4)
+        c.ec = lj_be_u16(tfm_data, 6)
+        let nw = lj_be_u16(tfm_data, 8)
+        c.checksum = lj_be_i(tfm_data, 24, 4)
+        c.design = lj_be_i(tfm_data, 28, 4)
+        let ci_pos = 4 * (lh + 6)
+        let charlist: Vec<u8> = []
+        let cc = c.bc
+        while cc <= c.ec && cc < 256 {
+            let wi: u8 = if ci_pos + (cc - c.bc) * 4 < tfm_data.len() { tfm_data[ci_pos + (cc - c.bc) * 4] } else { 0 }
+            c.width_index[cc] = wi
+            if wi != 0 {
+                if charlist.len() > 0 { charlist.push(' ') }
+                charlist.push_str("$cc")
+            }
+            cc += 1
+        }
+        charlist.push('\n')
+        let wt_pos = ci_pos + (c.ec - c.bc + 1) * 4
+        let wi_i: u64 = 0
+        while wi_i < nw && wi_i < 256 {
+            c.tfm_widths[wi_i] = lj_be_i(tfm_data, wt_pos + wi_i * 4, 4)
+            wi_i += 1
+        }
+
+        let design_s = std.text.fmt_f64_fixed_ties_even(c.design.to_f64() / 1048576.0, 6)
+        let dpi_s = std.text.fmt_f64_fixed_ties_even(c.opts.dpi, 6)
+        let stdin_str = "$design_s\n${std.text.from_utf8_lossy(charlist)}"
+        let dls_s = std.text.from_utf8_lossy(dlstring)
+        let spec_s = std.text.from_utf8_lossy(specinfo)
+
+        let cmd = "printf '%s' ${gs_shell_quote(stdin_str)} | ${gs_shell_quote(c.opts.gspath)} -dNODISPLAY -dNOGC -dNOSAFER ${gs_shell_quote("-sSUBSTFONT=$psname")} -q -- ${gs_shell_quote(render_ps)} ${gs_shell_quote(psname)} ${gs_shell_quote(dls_s)} ${gs_shell_quote(spec_s)} ${gs_shell_quote(dpi_s)}; rc=$$?; printf '\\n__GS_RC__=%d\\n' $$rc"
+
+        let .Some(raw_out) = host.bytes_from(cmd) else {
+            fail c.oops("gs terminated abnormally with status 1\n")
+        }
+        // Extract trailing \n__GS_RC__=N\n
+        let gs_rc: i64 = 0
+        let marker: [u8] = "\n__GS_RC__="
+        if raw_out.len() >= marker.len {
+            let search_from = if raw_out.len() > 32 { raw_out.len() - 32 } else { 0 }
+            let mp = search_from
+            while mp + marker.len <= raw_out.len() {
+                if std.bytes.eq(raw_out[mp..mp + marker.len], marker) {
+                    let rc_s = std.text.from_utf8_lossy(raw_out[mp + marker.len..])
+                    gs_rc = parse_c_i64(rc_s)
+                    let trimmed: Vec<u8> = Vec.with_capacity(mp)
+                    trimmed.push_bytes(raw_out[..mp])
+                    c.gs_data = move trimmed
+                    break
+                }
+                mp += 1
+            }
+            if c.gs_data.len() == 0 && mp + marker.len > raw_out.len() {
+                c.gs_data = move raw_out
+            }
+        } else {
+            c.gs_data = move raw_out
+        }
+
+        pk_name = if c.opts.dosnames {
+            "${c.opts.fontname}.pk"
+        } else {
+            let idpi = (c.opts.dpi + 0.5).to_i64()
+            "${c.opts.fontname}.${idpi}pk"
+        }
+
+        // Write PK preamble
+        c.pk.push(247) // PK_PRE
+        c.pk.push(89)  // PK_ID
+        c.expect("V")?
+        let vlen: i64 = c.line.len().to_i64() - 2
+        if vlen < 0 || vlen > 10 { vlen = 0 }
+        let ver_sfx: Vec<u8> = []
+        if vlen > 0 {
+            ver_sfx.push('/')
+            if c.line.len() > 2 {
+                let end = if 2 + (vlen - 1).to_u64() <= c.line.len() { 2 + (vlen - 1).to_u64() } else { c.line.len() }
+                ver_sfx.push_bytes(c.line[2..end])
+            }
+        }
+        if !c.opts.quiet {
+            if vlen > 0 { c.stdout.push_bytes(ver_sfx) }
+            c.stdout.push('\n')
+            c.col = 0
+        }
+        let banner = "gsftopk(k) 1.19.2"
+        c.pk.push((banner.len() + ver_sfx.len()).to_u8())
+        c.pk.push_str(banner)
+        c.pk.push_bytes(ver_sfx)
+        gs_put_long(mut c.pk, c.design)
+        gs_put_long(mut c.pk, c.checksum)
+        let ppp = (c.opts.dpi / 72.27 * 65536.0 + 0.5).to_i64()
+        gs_put_long(mut c.pk, ppp)
+        gs_put_long(mut c.pk, ppp)
+
+        // Process glyphs
+        cc = c.bc
+        while cc <= c.ec && cc < 256 {
+            if c.width_index[cc] != 0 { c.putglyph(cc)? }
+            cc += 1
+        }
+
+        if gs_rc != 0 {
+            fail c.oops("gs terminated abnormally with status $gs_rc\n")
+        }
+
+        // PK specials
+        gs_put_specl(mut c.pk, "jobname=", c.opts.fontname)
+        gs_put_specl(mut c.pk, "mag=1", "")
+        gs_put_specl(mut c.pk, "mode=modeless", "")
+        gs_put_specl(mut c.pk, "pixels_per_inch=", "${c.opts.dpi.to_i64()}")
+
+        // Postamble
+        c.pk.push(245) // PK_POST
+        while (c.pk.len() % 4) != 0 { c.pk.push(246) } // PK_NOP
+        if !c.opts.quiet { c.stdout.push('\n') }
+    } catch {
+        GsStop.Fail => { status = 1; c.pk.clear() }
+    }
+
+    GsToPkResult { stdout: c.stdout, stderr: c.stderr, pk_name, pk_bytes: c.pk, status }
+}

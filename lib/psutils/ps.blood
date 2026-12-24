@@ -1,0 +1,584 @@
+/// Core PostScript DSC scanner, slice copier, and PStoPS page rearrangement engine.
+namespace psutils
+
+pub const ADD_NEXT: u32 = 0x01
+pub const ROTATE: u32 = 0x02
+pub const HFLIP: u32 = 0x04
+pub const VFLIP: u32 = 0x08
+pub const SCALE: u32 = 0x10
+pub const OFFSET: u32 = 0x20
+pub const REVERSED: u32 = 0x40
+pub const GSAVE: u32 = ROTATE | HFLIP | VFLIP | SCALE | OFFSET
+
+@derive(Copy) pub struct PageSpec {
+    pub pageno: i64 = 0
+    pub flags: u32 = 0
+    pub rotate: i64 = 0
+    pub xoff: f64 = 0.0
+    pub yoff: f64 = 0.0
+    pub scale: f64 = 1.0
+}
+
+pub struct PsResult {
+    pub out: Vec<u8> = []
+    pub err: Vec<u8> = []
+    pub ok: bool = true
+}
+
+pub enum PsErr {
+    Msg(str)
+    ArgErr
+}
+
+/// Scans line starting at `pos` (up to `\n` or 1023 bytes like `fgets(..., BUFSIZ)`).
+/// Returns `(start, end)` slice bounds and advances `pos = end`. Returns `.None` at EOF.
+fn next_line_bounds(data: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    if pos >= data.len { return .None }
+    let start = pos
+    let limit = if start + 1023 < data.len { start + 1023 } else { data.len }
+    let nl = std.bytes.find_byte(data, pos, limit, '\n')
+    let end = if nl < limit { nl + 1 } else { limit }
+    pos = end
+    .Some((start, end))
+}
+
+fn starts_with_bytes(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if hay.len < nb.len { return false }
+    let i: u64 = 0
+    while i < nb.len {
+        if hay[i] != nb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_c_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// Formats `val` with `prec` decimal digits, preserving `-0.0` sign bit (matching glibc/macOS `printf("%.*f", prec, val)`).
+pub fn push_f64_prec(mut out: Vec<u8>, val: f64, prec: u64) {
+    let s = std.text.fmt_f64_fixed_ties_even(val, prec)
+    let neg_zero = val == 0.0 && (1.0 / val) < 0.0
+    if neg_zero && (s.len() == 0 || s.byte(0) != '-') {
+        out.push('-')
+    }
+    out.push_str(s)
+}
+
+/// Parses a C `atoi`-style signed integer from bytes.
+pub fn parse_c_int(s: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < s.len && is_c_space(s[i]) { i += 1 }
+    let neg = false
+    if i < s.len && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let v: i64 = 0
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        v = v.wrapping_mul(10).wrapping_add((s[i] - '0').to_i64())
+        i += 1
+    }
+    if neg { -v } else { v }
+}
+
+/// Parses a C `atof`-style floating-point value from bytes.
+pub fn parse_c_f64(s: [u8]) -> f64 {
+    let i: u64 = 0
+    while i < s.len && is_c_space(s[i]) { i += 1 }
+    let neg = false
+    if i < s.len && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let val: f64 = 0.0
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        val = val * 10.0 + (s[i] - '0').to_f64()
+        i += 1
+    }
+    if i < s.len && s[i] == '.' {
+        i += 1
+        let scale: f64 = 0.1
+        while i < s.len && s[i] >= '0' && s[i] <= '9' {
+            val += (s[i] - '0').to_f64() * scale
+            scale *= 0.1
+            i += 1
+        }
+    }
+    if i < s.len && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        let eneg = false
+        if i < s.len && (s[i] == '-' || s[i] == '+') {
+            eneg = s[i] == '-'
+            i += 1
+        }
+        let exp: i64 = 0
+        while i < s.len && s[i] >= '0' && s[i] <= '9' {
+            exp = exp * 10 + (s[i] - '0').to_i64()
+            i += 1
+        }
+        let p: f64 = 1.0
+        let k: i64 = 0
+        while k < exp && k < 308 { p *= 10.0; k += 1 }
+        if eneg { val /= p } else { val *= p }
+    }
+    if neg { -val } else { val }
+}
+
+/// Parses an unsigned integer advancing `pos` (matching `psspec.c:parseint`).
+pub fn parse_int(b: [u8], mut pos: u64) -> i64 fails { PsErr } {
+    let start = pos
+    let num = parse_c_int(b[pos..])
+    while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1 }
+    if pos == start { fail PsErr.ArgErr }
+    num
+}
+
+/// Parses a floating-point number advancing `pos` (matching `psspec.c:parsedouble`).
+pub fn parse_double(b: [u8], mut pos: u64) -> f64 fails { PsErr } {
+    let start = pos
+    let num = parse_c_f64(b[pos..])
+    while pos < b.len && ((b[pos] >= '0' && b[pos] <= '9') || b[pos] == '-' || b[pos] == '.') {
+        pos += 1
+    }
+    if pos == start { fail PsErr.ArgErr }
+    num
+}
+
+/// Parses a dimension with optional unit (`pt`, `in`, `cm`, `mm`, `w`, `h`).
+pub fn parse_dimen(b: [u8], mut pos: u64, width: f64, height: f64) -> f64 fails { PsErr } {
+    let num = parse_double(b, mut pos)?
+    if pos + 2 <= b.len && b[pos] == 'p' && b[pos + 1] == 't' {
+        pos += 2
+    } else if pos + 2 <= b.len && b[pos] == 'i' && b[pos + 1] == 'n' {
+        num *= 72.0
+        pos += 2
+    } else if pos + 2 <= b.len && b[pos] == 'c' && b[pos + 1] == 'm' {
+        num *= 28.346456692913385211
+        pos += 2
+    } else if pos + 2 <= b.len && b[pos] == 'm' && b[pos + 1] == 'm' {
+        num *= 2.8346456692913385211
+        pos += 2
+    } else if pos < b.len && b[pos] == 'w' {
+        if width < 0.0 { fail PsErr.Msg("width not initialised") }
+        num *= width
+        pos += 1
+    } else if pos < b.len && b[pos] == 'h' {
+        if height < 0.0 { fail PsErr.Msg("height not initialised") }
+        num *= height
+        pos += 1
+    }
+    num
+}
+
+/// Parsed DSC document structure over an owned PostScript byte buffer.
+pub struct PsDoc {
+    pub data: Vec<u8>
+    pub pages: u64 = 0
+    pub pageptr: Vec<u64> = []
+    pub sizeheaders: Vec<u64> = []
+    pub pagescmt: u64 = 0
+    pub headerpos: u64 = 0
+    pub endsetup: u64 = 0
+    pub beginprocset: u64 = 0
+    pub endprocset: u64 = 0
+    pub pos: u64 = 0
+    pub outputpage: i64 = 0
+    pub verbose: bool = true
+    pub pagelabel: Vec<u8> = []
+    pub pageno: i64 = 0
+    pub out: Vec<u8> = []
+    pub err: Vec<u8> = []
+}
+
+/// Scans `data` for DSC structural comments (`%%Page:`, `%%Pages:`, `%%EndComments`, etc.).
+pub fn PsDoc.scan(move data: Vec<u8>, verbose: bool, track_size_headers: bool) -> PsDoc {
+    let doc = PsDoc { data, verbose }
+    let nesting: i64 = 0
+    let pos: u64 = 0
+    let dlen = doc.data.len()
+    while pos < dlen {
+        if doc.headerpos != 0 {
+            if !(pos + 2 <= dlen && doc.data[pos] == '%' && doc.data[pos + 1] == '%') {
+                let hit = std.bytes.find(doc.data, pos, dlen, "\n%%")
+                if hit >= dlen {
+                    pos = dlen
+                    break
+                }
+                pos = hit + 1
+            }
+        }
+        let record = pos
+        let bounds = next_line_bounds(doc.data, mut pos)
+        if bounds is .None { break }
+        let .Some((s, e)) = bounds else { break }
+        let line = doc.data[s..e]
+        if line.len > 0 && line[0] == '%' {
+            if line.len > 1 && line[1] == '%' {
+                let cmt = line[2..]
+                if nesting == 0 && starts_with_bytes(cmt, "Page:") {
+                    doc.pageptr.push(record)
+                    doc.pages += 1
+                } else if doc.headerpos == 0 && starts_with_bytes(cmt, "BoundingBox:") {
+                    if track_size_headers { doc.sizeheaders.push(record) }
+                } else if doc.headerpos == 0 && starts_with_bytes(cmt, "HiResBoundingBox:") {
+                    if track_size_headers { doc.sizeheaders.push(record) }
+                } else if doc.headerpos == 0 && starts_with_bytes(cmt, "DocumentPaperSizes:") {
+                    if track_size_headers { doc.sizeheaders.push(record) }
+                } else if doc.headerpos == 0 && starts_with_bytes(cmt, "DocumentMedia:") {
+                    if track_size_headers { doc.sizeheaders.push(record) }
+                } else if doc.headerpos == 0 && starts_with_bytes(cmt, "Pages:") {
+                    doc.pagescmt = record
+                } else if doc.headerpos == 0 && starts_with_bytes(cmt, "EndComments") {
+                    doc.headerpos = pos
+                } else if starts_with_bytes(cmt, "BeginDocument") || starts_with_bytes(cmt, "BeginBinary") || starts_with_bytes(cmt, "BeginFile") {
+                    nesting += 1
+                } else if starts_with_bytes(cmt, "EndDocument") || starts_with_bytes(cmt, "EndBinary") || starts_with_bytes(cmt, "EndFile") {
+                    nesting -= 1
+                } else if nesting == 0 && starts_with_bytes(cmt, "EndSetup") {
+                    doc.endsetup = record
+                } else if nesting == 0 && starts_with_bytes(cmt, "BeginProlog") {
+                    doc.headerpos = pos
+                } else if nesting == 0 && starts_with_bytes(cmt, "BeginProcSet: PStoPS") {
+                    doc.beginprocset = record
+                } else if doc.beginprocset != 0 && doc.endprocset == 0 && starts_with_bytes(cmt, "EndProcSet") {
+                    doc.endprocset = pos
+                } else if nesting == 0 && (starts_with_bytes(cmt, "Trailer") || starts_with_bytes(cmt, "EOF")) {
+                    pos = record
+                    break
+                }
+            } else if doc.headerpos == 0 && (line.len < 2 || line[1] != '!') {
+                doc.headerpos = record
+            }
+        } else if doc.headerpos == 0 {
+            doc.headerpos = record
+        }
+    }
+    doc.pageptr.push(pos)
+    if doc.endsetup == 0 || doc.endsetup > doc.pageptr[0] {
+        doc.endsetup = doc.pageptr[0]
+    }
+    doc
+}
+
+fn PsDoc.fcopy(mut d: PsDoc, upto: u64, ignore: bool) -> bool {
+    let here = d.pos
+    if ignore && !d.sizeheaders.is_empty() {
+        let idx: u64 = 0
+        while idx < d.sizeheaders.len() && d.sizeheaders[idx] > 0 && d.sizeheaders[idx] < here {
+            idx += 1
+        }
+        while idx < d.sizeheaders.len() && d.sizeheaders[idx] > 0 && d.sizeheaders[idx] < upto {
+            let ig = d.sizeheaders[idx]
+            if !d.fcopy(ig, false) { return false }
+            if next_line_bounds(d.data, mut d.pos) is .None { return false }
+            idx += 1
+            here = d.pos
+            while idx < d.sizeheaders.len() && d.sizeheaders[idx] > 0 && d.sizeheaders[idx] < here {
+                idx += 1
+            }
+        }
+    }
+    if upto < d.pos || upto > d.data.len() { return false }
+    if upto > d.pos {
+        d.out.push_bytes(d.data[d.pos..upto])
+        d.pos = upto
+    }
+    true
+}
+
+pub fn PsDoc.seek_page(mut d: PsDoc, p: u64) fails { PsErr } {
+    d.pos = d.pageptr[p]
+    let bounds = next_line_bounds(d.data, mut d.pos)
+    let .Some((s, e)) = bounds else { fail PsErr.Msg("I/O error seeking page $p") }
+    let line = d.data[s..e]
+    if !starts_with_bytes(line, "%%Page:") {
+        fail PsErr.Msg("I/O error seeking page $p")
+    }
+    let start: u64 = 7
+    while start < line.len && is_c_space(line[start]) { start += 1 }
+    let end = start
+    if start < line.len && line[start] == '(' {
+        let paren: i64 = 1
+        end = start + 1
+        while paren > 0 {
+            if end >= line.len {
+                fail PsErr.Msg("Bad page label while seeking page $p")
+            }
+            if line[end] == '(' { paren += 1 }
+            else if line[end] == ')' { paren -= 1 }
+            end += 1
+        }
+    } else {
+        while end < line.len && !is_c_space(line[end]) { end += 1 }
+    }
+    d.pagelabel.clear()
+    d.pagelabel.push_bytes(line[start..end])
+    d.pageno = parse_c_int(line[end..])
+}
+
+pub fn PsDoc.write_page_header(mut d: PsDoc, label: [u8], page_num: i64) {
+    if d.verbose {
+        d.err.push('[')
+        d.err.push_i64(page_num)
+        d.err.push_str("] ")
+    }
+    d.outputpage += 1
+    d.out.push_str("%%Page: ")
+    d.out.push_bytes(label)
+    d.out.push(' ')
+    d.out.push_i64(d.outputpage)
+    d.out.push('\n')
+}
+
+pub fn PsDoc.write_page_setup(mut d: PsDoc) fails { PsErr } {
+    if d.beginprocset != 0 {
+        loop {
+            let bounds = next_line_bounds(d.data, mut d.pos)
+            let .Some((s, e)) = bounds else {
+                fail PsErr.Msg("I/O error reading page setup ${d.outputpage}")
+            }
+            let line = d.data[s..e]
+            if starts_with_bytes(line, "PStoPSxform") { break }
+            d.out.push_bytes(line)
+        }
+    }
+}
+
+pub fn PsDoc.write_page_body(mut d: PsDoc, p: u64) fails { PsErr } {
+    if !d.fcopy(d.pageptr[p + 1], false) {
+        fail PsErr.Msg("I/O error writing page ${d.outputpage}")
+    }
+}
+
+pub fn PsDoc.write_page(mut d: PsDoc, p: u64) fails { PsErr } {
+    d.seek_page(p)?
+    let lbl = d.pagelabel.clone()
+    d.write_page_header(lbl, p.to_i64() + 1)
+    d.write_page_body(p)?
+}
+
+pub fn PsDoc.write_header_media(mut d: PsDoc, p: i64, ignore: bool, width: f64, height: f64) fails { PsErr } {
+    d.out.reserve(d.data.len() + 8192)
+    d.pos = 0
+    if d.pagescmt != 0 {
+        if !d.fcopy(d.pagescmt, ignore) { fail PsErr.Msg("I/O error in header") }
+        if next_line_bounds(d.data, mut d.pos) is .None { fail PsErr.Msg("I/O error in header") }
+        if width > -1.0 && height > -1.0 {
+            let wi = width.to_i64()
+            let hi = height.to_i64()
+            d.out.push_str("%%DocumentMedia: plain ")
+            d.out.push_i64(wi)
+            d.out.push(' ')
+            d.out.push_i64(hi)
+            d.out.push_str(" 0 () ()\n%%BoundingBox: 0 0 ")
+            d.out.push_i64(wi)
+            d.out.push(' ')
+            d.out.push_i64(hi)
+            d.out.push('\n')
+        }
+        d.out.push_str("%%Pages: ")
+        d.out.push_i64(p)
+        d.out.push_str(" 0\n")
+    }
+    if !d.fcopy(d.headerpos, ignore) { fail PsErr.Msg("I/O error in header") }
+}
+
+pub fn PsDoc.write_prolog(mut d: PsDoc) fails { PsErr } {
+    if !d.fcopy(d.endsetup, false) { fail PsErr.Msg("I/O error in prologue") }
+}
+
+pub fn PsDoc.write_part_prolog(mut d: PsDoc) -> bool fails { PsErr } {
+    if d.beginprocset != 0 && !d.fcopy(d.beginprocset, false) {
+        fail PsErr.Msg("I/O error in prologue")
+    }
+    if d.endprocset != 0 {
+        d.pos = d.endprocset
+    }
+    d.write_prolog()?
+    d.beginprocset == 0
+}
+
+pub fn PsDoc.write_setup(mut d: PsDoc) fails { PsErr } {
+    if !d.fcopy(d.pageptr[0], false) { fail PsErr.Msg("I/O error in prologue") }
+}
+
+pub fn PsDoc.write_trailer(mut d: PsDoc) {
+    d.pos = d.pageptr[d.pages]
+    if d.pos < d.data.len() {
+        d.out.push_bytes(d.data[d.pos..])
+        d.pos = d.data.len()
+    }
+    if d.verbose {
+        d.err.push_str("Wrote ")
+        d.err.push_i64(d.outputpage)
+        d.err.push_str(" pages, ")
+        d.err.push_u64(d.out.len())
+        d.err.push_str(" bytes\n")
+    }
+}
+
+pub fn PsDoc.write_empty_page(mut d: PsDoc) {
+    if d.verbose { d.err.push_str("[*] ") }
+    d.outputpage += 1
+    d.out.push_str("%%Page: * ")
+    d.out.push_i64(d.outputpage)
+    d.out.push('\n')
+    if d.beginprocset != 0 {
+        d.out.push_str("PStoPSxform concat\n")
+    }
+    d.out.push_str("showpage\n")
+}
+
+const PSTOPS_PROLOGUE: str = "userdict begin
+[/showpage/erasepage/copypage]{dup where{pop dup load
+ type/operatortype eq{ /PStoPSenablepage cvx 1 index load 1 array astore cvx {} bind /ifelse cvx 4 array astore cvx def}{pop}ifelse}{pop}ifelse}forall /PStoPSenablepage true def
+[/letter/legal/executivepage/a4/a4small/b5/com10envelope
+ /monarchenvelope/c5envelope/dlenvelope/lettersmall/note
+ /folio/quarto/a5]{dup where{dup wcheck{exch{}put}
+ {pop{}def}ifelse}{pop}ifelse}forall
+/setpagedevice {pop}bind 1 index where{dup wcheck{3 1 roll put}
+ {pop def}ifelse}{def}ifelse
+/PStoPSmatrix matrix currentmatrix def
+/PStoPSxform matrix def/PStoPSclip{clippath}def
+/defaultmatrix{PStoPSmatrix exch PStoPSxform exch concatmatrix}bind def
+/initmatrix{matrix defaultmatrix setmatrix}bind def
+/initclip[{matrix currentmatrix PStoPSmatrix setmatrix
+ [{currentpoint}stopped{$$error/newerror false put{newpath}}
+ {/newpath cvx 3 1 roll/moveto cvx 4 array astore cvx}ifelse]
+ {[/newpath cvx{/moveto cvx}{/lineto cvx}
+ {/curveto cvx}{/closepath cvx}pathforall]cvx exch pop}
+ stopped{$$error/errorname get/invalidaccess eq{cleartomark
+ $$error/newerror false put cvx exec}{stop}ifelse}if}bind aload pop
+ /initclip dup load dup type dup/operatortype eq{pop exch pop}
+ {dup/arraytype eq exch/packedarraytype eq or
+  {dup xcheck{exch pop aload pop}{pop cvx}ifelse}
+  {pop cvx}ifelse}ifelse
+ {newpath PStoPSclip clip newpath exec setmatrix} bind aload pop]cvx def
+/initgraphics{initmatrix newpath initclip 1 setlinewidth
+ 0 setlinecap 0 setlinejoin []0 setdash 0 setgray
+ 10 setmiterlimit}bind def
+end
+"
+
+/// Executes PStoPS page rearrangement on an already-scanned `PsDoc`.
+pub fn pstops_write(mut d: PsDoc, modulo: i64, pps: i64, nobind: bool, specs: Vec<PageSpec>, draw: f64, width: f64, height: f64, ignore: bool) fails { PsErr } {
+    let maxpage = ((d.pages.to_i64() + modulo - 1) / modulo) * modulo
+    let pageindex: i64 = 0
+
+    d.write_header_media((maxpage / modulo) * pps, ignore, width, height)?
+    d.out.push_str("%%BeginProcSet: PStoPS")
+    if nobind { d.out.push_str("-nobind") }
+    d.out.push_str(" 1 15\n")
+    d.out.push_str(PSTOPS_PROLOGUE)
+    if nobind { d.out.push_str("/bind{}def\n") }
+    d.out.push_str("%%EndProcSet\n")
+    if d.write_part_prolog()? {
+        d.out.push_str("userdict/PStoPSxform PStoPSmatrix matrix currentmatrix\n")
+        d.out.push_str(" matrix invertmatrix matrix concatmatrix\n")
+        d.out.push_str(" matrix invertmatrix put\n")
+    }
+    d.write_setup()?
+
+    let thispg: i64 = 0
+    while thispg < maxpage {
+        let add_last = false
+        let si: u64 = 0
+        while si < specs.len() {
+            let ps = specs[si]
+            let add_next = (ps.flags & ADD_NEXT) != 0
+            let actualpg = if (ps.flags & REVERSED) != 0 {
+                maxpage - thispg - modulo + ps.pageno
+            } else {
+                thispg + ps.pageno
+            }
+            if actualpg < d.pages.to_i64() {
+                d.seek_page(actualpg.to_u64())?
+            }
+            if !add_last {
+                let lbl: Vec<u8> = []
+                let nidx = si
+                let sep: u8 = '('
+                loop {
+                    let np = specs[nidx]
+                    lbl.push(sep)
+                    let pg = if (np.flags & REVERSED) != 0 {
+                        maxpage - thispg - modulo + np.pageno
+                    } else {
+                        thispg + np.pageno
+                    }
+                    lbl.push_i64(pg)
+                    sep = ','
+                    if (np.flags & ADD_NEXT) != 0 && nidx + 1 < specs.len() {
+                        nidx += 1
+                    } else {
+                        break
+                    }
+                }
+                lbl.push(')')
+                pageindex += 1
+                d.write_page_header(lbl, pageindex)
+            }
+            d.out.push_str("userdict/PStoPSsaved save put\n")
+            if (ps.flags & GSAVE) != 0 {
+                d.out.push_str("PStoPSmatrix setmatrix\n")
+                if (ps.flags & OFFSET) != 0 {
+                    push_f64_prec(mut d.out, ps.xoff, 6)
+                    d.out.push(' ')
+                    push_f64_prec(mut d.out, ps.yoff, 6)
+                    d.out.push_str(" translate\n")
+                }
+                if (ps.flags & ROTATE) != 0 {
+                    d.out.push_i64(ps.rotate)
+                    d.out.push_str(" rotate\n")
+                }
+                if (ps.flags & HFLIP) != 0 {
+                    d.out.push_str("[ -1 0 0 1 ")
+                    push_f64_prec(mut d.out, width * ps.scale, 6)
+                    d.out.push_str(" 0 ] concat\n")
+                }
+                if (ps.flags & VFLIP) != 0 {
+                    d.out.push_str("[ 1 0 0 -1 0 ")
+                    push_f64_prec(mut d.out, height * ps.scale, 6)
+                    d.out.push_str(" ] concat\n")
+                }
+                if (ps.flags & SCALE) != 0 {
+                    push_f64_prec(mut d.out, ps.scale, 6)
+                    d.out.push_str(" dup scale\n")
+                }
+                d.out.push_str("userdict/PStoPSmatrix matrix currentmatrix put\n")
+                if width > 0.0 && height > 0.0 {
+                    d.out.push_str("userdict/PStoPSclip{0 0 moveto\n ")
+                    push_f64_prec(mut d.out, width, 6)
+                    d.out.push_str(" 0 rlineto 0 ")
+                    push_f64_prec(mut d.out, height, 6)
+                    d.out.push_str(" rlineto -")
+                    push_f64_prec(mut d.out, width, 6)
+                    d.out.push_str(" 0 rlineto\n closepath}put initclip\n")
+                    if draw > 0.0 {
+                        d.out.push_str("gsave clippath 0 setgray ")
+                        push_f64_prec(mut d.out, draw, 6)
+                        d.out.push_str(" setlinewidth stroke grestore\n")
+                    }
+                }
+            }
+            if add_next {
+                d.out.push_str("/PStoPSenablepage false def\n")
+            }
+            if actualpg < d.pages.to_i64() {
+                d.write_page_setup()?
+                d.out.push_str("PStoPSxform concat\n")
+                d.write_page_body(actualpg.to_u64())?
+            } else {
+                d.out.push_str("PStoPSxform concat\nshowpage\n")
+            }
+            d.out.push_str("PStoPSsaved restore\n")
+            add_last = add_next
+            si += 1
+        }
+        thispg += modulo
+    }
+    d.write_trailer()
+}

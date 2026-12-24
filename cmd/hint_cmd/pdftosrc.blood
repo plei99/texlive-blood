@@ -1,0 +1,426 @@
+/// `pdftosrc`: extract source file, stream object, or cross-reference table from a PDF file.
+namespace hint_cmd
+
+const PDFTOSRC_VERSION: str = "4.06"
+
+/// Silent `pdfobj.Tell` layer so `pdfobj` internal warnings do not leak onto `pdftosrc`'s stderr.
+layer QuietTell: pdfobj.Tell {
+    fn begin(me: str, hush: i64, verbose: i64) {}
+    fn say(text: [u8]) {}
+    fn warn(text: [u8]) {}
+    fn failed(text: [u8]) {}
+    fn raw(text: [u8]) {}
+    fn verbose() -> i64 { 0 }
+    fn hush() -> i64 { 3 }
+    fn me() -> str { "" }
+    fn show() {}
+}
+
+fn pdftosrc(me: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = me
+    eprint("pdftosrc version $PDFTOSRC_VERSION\n")
+    if args.len() < 1 {
+        eprint("Usage: pdftosrc <PDF-file> [<stream-object-number>]\n")
+        return 1
+    }
+    let pdf_path = args[0]
+    let objnum: i32 = if args.len() >= 2 { parse_c_atoi(args[1]) } else { 0 }
+    let objgen: i32 = if args.len() >= 3 { parse_c_atoi(args[2]) } else { 0 }
+
+    let raw = std.sys.Fs.read(pdf_path) catch {
+        _ => {
+            eprint("\nlibxpdf: I/O Error: Couldn't open file '$pdf_path'\nInvalid PDF file\n")
+            return 1
+        }
+    }
+
+    // Locate `%PDF-` header within the first 1024 bytes (matching xpdf).
+    let header_at = find_pdf_header(raw)
+    if header_at is .None {
+        eprint("Invalid PDF file\n")
+        return 1
+    }
+    let .Some(hdr_off) = header_at else { return 1 }
+    let pdf_bytes: Vec<u8> = if hdr_off == 0 { move raw } else { raw[hdr_off..].to_vec() }
+    let raw_for_xref: Vec<u8> = if objnum < 0 { pdf_bytes.clone() } else { [] }
+
+    provide { QuietTell } {
+        let open_res = pdfobj.File.open(move pdf_bytes, .None) catch {
+            _ => {
+                eprint("Invalid PDF file\n")
+                return 1
+            }
+        }
+        let .Some(doc) = open_res else {
+            eprint("Invalid PDF file\n")
+            return 1
+        }
+
+        // Verify Catalog dictionary with /Type /Catalog.
+        if !doc.catalog.is_dict() {
+            eprint("No Catalog found\n")
+            return 1
+        }
+        let cat_type = doc.value(doc.catalog.get("Type")) catch { _ => .None }
+        let is_catalog = if cat_type is .Some(tv) { tv.is_name("Catalog") } else { false }
+        if !is_catalog {
+            eprint("No Catalog found\n")
+            return 1
+        }
+
+        if objnum < 0 {
+            let outname = replace_last_dot(pdf_path, ".xref")
+            let xref_bytes = extract_xref_table(raw_for_xref, mut doc) catch {
+                _ => {
+                    eprint("Invalid PDF file\n")
+                    return 1
+                }
+            }
+            if !write_all_file(outname, xref_bytes) {
+                eprint("Cannot open file \"$outname\" for writing\n")
+                return 1
+            }
+            eprint("Cross-reference table extracted to $outname\n")
+            return 0
+        }
+
+        let outname = ""
+        let stream_loaded: Option<pdfobj.Loaded> = .None
+
+        if objnum == 0 {
+            let src_ref = pdfobj.own(doc.catalog.get("SourceObject"))
+            let loaded = doc.follow(move src_ref) catch { _ => .None }
+            let ok = false
+            if loaded is .Some(l) {
+                if l.body is .Some(_) {
+                    let st = doc.value(l.value.get("Type")) catch { _ => .None }
+                    if st is .Some(tv) {
+                        if tv.is_name("SourceFile") {
+                            ok = true
+                            let sname = doc.value(l.value.get("SourceName")) catch { _ => .None }
+                            if sname is .Some(.Text(tb)) {
+                                outname = std.text.from_utf8_lossy(tb)
+                            } else {
+                                eprint("No SourceName found\n")
+                                return 1
+                            }
+                            stream_loaded = .Some(move l)
+                        }
+                    }
+                }
+            }
+            if !ok {
+                eprint("No SourceObject found\n")
+                return 1
+            }
+        } else {
+            let place = pdfobj.Place { num: objnum.to_u32(), gen: objgen.to_u32() }
+            let loaded = doc.follow(.Some(.Foreign(place))) catch { _ => .None }
+            if loaded is .Some(l) {
+                if l.body is .Some(_) {
+                    stream_loaded = .Some(move l)
+                }
+            }
+            if stream_loaded is .None {
+                eprint("Not a Stream object\n")
+                return 1
+            }
+            let ext = if objgen == 0 { ".$objnum" } else { ".$objnum+$objgen" }
+            outname = replace_last_dot(pdf_path, ext)
+        }
+
+        let .Some(sl) = stream_loaded else { return 1 }
+        let dict_copy = sl.value.clone()
+        // Resolve indirect /Filter if needed so pdfobj.File.decoded sees Name or Array directly.
+        if dict_copy.get("Filter") is .Some(.Foreign(_)) {
+            let resolved = doc.value(dict_copy.get("Filter")) catch { _ => .None }
+            if resolved is .Some(rv) { dict_copy.put("Filter", move rv) }
+        }
+        let raw_body = doc.body(sl).to_vec()
+        let decoded = doc.decoded(dict_copy, raw_body) catch { _ => .None }
+        let out_data = decoded ?? []
+
+        if !write_all_file(outname, out_data) {
+            eprint("Cannot open file \"$outname\" for writing\n")
+            return 1
+        }
+        if objnum == 0 {
+            eprint("Source file extracted to $outname\n")
+        } else {
+            eprint("Stream object extracted to $outname\n")
+        }
+        0
+    }
+}
+
+fn find_pdf_header(b: [u8]) -> Option<u64> {
+    let lim = if b.len < 1024 { b.len } else { 1024 }
+    let i: u64 = 0
+    while i + 5 <= lim {
+        if b[i] == '%' && b[i + 1] == 'P' && b[i + 2] == 'D' && b[i + 3] == 'F' && b[i + 4] == '-' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Mimics C `atoi`: skips leading ASCII whitespace, optional sign, decimal digits.
+@overflow(wrap)
+fn parse_c_atoi(s: str) -> i32 {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == 0x0B || b[i] == 0x0C) {
+        i += 1
+    }
+    let neg = false
+    if i < b.len && (b[i] == '-' || b[i] == '+') {
+        neg = b[i] == '-'
+        i += 1
+    }
+    let val: i64 = 0
+    while i < b.len && b[i] >= '0' && b[i] <= '9' {
+        val = val * 10 + (b[i] - '0').to_i64()
+        i += 1
+    }
+    if neg { (-val).to_i32() } else { val.to_i32() }
+}
+
+/// Matches `strrchr(buf, '.')` in `pdftosrc.cc`: replaces from the last dot in the entire path.
+fn replace_last_dot(path: str, ext: str) -> str {
+    match std.bytes.rfind_byte(path, '.') {
+        .Some(dot) => "${path[..dot]}$ext"
+        .None => "$path$ext"
+    }
+}
+
+// --- XRef table extraction for `objnum < 0` ---
+
+@derive(Copy)
+struct XrefSlot {
+    /// 0 = free, 1 = normal (in-use), 2 = compressed in object stream, 255 = uninitialized
+    kind: u8 = 255
+    offset: u64 = 0xFFFF_FFFF
+    gen: u32 = 0
+}
+
+struct ObjStmCache {
+    num: u32
+    first_offset: u64
+    offsets: Vec<u64>
+}
+
+fn extract_xref_table(b: [u8], mut doc: pdfobj.File) -> Vec<u8> needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let slots: Vec<XrefSlot> = []
+    let start_at = find_startxref(b)
+    let seen: Vec<u64> = []
+    let at = start_at
+    while at != 0 && at < b.len {
+        let dup = false
+        for s in seen { if s == at { dup = true; break } }
+        if dup { break }
+        seen.push(at)
+        let trailer: pdfobj.Value = .Null
+        if parse_classic_xref(b, at, mut slots) is .Some(tr_at) {
+            let ti = tr_at + 7
+            trailer = pdfobj.parse_dict(b, mut ti, pdfobj.Syntax { refs: true }) ?? .Null
+            if trailer.get("XRefStm") is .Some(.Number(xs)) {
+                let _ = parse_xref_stream(b, xs.to_u64(), mut doc, mut slots)?
+            }
+        } else if parse_xref_stream(b, at, mut doc, mut slots)? is .Some(tr) {
+            trailer = move tr
+        } else {
+            break
+        }
+        at = match trailer.get("Prev") {
+            .Some(.Number(p)) => if p > 0.0 { p.to_u64() } else { 0 }
+            _ => 0
+        }
+    }
+
+    // Stop at first uninitialized entry (offset == 0xFFFFFFFF), matching pdftosrc.cc lines 134-137.
+    let count: u64 = 0
+    while count < slots.len() && slots[count].kind != 255 {
+        count += 1
+    }
+
+    let out: Vec<u8> = []
+    out.push_str("xref\n0 ")
+    hint.push_u64(mut out, count)
+    out.push('\n')
+
+    let cache: Vec<ObjStmCache> = []
+    for i in 0..count {
+        let e = slots[i]
+        if e.kind != 2 {
+            push_u64_padded(mut out, e.offset, 10)
+            out.push(' ')
+            push_u64_padded(mut out, e.gen.to_u64(), 5)
+            if e.kind == 0 { out.push_str(" f\n") } else { out.push_str(" n\n") }
+        } else {
+            // Compressed object in ObjStm `e.offset` at index `e.gen`.
+            let stm_num = e.offset.to_u32()
+            let idx = e.gen.to_u64()
+            let cached_i: Option<u64> = .None
+            for ci in 0..cache.len() {
+                if cache[ci].num == stm_num { cached_i = .Some(ci); break }
+            }
+            let cidx = if cached_i is .Some(ci) {
+                ci
+            } else {
+                let loaded = doc.follow(.Some(.Foreign(pdfobj.Place { num: stm_num, gen: 0 })))?
+                let .Some(l) = loaded else { fail pdfobj.Fatal { text: "missing objstm" } }
+                let .Some((from, _to)) = l.body else { fail pdfobj.Fatal { text: "objstm not stream" } }
+                let n_obj = match l.value.get("N") { .Some(.Number(x)) => x.to_u64(), _ => 0 }
+                let first = match l.value.get("First") { .Some(.Number(x)) => x.to_u64(), _ => 0 }
+                let raw_stm = doc.body(l).to_vec()
+                let dec = doc.decoded(l.value.clone(), raw_stm)? ?? []
+                let lim = if first <= dec.len() { first } else { dec.len() }
+                let hi: u64 = 0
+                let offs: Vec<u64> = []
+                for _ in 0..n_obj {
+                    let _obj = scan_u64_ws(dec[..lim], mut hi)
+                    let off = scan_u64_ws(dec[..lim], mut hi)
+                    offs.push(off)
+                }
+                cache.push(ObjStmCache { num: stm_num, first_offset: from + first, offsets: move offs })
+                cache.len() - 1
+            }
+            let local_off = if idx < cache[cidx].offsets.len() { cache[cidx].offsets[idx] } else { 0 }
+            let abs_off = cache[cidx].first_offset + local_off
+            push_u64_padded(mut out, abs_off, 10)
+            out.push_str(" 00000 n\n")
+        }
+    }
+    out
+}
+
+fn push_u64_padded(mut out: Vec<u8>, v_in: u64, width: u64) {
+    let v = v_in
+    let buf: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    if v == 0 { buf[0] = '0'; n = 1 }
+    else {
+        while v > 0 { buf[n] = '0' + (v % 10).to_u8(); v = v / 10; n += 1 }
+    }
+    while n < width { buf[n] = '0'; n += 1 }
+    let i = n
+    while i > 0 { i -= 1; out.push(buf[i]) }
+}
+
+fn find_startxref(b: [u8]) -> u64 {
+    let start = if b.len > 1024 { b.len - 1024 } else { 0 }
+    let p = b.len
+    while p >= start + 9 {
+        p -= 1
+        if p + 9 <= b.len && b[p..].starts_with(b"startxref") {
+            let i = p + 9
+            pdfobj.skip_white(b, mut i)
+            return scan_u64_ws(b, mut i)
+        }
+    }
+    0
+}
+
+fn scan_u64_ws(b: [u8], mut at: u64) -> u64 {
+    pdfobj.skip_white(b, mut at)
+    let val: u64 = 0
+    while at < b.len && b[at] >= '0' && b[at] <= '9' {
+        val = val * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    val
+}
+
+fn ensure_slots(mut slots: Vec<XrefSlot>, count: u64) {
+    while slots.len() < count { slots.push(XrefSlot {}) }
+}
+
+fn parse_classic_xref(b: [u8], start: u64, mut slots: Vec<XrefSlot>) -> Option<u64> {
+    let i = start
+    pdfobj.skip_white(b, mut i)
+    if !b[i..].starts_with(b"xref") { return .None }
+    i += 4
+    loop {
+        pdfobj.skip_white(b, mut i)
+        if i >= b.len { return .None }
+        if b[i..].starts_with(b"trailer") { return .Some(i) }
+        let first = scan_u64_ws(b, mut i)
+        let count = scan_u64_ws(b, mut i)
+        ensure_slots(mut slots, first + count)
+        for k in first..(first + count) {
+            let off = scan_u64_ws(b, mut i)
+            let gen = scan_u64_ws(b, mut i)
+            pdfobj.skip_white(b, mut i)
+            if i >= b.len { return .None }
+            let flag = b[i]
+            i += 1
+            if slots[k].kind == 255 {
+                slots[k] = XrefSlot {
+                    kind: if flag == 'n' { 1 } else { 0 }
+                    offset: off
+                    gen: gen.to_u32()
+                }
+            }
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+fn read_be_field(d: [u8], mut at: u64, w: u64, def: u64) -> u64 {
+    if w == 0 { return def }
+    let v: u64 = 0
+    for _ in 0..w { v = (v << 8) | d[at].to_u64(); at += 1 }
+    v
+}
+
+fn parse_xref_stream(b: [u8], at: u64, mut doc: pdfobj.File, mut slots: Vec<XrefSlot>) -> Option<pdfobj.Value> needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let i = at
+    let _num = scan_u64_ws(b, mut i)
+    let _gen = scan_u64_ws(b, mut i)
+    pdfobj.skip_white(b, mut i)
+    if !b[i..].starts_with(b"obj") { return .None }
+    i += 3
+    let val = pdfobj.parse(b, mut i, pdfobj.Syntax { refs: true }) ?? return .None
+    if !val.is_dict() { return .None }
+    pdfobj.skip_white(b, mut i)
+    if !b[i..].starts_with(b"stream") { return .None }
+    let len: i64 = match val.get("Length") { .Some(.Number(n)) => n.to_i64(), _ => -1 }
+    let .Some((from, to)) = pdfobj.take_stream(b, mut i, len) else { return .None }
+    let raw = b[from..to].to_vec()
+    let data = doc.decoded(val.clone(), raw)? ?? []
+
+    let .Some(.Number(sz)) = val.get("Size") else { return .None }
+    let .Some(.Array(w_arr)) = val.get("W") else { return .None }
+    if w_arr.len() != 3 { return .None }
+    let w0 = w_arr[0].number()?.to_u64()
+    let w1 = w_arr[1].number()?.to_u64()
+    let w2 = w_arr[2].number()?.to_u64()
+    let row_len = w0 + w1 + w2
+
+    let ranges: Vec<u64> = [0, sz.to_u64()]
+    if val.get("Index") is .Some(.Array(idx_arr)) {
+        if idx_arr.len() % 2 != 0 { return .None }
+        ranges.clear()
+        for v in idx_arr { ranges.push(v.number()?.to_u64()) }
+    }
+    let p: u64 = 0
+    let ri: u64 = 0
+    while ri + 1 < ranges.len() {
+        let first = ranges[ri]
+        let cnt = ranges[ri + 1]
+        ri += 2
+        if p + cnt * row_len > data.len() { return .None }
+        ensure_slots(mut slots, first + cnt)
+        for k in first..(first + cnt) {
+            let f0 = read_be_field(data, mut p, w0, 1).to_u8()
+            let f1 = read_be_field(data, mut p, w1, 0)
+            let f2 = read_be_field(data, mut p, w2, 0).to_u32()
+            if slots[k].kind == 255 {
+                slots[k] = XrefSlot { kind: f0, offset: f1, gen: f2 }
+            }
+        }
+    }
+    .Some(val)
+}

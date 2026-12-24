@@ -1,0 +1,519 @@
+/// Glyph-to-Unicode resolution and per-font override tables for `xdvipsk`.
+///
+/// Mirrors `xdvipsk_tounicode.lua`, `glyphlist_table.lua`, and `font_glyph_maps.lua`
+/// in pure Blood without needing an embedded Lua VM.
+namespace xdvips
+
+/// One glyph mapping entry: UTF-16 code units plus optional glyph name alias.
+pub struct G2uEntry {
+    pub codes: Vec<u16> = []
+    pub alias: str = ""
+}
+
+/// Runtime glyph-to-Unicode resolver, lazily inflating built-in tables on demand.
+pub struct GlyphMap {
+    main_loaded: bool = false
+    main: Map<str, G2uEntry> = Map.new()
+    maps_loaded: bool = false
+    font_aliases: Map<str, str> = Map.new()
+    font_tables: Map<str, Vec<(str, G2uEntry)>> = Map.new()
+    add: Map<str, G2uEntry> = Map.new()
+    g2u_attempted: Map<str, bool> = Map.new()
+    has_add_global: bool = false
+    has_add_font: Map<str, bool> = Map.new()
+}
+
+pub fn GlyphMap.new() -> GlyphMap { GlyphMap {} }
+
+/// Appends a 32-bit Unicode scalar value as 1 or 2 UTF-16 code units.
+fn push_uni32(mut out: Vec<u16>, val: u32) {
+    if val > 0x10FFFF { return }
+    if val >= 0x10000 {
+        let v = val - 0x10000
+        out.push((0xD800 | ((v >> 10) & 0x3FF)).to_u16())
+        out.push((0xDC00 | (v & 0x3FF)).to_u16())
+    } else {
+        out.push(val.to_u16())
+    }
+}
+
+/// Converts a UTF-16 slice to 32-bit Unicode scalar values.
+fn utf16_to_uni32(src: [u16]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let hi: u32 = 0
+    for u in src {
+        let v = u.to_u32()
+        if (v & 0xFC00) == 0xD800 {
+            hi = (v & 0x3FF) << 10
+        } else if (v & 0xFC00) == 0xDC00 {
+            out.push((hi | (v & 0x3FF)) + 0x10000)
+        } else {
+            out.push(v)
+        }
+    }
+    out
+}
+
+fn is_private_cp(cp: u32) -> bool {
+    (cp >= 0xE000 && cp < 0xF900) || (cp >= 0xF0000 && cp < 0xFFFFE) || (cp >= 0x100000 && cp < 0x10FFFE)
+}
+
+/// True if `codes` is empty or contains any Private Use Area code point.
+fn is_private_utf16(codes: [u16]) -> bool {
+    if codes.len == 0 { return true }
+    let cps = utf16_to_uni32(codes)
+    if cps.len() == 0 { return true }
+    for cp in cps {
+        if is_private_cp(cp) { return true }
+    }
+    false
+}
+
+fn hex_val(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) }
+    else { .None }
+}
+
+fn parse_hex_u32(b: [u8]) -> Option<u32> {
+    if b.len == 0 || b.len > 8 { return .None }
+    let v: u32 = 0
+    for c in b {
+        let .Some(d) = hex_val(c) else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+fn parse_codes_field(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < b.len {
+        while i < b.len && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        let start = i
+        while i < b.len && b[i] != ' ' && b[i] != '\t' { i += 1 }
+        if i > start {
+            if parse_hex_u32(b[start..i]) is .Some(cp) { push_uni32(mut out, cp) }
+        }
+    }
+    out
+}
+
+fn str_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// Parses a single `glyph;HEX HEX[;alias]` packed line.
+fn parse_packed_entry(line: [u8]) -> Option<(str, G2uEntry)> {
+    let s1 = std.bytes.find_byte(line, 0, line.len, ';')
+    if s1 >= line.len { return .None }
+    let name = str_of(line[..s1])
+    let rest = line[s1 + 1..]
+    let s2 = std.bytes.find_byte(rest, 0, rest.len, ';')
+    let codes = parse_codes_field(rest[..s2])
+    let alias = if s2 < rest.len { str_of(rest[s2 + 1..]) } else { "" }
+    .Some((name, G2uEntry { codes, alias }))
+}
+
+fn GlyphMap.ensure_main(mut g: GlyphMap) {
+    if g.main_loaded { return }
+    g.main_loaded = true
+    let raw: Vec<u8> = []
+    let at: u64 = 0
+    let _ = flate.inflate_raw(GLYPHLIST_DEFLATE, mut at, mut raw)
+    let b: [u8] = raw
+    let pos: u64 = 0
+    while pos < b.len {
+        let from = pos
+        let to = std.bytes.next_line(b, mut pos)
+        if to <= from { continue }
+        if parse_packed_entry(b[from..to]) is .Some((name, entry)) {
+            g.main.insert(name, entry)
+        }
+    }
+}
+
+fn GlyphMap.ensure_font_maps(mut g: GlyphMap) {
+    if g.maps_loaded { return }
+    g.maps_loaded = true
+    let raw: Vec<u8> = []
+    let at: u64 = 0
+    let _ = flate.inflate_raw(FONT_MAPS_DEFLATE, mut at, mut raw)
+    let b: [u8] = raw
+    let pos: u64 = 0
+    let cur_table = ""
+    let cur_entries: Vec<(str, G2uEntry)> = []
+    while pos < b.len {
+        let from = pos
+        let to = std.bytes.next_line(b, mut pos)
+        if to <= from { continue }
+        let line = b[from..to]
+        if line[0] == '@' {
+            if !cur_table.is_empty() {
+                g.font_tables.insert(cur_table.clone(), std.mem.take(mut cur_entries))
+            }
+            cur_table = str_of(line[1..])
+        } else if line[0] == '=' {
+            if !cur_table.is_empty() {
+                g.font_tables.insert(cur_table.clone(), std.mem.take(mut cur_entries))
+                cur_table = ""
+            }
+            let sep = std.bytes.find_byte(line, 1, line.len, ';')
+            if sep < line.len {
+                g.font_aliases.insert(str_of(line[1..sep]), str_of(line[sep + 1..]))
+            }
+        } else if !cur_table.is_empty() {
+            if parse_packed_entry(line) is .Some(pair) {
+                cur_entries.push(pair)
+            }
+        }
+    }
+    if !cur_table.is_empty() {
+        g.font_tables.insert(cur_table, cur_entries)
+    }
+}
+
+/// Inserts an entry into `add`, respecting `overwrite` and optional `pfb_name` scoping.
+fn GlyphMap.insert_add(mut g: GlyphMap, key: str, entry: G2uEntry, overwrite: bool, pfb_name: str) {
+    let full = if !pfb_name.is_empty() && !key.contains(":") && !key.contains("/") {
+        g.has_add_font.insert(pfb_name.clone(), true)
+        "pfb:$pfb_name/$key"
+    } else {
+        if key.starts_with("pfb:") {
+            let b: [u8] = key
+            let sl = std.bytes.find_byte(b, 4, b.len, '/')
+            if sl < b.len { g.has_add_font.insert(key[4..sl].clone(), true) }
+        } else {
+            g.has_add_global = true
+        }
+        key.clone()
+    }
+    if overwrite || g.add.get_cloned(full) is .None {
+        g.add.insert(full, entry.clone())
+    }
+}
+
+/// True if `add` contains any overrides that could trigger glyph renaming for `pfb_stem`.
+pub fn GlyphMap.may_rename(g: GlyphMap, pfb_stem: str) -> bool {
+    if g.has_add_global { return true }
+    let stem = kpath.ascii_lower(pfb_stem)
+    g.has_add_font.get_cloned(stem) is .Some(_)
+}
+
+/// Loads `.g2u` file bytes if provided, else deploys the matching built-in `font_glyph_maps` table.
+pub fn GlyphMap.parse_g2u_bytes(mut g: GlyphMap, pfb_stem: str, g2u_bytes: [u8]) {
+    let stem = kpath.ascii_lower(pfb_stem)
+    if stem.is_empty() || g.g2u_attempted.get_cloned(stem) is .Some(_) { return }
+    g.g2u_attempted.insert(stem.clone(), true)
+
+    if g2u_bytes.len > 0 {
+        g.load_g2u_file_bytes(g2u_bytes, stem)
+        return
+    }
+
+    // Fallback: deploy built-in font_glyph_maps entry if aliased.
+    g.ensure_font_maps()
+    if g.font_aliases.get_cloned(stem) is .Some(tname) {
+        if g.font_tables.get_cloned(tname) is .Some(entries) {
+            for (k, e) in entries {
+                g.insert_add(k, e, false, stem)
+            }
+        }
+    }
+}
+
+/// Parses a `.g2u` PostScript dictionary file (`/glyph <HEX>` lines).
+fn GlyphMap.load_g2u_file_bytes(mut g: GlyphMap, b: [u8], stem: str) {
+    let pos: u64 = 0
+    while pos < b.len {
+        let from = pos
+        let to = std.bytes.next_line(b, mut pos)
+        let line = b[from..to]
+        let slash = std.bytes.find_byte(line, 0, line.len, '/')
+        if slash >= line.len { continue }
+        let s = line[slash + 1..]
+        if s.starts_with("GlyphNames2Unicode") { continue }
+        let sp = std.bytes.find_byte(s, 0, s.len, ' ')
+        if sp == 0 || sp >= s.len { continue }
+        let gname = str_of(s[..sp])
+        let rest = s[sp + 1..]
+        // Extract hex inside `<...>` or space-separated hex tokens.
+        let codes: Vec<u16> = []
+        let lt = std.bytes.find_byte(rest, 0, rest.len, '<')
+        if lt < rest.len {
+            let gt = std.bytes.find_byte(rest, lt + 1, rest.len, '>')
+            let hx = rest[lt + 1..gt]
+            if std.bytes.find_byte(hx, 0, hx.len, ' ') < hx.len || std.bytes.find_byte(hx, 0, hx.len, '\t') < hx.len {
+                codes = parse_codes_field(hx)
+            } else {
+                let p: u64 = 0
+                while p + 4 <= hx.len {
+                    if parse_hex_u32(hx[p..p + 4]) is .Some(v) { codes.push(v.to_u16()) }
+                    p += 4
+                }
+            }
+        } else {
+            codes = parse_codes_field(rest)
+        }
+        if codes.len() > 0 {
+            g.insert_add(gname, G2uEntry { codes }, false, stem)
+        }
+    }
+}
+
+/// Handles `\special{g2umapline=Acircle,24B6}` or `g2umapline=FFIsmall,0066 0066 0069`.
+pub fn GlyphMap.add_g2u_line(mut g: GlyphMap, spec: str) {
+    let b: [u8] = spec
+    let comma = std.bytes.find_byte(b, 0, b.len, ',')
+    if comma >= b.len { return }
+    let end_name = comma
+    while end_name > 0 && b[end_name - 1] == ' ' { end_name -= 1 }
+    let name = str_of(b[..end_name])
+    if name.is_empty() { return }
+    let codes = parse_codes_field(b[comma + 1..])
+    if codes.len() > 0 {
+        g.insert_add(name, G2uEntry { codes }, true, "")
+    }
+}
+
+/// Handles `\special{g2umapfile=...}`: parses simple Lua table syntax `['name'] = { 0xXXXX, 'alias' }`.
+pub fn GlyphMap.add_g2u_lua_bytes(mut g: GlyphMap, b: [u8], overwrite: bool, pfb_name: str) {
+    let stem = kpath.ascii_lower(pfb_name)
+    let pos: u64 = 0
+    while pos < b.len {
+        let from = pos
+        let to = std.bytes.next_line(b, mut pos)
+        let line = b[from..to]
+        // Strip Lua `--` comments
+        let cmt = std.bytes.find(line, 0, line.len, "--")
+        line = line[..cmt]
+        let lb = std.bytes.find_byte(line, 0, line.len, '[')
+        if lb >= line.len { continue }
+        let rb = std.bytes.find_byte(line, lb + 1, line.len, ']')
+        if rb >= line.len { continue }
+        // Extract quoted key inside `[...]`
+        let q: u8 = 0
+        let kstart = lb + 1
+        while kstart < rb && (line[kstart] == ' ' || line[kstart] == '\t') { kstart += 1 }
+        if kstart >= rb || (line[kstart] != '\'' && line[kstart] != '"') { continue }
+        q = line[kstart]
+        kstart += 1
+        let kend = std.bytes.find_byte(line, kstart, rb, q)
+        if kend >= rb { continue }
+        let key = str_of(line[kstart..kend])
+
+        // Parse value after `=`
+        let eq = std.bytes.find_byte(line, rb + 1, line.len, '=')
+        if eq >= line.len { continue }
+        let val = line[eq + 1..]
+        let codes: Vec<u16> = []
+        let alias = ""
+        let i: u64 = 0
+        while i < val.len {
+            if val[i] == '0' && i + 2 < val.len && (val[i + 1] == 'x' || val[i + 1] == 'X') {
+                i += 2
+                let s = i
+                while i < val.len && hex_val(val[i]) is .Some(_) { i += 1 }
+                if parse_hex_u32(val[s..i]) is .Some(cp) { push_uni32(mut codes, cp) }
+                continue
+            }
+            if val[i] == '\'' || val[i] == '"' {
+                let sq = val[i]
+                i += 1
+                let s = i
+                let e = std.bytes.find_byte(val, i, val.len, sq)
+                if e < val.len { alias = str_of(val[s..e]); i = e + 1 } else { break }
+                continue
+            }
+            i += 1
+        }
+        if codes.len() > 0 || !alias.is_empty() {
+            g.insert_add(key, G2uEntry { codes, alias }, overwrite, stem)
+        }
+    }
+}
+
+fn GlyphMap.lookup_add_or_main(mut g: GlyphMap, key: str, only_main: bool) -> Option<Vec<u16>> {
+    if !only_main {
+        if g.add.get_cloned(key) is .Some(e) && e.codes.len() > 0 { return .Some(e.codes) }
+    }
+    g.ensure_main()
+    if g.main.get_cloned(key) is .Some(e) && e.codes.len() > 0 { return .Some(e.codes) }
+    .None
+}
+
+/// Recursive resolution matching `get_glname_touni_rec_single` in `xdvipsk_tounicode.lua`.
+fn GlyphMap.resolve_rec(mut g: GlyphMap, glname: str, font_pref: str, only_main: bool, depth: u32) -> Vec<u16> {
+    if depth > 8 || glname.is_empty() { return [] }
+    let res: Vec<u16> = []
+    if g.lookup_add_or_main(glname, only_main) is .Some(c) { res = c }
+
+    let cur = glname.clone()
+    let pref = font_pref.clone()
+
+    // 1. Strip `pfb:font/` prefix.
+    if res.len() == 0 || is_private_utf16(res) {
+        let sb: [u8] = cur
+        let slash = std.bytes.find_byte(sb, 0, sb.len, '/')
+        if slash < sb.len {
+            pref = cur[..slash + 1].clone()
+            cur = cur[slash + 1..].clone()
+            let r = g.resolve_rec(cur, pref, only_main, depth + 1)
+            if r.len() == 0 && !only_main { r = g.resolve_rec(cur, pref, true, depth + 1) }
+            if r.len() > 0 { res = r }
+        }
+    }
+
+    // 2. Strip `.suffix` (`one.superior` -> `one`).
+    if res.len() == 0 || is_private_utf16(res) {
+        let sb: [u8] = cur
+        let dot = std.bytes.find_byte(sb, 0, sb.len, '.')
+        if dot < sb.len {
+            cur = cur[..dot].clone()
+            let alias = "$pref$cur"
+            let r = g.resolve_rec(alias, pref, only_main, depth + 1)
+            if r.len() == 0 && !only_main { r = g.resolve_rec(alias, pref, true, depth + 1) }
+            if r.len() > 0 { res = r }
+        }
+    }
+
+    // 3. Split on `_` (`f_f_i`).
+    if res.len() == 0 || is_private_utf16(res) {
+        let sb: [u8] = cur
+        let under = std.bytes.find_byte(sb, 0, sb.len, '_')
+        if under < sb.len {
+            let comb: Vec<u16> = []
+            let rest = cur.clone()
+            let ok = true
+            loop {
+                let rb: [u8] = rest
+                let u = std.bytes.find_byte(rb, 0, rb.len, '_')
+                let part = if u < rb.len { rest[..u].clone() } else { rest.clone() }
+                let alias = "$pref$part"
+                let r = g.resolve_rec(alias, pref, only_main, depth + 1)
+                if r.len() == 0 && !only_main { r = g.resolve_rec(alias, pref, true, depth + 1) }
+                if r.len() == 0 { ok = false; break }
+                for code in r { comb.push(code) }
+                if u >= rb.len { break }
+                rest = rest[u + 1..].clone()
+            }
+            if ok && comb.len() > 0 { res = comb }
+        }
+    }
+
+    // 4. Standard f-ligatures (`fi`, `fl`, `ff`, `ffi`, `ffl`).
+    if res.len() == 0 || is_private_utf16(res) {
+        if cur == "fi" || cur == "fl" || cur == "ff" || cur == "ffi" || cur == "ffl" {
+            let comb: Vec<u16> = []
+            let ok = true
+            for i in 0..cur.len() {
+                let ch = cur[i..i + 1]
+                let alias = "$pref$ch"
+                let r = g.resolve_rec(alias, pref, only_main, depth + 1)
+                if r.len() == 0 && !only_main { r = g.resolve_rec(alias, pref, true, depth + 1) }
+                if r.len() == 0 { ok = false; break }
+                for code in r { comb.push(code) }
+            }
+            if ok && comb.len() > 0 { res = comb }
+        }
+    }
+
+    // 5. `uniXXXX...`
+    if res.len() == 0 && cur.starts_with("uni") && cur.len() > 3 {
+        let hb: [u8] = cur[3..]
+        if hb.len % 4 == 0 {
+            let tmp: Vec<u16> = []
+            let ok = true
+            let i: u64 = 0
+            while i < hb.len {
+                if parse_hex_u32(hb[i..i + 4]) is .Some(v) { tmp.push(v.to_u16()) }
+                else { ok = false; break }
+                i += 4
+            }
+            if ok && tmp.len() > 0 { res = tmp }
+        }
+    }
+
+    // 6. `uXXXXX`
+    if res.len() == 0 && cur.starts_with("u") && cur.len() > 1 {
+        let hb: [u8] = cur[1..]
+        if parse_hex_u32(hb) is .Some(cp) {
+            let tmp: Vec<u16> = []
+            push_uni32(mut tmp, cp)
+            if tmp.len() > 0 { res = tmp }
+        }
+    }
+
+    res
+}
+
+/// Resolves UTF-16 code units for `glyph_name` in font `pfb_stem`.
+pub fn GlyphMap.resolve_tounicode(mut g: GlyphMap, glyph_name: str, pfb_stem: str) -> Vec<u16> {
+    let stem = kpath.ascii_lower(pfb_stem)
+    let full = if stem.is_empty() { glyph_name.clone() } else { "pfb:$stem/$glyph_name" }
+    g.resolve_rec(full, "", false, 0)
+}
+
+fn lookup_subst_in(table: Map<str, G2uEntry>, key: str) -> Option<G2uEntry> {
+    if table.get_cloned(key) is .Some(e) { return .Some(e) }
+    let b: [u8] = key
+    let slash = std.bytes.find_byte(b, 0, b.len, '/')
+    if slash < b.len {
+        let bare = key[slash + 1..].clone()
+        if table.get_cloned(bare) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+const HEX_UP: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+fn push_hex4_upper(mut out: Vec<u8>, v: u32) {
+    if v > 0xFFFF {
+        let started = false
+        let shift: u32 = 28
+        loop {
+            let d = ((v >> shift) & 0xF).to_u64()
+            if d != 0 || started { out.push(HEX_UP[d]); started = true }
+            if shift == 0 { break }
+            shift -= 4
+        }
+    } else {
+        out.push(HEX_UP[((v >> 12) & 0xF).to_u64()])
+        out.push(HEX_UP[((v >> 8) & 0xF).to_u64()])
+        out.push(HEX_UP[((v >> 4) & 0xF).to_u64()])
+        out.push(HEX_UP[(v & 0xF).to_u64()])
+    }
+}
+
+/// Returns the substituted glyph name (if any), matching `get_glname_subst` in `xdvipsk_tounicode.lua`.
+pub fn GlyphMap.substitute_name(mut g: GlyphMap, glyph_name: str, pfb_stem: str) -> Option<str> {
+    let stem = kpath.ascii_lower(pfb_stem)
+    let full = if stem.is_empty() { glyph_name.clone() } else { "pfb:$stem/$glyph_name" }
+    let add_e = lookup_subst_in(g.add, full)
+    g.ensure_main()
+    let main_e = lookup_subst_in(g.main, full)
+
+    if add_e is .Some(ae) && !ae.alias.is_empty() { return .Some(ae.alias.clone()) }
+    if main_e is .Some(me) && !me.alias.is_empty() { return .Some(me.alias.clone()) }
+
+    if add_e is .Some(ae) && main_e is .Some(me) && ae.codes.len() > 0 && me.codes.len() > 0 {
+        let same = ae.codes.len() == me.codes.len()
+        if same {
+            for i in 0..ae.codes.len() {
+                if ae.codes[i] != me.codes[i] { same = false; break }
+            }
+        }
+        if !same {
+            let u32s = utf16_to_uni32(ae.codes)
+            let buf: Vec<u8> = []
+            if u32s.len() == 1 {
+                buf.push('u')
+                push_hex4_upper(mut buf, u32s[0])
+            } else {
+                buf.push_str("uni")
+                for u in ae.codes { push_hex4_upper(mut buf, u.to_u32()) }
+            }
+            return .Some(str_of(buf))
+        }
+    }
+    .None
+}

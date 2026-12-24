@@ -1,0 +1,165 @@
+/// Compression of one long stream on several processors, with the same result as on one.
+namespace flate
+
+/// How much each task takes on, and how far it goes on into the part of the next one to meet its choices.
+const SHARE: u64 = 0x40000
+const OVERLAP: u64 = 0x2000
+/// Shorter streams are not worth sharing out.
+pub const WIDE: u64 = 2 * SHARE
+
+/// What a task made of the text from `from` to `end`: literals and matches as in `Deflater.items`.
+struct Share {
+    from: u64 = 0
+    end: u64 = 0
+    items: Vec<u32> = []
+    /// Bit by bit the places from `from` on where nothing that came before has a say in what is chosen
+    /// next. Two shares that both have such a place go on alike from there.
+    free: Vec<u64> = [0]
+    /// zlib's choice may depend here on how its window moved.
+    doubt: bool = false
+}
+
+fn Share.is_free(s: Share, at: u64) -> bool { at >= s.from && at <= s.end && s.free[(at - s.from) / 64] >> ((at - s.from) % 64) & 1 != 0 }
+
+/// How much text an item stands for.
+@inline(always) fn span_of(item: u32) -> u64 { if item < 65536 { 1 } else { (item & 0xFFFF).to_u64() + 3 } }
+
+/// As `Deflater.run`.
+pub fn deflate_wide(data: [u8], level: u64, piece: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let d = Deflater.new()
+    if data.len < WIDE || level <= GREEDY { return d.run(data, level, piece) }
+    let e = EFFORTS[level]
+    let starts = [i * SHARE for i in 0..data.len / SHARE]
+    let last = starts.len() - 1
+    let shares = std.tasks.par_map_dynamic(starts, 1, |from: u64| -> Share {
+        let s = Deflater.new()
+        s.choose(data, e, from, if from / SHARE == last { data.len } else { from + SHARE + OVERLAP }, Share {})
+    })
+    let items: Vec<u32> = Vec.with_capacity(data.len / 2)
+    // the text done, and the share that did the last of it
+    let done: u64 = 0
+    let i: u64 = 0
+    while done < data.len {
+        if shares[i].doubt { return d.run(data, level, piece) }
+        // where a later share can take over
+        let next = i + 1
+        while next <= last && shares[next].end <= done { next += 1 }
+        let to = shares[i].end
+        let met = false
+        if next <= last {
+            let at = std.num.max(done, shares[next].from)
+            while at <= to && !(shares[i].is_free(at) && shares[next].is_free(at)) { at += 1 }
+            if at <= to { to = at; met = true }
+        }
+        shares[i].pass(done, to, mut items)
+        done = to
+        if met { i = next; continue }
+        if done < data.len {
+            // no luck, as may happen in long runs: go on alone until there is
+            while next <= last && shares[next].end <= done { next += 1 }
+            let s = Deflater.new()
+            let more = if next <= last { s.choose(data, e, done, shares[next].end, shares[next]) } else { s.choose(data, e, done, data.len, Share {}) }
+            shares[i] = move more
+        }
+    }
+    d.start(level)
+    d.write_items(data, items, if piece == 0 { data.len } else { piece })
+    d.finish(data)
+}
+
+/// Adds the items for the text between two places.
+fn Share.pass(s: Share, from: u64, to: u64, mut into: Vec<u32>) {
+    let at = s.from
+    let a: u64 = 0
+    while at < from { at += span_of(s.items[a]); a += 1 }
+    at = s.end
+    let b = s.items.len()
+    while at > to { b -= 1; at -= span_of(s.items[b]) }
+    for x in s.items[a..b] { into.push(x) }
+}
+
+/// Chooses literals and matches from `from` on, until past `to` and free again, or free together with
+/// `other`. This is the loop of `Deflater.squeeze` but for the window, which `write_items` sees to.
+@overflow(wrap)
+fn Deflater.choose(mut s: Deflater, d: [u8], e: Effort, from: u64, to: u64, other: Share) -> Share {
+    let r = Share { from, end: from, items: Vec.with_capacity((to - from) / 2), free: Vec.filled((to - from + 2 * LONGEST) / 64 + 2, 0) }
+    let size = d.len
+    let near = if size >= 2 { size - 2 } else { 0 }
+    for at in (if from > WINDOW { from - WINDOW } else { 0 })..std.num.min(from, near) { let _ = s.enter(d, at) }
+    let at = from
+    let waiting = false
+    let len: u64 = 2
+    let found: u64 = 0
+    loop {
+        if len < 3 {
+            r.free[(at - from) / 64] |= 1u64 << ((at - from) % 64)
+            if at >= to { break }
+            if at > from && other.is_free(at) { break }
+        }
+        let left = size - at
+        let last: u64 = 0
+        if left >= 3 { last = s.enter(d, at) }
+        let reachable = last > 0 && at - last <= REACH
+        if at - last == REACH && last & (WINDOW - 1) == 0 && last > 0 { r.doubt = true }
+        let limit = if at > REACH { at - REACH } else { 0 }
+        let before = len
+        let before_at = found
+        len = 2
+        if reachable && before < e.lazy && before < left {
+            let m = s.search(d, at, last, limit, if before >= e.good { e.chain >> 2 } else { e.chain }, e.nice, before)
+            if m != 0 { len = m & 0xFFFF; found = m >> 16 }
+        }
+        if before >= 3 && len <= before {
+            r.items.push((((at - 1 - before_at) << 16) | (before - 3)).to_u32())
+            let end = at - 1 + before
+            at += 1
+            let stop = std.num.min(end, near)
+            while at < stop { let _ = s.enter(d, at); at += 1 }
+            at = end
+            waiting = false
+            len = 2
+        } else {
+            if waiting { r.items.push(d[at - 1].to_u32()) }
+            waiting = true
+            at += 1
+        }
+    }
+    if waiting { r.items.push(d[at - 1].to_u32()) }
+    r.end = at
+    r
+}
+
+/// Writes the items in blocks, where zlib would begin new ones. Follows its window, for text can only
+/// go in as it is while it is in there.
+@overflow(wrap)
+fn Deflater.write_items(mut s: Deflater, d: [u8], items: [u32], piece: u64) {
+    let size = d.len
+    let base: u64 = 0
+    let filled: u64 = 0
+    let given = std.num.min(piece, size)
+    let start: u64 = 0
+    let count: u64 = 0
+    let at: u64 = 0
+    for x in items {
+        // zlib looks around at the first two places of a match, and at each literal and the place after it
+        for look in at..at + 2 {
+            if filled - look >= AHEAD { continue }
+            loop {
+                if look - base >= WINDOW + REACH { base += WINDOW }
+                if filled == given {
+                    if given == size { break }
+                    given = std.num.min(given + piece, size)
+                    continue
+                }
+                filled = std.num.min(given, base + 2 * WINDOW)
+                if filled - look >= AHEAD { break }
+            }
+        }
+        s.items[count] = x
+        count += 1
+        at += span_of(x)
+        if count == BLOCK && !(at == size && x < 65536) { s.block(d[start..at], count, start >= base, false); start = at; count = 0 }
+    }
+    if size - base >= WINDOW + REACH { base += WINDOW }
+    s.block(d[start..size], count, start >= base, true)
+}

@@ -1,0 +1,247 @@
+/// `ttftotype42` converter: TrueType / OpenType-TTF to PostScript Type 42 font.
+namespace fonttools
+
+pub struct T42Out {
+    pub bytes: Vec<u8>
+    pub errors: Vec<str>
+    pub raw_errors: Vec<str>
+    pub fatal: str
+}
+
+fn emit_sfnts_chunk(mut out: Vec<u8>, data: [u8]) {
+    let hex: [u8] = "0123456789ABCDEF"
+    out.push('<')
+    let i: u64 = 0
+    while i < data.len {
+        if i > 0 && (i % 38) == 0 { out.push('\n') }
+        let b = data[i]
+        out.push(hex[(b >> 4).to_u64()])
+        out.push(hex[(b & 0xF).to_u64()])
+        i += 1
+    }
+    if (data.len % 38) == 0 { out.push('\n') }
+    out.push_str("00>\n")
+}
+
+fn emit_sfnts_table(mut out: Vec<u8>, data: [u8], is_glyf: bool, head_data: [u8], loca_data: [u8]) {
+    let loca_long = head_data.len >= 52 && ((head_data[50].to_u16() << 8) | head_data[51].to_u16()) != 0
+    if is_glyf && data.len >= 65535 && !loca_long {
+        let first_off: u64 = 0
+        let i: u64 = 1
+        while i * 2 < loca_data.len {
+            let next_off = ((loca_data[2 * i].to_u64() << 8) | loca_data[2 * i + 1].to_u64()) * 2
+            if next_off - first_off >= 65535 {
+                let prev_off = ((loca_data[2 * i - 2].to_u64() << 8) | loca_data[2 * i - 1].to_u64()) * 2
+                emit_sfnts_table(mut out, data[first_off..prev_off], false, head_data, loca_data)
+                first_off = prev_off
+            }
+            i += 1
+        }
+        emit_sfnts_table(mut out, data[first_off..], false, head_data, loca_data)
+    } else if data.len >= 65535 {
+        let off: u64 = 0
+        while off < data.len {
+            let next = if off + 65534 > data.len { data.len } else { off + 65534 }
+            emit_sfnts_chunk(mut out, data[off..next])
+            off = next
+        }
+    } else {
+        emit_sfnts_chunk(mut out, data)
+    }
+}
+
+fn push_ps_string_escaped(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    out.push('(')
+    for c in b {
+        if c == '(' || c == '\\' || c == ')' {
+            out.push('\\')
+            out.push(c)
+        } else if c == '\n' || (c >= ' ' && c <= '~') {
+            out.push(c)
+        } else {
+            out.push('\\')
+            out.push('0' + ((c >> 6) & 7))
+            out.push('0' + ((c >> 3) & 7))
+            out.push('0' + (c & 7))
+        }
+    }
+    out.push(')')
+}
+
+pub fn run_ttftotype42(raw: [u8]) -> T42Out {
+    let out = T42Out { bytes: Vec.with_capacity(raw.len * 2 + 4096), errors: [], raw_errors: [], fatal: "" }
+    let otf = OtfFont.parse(raw) catch {
+        sfnt.Error.InvalidData { msg } => { out.errors.push(msg); return out },
+        _ => { out.errors.push("OTF file corrupted (too small)"); return out },
+    }
+    let chk_errs = otf.check_checksums()
+    if chk_errs.len() > 0 {
+        out.errors = chk_errs
+        return out
+    }
+    if otf.has_table("CFF") {
+        out.fatal = "CFF-flavored OpenType font not suitable for Type 42"
+        return out
+    }
+
+    let name_opt: Option<OtfName> = match otf.table_bytes("name") {
+        .Some(nb) => try { .Some(OtfName.parse(nb)?) } catch {
+            sfnt.Error.InvalidData { msg } => { out.errors.push(msg); .None },
+            _ => .None,
+        },
+        .None => { out.errors.push("font has no 'name' table"); .None },
+    }
+    let head_opt = otf.table_bytes("head")
+    let has_glyf = otf.has_table("glyf")
+    let .Some(name) = name_opt else {
+        out.fatal = "font appears to lack required tables"
+        return out
+    }
+    let .Some(head_data) = head_opt else {
+        out.fatal = "font appears to lack required tables"
+        return out
+    }
+    if !has_glyf || head_data.len() <= 52 {
+        out.fatal = "font appears to lack required tables"
+        return out
+    }
+
+    // Build reduced SFNT with Adobe-recommended tables + cmap
+    let keep_names: [str; 12] = [
+        "cmap", "cvt ", "fpgm", "glyf", "head", "hhea", "hmtx",
+        "loca", "maxp", "prep", "vhea", "vmtx",
+    ]
+    let tags: Vec<u32> = []
+    let tbls: Vec<Vec<u8>> = []
+    let ki: u64 = 0
+    while ki < 12 {
+        if otf.table_bytes(keep_names[ki]) is .Some(tb) {
+            if otf_tag_parse(keep_names[ki]) is .Some(tg) {
+                tags.push(tg)
+                tbls.push(tb)
+            }
+        }
+        ki += 1
+    }
+    let reduced_bytes = otf_make_font(true, tags, tbls)
+    let reduced = OtfFont.parse(reduced_bytes) catch {
+        _ => { out.fatal = "internal error building reduced font"; return out },
+    }
+
+    let gn = ttf_glyph_names(otf)
+    let post_opt: Option<OtfPost> = match otf.table_bytes("post") {
+        .Some(pb) => try { .Some(OtfPost.parse(pb)?) } catch { _ => .None },
+        .None => .None,
+    }
+    let cmap_opt: Option<OtfCmap> = match otf.table_bytes("cmap") {
+        .Some(cb) => try { .Some(OtfCmap.parse(cb)?) } catch { _ => .None },
+        .None => .None,
+    }
+    let emunits = ((head_data[18].to_u16() << 8) | head_data[19].to_u16()).to_f64()
+
+    // Header
+    let font_rev = (head_data[4].to_u32() << 24) | (head_data[5].to_u32() << 16)
+        | (head_data[6].to_u32() << 8) | head_data[7].to_u32()
+    out.bytes.push_str("%!PS-TrueTypeFont-65536-$font_rev-1\n")
+    if post_opt is .Some(p) {
+        out.bytes.push_str("%%VMusage: ${p.min_mem_type42} ${p.max_mem_type42}\n")
+    }
+    out.bytes.push_str("11 dict begin\n")
+    out.bytes.push_str("/FontName /${name.english_name(6)} def\n")
+    out.bytes.push_str("/FontType 42 def\n")
+    out.bytes.push_str("/FontMatrix [1 0 0 1 0 0] def\n")
+    let xmin = ((head_data[36].to_u16() << 8) | head_data[37].to_u16()).to_i16().to_f64() / emunits
+    let ymin = ((head_data[38].to_u16() << 8) | head_data[39].to_u16()).to_i16().to_f64() / emunits
+    let xmax = ((head_data[40].to_u16() << 8) | head_data[41].to_u16()).to_i16().to_f64() / emunits
+    let ymax = ((head_data[42].to_u16() << 8) | head_data[43].to_u16()).to_i16().to_f64() / emunits
+    out.bytes.push_str("/FontBBox [${fmt_g(xmin)} ${fmt_g(ymin)} ${fmt_g(xmax)} ${fmt_g(ymax)}] readonly def\n")
+    out.bytes.push_str("/PaintType 0 def\n")
+
+    // XUID from MD5 of reduced font
+    let md5 = md5_digest(reduced.data)
+    out.bytes.push_str("/XUID [42")
+    let mi: u64 = 0
+    while mi < 16 {
+        let b0 = md5[mi].to_u64()
+        let b1 = if mi + 1 < 16 { md5[mi + 1].to_u64() } else { 0 }
+        let b2 = if mi + 2 < 16 { md5[mi + 2].to_u64() } else { 0 }
+        let v = b0 + b1 * 256 + b2 * 65536
+        out.bytes.push_str(" 16#")
+        push_hex_upper_trim(mut out.bytes, v)
+        mi += 3
+    }
+    out.bytes.push_str("] def\n")
+
+    // FontInfo dictionary
+    out.bytes.push_str("/FontInfo 10 dict dup begin\n")
+    let fi_names: [(str, u16); 6] = [
+        ("version", 5), ("Notice", 7), ("Copyright", 0),
+        ("FullName", 4), ("FamilyName", 1), ("Weight", 2),
+    ]
+    let fi: u64 = 0
+    while fi < 6 {
+        let (kname, nid) = fi_names[fi]
+        let s = name.english_name(nid)
+        if !s.is_empty() {
+            out.bytes.push_str("/$kname ")
+            push_ps_string_escaped(mut out.bytes, s)
+            out.bytes.push_str(" readonly def\n")
+        }
+        fi += 1
+    }
+    if post_opt is .Some(p) {
+        let fp = if p.is_fixed_pitch { "true" } else { "false" }
+        out.bytes.push_str("/isFixedPitch $fp def\n")
+        out.bytes.push_str("/ItalicAngle ${fmt_g(p.italic_angle)} def\n")
+        let upos = (p.underline_position.to_i32() - (p.underline_thickness.to_i32() / 2)).to_f64() / emunits
+        let uthick = p.underline_thickness.to_f64() / emunits
+        out.bytes.push_str("/UnderlinePosition ${fmt_g(upos)} def\n")
+        out.bytes.push_str("/UnderlineThickness ${fmt_g(uthick)} def\n")
+    }
+    out.bytes.push_str("end readonly def\n")
+
+    // Encoding
+    out.bytes.push_str("/Encoding 256 array\n0 1 255{1 index exch/.notdef put}for\n")
+    if cmap_opt is .Some(cm) {
+        let cmap_msgs: Vec<str> = []
+        let cmap_ok = cm.check_best(mut cmap_msgs)
+        for m in cmap_msgs { out.raw_errors.push(m.clone()) }
+        if cmap_ok {
+            let ch: u32 = 0
+            while ch < 256 {
+                let g = cm.map_uni(ch)
+                if g != 0 && g.to_u64() < gn.len() {
+                    out.bytes.push_str("dup $ch /${gn[g.to_u64()]} put\n")
+                }
+                ch += 1
+            }
+        }
+    }
+    out.bytes.push_str("readonly def\n")
+
+    // sfnts array
+    let r_head = reduced.table_bytes("head") ?? []
+    let r_loca = reduced.table_bytes("loca") ?? []
+    out.bytes.push_str("/sfnts[\n")
+    let dir_len = 12 + 16 * reduced.tables.len()
+    emit_sfnts_table(mut out.bytes, reduced.data[..dir_len], false, r_head, r_loca)
+    let glyf_tag: u32 = 0x676C7966
+    for rec in reduced.tables {
+        let off = rec.offset.to_u64()
+        let padded = (rec.length.to_u64() + 3) & 0xFFFFFFFFFFFFFFFC
+        emit_sfnts_table(mut out.bytes, reduced.data[off..off + padded], rec.tag == glyf_tag, r_head, r_loca)
+    }
+    out.bytes.push_str("] def\n")
+
+    // CharStrings
+    out.bytes.push_str("/CharStrings ${gn.len()} dict dup begin\n")
+    let gi: u64 = 0
+    while gi < gn.len() {
+        out.bytes.push_str("/${gn[gi]} $gi def\n")
+        gi += 1
+    }
+    out.bytes.push_str("end readonly def\n")
+    out.bytes.push_str("FontName currentdict end definefont pop\n")
+    out
+}

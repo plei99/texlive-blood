@@ -1,0 +1,2191 @@
+/// Shared Type 1 binary/ASCII/disasm/asm/Mac font codecs (`t1utils`).
+namespace fonttools
+
+pub const PFB_MARKER: u8 = 128
+pub const PFB_ASCII: u8 = 1
+pub const PFB_BINARY: u8 = 2
+pub const PFB_DONE: u8 = 3
+
+pub struct T1Out {
+    pub bytes: Vec<u8>
+    pub warnings: Vec<str>
+    pub fatal: str
+    pub error_count: u64
+}
+
+pub fn T1Out.new(cap: u64 = 4096) -> T1Out {
+    T1Out { bytes: Vec.with_capacity(cap), warnings: [], fatal: "", error_count: 0 }
+}
+
+fn T1Out.err(mut o: T1Out, msg: str) {
+    o.warnings.push(msg)
+    o.error_count += 1
+}
+
+/// PFB block writer matching `t1lib.c`.
+pub struct PfbWriter {
+    pub out: Vec<u8>
+    buf: Vec<u8>
+    max_len: u64
+    blocktyp: u8
+    pub binary_blocks: u64
+}
+
+pub fn PfbWriter.new(max_block_len: i64, cap: u64 = 4096) -> PfbWriter {
+    let ml: u64 = if max_block_len <= 0 { 0xFFFFFFFF } else if max_block_len < 4096 { 4096 } else { max_block_len.to_u64() }
+    PfbWriter { out: Vec.with_capacity(cap), buf: Vec.with_capacity(4096), max_len: ml, blocktyp: PFB_ASCII, binary_blocks: 0 }
+}
+
+pub fn PfbWriter.flush_block(mut w: PfbWriter) {
+    let n = w.buf.len()
+    if n == 0 { return }
+    w.out.push(PFB_MARKER)
+    w.out.push(w.blocktyp)
+    w.out.push((n & 0xFF).to_u8())
+    w.out.push(((n >> 8) & 0xFF).to_u8())
+    w.out.push(((n >> 16) & 0xFF).to_u8())
+    w.out.push(((n >> 24) & 0xFF).to_u8())
+    w.out.push_bytes(w.buf)
+    w.buf.clear()
+    if w.blocktyp == PFB_BINARY { w.binary_blocks += 1 }
+}
+
+pub fn PfbWriter.set_type(mut w: PfbWriter, typ: u8) {
+    if w.blocktyp != typ {
+        w.flush_block()
+        w.blocktyp = typ
+    }
+}
+
+pub fn PfbWriter.write_byte(mut w: PfbWriter, b: u8) {
+    if w.buf.len() >= w.max_len { w.flush_block() }
+    w.buf.push(b)
+}
+
+pub fn PfbWriter.write_bytes(mut w: PfbWriter, data: [u8]) {
+    let pos: u64 = 0
+    while pos < data.len {
+        let space = w.max_len - w.buf.len()
+        if space == 0 { w.flush_block(); continue }
+        let rem = data.len - pos
+        let take = if rem < space { rem } else { space }
+        w.buf.push_bytes(data[pos..pos + take])
+        pos += take
+    }
+}
+
+pub fn PfbWriter.finish(mut w: PfbWriter) {
+    w.flush_block()
+    w.out.push(PFB_MARKER)
+    w.out.push(PFB_DONE)
+}
+
+// ============================================================
+// Shared PFA / PFB reader (event-driven via enum sink)
+// ============================================================
+
+fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 0 }
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn is_all_zeroes_line(line: [u8]) -> bool {
+    if line.len == 0 || line[0] == '\n' { return false }
+    let i: u64 = 0
+    while i < line.len && line[i] == '0' { i += 1 }
+    i == line.len || (i + 1 == line.len && line[i] == '\n')
+}
+
+fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0 { return .Some(0) }
+    if needle.len > hay.len { return .None }
+    let first = needle[0]
+    let limit = hay.len - needle.len + 1
+    let pos: u64 = 0
+    while pos < limit {
+        let p = std.bytes.find_byte(hay, pos, limit, first)
+        if p >= limit { return .None }
+        if slice_eq(hay[p..p + needle.len], needle) { return .Some(p) }
+        pos = p + 1
+    }
+    .None
+}
+
+enum FontSegment {
+    Ascii { data: Vec<u8> },
+    Binary { data: Vec<u8> },
+}
+
+/// Parses a PFA or PFB byte buffer into normalized ASCII-line and Binary segments
+/// matching `t1lib.c`'s `process_pfa` / `process_pfb` chunking and error messages.
+fn decode_pfa_pfb(fname: str, data: [u8], mut warnings: Vec<str>, mut error_count: u64) -> Option<Vec<FontSegment>> {
+    if data.len == 0 {
+        return .None
+    }
+    let first = data[0]
+    if first == PFB_MARKER {
+        .Some(decode_pfb(fname, data, mut warnings, mut error_count))
+    } else if first == '%' {
+        .Some(decode_pfa(data))
+    } else {
+        .None
+    }
+}
+
+fn decode_pfa(data: [u8]) -> Vec<FontSegment> {
+    // PFA states: 1=ASCII, 2=EEXEC_TEST, 3=HEX, 4=BINARY
+    let state: i32 = 1
+    let saved_orphan: u8 = 0
+    let pos: u64 = 0
+    let segs: Vec<FontSegment> = []
+    let line_buf: Vec<u8> = Vec.with_capacity(1024)
+    let eexec_pat: [u8] = "currentfile eexec"
+
+    while pos < data.len {
+        line_buf.clear()
+        let crlf: i32 = 0
+        while pos < data.len && line_buf.len() < 1023 {
+            let c = data[pos]
+            if c == '\r' || c == '\n' {
+                pos += 1
+                if c == '\r' && state != 4 {
+                    if pos < data.len && data[pos] == '\n' {
+                        pos += 1
+                        crlf = 2
+                    } else {
+                        crlf = 1
+                    }
+                    line_buf.push('\n')
+                } else {
+                    line_buf.push(c)
+                }
+                break
+            }
+            line_buf.push(c)
+            pos += 1
+        }
+
+        let start: u64 = 0
+        if state == 1 {
+            if line_buf.len() >= 18 && slice_eq(line_buf[..17], eexec_pat) && is_ascii_space(line_buf[17]) {
+                let p: u64 = 18
+                while p < line_buf.len() && is_ascii_space(line_buf[p]) { p += 1 }
+                let head: Vec<u8> = []
+                head.push_bytes(line_buf[..p])
+                segs.push(.Ascii { data: head })
+                state = 2
+                if p == line_buf.len() { continue }
+                start = p
+            } else {
+                let copy: Vec<u8> = []
+                copy.push_bytes(line_buf)
+                segs.push(.Ascii { data: copy })
+                continue
+            }
+        }
+
+        if state == 2 {
+            while start < line_buf.len() && is_ascii_space(line_buf[start]) { start += 1 }
+            if start == line_buf.len() { continue }
+            if start + 4 <= line_buf.len()
+                && is_hex(line_buf[start])
+                && is_hex(line_buf[start + 1])
+                && is_hex(line_buf[start + 2])
+                && is_hex(line_buf[start + 3])
+            {
+                state = 3
+            } else {
+                state = 4
+            }
+            if state == 4 && crlf != 0 {
+                let last_idx = line_buf.len() - 1
+                line_buf[last_idx] = '\r'
+                if crlf == 2 { line_buf.push('\n') }
+            }
+        }
+
+        let rem = line_buf[start..]
+        if is_all_zeroes_line(rem) {
+            let copy: Vec<u8> = []
+            copy.push_bytes(rem)
+            segs.push(.Ascii { data: copy })
+            state = 1
+        } else if state == 3 {
+            let bin: Vec<u8> = Vec.with_capacity(rem.len / 2 + 1)
+            let c1 = saved_orphan
+            let k: u64 = 0
+            while k < rem.len {
+                let ch = rem[k]
+                k += 1
+                if is_ascii_space(ch) { continue }
+                if c1 != 0 {
+                    bin.push((hex_nibble(c1) << 4) | hex_nibble(ch))
+                    c1 = 0
+                } else {
+                    c1 = ch
+                }
+            }
+            saved_orphan = c1
+            if bin.len() > 0 { segs.push(.Binary { data: bin }) }
+        } else {
+            let copy: Vec<u8> = []
+            copy.push_bytes(rem)
+            segs.push(.Binary { data: copy })
+        }
+    }
+    segs
+}
+
+fn push_pfb_ascii_lines(mut segs: Vec<FontSegment>, mut line: Vec<u8>, chunk: [u8]) {
+    line.push_bytes(chunk)
+    let start: u64 = 0
+    let len = line.len()
+    loop {
+        let pos = start
+        while pos < len && line[pos] != '\n' && line[pos] != '\r' { pos += 1 }
+        if pos >= len {
+            if pos == start {
+                line.clear()
+            } else if start == 0 && pos == 1023 {
+                let out: Vec<u8> = []
+                out.push_bytes(line[..pos])
+                segs.push(.Ascii { data: out })
+                line.clear()
+            } else if start > 0 {
+                let rem: Vec<u8> = []
+                rem.push_bytes(line[start..pos])
+                line = rem
+            }
+            return
+        } else if pos + 1 < len && line[pos] == '\r' && line[pos + 1] == '\n' {
+            let out: Vec<u8> = Vec.with_capacity(pos - start + 1)
+            out.push_bytes(line[start..pos])
+            out.push('\n')
+            segs.push(.Ascii { data: out })
+            start = pos + 2
+        } else {
+            let out: Vec<u8> = Vec.with_capacity(pos - start + 1)
+            out.push_bytes(line[start..pos])
+            out.push('\n')
+            segs.push(.Ascii { data: out })
+            start = pos + 1
+        }
+    }
+}
+
+fn decode_pfb(fname: str, data: [u8], mut warnings: Vec<str>, mut error_count: u64) -> Vec<FontSegment> {
+    let segs: Vec<FontSegment> = []
+    let pos: u64 = 0
+    let filepos: u32 = 0
+    let line: Vec<u8> = Vec.with_capacity(1024)
+
+    loop {
+        let blocktyp: u8 = 0
+        let block_len: u32 = 0
+        while block_len == 0 {
+            let eof1 = pos >= data.len
+            let c: u8 = if !eof1 { let v = data[pos]; pos += 1; v } else { 0 }
+            let eof2 = pos >= data.len
+            blocktyp = if !eof2 { let v = data[pos]; pos += 1; v } else { 0 }
+            if eof1 || eof2 || c != PFB_MARKER || (blocktyp != PFB_ASCII && blocktyp != PFB_BINARY && blocktyp != PFB_DONE) {
+                if eof1 || eof2 {
+                    warnings.push("$fname corrupted: no end-of-file marker")
+                } else {
+                    warnings.push("$fname corrupted: bad block marker at position $filepos")
+                }
+                error_count += 1
+                blocktyp = PFB_DONE
+            }
+            if blocktyp == PFB_DONE {
+                if pos < data.len {
+                    let p2 = filepos.wrapping_sub(2)
+                    warnings.push("$fname corrupted: data after PFB end marker at position $p2")
+                    error_count += 1
+                }
+                return segs
+            }
+            if pos + 4 > data.len {
+                pos = data.len
+                warnings.push("$fname corrupted: bad block length at position $filepos")
+                error_count += 1
+                return segs
+            }
+            block_len = data[pos].to_u32()
+                | (data[pos + 1].to_u32() << 8)
+                | (data[pos + 2].to_u32() << 16)
+                | (data[pos + 3].to_u32() << 24)
+            pos += 4
+            filepos = filepos.wrapping_add(6)
+        }
+
+        if blocktyp == PFB_BINARY {
+            let avail = data.len - pos
+            let want = block_len.to_u64()
+            let actual = if want <= avail { want } else { avail }
+            if actual < want {
+                // Report short in 1023-byte chunks matching t1lib.c? Wait: in t1lib.c it reads up to 1023 bytes at a time,
+                // so the short happens on the final chunk where actual < n, and block_len is remaining at that position!
+                let rem_len = block_len
+                let cur_pos = filepos
+                let cur_off = pos
+                while rem_len > 0 {
+                    let n: u32 = if rem_len > 1023 { 1023 } else { rem_len }
+                    let av = data.len - cur_off
+                    let got: u32 = if n.to_u64() <= av { n } else { av.to_u32() }
+                    if got != n {
+                        let short_by = rem_len - got
+                        warnings.push("$fname corrupted: block short by $short_by bytes at position $cur_pos")
+                        error_count += 1
+                        if got > 0 {
+                            let chunk: Vec<u8> = []
+                            chunk.push_bytes(data[cur_off..cur_off + got.to_u64()])
+                            segs.push(.Binary { data: chunk })
+                        }
+                        cur_off += got.to_u64()
+                        cur_pos = cur_pos.wrapping_add(got)
+                        break
+                    }
+                    let chunk: Vec<u8> = []
+                    chunk.push_bytes(data[cur_off..cur_off + got.to_u64()])
+                    segs.push(.Binary { data: chunk })
+                    cur_off += got.to_u64()
+                    cur_pos = cur_pos.wrapping_add(got)
+                    rem_len -= got
+                }
+                pos = cur_off
+                filepos = cur_pos
+            } else {
+                let chunk: Vec<u8> = []
+                chunk.push_bytes(data[pos..pos + actual])
+                segs.push(.Binary { data: chunk })
+                pos += actual
+                filepos = filepos.wrapping_add(block_len)
+            }
+        } else {
+            let rem_len = block_len
+            while rem_len > 0 {
+                let rest: u32 = (1023 - line.len()).to_u32()
+                let n: u32 = if rem_len > rest { rest } else { rem_len }
+                let av = data.len - pos
+                let got: u32 = if n.to_u64() <= av { n } else { av.to_u32() }
+                if got != n {
+                    let short_by = rem_len - got
+                    warnings.push("$fname corrupted: block short by $short_by bytes at position $filepos")
+                    error_count += 1
+                    rem_len = got
+                }
+                push_pfb_ascii_lines(mut segs, mut line, data[pos..pos + got.to_u64()])
+                pos += got.to_u64()
+                rem_len -= got
+                filepos = filepos.wrapping_add(got)
+            }
+            if line.len() > 0 {
+                let tail: Vec<u8> = []
+                tail.push_bytes(line)
+                segs.push(.Ascii { data: tail })
+                line.clear()
+            }
+        }
+    }
+}
+
+// ============================================================
+// 1. t1ascii
+// ============================================================
+
+pub fn run_t1ascii(fname: str, data: [u8], line_length: i64, warn_long: bool) -> T1Out {
+    let out = T1Out.new(data.len * 2 + 256)
+    let ll = line_length
+    if ll < 8 {
+        ll = 8
+        out.warnings.push("warning: line length raised to 8")
+    } else if ll > 1024 {
+        ll = 1024
+        out.warnings.push("warning: line length lowered to 1024")
+    }
+    if ll > 255 && warn_long {
+        out.warnings.push("warning: selected --line-length is greater than 255")
+    }
+    let segs_opt = decode_pfa_pfb(fname, data, mut out.warnings, mut out.error_count)
+    let .Some(segs) = segs_opt else {
+        out.fatal = "$fname does not start with font marker (`%' or 0x80)"
+        return out
+    }
+
+    let hexcol: i64 = 0
+    let warned_long = !warn_long
+    let hex: [u8] = "0123456789abcdef"
+
+    for seg in segs {
+        match seg {
+            .Ascii { data: s } => {
+                if hexcol > 0 {
+                    out.bytes.push('\n')
+                    hexcol = 0
+                }
+                if !warned_long && s.len() > 256 {
+                    warned_long = true
+                    out.warnings.push("warning: $fname has lines longer than 255 characters")
+                    out.warnings.push("(This may cause problems with older printers.)")
+                }
+                out.bytes.push_bytes(s)
+                if s.len() > 0 && s[s.len() - 1] != '\n' {
+                    let p = if s.len() >= 2 { s.len() - 2 } else { 0 }
+                    while p > 0 && s[p] != '\n' { p -= 1 }
+                    hexcol = if p > 0 { (s.len() - p - 1).to_i64() } else { hexcol + s.len().to_i64() }
+                }
+            },
+            .Binary { data: b } => {
+                let i: u64 = 0
+                while i < b.len() {
+                    if hexcol >= ll {
+                        out.bytes.push('\n')
+                        hexcol = 0
+                    }
+                    let byte = b[i]
+                    out.bytes.push(hex[(byte >> 4).to_u64()])
+                    out.bytes.push(hex[(byte & 0xF).to_u64()])
+                    hexcol += 2
+                    i += 1
+                }
+            },
+        }
+    }
+    out
+}
+
+// ============================================================
+// 2. t1binary
+// ============================================================
+
+pub fn run_t1binary(fname: str, data: [u8], max_block_len: i64) -> T1Out {
+    let out = T1Out.new(data.len + 256)
+    let mbl = max_block_len
+    if mbl != -1 && mbl <= 0 {
+        mbl = 1
+        out.warnings.push("warning: block length raised to 1")
+    }
+    let segs_opt = decode_pfa_pfb(fname, data, mut out.warnings, mut out.error_count)
+    let .Some(segs) = segs_opt else {
+        out.fatal = "$fname does not start with font marker (`%' or 0x80)"
+        return out
+    }
+    let w = PfbWriter.new(mbl, data.len + 128)
+    for seg in segs {
+        match seg {
+            .Ascii { data: s } => {
+                w.set_type(PFB_ASCII)
+                w.write_bytes(s)
+            },
+            .Binary { data: b } => {
+                w.set_type(PFB_BINARY)
+                w.write_bytes(b)
+            },
+        }
+    }
+    w.finish()
+    out.bytes = w.out
+    if w.binary_blocks == 0 {
+        out.fatal = "no binary blocks written! Are you sure this was a font?"
+    }
+    out
+}
+
+// ============================================================
+// Shared helpers for t1disasm / t1asm: lenIV, cs_start, encryption
+// ============================================================
+
+@overflow(wrap)
+pub fn t1_decrypt_byte(cipher: u8, mut state: u16) -> u8 {
+    let plain = cipher ^ (state >> 8).to_u8()
+    state = ((cipher.to_u32() + state.to_u32()) * 52845 + 22719).to_u16()
+    plain
+}
+
+@overflow(wrap)
+pub fn t1_encrypt_byte(plain: u8, mut state: u16) -> u8 {
+    let cipher = plain ^ (state >> 8).to_u8()
+    state = ((cipher.to_u32() + state.to_u32()) * 52845 + 22719).to_u16()
+    cipher
+}
+
+fn check_set_len_iv(line: [u8], mut len_iv: i32) {
+    let pat: [u8] = "/lenIV "
+    let .Some(p) = find_subslice(line, pat) else { return }
+    let idx = p + 7
+    if idx >= line.len { return }
+    let neg = line[idx] == '-'
+    if line[idx] == '+' || line[idx] == '-' { idx += 1 }
+    if idx < line.len && line[idx] >= '0' && line[idx] <= '9' {
+        let v: i32 = 0
+        while idx < line.len && line[idx] >= '0' && line[idx] <= '9' {
+            v = v * 10 + (line[idx] - '0').to_i32()
+            idx += 1
+        }
+        len_iv = if neg { -v } else { v }
+    }
+}
+
+fn check_set_cs_start(line: [u8], mut cs_start: Vec<u8>) {
+    let p1: [u8] = "string currentfile"
+    let p2: [u8] = "readstring"
+    let .Some(p) = find_subslice(line, p1) else { return }
+    if find_subslice(line, p2) is .None { return }
+    let q = p
+    while q > 0 && line[q - 1] != '/' { q -= 1 }
+    if q > 0 {
+        let r = q
+        while r < p && !is_ascii_space(line[r]) && line[r] != '{' { r += 1 }
+        cs_start.clear()
+        cs_start.push_bytes(line[q..r])
+    }
+}
+
+// ============================================================
+// 3. t1disasm
+// ============================================================
+
+struct DisasmState {
+    out: Vec<u8>
+    warnings: Vec<str>
+    error_count: u64
+    unknown: u64
+    len_iv: i32
+    cs_start: Vec<u8>
+    in_eexec: i32
+    er: u16
+    ignore_newline: bool
+    token_start: bool
+    save: Vec<u8>
+}
+
+fn DisasmState.emit_token(mut st: DisasmState, tok: str) {
+    if tok == "\n" {
+        st.out.push('\n')
+        st.token_start = true
+    } else {
+        st.out.push(if st.token_start { '\t' } else { ' ' })
+        st.out.push_str(tok)
+        st.token_start = false
+    }
+}
+
+fn DisasmState.emit_int_token(mut st: DisasmState, val: i32) {
+    st.out.push(if st.token_start { '\t' } else { ' ' })
+    sfnt.push_i64(mut st.out, val.to_i64())
+    st.token_start = false
+}
+
+fn DisasmState.decrypt_charstring(mut st: DisasmState, raw: [u8]) {
+    let buf: Vec<u8> = Vec.with_capacity(raw.len)
+    if st.len_iv >= 0 {
+        let cr: u16 = 4330
+        let i: u64 = 0
+        while i < raw.len {
+            let plain = t1_decrypt_byte(raw[i], mut cr)
+            if i >= st.len_iv.to_u64() { buf.push(plain) }
+            i += 1
+        }
+    } else {
+        buf.push_bytes(raw)
+    }
+
+    let len = buf.len()
+    let i: u64 = 0
+    while i < len {
+        let b = buf[i]
+        if b >= 32 {
+            if b <= 246 {
+                st.emit_int_token(b.to_i32() - 139)
+            } else if b <= 250 {
+                i += 1
+                if i < len {
+                    let val = (b.to_i32() - 247) * 256 + 108 + buf[i].to_i32()
+                    st.emit_int_token(val)
+                }
+            } else if b <= 254 {
+                i += 1
+                if i < len {
+                    let val = -(b.to_i32() - 251) * 256 - 108 - buf[i].to_i32()
+                    st.emit_int_token(val)
+                }
+            } else {
+                if i + 4 < len {
+                    let uval: u32 = (buf[i + 1].to_u32() << 24)
+                        | (buf[i + 2].to_u32() << 16)
+                        | (buf[i + 3].to_u32() << 8)
+                        | buf[i + 4].to_u32()
+                    st.emit_int_token(uval.to_i32())
+                }
+                i += 4
+            }
+        } else {
+            if b == 0 { st.emit_token("error") }
+            else if b == 1 { st.emit_token("hstem") }
+            else if b == 3 { st.emit_token("vstem") }
+            else if b == 4 { st.emit_token("vmoveto") }
+            else if b == 5 { st.emit_token("rlineto") }
+            else if b == 6 { st.emit_token("hlineto") }
+            else if b == 7 { st.emit_token("vlineto") }
+            else if b == 8 { st.emit_token("rrcurveto") }
+            else if b == 9 { st.emit_token("closepath") }
+            else if b == 10 { st.emit_token("callsubr") }
+            else if b == 11 { st.emit_token("return") }
+            else if b == 13 { st.emit_token("hsbw") }
+            else if b == 14 { st.emit_token("endchar") }
+            else if b == 16 { st.emit_token("blend") }
+            else if b == 18 { st.emit_token("hstemhm") }
+            else if b == 19 { st.emit_token("hintmask") }
+            else if b == 20 { st.emit_token("cntrmask") }
+            else if b == 21 { st.emit_token("rmoveto") }
+            else if b == 22 { st.emit_token("hmoveto") }
+            else if b == 23 { st.emit_token("vstemhm") }
+            else if b == 24 { st.emit_token("rcurveline") }
+            else if b == 25 { st.emit_token("rlinecurve") }
+            else if b == 26 { st.emit_token("vvcurveto") }
+            else if b == 27 { st.emit_token("hhcurveto") }
+            else if b == 28 {
+                if i + 2 < len {
+                    let val: i16 = ((buf[i + 1].to_u16() << 8) | buf[i + 2].to_u16()).to_i16()
+                    st.emit_int_token(val.to_i32())
+                }
+                i += 2
+                // Match upstream t1disasm.c fallthrough from case 28 to case 29
+                st.emit_token("callgsubr")
+            }
+            else if b == 29 { st.emit_token("callgsubr") }
+            else if b == 30 { st.emit_token("vhcurveto") }
+            else if b == 31 { st.emit_token("hvcurveto") }
+            else if b == 12 {
+                i += 1
+                if i < len {
+                    let b2 = buf[i]
+                    if b2 == 0 { st.emit_token("dotsection") }
+                    else if b2 == 1 { st.emit_token("vstem3") }
+                    else if b2 == 2 { st.emit_token("hstem3") }
+                    else if b2 == 3 { st.emit_token("and") }
+                    else if b2 == 4 { st.emit_token("or") }
+                    else if b2 == 5 { st.emit_token("not") }
+                    else if b2 == 6 { st.emit_token("seac") }
+                    else if b2 == 7 { st.emit_token("sbw") }
+                    else if b2 == 8 { st.emit_token("store") }
+                    else if b2 == 9 { st.emit_token("abs") }
+                    else if b2 == 10 { st.emit_token("add") }
+                    else if b2 == 11 { st.emit_token("sub") }
+                    else if b2 == 12 { st.emit_token("div") }
+                    else if b2 == 13 { st.emit_token("load") }
+                    else if b2 == 14 { st.emit_token("neg") }
+                    else if b2 == 15 { st.emit_token("eq") }
+                    else if b2 == 16 { st.emit_token("callothersubr") }
+                    else if b2 == 17 { st.emit_token("pop") }
+                    else if b2 == 18 { st.emit_token("drop") }
+                    else if b2 == 20 { st.emit_token("put") }
+                    else if b2 == 21 { st.emit_token("get") }
+                    else if b2 == 22 { st.emit_token("ifelse") }
+                    else if b2 == 23 { st.emit_token("random") }
+                    else if b2 == 24 { st.emit_token("mul") }
+                    else if b2 == 26 { st.emit_token("sqrt") }
+                    else if b2 == 27 { st.emit_token("dup") }
+                    else if b2 == 28 { st.emit_token("exch") }
+                    else if b2 == 29 { st.emit_token("index") }
+                    else if b2 == 30 { st.emit_token("roll") }
+                    else if b2 == 33 { st.emit_token("setcurrentpoint") }
+                    else if b2 == 34 { st.emit_token("hflex") }
+                    else if b2 == 35 { st.emit_token("flex") }
+                    else if b2 == 36 { st.emit_token("hflex1") }
+                    else if b2 == 37 { st.emit_token("flex1") }
+                    else {
+                        st.unknown += 1
+                        st.emit_token("escape_$b2")
+                    }
+                }
+            } else {
+                st.unknown += 1
+                st.emit_token("UNKNOWN_$b")
+            }
+            st.emit_token("\n")
+        }
+        i += 1
+    }
+    if i > len {
+        st.out.push_str("\terror\n")
+        st.warnings.push("disassembly error: charstring too short")
+        st.error_count += 1
+    }
+}
+
+fn check_eexec_charstrings_begin(line: [u8]) -> Option<u64> {
+    let pat: [u8] = "/CharStrings "
+    let p = find_subslice(line, pat)? + 13
+    while p < line.len && is_ascii_space(line[p]) { p += 1 }
+    if p >= line.len || line[p] < '0' || line[p] > '9' { return .None }
+    while p < line.len && line[p] >= '0' && line[p] <= '9' { p += 1 }
+    if p >= line.len || !is_ascii_space(line[p]) { return .None }
+    while p < line.len && is_ascii_space(line[p]) { p += 1 }
+    let ddb: [u8] = "dict dup begin"
+    if line.len - p < 14 || !slice_eq(line[p..p + 14], ddb) { return .None }
+    p += 14
+    while p < line.len && is_ascii_space(line[p]) { p += 1 }
+    if p >= line.len || line[p] != '/' { return .None }
+    .Some(p)
+}
+
+fn DisasmState.eexec_line(mut st: DisasmState, incoming: [u8]) -> bool {
+    let work: Vec<u8> = []
+    if st.save.len() > 0 {
+        work.push_bytes(st.save)
+        work.push_bytes(incoming)
+        st.save.clear()
+    } else {
+        work.push_bytes(incoming)
+    }
+    st.eexec_line_slice(work)
+}
+
+fn DisasmState.eexec_line_slice(mut st: DisasmState, line: [u8]) -> bool {
+    let line_len = line.len
+    if line_len == 0 { return false }
+    let cs_start_len = st.cs_start.len()
+
+    let pos: u64 = 0
+    while pos < line_len && is_ascii_space(line[pos]) { pos += 1 }
+    while pos < line_len && !is_ascii_space(line[pos]) { pos += 1 }
+    if pos < line_len {
+        let first_space = pos
+        while pos < line_len && is_ascii_space(line[pos]) { pos += 1 }
+        if pos < line_len && line[pos] >= '0' && line[pos] <= '9' {
+            let digits = pos
+            while pos < line_len && line[pos] >= '0' && line[pos] <= '9' { pos += 1 }
+            if pos + 1 < line_len && is_ascii_space(line[pos]) && line[pos + 1] >= '0' && line[pos + 1] <= '9' {
+                first_space = pos
+                digits = pos + 1
+                pos = digits
+                while pos < line_len && line[pos] >= '0' && line[pos] <= '9' { pos += 1 }
+            }
+            if pos + 2 + cs_start_len < line_len
+                && pos > digits
+                && line[pos] == ' '
+                && slice_eq(line[pos + 1..pos + 1 + cs_start_len], st.cs_start)
+                && line[pos + 1 + cs_start_len] == ' '
+            {
+                let cs_len: u64 = 0
+                let d = digits
+                while d < pos {
+                    cs_len = cs_len * 10 + (line[d] - '0').to_u64()
+                    d += 1
+                }
+                let cs_body = pos + 2 + cs_start_len
+                if cs_body + cs_len < line_len {
+                    let cut_nl = line[line_len - 1] == '\r'
+                    st.out.push_bytes(line[..first_space])
+                    st.out.push_str(" {\n")
+                    st.decrypt_charstring(line[cs_body..cs_body + cs_len])
+                    let after = cs_body + cs_len
+                    st.out.push_str("\t}")
+                    if cut_nl {
+                        st.out.push_bytes(line[after..line_len - 1])
+                        st.out.push('\n')
+                    } else {
+                        st.out.push_bytes(line[after..line_len])
+                    }
+                    return cut_nl
+                } else {
+                    st.save.push_bytes(line)
+                    return false
+                }
+            }
+        }
+    }
+
+    if check_eexec_charstrings_begin(line) is .Some(cs_off) {
+        st.out.push_bytes(line[..cs_off])
+        st.out.push('\n')
+        return st.eexec_line_slice(line[cs_off..])
+    }
+
+    let cut_nl = line[line_len - 1] == '\r'
+    check_set_len_iv(line, mut st.len_iv)
+    check_set_cs_start(line, mut st.cs_start)
+    if cut_nl {
+        st.out.push_bytes(line[..line_len - 1])
+        st.out.push('\n')
+    } else {
+        st.out.push_bytes(line)
+    }
+    let cf_pat: [u8] = "currentfile closefile"
+    if find_subslice(line, cf_pat) is .Some(_) {
+        st.in_eexec = -1
+    }
+    cut_nl
+}
+
+fn DisasmState.on_ascii(mut st: DisasmState, line: [u8]) {
+    let was = st.in_eexec
+    st.in_eexec = 0
+    if was > 0 {
+        let _ = st.eexec_line([])
+    }
+    if was < 0 {
+        let saved: Vec<u8> = []
+        saved.push_bytes(st.save)
+        st.save.clear()
+        let i: u64 = 0
+        let slen = saved.len()
+        while i < slen {
+            let start = i
+            while i < slen && saved[i] != '\r' && saved[i] != '\n' { i += 1 }
+            let sub: Vec<u8> = Vec.with_capacity(i - start + 1)
+            sub.push_bytes(saved[start..i])
+            if i < slen {
+                sub.push('\n')
+                if i + 1 < slen && saved[i] == '\r' && saved[i + 1] == '\n' {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            st.on_ascii(sub)
+        }
+    }
+    if !is_all_zeroes_line(line) {
+        st.out.push_bytes(line)
+    }
+}
+
+fn DisasmState.on_binary(mut st: DisasmState, data: [u8]) {
+    if st.in_eexec < 0 {
+        st.save.push_bytes(data)
+        return
+    }
+    if st.in_eexec == 0 {
+        st.er = 55665
+        st.ignore_newline = false
+    }
+    let off: u64 = 0
+    while off < data.len && st.in_eexec < 4 {
+        let _ = t1_decrypt_byte(data[off], mut st.er)
+        off += 1
+        st.in_eexec += 1
+    }
+    let dec: Vec<u8> = Vec.with_capacity(data.len - off)
+    let i = off
+    while st.in_eexec > 0 && i < data.len {
+        dec.clear()
+        let hit_eol = false
+        while i < data.len {
+            let plain = t1_decrypt_byte(data[i], mut st.er)
+            i += 1
+            dec.push(plain)
+            if plain == '\r' || plain == '\n' {
+                hit_eol = true
+                break
+            }
+        }
+        if st.ignore_newline && dec.len() == 1 && dec[0] == '\n' {
+            st.ignore_newline = false
+            continue
+        }
+        if !hit_eol {
+            if dec.len() > 0 { st.save.push_bytes(dec) }
+            break
+        }
+        st.ignore_newline = st.eexec_line(dec)
+    }
+    if st.in_eexec < 0 && i < data.len {
+        st.save.push_bytes(data[i..])
+    }
+}
+
+pub fn run_t1disasm(fname: str, data: [u8]) -> T1Out {
+    let out = T1Out.new(data.len * 3 + 256)
+    let segs_opt = decode_pfa_pfb(fname, data, mut out.warnings, mut out.error_count)
+    let .Some(segs) = segs_opt else {
+        out.fatal = "$fname does not start with font marker (`%' or 0x80)"
+        return out
+    }
+    let st = DisasmState {
+        out: Vec.with_capacity(data.len * 3 + 256),
+        warnings: out.warnings,
+        error_count: out.error_count,
+        unknown: 0,
+        len_iv: 4,
+        cs_start: [],
+        in_eexec: 0,
+        er: 55665,
+        ignore_newline: false,
+        token_start: true,
+        save: [],
+    }
+    for seg in segs {
+        match seg {
+            .Ascii { data: s } => st.on_ascii(s),
+            .Binary { data: b } => st.on_binary(b),
+        }
+    }
+    st.on_ascii([])
+    if st.unknown > 0 {
+        let msg = if st.unknown > 1 {
+            "encountered ${st.unknown} unknown charstring commands"
+        } else {
+            "encountered ${st.unknown} unknown charstring command"
+        }
+        st.warnings.push(msg)
+        st.error_count += 1
+    }
+    T1Out { bytes: st.out, warnings: st.warnings, fatal: "", error_count: st.error_count }
+}
+
+// ============================================================
+// 4. t1asm
+// ============================================================
+
+fn lookup_cs_command(name: str) -> Option<(i32, i32)> {
+    if name == "abs" { .Some((12, 9)) }
+    else if name == "add" { .Some((12, 10)) }
+    else if name == "and" { .Some((12, 3)) }
+    else if name == "blend" { .Some((16, -1)) }
+    else if name == "callgsubr" { .Some((29, -1)) }
+    else if name == "callother" || name == "callothersubr" { .Some((12, 16)) }
+    else if name == "callsubr" { .Some((10, -1)) }
+    else if name == "closepath" { .Some((9, -1)) }
+    else if name == "cntrmask" { .Some((20, -1)) }
+    else if name == "div" { .Some((12, 12)) }
+    else if name == "dotsection" { .Some((12, 0)) }
+    else if name == "drop" { .Some((12, 18)) }
+    else if name == "dup" { .Some((12, 27)) }
+    else if name == "endchar" { .Some((14, -1)) }
+    else if name == "eq" { .Some((12, 15)) }
+    else if name == "error" { .Some((0, -1)) }
+    else if name == "escape" { .Some((12, -1)) }
+    else if name == "exch" { .Some((12, 28)) }
+    else if name == "flex" { .Some((12, 35)) }
+    else if name == "flex1" { .Some((12, 37)) }
+    else if name == "get" { .Some((12, 21)) }
+    else if name == "hflex" { .Some((12, 34)) }
+    else if name == "hflex1" { .Some((12, 36)) }
+    else if name == "hhcurveto" { .Some((27, -1)) }
+    else if name == "hintmask" { .Some((19, -1)) }
+    else if name == "hlineto" { .Some((6, -1)) }
+    else if name == "hmoveto" { .Some((22, -1)) }
+    else if name == "hsbw" { .Some((13, -1)) }
+    else if name == "hstem" { .Some((1, -1)) }
+    else if name == "hstem3" { .Some((12, 2)) }
+    else if name == "hstemhm" { .Some((18, -1)) }
+    else if name == "hvcurveto" { .Some((31, -1)) }
+    else if name == "ifelse" { .Some((12, 22)) }
+    else if name == "index" { .Some((12, 29)) }
+    else if name == "load" { .Some((12, 13)) }
+    else if name == "mul" { .Some((12, 24)) }
+    else if name == "neg" { .Some((12, 14)) }
+    else if name == "not" { .Some((12, 5)) }
+    else if name == "or" { .Some((12, 4)) }
+    else if name == "pop" { .Some((12, 17)) }
+    else if name == "put" { .Some((12, 20)) }
+    else if name == "random" { .Some((12, 23)) }
+    else if name == "rcurveline" { .Some((24, -1)) }
+    else if name == "return" { .Some((11, -1)) }
+    else if name == "rlinecurve" { .Some((25, -1)) }
+    else if name == "rlineto" { .Some((5, -1)) }
+    else if name == "rmoveto" { .Some((21, -1)) }
+    else if name == "roll" { .Some((12, 30)) }
+    else if name == "rrcurveto" { .Some((8, -1)) }
+    else if name == "sbw" { .Some((12, 7)) }
+    else if name == "seac" { .Some((12, 6)) }
+    else if name == "setcurrentpoint" { .Some((12, 33)) }
+    else if name == "sqrt" { .Some((12, 26)) }
+    else if name == "store" { .Some((12, 8)) }
+    else if name == "sub" { .Some((12, 11)) }
+    else if name == "vhcurveto" { .Some((30, -1)) }
+    else if name == "vlineto" { .Some((7, -1)) }
+    else if name == "vmoveto" { .Some((4, -1)) }
+    else if name == "vstem" { .Some((3, -1)) }
+    else if name == "vstem3" { .Some((12, 1)) }
+    else if name == "vstemhm" { .Some((23, -1)) }
+    else if name == "vvcurveto" { .Some((26, -1)) }
+    else { .None }
+}
+
+fn is_cs_int(s: [u8]) -> bool {
+    if s.len == 0 { return false }
+    let c0 = s[0]
+    if !((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+') { return false }
+    let i: u64 = 1
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+fn parse_c_int_prefix(s: [u8]) -> Option<i32> {
+    let i: u64 = 0
+    while i < s.len && is_ascii_space(s[i]) { i += 1 }
+    if i >= s.len { return .None }
+    let neg = false
+    if s[i] == '-' { neg = true; i += 1 }
+    else if s[i] == '+' { i += 1 }
+    if i >= s.len || s[i] < '0' || s[i] > '9' { return .None }
+    let acc: i64 = 0
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        acc = acc.wrapping_mul(10).wrapping_add((s[i] - '0').to_i64())
+        i += 1
+    }
+    .Some((if neg { acc.wrapping_neg() } else { acc }).to_i32())
+}
+
+struct AsmState {
+    pfb: bool
+    blocklen: i64
+    pfb_w: PfbWriter
+    pfa_out: Vec<u8>
+    hexcol: i64
+    in_eexec: bool
+    active: bool
+    ever_active: bool
+    er: u16
+    cr: u16
+    len_iv: i32
+    cs_start: Vec<u8>
+    cs_buf: Vec<u8>
+    warnings: Vec<str>
+    fatal: str
+}
+
+fn AsmState.out_byte(mut st: AsmState, b: u8) {
+    if st.pfb {
+        st.pfb_w.write_byte(b)
+    } else if st.in_eexec {
+        let hex: [u8] = "0123456789abcdef"
+        if st.hexcol >= st.blocklen {
+            st.pfa_out.push('\n')
+            st.hexcol = 0
+        }
+        st.pfa_out.push(hex[(b >> 4).to_u64()])
+        st.pfa_out.push(hex[(b & 0xF).to_u64()])
+        st.hexcol += 2
+    } else {
+        st.pfa_out.push(b)
+    }
+}
+
+fn AsmState.eexec_byte(mut st: AsmState, b: u8) {
+    if st.in_eexec {
+        let c = t1_encrypt_byte(b, mut st.er)
+        st.out_byte(c)
+    } else {
+        st.out_byte(b)
+    }
+}
+
+fn AsmState.eexec_bytes(mut st: AsmState, bs: [u8]) {
+    if !st.in_eexec {
+        if st.pfb { st.pfb_w.write_bytes(bs) }
+        else { st.pfa_out.push_bytes(bs) }
+        return
+    }
+    let i: u64 = 0
+    while i < bs.len {
+        let c = t1_encrypt_byte(bs[i], mut st.er)
+        st.out_byte(c)
+        i += 1
+    }
+}
+
+fn AsmState.cs_byte(mut st: AsmState, v: u8) {
+    if st.len_iv < 0 {
+        st.cs_buf.push(v)
+    } else {
+        st.cs_buf.push(t1_encrypt_byte(v, mut st.cr))
+    }
+}
+
+fn AsmState.cs_int(mut st: AsmState, num: i32) {
+    if num >= -107 && num <= 107 {
+        st.cs_byte((num + 139).to_u8())
+    } else if num >= 108 && num <= 1131 {
+        let x = num - 108
+        st.cs_byte((x / 256 + 247).to_u8())
+        st.cs_byte((x % 256).to_u8())
+    } else if num >= -1131 && num <= -108 {
+        let x = (-num) - 108
+        st.cs_byte((x / 256 + 251).to_u8())
+        st.cs_byte((x % 256).to_u8())
+    } else {
+        let u = num.to_u32()
+        st.cs_byte(255)
+        st.cs_byte(((u >> 24) & 0xFF).to_u8())
+        st.cs_byte(((u >> 16) & 0xFF).to_u8())
+        st.cs_byte(((u >> 8) & 0xFF).to_u8())
+        st.cs_byte((u & 0xFF).to_u8())
+    }
+}
+
+fn AsmState.parse_charstring(mut st: AsmState, data: [u8], mut pos: u64) {
+    st.cs_buf.clear()
+    st.cr = 4330
+    let k: i32 = 0
+    while k < st.len_iv {
+        st.cs_byte(0)
+        k += 1
+    }
+    let tok: Vec<u8> = Vec.with_capacity(64)
+    while pos < data.len {
+        // skip whitespace and comments
+        loop {
+            while pos < data.len && is_ascii_space(data[pos]) { pos += 1 }
+            if pos < data.len && data[pos] == '%' {
+                while pos < data.len && data[pos] != '\r' && data[pos] != '\n' { pos += 1 }
+                continue
+            }
+            break
+        }
+        if pos >= data.len { break }
+        if data[pos] == '}' {
+            pos += 1
+            break
+        }
+        tok.clear()
+        while pos < data.len && tok.len() < 512 {
+            let c = data[pos]
+            if is_ascii_space(c) || c == '%' || c == '}' { break }
+            tok.push(c)
+            pos += 1
+        }
+        if is_cs_int(tok) {
+            let v = parse_c_int_prefix(tok) ?? 0
+            st.cs_int(v)
+        } else {
+            let tstr = std.text.from_utf8_lossy(tok)
+            let one: i32 = -1
+            let two: i32 = -1
+            let ok = false
+            if lookup_cs_command(tstr) is .Some(pair) {
+                let (a, b) = pair
+                one = a
+                two = b
+                ok = true
+            } else if tstr.starts_with("escape_") {
+                one = 12
+                if parse_c_int_prefix(tok[7..]) is .Some(v) { two = v; ok = true }
+            } else if tstr.starts_with("UNKNOWN_") {
+                if tstr.starts_with("UNKNOWN_12_") {
+                    one = 12
+                    if parse_c_int_prefix(tok[11..]) is .Some(v) { two = v; ok = true }
+                } else if parse_c_int_prefix(tok[8..]) is .Some(v) {
+                    one = v; two = -1; ok = true
+                }
+            }
+            if !ok {
+                st.warnings.push("unknown charstring command `$tstr'")
+            } else if one < 0 || one > 255 {
+                st.warnings.push("bad charstring command number `$one'")
+            } else if two > 255 {
+                st.warnings.push("bad charstring command number `$two'")
+            } else if two < 0 {
+                st.cs_byte(one.to_u8())
+            } else {
+                st.cs_byte(one.to_u8())
+                st.cs_byte(two.to_u8())
+            }
+        }
+    }
+    let hdr: Vec<u8> = []
+    sfnt.push_u64(mut hdr, st.cs_buf.len())
+    hdr.push(' ')
+    hdr.push_bytes(st.cs_start)
+    hdr.push(' ')
+    st.eexec_bytes(hdr)
+    st.eexec_bytes(st.cs_buf)
+}
+
+fn check_line_cs_start(line: [u8]) -> bool {
+    let p: u64 = 0
+    while p < line.len && is_ascii_space(line[p]) { p += 1 }
+    if p >= line.len { return false }
+    if line[p] == '/' { return true }
+    p + 3 <= line.len && line[p] == 'd' && line[p + 1] == 'u' && line[p + 2] == 'p'
+}
+
+pub fn run_t1asm(data: [u8], pfb: bool, blocklen_in: i64) -> T1Out {
+    let warnings: Vec<str> = []
+    let bl = blocklen_in
+    if !pfb {
+        if bl == -1 { bl = 64 }
+        else if bl < 8 { bl = 8; warnings.push("warning: line length raised to 8") }
+        else if bl > 1024 { bl = 1024; warnings.push("warning: line length lowered to 1024") }
+    }
+    let st = AsmState {
+        pfb,
+        blocklen: bl,
+        pfb_w: PfbWriter.new(bl, data.len / 2 + 256),
+        pfa_out: Vec.with_capacity(if pfb { 0 } else { data.len + 256 }),
+        hexcol: 0,
+        in_eexec: false,
+        active: false,
+        ever_active: false,
+        er: 55665,
+        cr: 4330,
+        len_iv: 4,
+        cs_start: [],
+        cs_buf: Vec.with_capacity(1024),
+        warnings,
+        fatal: "",
+    }
+
+    let pos: u64 = 0
+    let line: Vec<u8> = Vec.with_capacity(512)
+    let eexec_pat: [u8] = "currentfile eexec"
+    let leniv_pat: [u8] = "/lenIV"
+    let strcf_pat: [u8] = "string currentfile"
+    let subrs_pat: [u8] = "/Subrs"
+    let cs_pat: [u8] = "/CharStrings"
+    let cf_pat: [u8] = "currentfile closefile"
+
+    while pos < data.len {
+        line.clear()
+        let comment = false
+        let start_cs = false
+        while line.len() < 512 && pos < data.len {
+            let c = data[pos]
+            pos += 1
+            if c == '%' { comment = true }
+            else if st.active && !comment && c == '{' {
+                if check_line_cs_start(line) {
+                    start_cs = true
+                    break
+                } else {
+                    st.active = false
+                }
+            }
+            if c == '\r' {
+                if pos < data.len && data[pos] == '\n' { pos += 1 }
+                line.push('\n')
+                break
+            }
+            line.push(c)
+            if c == '\n' { break }
+        }
+
+        if !st.ever_active {
+            if line.len() >= 18 && slice_eq(line[..17], eexec_pat) && is_ascii_space(line[17]) {
+                let p: u64 = 18
+                while p < line.len() && is_ascii_space(line[p]) { p += 1 }
+                st.eexec_bytes("currentfile eexec\n")
+                if st.pfb { st.pfb_w.set_type(PFB_BINARY) }
+                st.in_eexec = true
+                st.er = 55665
+                st.eexec_byte(0)
+                st.eexec_byte(0)
+                st.eexec_byte(0)
+                st.eexec_byte(0)
+                st.eexec_bytes(line[p..])
+                continue
+            } else if line.len() >= 6 && slice_eq(line[..6], leniv_pat) {
+                check_set_len_iv(line, mut st.len_iv)
+            } else if find_subslice(line, strcf_pat) is .Some(_) {
+                check_set_cs_start(line, mut st.cs_start)
+            }
+        }
+
+        if !st.active {
+            if find_subslice(line, subrs_pat) is .Some(p) {
+                if p + 7 < line.len() && line[p + 7] >= '0' && line[p + 7] <= '9' {
+                    st.ever_active = true
+                    st.active = true
+                }
+            }
+            if !st.active {
+                if find_subslice(line, cs_pat) is .Some(p) {
+                    if p + 13 < line.len() && line[p + 13] >= '0' && line[p + 13] <= '9' {
+                        st.ever_active = true
+                        st.active = true
+                    }
+                }
+            }
+        }
+
+        if find_subslice(line, cf_pat) is .Some(p0) {
+            let p = p0 + 21
+            let q = p
+            while q < line.len() && is_ascii_space(line[q]) && line[q] != '\n' { q += 1 }
+            if q == p && q >= line.len() {
+                st.warnings.push("warning: `currentfile closefile' line too long")
+                st.eexec_bytes(line)
+            } else if q != p {
+                if q < line.len() && line[q] != '\n' {
+                    st.warnings.push("text after `currentfile closefile' ignored")
+                }
+                st.eexec_bytes(line[..p])
+                st.eexec_byte('\n')
+            } else {
+                st.eexec_bytes(line)
+            }
+            break
+        }
+
+        st.eexec_bytes(line)
+        if start_cs {
+            if st.cs_start.len() == 0 {
+                return T1Out { bytes: [], warnings: st.warnings, fatal: "couldn't find charstring start command", error_count: 1 }
+            }
+            st.parse_charstring(data, mut pos)
+        }
+    }
+
+    if st.in_eexec {
+        if !st.pfb {
+            st.pfa_out.push('\n')
+        } else {
+            st.pfb_w.set_type(PFB_ASCII)
+        }
+        st.in_eexec = false
+        st.active = false
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000\n"
+        let r: u64 = 0
+        while r < 8 {
+            st.eexec_bytes(zeros)
+            r += 1
+        }
+    }
+
+    // Remaining PostScript after eexec
+    while pos < data.len {
+        line.clear()
+        while line.len() < 512 && pos < data.len {
+            let c = data[pos]
+            pos += 1
+            if c == '\r' {
+                if pos < data.len && data[pos] == '\n' { pos += 1 }
+                line.push('\n')
+                break
+            }
+            line.push(c)
+            if c == '\n' { break }
+        }
+        st.eexec_bytes(line)
+    }
+
+    if st.pfb { st.pfb_w.finish() }
+    if !st.ever_active {
+        st.warnings.push("warning: no charstrings found in input file")
+    }
+    let out_bytes = if st.pfb { st.pfb_w.out } else { st.pfa_out }
+    T1Out { bytes: out_bytes, warnings: st.warnings, fatal: "", error_count: 0 }
+}
+
+// ============================================================
+// 5 & 6. Mac resource fork, CRC16, BinHex, MacBinary, AppleSingle/Double (t1mac & t1unmac)
+// ============================================================
+
+pub fn mac_crc16(init: u16, data: [u8]) -> u16 {
+    let crc: u32 = init.to_u32()
+    let i: u64 = 0
+    while i < data.len {
+        let x = ((crc >> 8) ^ data[i].to_u32()) & 0xFF
+        // Compute CCITT CRC-16 step (poly 0x1021) without a 512-byte table
+        let v = x << 8
+        let b: u32 = 0
+        while b < 8 {
+            v = if (v & 0x8000) != 0 { ((v << 1) ^ 0x1021) & 0xFFFF } else { (v << 1) & 0xFFFF }
+            b += 1
+        }
+        crc = ((crc << 8) & 0xFF00) ^ v
+        i += 1
+    }
+    crc.to_u16()
+}
+
+fn push_be16(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn push_be24(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn rle_decode_hex(hex_rle: str) -> Vec<u8> {
+    let b: [u8] = hex_rle
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 3 < b.len {
+        let count = (hex_nibble(b[i]) << 4) | hex_nibble(b[i + 1])
+        let val = (hex_nibble(b[i + 2]) << 4) | hex_nibble(b[i + 3])
+        let k: u8 = 0
+        while k < count { out.push(val); k += 1 }
+        i += 4
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum MacFormat {
+    Auto,
+    Raw,
+    MacBinary,
+    AppleSingle,
+    AppleDouble,
+    BinHex,
+}
+
+struct RsrcItem {
+    rtype: u32
+    id: i32
+    attrs: u8
+    data_offset: u32
+    data_len: u32
+}
+
+struct RsrcBuilder {
+    data: Vec<u8>
+    items: Vec<RsrcItem>
+    rbuf: Vec<u8>
+    blocktyp: u8
+    cur_post_id: i32
+    font_name: str
+}
+
+fn RsrcBuilder.add_rsrc(mut b: RsrcBuilder, rtype: str, rid: i32, attrs: u8, payload: [u8]) {
+    let tb: [u8] = rtype
+    let t = (tb[0].to_u32() << 24) | (tb[1].to_u32() << 16) | (tb[2].to_u32() << 8) | tb[3].to_u32()
+    let off = (b.data.len() - 256).to_u32()
+    b.items.push(RsrcItem { rtype: t, id: rid, attrs, data_offset: off, data_len: payload.len.to_u32() })
+    push_be32(mut b.data, payload.len.to_u32())
+    b.data.push_bytes(payload)
+}
+
+fn RsrcBuilder.flush_post(mut b: RsrcBuilder) {
+    if b.blocktyp != 5 && b.rbuf.len() <= 2 { return }
+    b.rbuf[0] = b.blocktyp
+    b.rbuf[1] = 0
+    let off = (b.data.len() - 256).to_u32()
+    let plen = b.rbuf.len().to_u32()
+    b.items.push(RsrcItem { rtype: 0x504F5354, id: b.cur_post_id, attrs: 0, data_offset: off, data_len: plen })
+    push_be32(mut b.data, plen)
+    b.data.push_bytes(b.rbuf)
+    b.rbuf.clear()
+    b.rbuf.push(0)
+    b.rbuf.push(0)
+    b.cur_post_id += 1
+}
+
+fn RsrcBuilder.push_post_data(mut b: RsrcBuilder, s: [u8]) {
+    let pos: u64 = 0
+    while pos < s.len {
+        let rem = s.len - pos
+        if b.rbuf.len() >= 2048 || (b.blocktyp == 1 && rem + b.rbuf.len() > 2048 && b.rbuf.len() > 0) {
+            b.flush_post()
+        }
+        let avail = 2048 - b.rbuf.len()
+        let n = if rem <= avail { rem } else { avail }
+        b.rbuf.push_bytes(s[pos..pos + n])
+        pos += n
+    }
+}
+
+fn RsrcBuilder.complete(mut b: RsrcBuilder) -> Vec<u8> {
+    let total_data_len = (b.data.len() - 256).to_u32()
+    // Group distinct types in order of first appearance
+    let types: Vec<u32> = []
+    for it in b.items {
+        let seen = false
+        for t in types { if t == it.rtype { seen = true; break } }
+        if !seen { types.push(it.rtype) }
+    }
+    let ntypes = types.len().to_u32()
+    let nrsrc = b.items.len().to_u32()
+    let typelist_len = ntypes * 8 + 2
+
+    // Resource map header (28 bytes)
+    let z: u64 = 0
+    while z < 22 { b.data.push(0); z += 1 }
+    push_be16(mut b.data, 0) // attributes
+    push_be16(mut b.data, 28) // offset to typelist
+    push_be16(mut b.data, 28 + typelist_len + nrsrc * 12) // offset to namelist
+
+    // Type list
+    push_be16(mut b.data, ntypes - 1)
+    let reflist_offset = typelist_len
+    for t in types {
+        let cnt: u32 = 0
+        for it in b.items { if it.rtype == t { cnt += 1 } }
+        push_be32(mut b.data, t)
+        push_be16(mut b.data, cnt - 1)
+        push_be16(mut b.data, reflist_offset)
+        reflist_offset += cnt * 12
+    }
+
+    // Reference list
+    for t in types {
+        for it in b.items {
+            if it.rtype == t {
+                push_be16(mut b.data, it.id.to_u32())
+                push_be16(mut b.data, 0xFFFF)
+                b.data.push(it.attrs)
+                push_be24(mut b.data, it.data_offset)
+                push_be32(mut b.data, 0)
+            }
+        }
+    }
+
+    // Patch 16-byte header at offset 0
+    let map_len = 28 + reflist_offset
+    let hdr: Vec<u8> = []
+    push_be32(mut hdr, 256)
+    push_be32(mut hdr, 256 + total_data_len)
+    push_be32(mut hdr, total_data_len)
+    push_be32(mut hdr, map_len)
+    let i: u64 = 0
+    while i < 16 { b.data[i] = hdr[i]; i += 1 }
+    b.data.clone()
+}
+
+fn shorten_mac_fontname(name: str) -> str {
+    let b: [u8] = name
+    let out: Vec<u8> = []
+    let part: i32 = 0
+    let len: i32 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        i += 1
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            out.push(c)
+            part += 1
+            len = 1
+        } else if c >= 'a' && c <= 'z' {
+            let max_l = if part <= 1 { 5 } else { 3 }
+            if len < max_l { out.push(c) }
+            len += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn binhex_encode(rfork: [u8], mac_name: str) -> Vec<u8> {
+    let nb: [u8] = mac_name
+    let hdr: Vec<u8> = Vec.with_capacity(24 + nb.len)
+    hdr.push(nb.len.to_u8())
+    hdr.push_bytes(nb)
+    hdr.push(0) // version
+    push_be32(mut hdr, 0x4C57464E) // LWFN
+    push_be32(mut hdr, 0x54315554) // T1UT
+    hdr.push(33) // finder flags
+    hdr.push(0)
+    push_be32(mut hdr, 0) // data fork len
+    push_be32(mut hdr, rfork.len.to_u32()) // rfork len
+    let hcrc = mac_crc16(0, hdr)
+    push_be16(mut hdr, hcrc.to_u32())
+    push_be16(mut hdr, 0) // data fork crc
+
+    let rcrc = mac_crc16(0, rfork)
+    let tail: Vec<u8> = []
+    push_be16(mut tail, rcrc.to_u32())
+
+    let out: Vec<u8> = Vec.with_capacity(rfork.len * 4 / 3 + 256)
+    out.push_str("(This file must be converted with BinHex 4.0)\n:")
+    let col: i32 = 1
+    let bits: u32 = 0
+    let bitspos: i32 = 2
+    let table: [u8] = "!\"#$%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr"
+
+    // Encode in 3 chunks matching t1mac.c's exact binhex_buffer call boundaries (hdr, 2048-byte rfork chunks, 2-byte crc)
+    binhex_feed(hdr, mut out, mut col, mut bits, mut bitspos, table)
+    let off: u64 = 0
+    while off < rfork.len {
+        let n = if rfork.len - off < 2048 { rfork.len - off } else { 2048 }
+        binhex_feed(rfork[off..off + n], mut out, mut col, mut bits, mut bitspos, table)
+        off += n
+    }
+    binhex_feed(tail, mut out, mut col, mut bits, mut bitspos, table)
+    if bitspos > 2 {
+        binhex_feed([0u8], mut out, mut col, mut bits, mut bitspos, table)
+    }
+    out.push_str(":\n")
+    out
+}
+
+fn binhex_feed(s: [u8], mut out: Vec<u8>, mut col: i32, mut bits: u32, mut bitspos: i32, table: [u8]) {
+    let idx: u64 = 0
+    while idx < s.len {
+        let buf: [u8; 5] = [0; 5]
+        let pos: u64 = 0
+        let ch = s[idx]
+        if ch == 0x90 {
+            buf[0] = 0x90
+            buf[1] = 0x00
+            pos = 2
+        } else {
+            buf[0] = ch
+            pos = 1
+        }
+        let left = s.len - idx
+        if left > 2 && s[idx + 1] == ch && s[idx + 2] == ch {
+            let run: u64 = 3
+            while run < left && run < 255 && s[idx + run] == ch { run += 1 }
+            buf[pos] = 0x90
+            buf[pos + 1] = run.to_u8()
+            pos += 2
+            idx += run
+        } else {
+            idx += 1
+        }
+        let i: u64 = 0
+        while i < pos {
+            bits = bits | buf[i].to_u32()
+            while bitspos >= 0 {
+                let c = (bits >> bitspos.to_u32()) & 0x3F
+                out.push(table[c.to_u64()])
+                col += 1
+                if col == 63 {
+                    out.push('\n')
+                    col = 0
+                }
+                bitspos -= 6
+            }
+            bits = (bits << 8) & 0xFFFF
+            bitspos += 8
+            i += 1
+        }
+    }
+}
+
+pub fn run_t1mac(fname: str, data: [u8], fmt: MacFormat, set_name: Option<str>, now_unix: i64) -> T1Out {
+    let out = T1Out.new(data.len + 4096)
+    let segs_opt = decode_pfa_pfb(fname, data, mut out.warnings, mut out.error_count)
+    let .Some(segs) = segs_opt else {
+        out.fatal = "$fname does not start with font marker (`%' or 0x80)"
+        return out
+    }
+    let rdata: Vec<u8> = Vec.with_capacity(data.len + 4096)
+    let zi: u64 = 0
+    while zi < 256 { rdata.push(0); zi += 1 }
+    let rbuf: Vec<u8> = Vec.with_capacity(2050)
+    rbuf.push(0); rbuf.push(0)
+    let b = RsrcBuilder {
+        data: rdata,
+        items: Vec.with_capacity(data.len / 2000 + 16),
+        rbuf,
+        blocktyp: 1,
+        cur_post_id: 501,
+        font_name: "",
+    }
+    let fn_pat: [u8] = "/FontName"
+    for seg in segs {
+        match seg {
+            .Ascii { data: s } => {
+                if b.blocktyp == 2 {
+                    b.flush_post()
+                    b.blocktyp = 1
+                }
+                if s.len() > 0 && s[s.len() - 1] == '\n' {
+                    if s.len() > 1 { b.push_post_data(s[..s.len() - 1]) }
+                    b.push_post_data(['\r'])
+                } else {
+                    b.push_post_data(s)
+                }
+                if s.len() >= 9 && slice_eq(s[..9], fn_pat) {
+                    let p: u64 = 9
+                    while p < s.len() && is_ascii_space(s[p]) { p += 1 }
+                    if p < s.len() && s[p] == '/' {
+                        p += 1
+                        let t = p
+                        while t < s.len() && !is_ascii_space(s[t]) { t += 1 }
+                        b.font_name = std.text.from_utf8_lossy(s[p..t])
+                    }
+                }
+            },
+            .Binary { data: bin } => {
+                if b.blocktyp == 1 {
+                    b.flush_post()
+                    b.blocktyp = 2
+                }
+                b.push_post_data(bin)
+            },
+        }
+    }
+    b.flush_post()
+    b.blocktyp = 5
+    b.flush_post()
+
+    if b.items.len() == 0 {
+        out.warnings.push("no POST resources written -- are you sure this was a font?")
+    }
+
+    // Standard t1mac icon / FREF / BNDL / T1UT resources
+    let icon_bw = rle_decode_hex("040004ff0180020001010180020001010180020001010180020001010180020001010180020001010180020001010180020001210180020001610180020001e101800100010101e101800100010301e101800100010701e101800100010f01e101800100011f01e101800100013701e1019f0180016701f90190018001c7010901f001810187010f0100018301070200018601070100010f018c010701f00108011f01ff01f00108013f01ff01f001080160010701f0010801c0010701f0010901c0010f01f0010b01e0011f01f0010f01f0013f01f0010f02ff01f0040048ff01f002ff010f01f002ff010f010002ff020002ff0100010f02ff01f0010f02ff01f0010f02ff01f0010f02ff01f0010f02ff01f0010f02ff01f0010f02ff01f0010f02ff01f0010f02ff01f0")
+    let small_bw = rle_decode_hex("02ff018001010180010101800101018001050180010d0180011d0180013d0180017d01b801fd01c901b3013b013c012701fc012c023c017c013f01fc14ff01cf01f3013f01fc013f01fc013f01fc013f01fc013f01fc")
+    let icon_8 = rle_decode_hex("20003f5c01691f5c01691f5c01691f5c01691f5c01691f5c01691f5c01691a5c0105045c0169195c0205045c0169185c0305045c0169175c0405045c0169165c0505045c0169155c0605045c0169145c0705045c0169135c0805045c0169125c0205015c0605045c0169035c0569095c0205025c02050569035c0169035c01690400085c0205035c020501690400035c05690400075c0205045c02050169040004690800065c0205055c020501691000055c0205065c020501690c00085c0205075c0605015c0800075c100501690800065c110501690800055c02050a5c060501690800045c02050b5c060501690800035c03050a5c070501690800025c0505085c080501690800015c0705065c090501690800015c17690400")
+    let small_8 = rle_decode_hex("1f5c01690f5c01690f5c01690d5c0105015c01690c5c0205015c01690b5c0305015c01690a5c0405015c0169095c0105015c0305015c0169015c0369045c0105025c01050269015c0169015c01690200035c0105035c0105020002690200045c0105045c03050400035c09050400025c0105065c03050400015c0205055c040504000405036905050200")
+    let icon_4 = rle_decode_hex("100010450f54015510450f54015510450f54015510450f5401550d45011502450c5401510114015401550c450111011502450b54015101110114015401550b450211011502450a54015102110114015401550a45031101150245095401510311011401540155094501110141021101150245015403550454015101140151011502550154015502450200044501110145014101150200024502550200035401510114015401510115020002550400034501110245014101150800025401510114025401510115060004450111034501410211011e040003540151071101150400034508110115040002540151011404540151021101150400024501110545014102110115040001540151011105540311011504000145021101150345014103110115040001510311035404110115040001e50b550200")
+    let small_4 = rle_decode_hex("07540155084507540155084506540151015506450111014505540151011101550545021101450454025101110155014501550245011501410155014501550100015401510154015101000155010002450115014501410111020001540151041102000145011502450141011102000151011402540211020002110155015102110100")
+
+    b.add_rsrc("ICN#", 256, 32, icon_bw)
+    b.add_rsrc("FREF", 256, 32, ['L', 'W', 'F', 'N', 0, 0, 0])
+    b.add_rsrc("BNDL", 256, 32, ['T', '1', 'U', 'T', 0, 0, 0, 1, 'F', 'R', 'E', 'F', 0, 0, 0, 0, 1, 0, 'I', 'C', 'N', '#', 0, 0, 0, 0, 1, 0])
+    b.add_rsrc("icl8", 256, 32, icon_8)
+    b.add_rsrc("icl4", 256, 32, icon_4)
+    b.add_rsrc("ics#", 256, 32, small_bw)
+    b.add_rsrc("ics8", 256, 32, small_8)
+    b.add_rsrc("ics4", 256, 32, small_4)
+    let sig: Vec<u8> = []
+    sig.push_str("DConverted by t1mac (t1utils) ")
+    sig.push(0xA9) // MacRoman copyright symbol \251
+    sig.push_str("Eddie Kohler http://www.lcdf.org/type/")
+    b.add_rsrc("T1UT", 0, 0, sig)
+
+    let rfork = b.complete()
+    let mac_name = match set_name {
+        .Some(n) => n,
+        .None => if !b.font_name.is_empty() { shorten_mac_fontname(b.font_name) } else { "Unknown Font" },
+    }
+
+    match fmt {
+        .Raw => {
+            out.bytes = rfork
+        },
+        .MacBinary | .Auto => {
+            let nb: [u8] = mac_name
+            if nb.len < 1 || nb.len > 63 {
+                out.fatal = "filename length must be between 1 and 63"
+                return out
+            }
+            let hdr: Vec<u8> = Vec.filled(128, 0)
+            hdr[1] = nb.len.to_u8()
+            let k: u64 = 0
+            while k < nb.len { hdr[2 + k] = nb[k]; k += 1 }
+            // Type LWFN (65..69), Creator T1UT (69..73)
+            hdr[65] = 'L'; hdr[66] = 'W'; hdr[67] = 'F'; hdr[68] = 'N'
+            hdr[69] = 'T'; hdr[70] = '1'; hdr[71] = 'U'; hdr[72] = 'T'
+            hdr[73] = 33
+            let rf_len = rfork.len().to_u32()
+            hdr[87] = ((rf_len >> 24) & 0xFF).to_u8()
+            hdr[88] = ((rf_len >> 16) & 0xFF).to_u8()
+            hdr[89] = ((rf_len >> 8) & 0xFF).to_u8()
+            hdr[90] = (rf_len & 0xFF).to_u8()
+            let mt = (now_unix + 2082844800).to_u32()
+            hdr[91] = ((mt >> 24) & 0xFF).to_u8()
+            hdr[92] = ((mt >> 16) & 0xFF).to_u8()
+            hdr[93] = ((mt >> 8) & 0xFF).to_u8()
+            hdr[94] = (mt & 0xFF).to_u8()
+            hdr[95] = hdr[91]; hdr[96] = hdr[92]; hdr[97] = hdr[93]; hdr[98] = hdr[94]
+            hdr[122] = 129
+            hdr[123] = 129
+            let crc = mac_crc16(0, hdr[..124])
+            hdr[124] = ((crc >> 8) & 0xFF).to_u8()
+            hdr[125] = (crc & 0xFF).to_u8()
+            out.bytes.push_bytes(hdr)
+            out.bytes.push_bytes(rfork)
+            let rem = rfork.len() % 128
+            if rem > 0 {
+                let pad = 128 - rem
+                let p: u64 = 0
+                while p < pad { out.bytes.push(0); p += 1 }
+            }
+        },
+        .AppleSingle | .AppleDouble => {
+            let is_double = fmt == .AppleDouble
+            let nb: [u8] = mac_name
+            let rf_len = rfork.len().to_u32()
+            let nentries: u32 = if is_double { 4 } else { 5 }
+            push_be32(mut out.bytes, if is_double { 0x00051607 } else { 0x00051600 })
+            push_be32(mut out.bytes, 0x00020000)
+            push_be32(mut out.bytes, 0); push_be32(mut out.bytes, 0); push_be32(mut out.bytes, 0); push_be32(mut out.bytes, 0)
+            push_be16(mut out.bytes, nentries)
+
+            let off: u32 = 26 + nentries * 12
+            // Real name (3)
+            push_be32(mut out.bytes, 3); push_be32(mut out.bytes, off); push_be32(mut out.bytes, nb.len.to_u32())
+            off += nb.len.to_u32()
+            // Dates (8)
+            push_be32(mut out.bytes, 8); push_be32(mut out.bytes, off); push_be32(mut out.bytes, 16)
+            off += 16
+            // Finder info (9)
+            push_be32(mut out.bytes, 9); push_be32(mut out.bytes, off); push_be32(mut out.bytes, 32)
+            off += 32
+            // Resource fork (2)
+            push_be32(mut out.bytes, 2); push_be32(mut out.bytes, off); push_be32(mut out.bytes, rf_len)
+            off += rf_len
+            // Data fork (1) if AppleSingle
+            if !is_double {
+                push_be32(mut out.bytes, 1); push_be32(mut out.bytes, off); push_be32(mut out.bytes, 0)
+            }
+
+            out.bytes.push_bytes(nb)
+            let as_t = (now_unix - 883612800).to_u32()
+            push_be32(mut out.bytes, as_t)
+            push_be32(mut out.bytes, as_t)
+            push_be32(mut out.bytes, 0x80000000)
+            push_be32(mut out.bytes, 0)
+            // Finder info (32 bytes)
+            push_be32(mut out.bytes, 0x4C57464E)
+            push_be32(mut out.bytes, 0x54315554)
+            out.bytes.push(33); out.bytes.push(0)
+            let z: u64 = 0
+            while z < 22 { out.bytes.push(0); z += 1 }
+            out.bytes.push_bytes(rfork)
+        },
+        .BinHex => {
+            let nb: [u8] = mac_name
+            if nb.len < 1 || nb.len > 63 {
+                out.fatal = "filename length must be between 1 and 63"
+                return out
+            }
+            out.bytes = binhex_encode(rfork, mac_name)
+        },
+    }
+    out
+}
+
+// ============================================================
+// 6. t1unmac
+// ============================================================
+
+fn be16(d: [u8], off: u64) -> Option<u16> {
+    if off + 2 > d.len { return .None }
+    .Some((d[off].to_u16() << 8) | d[off + 1].to_u16())
+}
+
+fn be24(d: [u8], off: u64) -> Option<u32> {
+    if off + 3 > d.len { return .None }
+    .Some((d[off].to_u32() << 16) | (d[off + 1].to_u32() << 8) | d[off + 2].to_u32())
+}
+
+fn be32(d: [u8], off: u64) -> Option<u32> {
+    if off + 4 > d.len { return .None }
+    .Some((d[off].to_u32() << 24) | (d[off + 1].to_u32() << 16) | (d[off + 2].to_u32() << 8) | d[off + 3].to_u32())
+}
+
+fn decode_binhex(data: [u8]) -> (Vec<u8>, str) {
+    let vtab: [u8; 256] = [255; 256]
+    let table: [u8] = "!\"#$%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr"
+    let i: u64 = 0
+    while i < table.len { vtab[table[i].to_u64()] = i.to_u8(); i += 1 }
+
+    // Find comment line "(This file must be converted with BinHex"
+    let comment: [u8] = "(This file must be converted with BinHex"
+    let pos: u64 = 0
+    let found = false
+    while pos < data.len {
+        let matched = true
+        let k: u64 = 0
+        while k < comment.len {
+            if pos >= data.len || data[pos] != comment[k] {
+                if pos < data.len { pos += 1 }
+                matched = false
+                break
+            }
+            pos += 1
+            k += 1
+        }
+        while pos < data.len && data[pos] != '\n' && data[pos] != '\r' { pos += 1 }
+        if pos < data.len { pos += 1 }
+        if matched { found = true; break }
+    }
+    if !found { return ([], "no comment") }
+
+    while pos < data.len && is_ascii_space(data[pos]) { pos += 1 }
+    if pos >= data.len || data[pos] != ':' { return ([], "no file-start character") }
+    pos += 1
+
+    let out: Vec<u8> = Vec.with_capacity(data.len * 3 / 4)
+    let last_char: u8 = 0
+    let after_x90 = false
+    let bits: u32 = 0
+    let bitpos: i32 = 10
+    while pos < data.len {
+        let c = data[pos]
+        pos += 1
+        if is_ascii_space(c) { continue }
+        let v = vtab[c.to_u64()]
+        if v == 255 {
+            if c == ':' { return (out, "") }
+            return ([], "bad character")
+        }
+        bits = bits | (v.to_u32() << bitpos.to_u32())
+        bitpos -= 6
+        if bitpos <= 2 {
+            let d = ((bits >> 8) & 0xFF).to_u8()
+            bits = (bits << 8) & 0xFF00
+            bitpos += 8
+            if after_x90 {
+                if d == 0 {
+                    last_char = 0x90
+                    out.push(0x90)
+                } else {
+                    let r: u8 = 1
+                    while r < d { out.push(last_char); r += 1 }
+                }
+                after_x90 = false
+            } else if d == 0x90 {
+                after_x90 = true
+            } else {
+                last_char = d
+                out.push(d)
+            }
+        }
+    }
+    ([], "unexpected EOF")
+}
+
+pub fn run_t1unmac(fname: str, raw_in: [u8], fmt_in: MacFormat, pfb: bool, blocklen_in: i64) -> T1Out {
+    let out = T1Out.new(raw_in.len + 256)
+    let bl = blocklen_in
+    if !pfb {
+        if bl == -1 { bl = 64 }
+        else if bl < 8 { bl = 8; out.warnings.push("warning: line length raised to 8") }
+        else if bl > 1024 { bl = 1024; out.warnings.push("warning: line length lowered to 1024") }
+    }
+    if raw_in.len == 0 {
+        out.fatal = "$fname: empty file\n  (Try re-transferring the files using MacBinary format.)"
+        return out
+    }
+
+    let fmt = fmt_in
+    if fmt == .Auto {
+        let magic = be32(raw_in, 0) ?? 0
+        if magic == 0x00051600 || magic == 0x00051607 {
+            fmt = .AppleDouble
+        } else if (magic & 0xFF000000) == 0 {
+            fmt = .MacBinary
+        } else {
+            let is_bh = raw_in.len >= 4
+            let k: u64 = 0
+            while k < 4 && is_bh {
+                let c = raw_in[k]
+                if !((c >= 32 && c <= 126) || is_ascii_space(c)) { is_bh = false }
+                k += 1
+            }
+            if is_bh { fmt = .BinHex }
+            else {
+                out.fatal = "$fname: unknown file type"
+                return out
+            }
+        }
+    }
+
+    let buf_owned: Vec<u8> = []
+    let use_buf = false
+    let res_offset: u64 = 0
+
+    if fmt == .Raw {
+        res_offset = 0
+    } else if fmt == .MacBinary {
+        if raw_in.len < 128 || raw_in[0] != 0 || raw_in[74] != 0 {
+            out.fatal = "$fname: not a MacBinary file (bad version byte)"
+            return out
+        }
+        if raw_in[1] > 63 {
+            out.fatal = "$fname: not a MacBinary file (bad length)"
+            return out
+        }
+        let dlen = (be32(raw_in, 83) ?? 0).to_i32()
+        let rlen = (be32(raw_in, 87) ?? 0).to_i32()
+        if dlen < 0 || rlen < 0 || dlen >= 0x800000 || rlen >= 0x800000 {
+            out.fatal = "$fname: not a MacBinary file (bad length)"
+            return out
+        }
+        let crc = mac_crc16(0, raw_in[..124])
+        let want_crc = be16(raw_in, 124) ?? 0
+        if crc != want_crc && raw_in[82] != 0 {
+            out.fatal = "$fname: not a MacBinary file (bad checksum)"
+            return out
+        }
+        let padded = dlen.to_u64()
+        if padded % 128 != 0 { padded += 128 - (padded % 128) }
+        res_offset = 128 + padded
+    } else if fmt == .AppleSingle || fmt == .AppleDouble {
+        let magic = be32(raw_in, 0) ?? 0
+        if magic != 0x00051600 && magic != 0x00051607 {
+            out.fatal = "$fname: not an AppleDouble file (bad magic number)"
+            return out
+        }
+        let applewhat = if magic == 0x00051600 { "AppleSingle" } else { "AppleDouble" }
+        let n = (be16(raw_in, 24) ?? 0).to_u64()
+        let found_off: Option<u64> = .None
+        let k: u64 = 0
+        while k < n {
+            let eoff = 26 + k * 12
+            let etype = be32(raw_in, eoff) ?? 0
+            if etype == 0 {
+                out.fatal = "$fname: bad $applewhat file (bad entry descriptor)"
+                return out
+            }
+            if etype == 2 {
+                found_off = .Some((be32(raw_in, eoff + 4) ?? 0).to_u64())
+            }
+            k += 1
+        }
+        let .Some(ro) = found_off else {
+            out.fatal = "$fname: bad $applewhat file (no resource fork)"
+            return out
+        }
+        res_offset = ro
+    } else if fmt == .BinHex {
+        let (decoded, derr) = decode_binhex(raw_in)
+        if !derr.is_empty() {
+            out.fatal = "$fname: not a BinHex file ($derr)"
+            return out
+        }
+        if decoded.len() < 24 {
+            out.fatal = "$fname: bad BinHex file (bad length)"
+            return out
+        }
+        let flen = decoded[0].to_u64()
+        if flen < 1 || flen > 63 || 1 + flen + 21 > decoded.len() {
+            out.fatal = "$fname: bad BinHex file (bad length)"
+            return out
+        }
+        let dlen = (be32(decoded, 1 + flen + 11) ?? 0).to_i32()
+        let rlen = (be32(decoded, 1 + flen + 15) ?? 0).to_i32()
+        if dlen < 0 || rlen < 0 || dlen >= 0x800000 || rlen >= 0x800000 {
+            out.fatal = "$fname: bad BinHex file (bad length)"
+            return out
+        }
+        if decoded[1 + flen] != 0 {
+            out.fatal = "$fname: bad BinHex file (bad version)"
+            return out
+        }
+        let off = 1 + flen + 21
+        if mac_crc16(0, decoded[..off]) != 0 {
+            out.fatal = "$fname: bad BinHex file (bad header CRC)"
+            return out
+        }
+        if off + dlen.to_u64() + 2 > decoded.len() || mac_crc16(0, decoded[off..off + dlen.to_u64() + 2]) != 0 {
+            out.fatal = "$fname: bad BinHex file (bad data CRC)"
+            return out
+        }
+        let roff = off + dlen.to_u64() + 2
+        if roff + rlen.to_u64() + 2 > decoded.len() || mac_crc16(0, decoded[roff..roff + rlen.to_u64() + 2]) != 0 {
+            out.fatal = "$fname: bad BinHex file (bad resource fork CRC)"
+            return out
+        }
+        res_offset = roff
+        buf_owned = decoded
+        use_buf = true
+    }
+
+    let d: [u8] = if use_buf { buf_owned } else { raw_in }
+    let w = PfbWriter.new(bl, d.len + 256)
+    let pfa_out: Vec<u8> = []
+    let hex_col: i64 = 0
+    let last_type: i32 = -1
+    let skip_nl = false
+    let num_extracted: u64 = 0
+    let hex: [u8] = "0123456789abcdef"
+
+    let rdata_rel = be32(d, res_offset) ?? 0
+    let rmap_rel = be32(d, res_offset + 4) ?? 0
+    let res_data_offset = res_offset + rdata_rel.to_u64()
+    let res_map_offset = res_offset + rmap_rel.to_u64()
+    let tl_rel = be16(d, res_map_offset + 24) ?? 0
+    let type_list_offset = res_map_offset + tl_rel.to_u64()
+
+    if be16(d, type_list_offset) is .Some(nt_raw) {
+        let num_types = nt_raw.to_u64() + 1
+        let post_type: u32 = 0x504F5354 // "POST"
+        let ti: u64 = 0
+        while ti < num_types {
+            let toff = type_list_offset + 2 + ti * 8
+            if be32(d, toff) == .Some(post_type) {
+                let nrsrc = (be16(d, toff + 4) ?? 0).to_u64() + 1
+                let list_offset = type_list_offset + (be16(d, toff + 6) ?? 0).to_u64()
+                let rsrc_pos: u64 = 0
+                let want_id: u16 = 501
+                let second_time = true
+                while rsrc_pos < nrsrc {
+                    let eoff = list_offset + rsrc_pos * 12
+                    let id = be16(d, eoff) ?? 0
+                    if id == want_id {
+                        let doff = res_data_offset + (be24(d, eoff + 5) ?? 0).to_u64()
+                        num_extracted += 1
+                        let rlen = (be32(d, doff) ?? 2).to_i32() - 2
+                        let ptype = if doff + 4 < d.len { d[doff + 4] } else { 5 }
+                        let body_off = doff + 6
+                        if ptype == 1 {
+                            if last_type != PFB_ASCII.to_i32() && pfb {
+                                w.set_type(PFB_ASCII)
+                            }
+                            let k: i32 = 0
+                            while k < rlen && body_off + k.to_u64() < d.len {
+                                let c = d[body_off + k.to_u64()]
+                                k += 1
+                                if c == '\n' && skip_nl {
+                                    skip_nl = false
+                                    continue
+                                }
+                                let out_c = if c == '\r' { skip_nl = true; '\n' } else { skip_nl = false; c }
+                                if pfb { w.write_byte(out_c) } else { pfa_out.push(out_c) }
+                            }
+                            last_type = PFB_ASCII.to_i32()
+                        } else if ptype == 2 {
+                            if last_type != PFB_BINARY.to_i32() {
+                                if pfb { w.set_type(PFB_BINARY) } else { hex_col = 0 }
+                            }
+                            let k: i32 = 0
+                            while k < rlen && body_off + k.to_u64() < d.len {
+                                let byte = d[body_off + k.to_u64()]
+                                k += 1
+                                if pfb {
+                                    w.write_byte(byte)
+                                } else {
+                                    if hex_col >= bl {
+                                        pfa_out.push('\n')
+                                        hex_col = 0
+                                    }
+                                    pfa_out.push(hex[(byte >> 4).to_u64()])
+                                    pfa_out.push(hex[(byte & 0xF).to_u64()])
+                                    hex_col += 2
+                                }
+                            }
+                            last_type = PFB_BINARY.to_i32()
+                        } else if ptype == 5 {
+                            break
+                        }
+                        second_time = false
+                        want_id += 1
+                    }
+                    rsrc_pos += 1
+                    if rsrc_pos >= nrsrc && !second_time {
+                        rsrc_pos = 0
+                        second_time = true
+                    }
+                }
+                break
+            }
+            ti += 1
+        }
+    }
+
+    if pfb { w.finish() }
+    if num_extracted == 0 {
+        out.warnings.push("$fname: not a Type 1 font (no POST resources)")
+    }
+    out.bytes = if pfb { w.out } else { pfa_out }
+    out
+}

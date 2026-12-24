@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Runs programs over every font, DVI file and TeX source at hand and compares with the reference.
+
+usage: wide.py [-n MAX] [-j JOBS] [PROGRAM...]
+Fewer kinds of cases than the suites of run.py, but on hundreds of real files. Files that make the reference
+crash are counted apart, the first differences of each program are named."""
+import concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BIN = os.path.join(ROOT, 'texlive-release/bin')
+# program: (kind of input, argument lists; F is the input, O an output file)
+RUNS = {
+    't1disasm': ('pfb', ['F O']), 't1binary': ('pfa', ['F O']), 't1ascii': ('pfb', ['F O', '-l 200 F O']),
+    't1asm': ('t1', ['F O', '-a F O']), 't1mac': ('pfb', ['F O']), 't1lint': ('pfb', ['F']), 't1rawafm': ('pfb', ['F O']),
+    't1testpage': ('pfb', ['F O']), 't1dotlessj': ('pfb', ['F O']), 'pfb2pfa': ('pfb', ['F O']),
+    't1reencode': ('pfb', ['-e E F -o O']), 'ttf2afm': ('sfnt', ['F']),
+    'cfftot1': ('otf', ['F O', '-a F O']), 'ttftotype42': ('ttf', ['F O']),
+    'otfinfo': ('sfnt', ['-s F', '-f F', '-u F', '-g F', '-i F', '-z F', '-t F', '-p F']),
+    'dv2dt': ('dvi', ['F O']), 'dt2dv': ('dt', ['F O']), 'dvitype': ('dvi', ['F']), 'odvitype': ('dvi', ['F']), 'bbox': ('eps', ['F']),
+    'odvicopy': ('dvi', ['F O']), 'dvitodvi': ('dvi', ['-q 2:0(5cm,1cm),1(3cm,2cm) F O', '-q 0 F O']), 'dvibook': ('dvi', ['F O']),
+    'dviselect': ('dvi', ['-i F -o O 1:3']), 'dviconcat': ('dvi', ['-o O F F']), 'dvispc': ('dvi', ['-a F', '-s F', '-c F O', '-d F']),
+    'dvi2tty': ('dvi', ['-q F', '-w100 -q F']), 'dvipos': ('dvi', ['F']), 'disdvi': ('dvi', ['F']), 'chkdvifont': ('dvi', ['F']),
+    'dvilj': ('dvi', ['-eO -q F']), 'dvilj4': ('dvi', ['-eO -q F']), 'dvilj2p': ('dvi', ['-eO -q F']), 'dvidvi': ('dvi', ['F O', '-m 2:0,1 F O']),
+    'detex': ('tex', ['F', '-l F', '-w F', '-n F', '-1 F']), 'chktex': ('tex', ['-q F', '-v0 F']), 'lacheck': ('tex', ['F']),
+    'vlna': ('texcopy', ['F']), 'psselect': ('ps', ['-r F O', '-p1,2 F O']), 'psbook': ('ps', ['F O', '-s4 F O']),
+    'psnup': ('ps', ['-2 F O', '-4 F O']), 'pstops': ('ps', ['2:0L@.7(21cm,0)+1L@.7(21cm,14.85cm) F O']),
+    'psresize': ('ps', ['-pa4 -Pletter F O']),
+}
+
+
+def find(*ext):
+    r = []
+    for top in ('texlive-release/texmf-dist', 'vendor/texlive-20260301-source/texk'):
+        for d, _, fs in os.walk(os.path.join(ROOT, top)):
+            r += [os.path.join(d, f) for f in fs if f.endswith(ext)]
+    return sorted(r)
+
+
+def dvis():
+    """Upstream's DVI files and those the other suites have left in build/, each once."""
+    seen, r = set(), []
+    for top in ('vendor/texlive-20260301-source', 'build/parity'):
+        for d, _, fs in os.walk(os.path.join(ROOT, top)):
+            for f in fs:
+                p = os.path.join(d, f)
+                if f.endswith('.dvi') and 0 < os.path.getsize(p) < 2000000:
+                    with open(p, 'rb') as h:
+                        b = h.read()
+                    if b not in seen:
+                        seen.add(b)
+                        r.append(p)
+    return sorted(r)
+
+
+def tool(p):
+    a = os.path.join(BIN, 'universal-darwin', p)
+    return a if os.path.exists(a) else os.path.join(BIN, 'ref', p)
+
+
+def prepare(d):
+    """Input files of each kind."""
+    k = {'pfb': find('.pfb'), 'otf': find('.otf'), 'ttf': find('.ttf'), 'tex': find('.tex', '.sty', '.ltx'), 'eps': find('.eps')}
+    k['sfnt'] = k['otf'] + k['ttf']
+    k['texcopy'] = k['tex']
+    k['dvi'] = dvis()
+    def convert(src, prog, args, suffix):
+        out = []
+        for i, f in enumerate(src):
+            o = os.path.join(d, '%s-%d%s' % (prog, i, suffix))
+            subprocess.run([tool(prog)] + [x.replace('F', f, 1) if x == 'F' else o if x == 'O' else x for x in args], cwd=d,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            if os.path.exists(o) and os.path.getsize(o):
+                out.append(o)
+        return out
+    k['pfa'] = convert(k['pfb'][:300], 't1ascii', ['F', 'O'], '.pfa')
+    k['t1'] = convert(k['pfb'][:300], 't1disasm', ['F', 'O'], '.t1')
+    k['dt'] = convert(k['dvi'], 'dv2dt', ['F', 'O'], '.dt')
+    k['ps'] = convert(k['dvi'][:120], 'dvips', ['-q', 'F', '-o', 'O'], '.ps')
+    return k
+
+
+def one(exe, args, src):
+    with tempfile.TemporaryDirectory(prefix='wide') as w:
+        name = os.path.basename(src)
+        shutil.copy(src, os.path.join(w, name))
+        a = [name if x == 'F' else 'out' if x == 'O' else x.replace('O', 'out') if x == '-eO' else ENC if x == 'E' else x for x in args.split(' ')]
+        try:
+            p = subprocess.run([exe] + a, cwd=w, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            r = [p.returncode, p.stdout, p.stderr.replace(os.path.dirname(exe).encode(), b'BIN')]
+        except subprocess.TimeoutExpired:
+            r = ['timeout', b'', b'']
+        for f in sorted(os.listdir(w)):
+            with open(os.path.join(w, f), 'rb') as h:
+                r.append((f, h.read()))
+        return r
+
+
+ENC = os.path.join(ROOT, 'texlive-release/texmf-dist/fonts/enc/dvips/base/8r.enc')
+
+
+def main(argv):
+    n, jobs = 400, 6
+    names = []
+    it = iter(argv)
+    for a in it:
+        if a == '-n': n = int(next(it))
+        elif a == '-j': jobs = int(next(it))
+        else: names.append(a)
+    names = names or list(RUNS)
+    with tempfile.TemporaryDirectory(prefix='wide-in') as d, cf.ThreadPoolExecutor(jobs) as pool:
+        kinds = prepare(d)
+        for p in names:
+            kind, forms = RUNS[p]
+            files = kinds[kind]
+            if len(files) * len(forms) > n:
+                files = random.Random(1).sample(files, n // len(forms))
+            work = [(f, a) for f in files for a in forms]
+            def pair(x):
+                for _ in range(4):      # some write the time into their output
+                    o, m = one(tool(p), x[1], x[0]), one(os.path.join(BIN, 'new', p), x[1], x[0])
+                    if o == m:
+                        break
+                return o, m
+            old, new = zip(*pool.map(pair, work))
+            crash = sum(1 for o in old if o[0] == 'timeout' or o[0] < 0)
+            bad = [(w, o, m) for w, o, m in zip(work, old, new) if o != m and not (o[0] == 'timeout' or o[0] < 0)]
+            print('%s: %d runs, %d differ%s' % (p, len(work), len(bad), ', reference crashed in %d' % crash if crash else ''), flush=True)
+            for (f, a), o, m in bad[:3]:
+                what = [t for t, x, y in zip(('status', 'stdout', 'stderr'), o, m) if x != y] + ([] if o[3:] == m[3:] else ['files'])
+                print('    %s %s: %s' % (a, os.path.relpath(f, ROOT) if f.startswith(ROOT) else os.path.basename(f), ', '.join(what)))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

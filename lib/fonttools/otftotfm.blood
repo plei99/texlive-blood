@@ -1,0 +1,2763 @@
+/// Complete `otftotfm` implementation: `OtfFontInfo`, `T1Secondary`,
+/// `DvipsEncoding.make_metrics`, PL/VPL output, in-process TFM/VF compilation
+/// via `lib/metric`, Type 1 / dotless-J / Type 42 generation, and TDS mode.
+namespace fonttools
+
+// ============================================================
+// Math helpers (tan for font_slant)
+// ============================================================
+
+fn f64_tan_deg(deg: f64) -> f64 {
+    let pi: f64 = 3.14159265358979323846264338327
+    let x = deg * pi / 180.0
+    // Range reduce to [-pi/2, pi/2]
+    while x > pi / 2.0 { x = x - pi }
+    while x < -pi / 2.0 { x = x + pi }
+    // Taylor series for sin(x) and cos(x)
+    let x2 = x * x
+    let sinx = x; let term = x; let k: i32 = 1
+    while k <= 12 {
+        term = -term * x2 / ((2 * k) * (2 * k + 1)).to_f64()
+        sinx = sinx + term
+        k += 1
+    }
+    let cosx: f64 = 1.0; let cterm: f64 = 1.0; let j: i32 = 1
+    while j <= 12 {
+        cterm = -cterm * x2 / ((2 * j - 1) * (2 * j)).to_f64()
+        cosx = cosx + cterm
+        j += 1
+    }
+    sinx / cosx
+}
+
+// ============================================================
+// OtfFontInfo + BoundsAccum
+// ============================================================
+
+pub const XH_AUTO: i32 = 0
+pub const XH_X: i32 = 1
+pub const XH_OS2: i32 = 2
+pub const XH_EXPLICIT: i32 = 3
+
+pub struct OtfFontInfo {
+    pub otf: OtfFont
+    pub cmap: OtfCmap
+    pub has_cff: bool
+    pub cff: Option<glyphs.Cff>
+    pub cff_font: Option<glyphs.CffFont>
+    pub post: Option<OtfPost>
+    pub name: Option<OtfName>
+    pub nglyphs: u64
+    pub gnames: Vec<str>
+    pub gname_map: glyphs.FastStrMap
+    pub loca_long: bool
+    pub loca_s: u64
+    pub loca_e: u64
+    pub glyf_s: u64
+    pub glyf_e: u64
+    pub hmtx_s: u64
+    pub hmtx_e: u64
+    pub nhmtx: u64
+    pub override_is_fixed_pitch: bool
+    pub is_fixed_pitch_v: bool
+    pub override_italic_angle: bool
+    pub italic_angle_v: f64
+    pub override_x_height: i32
+    pub x_height_v: f64
+    pub warned_x_height: bool
+}
+
+fn format_uni4(cp: u32) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let b: Vec<u8> = Vec.with_capacity(7)
+    b.push('u'); b.push('n'); b.push('i')
+    b.push(hex[((cp >> 12) & 0xF).to_u64()])
+    b.push(hex[((cp >> 8) & 0xF).to_u64()])
+    b.push(hex[((cp >> 4) & 0xF).to_u64()])
+    b.push(hex[(cp & 0xF).to_u64()])
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn OtfFontInfo.new(move otf: OtfFont, mut errs: Vec<str>) -> Option<OtfFontInfo> {
+    let cmap = match otf.table_range("cmap") {
+        .Some((cs, ce)) => OtfCmap.parse(otf.data[cs..ce]) catch {
+            sfnt.Error.InvalidData { msg } => { errs.push(msg); return .None },
+            sfnt.Error.MissingTable { tag } => { errs.push("missing table $tag"); return .None },
+            _ => { errs.push("bad cmap"); return .None },
+        },
+        .None => OtfCmap.parse([]) catch {
+            sfnt.Error.InvalidData { msg } => { errs.push(msg); return .None },
+            sfnt.Error.MissingTable { tag } => { errs.push("missing table $tag"); return .None },
+            _ => { errs.push("bad cmap"); return .None },
+        },
+    }
+
+    let has_cff = false
+    let cff_opt: Option<glyphs.Cff> = .None
+    let cf_opt: Option<glyphs.CffFont> = .None
+    let post_opt: Option<OtfPost> = .None
+    let nglyphs: u64 = 0
+    let gnames: Vec<str> = []
+
+    if otf.table_range("CFF ") is .Some((cs, ce)) {
+        let cff = glyphs.Cff.parse(otf.data[cs..ce], otf.units_per_em) catch {
+            sfnt.Error.InvalidData { msg } => { errs.push(msg); return .None },
+            sfnt.Error.MissingTable { tag } => { errs.push("missing table $tag"); return .None },
+            _ => { errs.push("bad CFF"); return .None },
+        }
+        if cff.font_names.len() == 0 { errs.push("empty CFF table"); return .None }
+        let cf = cff.load_font("") catch {
+            sfnt.Error.InvalidData { msg } => { errs.push(msg); return .None },
+            sfnt.Error.MissingTable { tag } => { errs.push("missing table $tag"); return .None },
+            _ => { errs.push("bad CFF font"); return .None },
+        }
+        if cf.is_cid {
+            errs.push("CID-keyed fonts not supported")
+            return .None
+        }
+        nglyphs = cf.charstrings.len()
+        gnames = cf.glyph_names(cff)
+        has_cff = true
+        cff_opt = .Some(cff)
+        cf_opt = .Some(cf)
+    }
+
+    let name_opt: Option<OtfName> = .None
+    if otf.table_range("name") is .Some((ns, ne)) {
+        let n_res = OtfName.parse(otf.data[ns..ne]) catch {
+            _ => { OtfName { data: [], records: [], str_off: 0 } },
+        }
+        if n_res.data.len() > 0 { name_opt = .Some(n_res) }
+    }
+
+    let loca_long = false
+    let loca_s: u64 = 0; let loca_e: u64 = 0
+    let glyf_s: u64 = 0; let glyf_e: u64 = 0
+    let hmtx_s: u64 = 0; let hmtx_e: u64 = 0
+    let nhmtx: u64 = 0
+
+    if !has_cff {
+        if otf.table_range("post") is .Some((ps, pe)) {
+            let p_res = OtfPost.parse(otf.data[ps..pe]) catch {
+                sfnt.Error.InvalidData { msg } => { errs.push(msg); return .None },
+                sfnt.Error.MissingTable { tag } => { errs.push("missing table $tag"); return .None },
+                _ => { errs.push("bad post"); return .None },
+            }
+            post_opt = .Some(p_res)
+        } else {
+            errs.push("missing post table")
+            return .None
+        }
+        if name_opt is .None {
+            errs.push("missing name table")
+            return .None
+        }
+        if otf.table_range("maxp") is .Some((ms, me)) {
+            if me - ms >= 6 { nglyphs = u16_be(otf.data, ms + 4).to_u64() }
+        }
+        if otf.table_range("head") is .Some((hs, he)) {
+            if he - hs >= 52 { loca_long = s16_be(otf.data, hs + 50) != 0 }
+        }
+        if otf.table_range("loca") is .Some((ls, le)) { loca_s = ls; loca_e = le }
+        if otf.table_range("glyf") is .Some((gs, ge)) { glyf_s = gs; glyf_e = ge }
+        if otf.table_range("hmtx") is .Some((ms, me)) { hmtx_s = ms; hmtx_e = me }
+        let loca_len = loca_e - loca_s
+        let loca_sz: u64 = if loca_long { 4 } else { 2 }
+        if loca_len >= loca_sz && nglyphs >= loca_len / loca_sz {
+            nglyphs = (loca_len / loca_sz) - 1
+        }
+        if otf.table_range("hhea") is .Some((hs, he)) {
+            if he - hs >= 36 && u32_be(otf.data, hs) == 0x10000 { nhmtx = u16_be(otf.data, hs + 34).to_u64() }
+        }
+        let hmtx_len = hmtx_e - hmtx_s
+        if nhmtx * 4 > hmtx_len { nhmtx = hmtx_len / 4 }
+
+        // Build TrueType glyph names matching TrueTypeBoundsCharstringProgram::glyph_name
+        let post_names: Vec<str> = []
+        if post_opt is .Some(po) {
+            if po.has_names {
+                for pn in po.glyph_names { post_names.push(pn.clone()) }
+                // Reject multiply-encoded names
+                let seen = glyphs.FastStrMap.with_capacity(post_names.len() + 16)
+                let gi: u64 = 0
+                while gi < post_names.len() {
+                    if !post_names[gi].is_empty() {
+                        let pb: [u8] = post_names[gi]
+                        if seen.insert_bytes(pb, gi) is .Some(prev) {
+                            let _ = seen.insert_bytes(pb, prev)
+                            if prev == 0 { post_names[gi] = "" }
+                            else { post_names[gi] = ""; post_names[prev] = "" }
+                        }
+                    }
+                    gi += 1
+                }
+            }
+        }
+        // Build unique cmap reverse map
+        let ugp = cmap.unmap_all()
+        ugp.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering =>
+            if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+        })
+        let uni_by_gid: Vec<u32> = Vec.filled(nglyphs, 0)
+        let ui: u64 = 0
+        while ui < ugp.len() {
+            let nj = ui + 1
+            if nj == ugp.len() || ugp[nj].0 != ugp[ui].0 {
+                let g = ugp[ui].1.to_u64()
+                if g < nglyphs && uni_by_gid[g] == 0 { uni_by_gid[g] = ugp[ui].0 }
+            } else {
+                while nj < ugp.len() && ugp[nj].0 == ugp[ui].0 { nj += 1 }
+            }
+            ui = nj
+        }
+        let gi: u64 = 0
+        while gi < nglyphs {
+            if gi == 0 { gnames.push(".notdef") }
+            else if gi < post_names.len() && !post_names[gi].is_empty() { gnames.push(post_names[gi].clone()) }
+            else if uni_by_gid[gi] > 0 && uni_by_gid[gi] <= 0xFFFF { gnames.push(format_uni4(uni_by_gid[gi])) }
+            else { gnames.push("index$gi") }
+            gi += 1
+        }
+    }
+
+    let gname_map = glyphs.FastStrMap.with_capacity(gnames.len() + 16)
+    let gi: u64 = 0
+    while gi < gnames.len() {
+        let b: [u8] = gnames[gi]
+        if gname_map.insert_bytes(b, gi) is .Some(prev) {
+            let _ = gname_map.insert_bytes(b, prev)
+        }
+        gi += 1
+    }
+
+    .Some(OtfFontInfo {
+        otf, cmap, has_cff, cff: cff_opt, cff_font: cf_opt, post: post_opt, name: name_opt,
+        nglyphs, gnames, gname_map, loca_long, loca_s, loca_e, glyf_s, glyf_e, hmtx_s, hmtx_e, nhmtx,
+        override_is_fixed_pitch: false, is_fixed_pitch_v: false,
+        override_italic_angle: false, italic_angle_v: 0.0,
+        override_x_height: XH_AUTO, x_height_v: 0.0, warned_x_height: false,
+    })
+}
+
+pub fn OtfFontInfo.glyphid(fi: OtfFontInfo, nm: str) -> u64 {
+    fi.gname_map.lookup_str(nm) ?? 0
+}
+
+pub fn OtfFontInfo.units_per_em(fi: OtfFontInfo) -> u32 { fi.otf.units_per_em }
+
+pub fn OtfFontInfo.family_name(fi: OtfFontInfo) -> str {
+    if fi.has_cff {
+        if fi.cff is .Some(cff) && fi.cff_font is .Some(cf) {
+            if cf.top_dict.get_int(glyphs.CFF_OP_FAMILYNAME) is .Some(sid) {
+                return cff.sid_string(sid.to_u64())
+            }
+        }
+        return ""
+    }
+    if fi.name is .Some(nm) { return nm.english_name(1) }
+    ""
+}
+
+pub fn OtfFontInfo.postscript_name(fi: OtfFontInfo) -> str {
+    if fi.has_cff {
+        if fi.cff_font is .Some(cf) { return cf.font_name.clone() }
+        return ""
+    }
+    if fi.name is .Some(nm) { return nm.english_name(6) }
+    ""
+}
+
+pub fn OtfFontInfo.is_fixed_pitch(fi: OtfFontInfo) -> bool {
+    if fi.override_is_fixed_pitch { return fi.is_fixed_pitch_v }
+    if fi.has_cff {
+        if fi.cff_font is .Some(cf) {
+            if cf.top_dict.get_num(glyphs.CFF_OP_ISFIXEDPITCH) is .Some(d) { return d != 0.0 }
+        }
+        return false
+    }
+    if fi.post is .Some(po) { return po.is_fixed_pitch }
+    false
+}
+
+pub fn OtfFontInfo.italic_angle(fi: OtfFontInfo) -> f64 {
+    if fi.override_italic_angle { return fi.italic_angle_v }
+    if fi.has_cff {
+        if fi.cff_font is .Some(cf) {
+            if cf.top_dict.get_num(glyphs.CFF_OP_ITALICANGLE) is .Some(d) { return d }
+        }
+        return 0.0
+    }
+    if fi.post is .Some(po) { return po.italic_angle }
+    0.0
+}
+
+pub fn OtfFontInfo.char_bounds_gid(fi: OtfFontInfo, gid: u64, xf: glyphs.Transform) -> glyphs.BoundsResult {
+    if fi.has_cff {
+        if fi.cff is .Some(cff) && fi.cff_font is .Some(cf) {
+            return glyphs.cff_char_bounds(cff, cf, gid, xf)
+        }
+        return glyphs.BoundsResult { known: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, width_x: 0.0, width_y: 0.0 }
+    }
+    if gid >= fi.nglyphs {
+        return glyphs.BoundsResult { known: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, width_x: 0.0, width_y: 0.0 }
+    }
+    let off: u64 = 0
+    let end_off: u64 = 0
+    if fi.loca_long {
+        off = u32_be(fi.otf.data, fi.loca_s + gid * 4).to_u64()
+        end_off = u32_be(fi.otf.data, fi.loca_s + gid * 4 + 4).to_u64()
+    } else {
+        off = u16_be(fi.otf.data, fi.loca_s + gid * 2).to_u64() * 2
+        end_off = u16_be(fi.otf.data, fi.loca_s + gid * 2 + 2).to_u64() * 2
+    }
+    let glyf_len = fi.glyf_e - fi.glyf_s
+    let ncontours: i32 = 0
+    let xmin: i32 = 0; let ymin: i32 = 0; let xmax: i32 = 0; let ymax: i32 = 0
+    if off != end_off {
+        if off > end_off || off + 10 > end_off || end_off > glyf_len {
+            return glyphs.BoundsResult { known: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, width_x: 0.0, width_y: 0.0 }
+        }
+        let go = fi.glyf_s + off
+        ncontours = s16_be(fi.otf.data, go).to_i32()
+        xmin = s16_be(fi.otf.data, go + 2).to_i32()
+        ymin = s16_be(fi.otf.data, go + 4).to_i32()
+        xmax = s16_be(fi.otf.data, go + 6).to_i32()
+        ymax = s16_be(fi.otf.data, go + 8).to_i32()
+    }
+    let adv: i32 = if gid >= fi.nhmtx {
+        if fi.nhmtx > 0 { u16_be(fi.otf.data, fi.hmtx_s + (fi.nhmtx - 1) * 4).to_i32() } else { 0 }
+    } else {
+        u16_be(fi.otf.data, fi.hmtx_s + gid * 4).to_i32()
+    }
+    let wp = xf.apply(glyphs.pt(adv.to_f64(), 0.0))
+    if ncontours == 0 {
+        return glyphs.BoundsResult { known: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, width_x: wp.x, width_y: wp.y }
+    }
+    let p0 = xf.apply(glyphs.pt(xmin.to_f64(), ymin.to_f64()))
+    let p1 = xf.apply(glyphs.pt(xmax.to_f64(), ymax.to_f64()))
+    let x0 = if p0.x < p1.x { p0.x } else { p1.x }
+    let x1 = if p0.x > p1.x { p0.x } else { p1.x }
+    let y0 = if p0.y < p1.y { p0.y } else { p1.y }
+    let y1 = if p0.y > p1.y { p0.y } else { p1.y }
+    glyphs.BoundsResult { known: true, x0, y0, x1, y1, width_x: wp.x, width_y: wp.y }
+}
+
+pub fn OtfFontInfo.char_bounds_uni(fi: OtfFontInfo, uni: u32, xf: glyphs.Transform) -> (bool, glyphs.BoundsResult) {
+    let g = fi.cmap.map_uni(uni)
+    if g == 0 { return (false, glyphs.BoundsResult { known: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, width_x: 0.0, width_y: 0.0 }) }
+    (true, fi.char_bounds_gid(g.to_u64(), xf))
+}
+
+fn bounds_dim(br: glyphs.BoundsResult, dimen: i32) -> f64 {
+    if dimen == 0 { br.x0 }
+    else if dimen == 1 { br.y0 }
+    else if dimen == 2 { br.x1 }
+    else if dimen == 3 { br.y1 }
+    else { br.width_x }
+}
+
+fn char_one_bound(fi: OtfFontInfo, xf: glyphs.Transform, dimen: i32, is_max: bool, best_in: f64, unis: [u32]) -> f64 {
+    let best = best_in
+    for u in unis {
+        let (ok, br) = fi.char_bounds_uni(u, xf)
+        if ok {
+            let v = bounds_dim(br, dimen)
+            if if is_max { v > best } else { v < best } { best = v }
+        }
+    }
+    best
+}
+
+pub fn OtfFontInfo.x_height(mut fi: OtfFontInfo, xf: glyphs.Transform, mut warns: Vec<str>) -> f64 {
+    if fi.override_x_height == XH_EXPLICIT { return fi.x_height_v }
+    let x1: f64 = -1.0
+    let x2: f64 = -1.0
+    if fi.override_x_height != XH_OS2 {
+        x1 = char_one_bound(fi, xf, 3, false, fi.units_per_em().to_f64(), [120, 109, 122]) // 'x', 'm', 'z'
+    }
+    if fi.override_x_height != XH_X {
+        if otf_os2_x_height(fi.otf) is .Some(xh) {
+            x2 = xf.apply(glyphs.pt(0.0, xh.to_f64())).y
+        }
+    }
+    let upem = fi.units_per_em().to_f64()
+    if fi.override_x_height == XH_AUTO && x1 >= 0.0 && x2 >= 0.0 {
+        let diff = if x1 > x2 { x1 - x2 } else { x2 - x1 }
+        if diff > upem / 50.0 {
+            if !fi.warned_x_height {
+                let pct = (diff * 100.0 / upem).to_i64()
+                warns.push("warning: font x-height and height of 'x' differ by $pct%\n(The height of 'x' is usually more reliable than the x-height, so I'm\nusing that. Or try `--x-height=font` or `--x-height=x`.)")
+                fi.warned_x_height = true
+            }
+            return x1
+        }
+    }
+    if x2 >= 0.0 { x2 } else { x1 }
+}
+
+pub fn OtfFontInfo.cap_height(fi: OtfFontInfo, xf: glyphs.Transform) -> f64 {
+    if otf_os2_cap_height(fi.otf) is .Some(ch) { return ch.to_f64() }
+    char_one_bound(fi, xf, 3, false, fi.units_per_em().to_f64(), [72, 79, 66]) // 'H', 'O', 'B'
+}
+
+pub fn OtfFontInfo.ascender(mut fi: OtfFontInfo, xf: glyphs.Transform, mut warns: Vec<str>) -> f64 {
+    if otf_os2_typo_ascender(fi.otf) is .Some(ta) { return ta.to_f64() }
+    let xh = fi.x_height(xf, mut warns)
+    char_one_bound(fi, xf, 3, true, xh, [100, 108]) // 'd', 'l'
+}
+
+// ============================================================
+// BoundsAccum (CharstringBounds for multi-glyph/VPL settings)
+// ============================================================
+
+struct BoundsAccum {
+    xf: glyphs.Transform
+    bbox: glyphs.BBox
+    width: glyphs.Pt
+    last_xf: glyphs.Transform
+}
+
+fn BoundsAccum.new(xf: glyphs.Transform) -> BoundsAccum {
+    BoundsAccum { xf, bbox: glyphs.BBox.empty(), width: glyphs.pt(0.0, 0.0), last_xf: xf }
+}
+
+fn BoundsAccum.translate(mut b: BoundsAccum, dx: f64, dy: f64) {
+    let p = b.xf.apply(glyphs.pt(dx, dy))
+    let o = b.xf.apply(glyphs.pt(0.0, 0.0))
+    let rdx = p.x - o.x
+    let rdy = p.y - o.y
+    b.xf.raw_translate(rdx, rdy)
+    b.width = glyphs.pt(b.width.x + rdx, b.width.y + rdy)
+}
+
+fn BoundsAccum.mark_pt(mut b: BoundsAccum, x: f64, y: f64) {
+    b.bbox.mark(b.xf.apply(glyphs.pt(x, y)))
+}
+
+fn BoundsAccum.add_result(mut b: BoundsAccum, br: glyphs.BoundsResult, shift: bool) {
+    if br.known {
+        b.bbox.mark(glyphs.pt(br.x0, br.y0))
+        b.bbox.mark(glyphs.pt(br.x1, br.y1))
+    }
+    // Note: in `cff_char_bounds` / `t1_char_bounds`, `width` is `xf.apply(pt(wx, 0))` which includes translation!
+    // Wait: `CharstringBounds::act_width` transforms `(wx, 0)` with `nonfont_xf * font_xf`,
+    // and then subtracts `xf.apply(0, 0)`? Let's match `CharstringBounds::act_width`!
+    // In `CharstringBounds`: `_width = Point(wx, 0) * _xf - Point(0, 0) * _xf` (linear part only).
+    let o = b.xf.apply(glyphs.pt(0.0, 0.0))
+    let wx = br.width_x - o.x
+    let wy = br.width_y - o.y
+    b.width = glyphs.pt(b.width.x + wx, b.width.y + wy)
+    if shift {
+        b.xf.raw_translate(wx, wy)
+    }
+}
+
+// ============================================================
+// T1Secondary (synthetic glyphs + dotless-J)
+// ============================================================
+
+const U_EXCLAMDOWN: u32 = 0x00A1
+const U_DEGREE: u32 = 0x00B0
+const U_QUESTIONDOWN: u32 = 0x00BF
+const U_IJ: u32 = 0x0132
+const U_ij: u32 = 0x0133
+const U_DOTLESSJ: u32 = 0x0237
+const U_RINGABOVE: u32 = 0x02DA
+const U_COMBININGRINGABOVE: u32 = 0x030A
+const U_CWM: u32 = 0x200C
+const U_ENDASH: u32 = 0x2013
+const U_PERTENTHOUSAND: u32 = 0x2031
+const U_INTERROBANG: u32 = 0x203D
+const U_FRACTION: u32 = 0x2044
+const U_CENTIGRADE: u32 = 0x2103
+const U_ASTERISKMATH: u32 = 0x2217
+const U_BARDBL: u32 = 0x2225
+const U_VISIBLESPACE: u32 = 0x2423
+const U_DBLBRACKETLEFT: u32 = 0x27E6
+const U_DBLBRACKETRIGHT: u32 = 0x27E7
+const U_INTERROBANGDOWN: u32 = 0x2E18
+const U_CAPITALCWM: u32 = 0xD809
+const U_ASCENDERCWM: u32 = 0xD80A
+const U_TWELVEUDASH: u32 = 0xD80C
+const U_RINGFITTED: u32 = 0xD80D
+const U_SS: u32 = 0xD800
+const U_SSSMALL: u32 = 0xD803
+const U_FFSMALL: u32 = 0xD804
+const U_FISMALL: u32 = 0xD805
+const U_FLSMALL: u32 = 0xD806
+const U_FFISMALL: u32 = 0xD807
+const U_FFLSMALL: u32 = 0xD808
+const U_VS1: u32 = 0xFE00
+const U_VS16: u32 = 0xFE0F
+const U_VS17: u32 = 0xE0100
+const U_VS256: u32 = 0xE01FF
+const U_DOTLESSJ_2: u32 = 0xF6BE
+const U_THREEQUARTERSEMDASH: u32 = 0xF6DE
+const U_FSMALL: u32 = 0xF766
+const U_ISMALL: u32 = 0xF769
+const U_LSMALL: u32 = 0xF76C
+const U_SSMALL: u32 = 0xF773
+const U_MATHDOTLESSJ: u32 = 0x1D6A5
+
+const J_NODOT: i32 = -2
+
+struct SettingSet {
+    v: Vec<Setting>
+    orig: u64
+    ok: bool
+    kern_type: u8
+}
+
+fn SettingSet.new() -> SettingSet {
+    SettingSet { v: [], orig: 0, ok: true, kern_type: SET_KERN }
+}
+
+fn SettingSet.checkpoint(mut ss: SettingSet) { ss.orig = ss.v.len(); ss.ok = true }
+
+fn SettingSet.check(mut ss: SettingSet) -> bool {
+    let was = ss.ok
+    ss.ok = true
+    was
+}
+
+fn SettingSet.rollback(mut ss: SettingSet) {
+    ss.ok = false
+    while ss.v.len() > ss.orig { let _ = ss.v.pop() ?? Setting { op: 0, x: 0, y: 0, s: "" } }
+}
+
+fn SettingSet.show(mut ss: SettingSet, uni: u32, fi: OtfFontInfo, mut m: OtfMetrics) {
+    if !ss.ok { return }
+    let code = m.unicode_encoding(uni)
+    if code < 0 {
+        let g = fi.cmap.map_uni(uni)
+        if g != 0 { code = m.force_encoding(g.to_i32(), -1) }
+    }
+    if code < 0 {
+        ss.rollback()
+    } else {
+        if ss.v.len() > 0 && ss.v[ss.v.len() - 1].op == SET_SHOW && ss.kern_type != 0 {
+            ss.v.push(Setting { op: ss.kern_type, x: 0, y: 0, s: "" })
+        }
+        ss.v.push(Setting { op: SET_SHOW, x: code, y: m.enc[code.to_u64()].glyph, s: "" })
+    }
+}
+
+fn SettingSet.move_xy(mut ss: SettingSet, dx: i32, dy: i32) {
+    if ss.ok { ss.v.push(Setting { op: SET_MOVE, x: dx, y: dy, s: "" }) }
+}
+
+fn SettingSet.push_op(mut ss: SettingSet, op: u8, x: i32 = 0, y: i32 = 0) {
+    if ss.ok { ss.v.push(Setting { op, x, y, s: "" }) }
+}
+
+// ============================================================
+// Output directories & Automatic mode config
+// ============================================================
+
+pub const O_ENCODING: u64 = 0
+pub const O_TFM: u64 = 1
+pub const O_PL: u64 = 2
+pub const O_VF: u64 = 3
+pub const O_VPL: u64 = 4
+pub const O_TYPE1: u64 = 5
+pub const O_MAP: u64 = 6
+pub const O_MAP_PARENT: u64 = 7
+pub const O_TRUETYPE: u64 = 8
+pub const O_OPENTYPE: u64 = 9
+pub const O_TYPE42: u64 = 10
+pub const NUMODIR: u64 = 11
+
+pub const G_ENCODING: u32 = 1
+pub const G_METRICS: u32 = 2
+pub const G_VMETRICS: u32 = 4
+pub const G_PSFONTSMAP: u32 = 8
+pub const G_TYPE1: u32 = 16
+pub const G_DOTLESSJ: u32 = 32
+pub const G_UPDMAP: u32 = 64
+pub const G_TRUETYPE: u32 = 128
+pub const G_TYPE42: u32 = 256
+pub const G_ASCII: u32 = 512
+pub const G_BINARY: u32 = 1024
+pub const G_UPDMAP_USER: u32 = 2048
+
+pub struct BaseEncodingSpec {
+    pub font_name: str
+    pub secondary: str
+    pub enc: DvipsEncoding
+}
+
+pub struct OtfToTfmCtx {
+    pub prog: str
+    pub invocation: str
+    pub current_time: str
+    pub otf_filename: str
+    pub font_name: str
+    pub encoding_file: str
+    pub out_encoding_file: str
+    pub out_encoding_name: str
+    pub scripts: Vec<u32>
+    pub features: Vec<u32>
+    pub feature_filters: Vec<GlyphFilter>
+    pub alt_features: Vec<u32>
+    pub alt_filters: Vec<GlyphFilter>
+    pub extend: f64
+    pub slant: f64
+    pub letterspace: i32
+    pub design_size: f64
+    pub minimum_kern: f64
+    pub space_factor: f64
+    pub math_spacing: bool
+    pub skew_char: i32
+    pub override_is_fixed_pitch: bool
+    pub is_fixed_pitch: bool
+    pub override_italic_angle: bool
+    pub italic_angle: f64
+    pub override_x_height: i32
+    pub x_height: f64
+    pub output_flags: u32
+    pub automatic: bool
+    pub verbose: bool
+    pub no_create: bool
+    pub quiet: bool
+    pub force: bool
+    pub vendor: str
+    pub typeface: str
+    pub map_file: str
+    pub odirs: Vec<str>
+    pub odirs_kpse: Vec<str>
+    pub writable_texdir_tried: bool
+    pub writable_texdir: str
+    pub tds_1_1: i32
+    pub base_encodings: Vec<BaseEncodingSpec>
+    pub nerrors: u64
+    pub stdout_buf: Vec<u8>
+    pub stderr_lines: Vec<str>
+}
+
+pub fn OtfToTfmCtx.new(prog: str, invocation: str, current_time: str) -> OtfToTfmCtx {
+    OtfToTfmCtx {
+        prog: prog.clone(), invocation: invocation.clone(), current_time: current_time.clone(),
+        otf_filename: "", font_name: "", encoding_file: "",
+        out_encoding_file: "", out_encoding_name: "",
+        scripts: [], features: [], feature_filters: [],
+        alt_features: [], alt_filters: [],
+        extend: 0.0, slant: 0.0, letterspace: 0, design_size: 0.0,
+        minimum_kern: 2.0, space_factor: 1.0, math_spacing: false, skew_char: -1,
+        override_is_fixed_pitch: false, is_fixed_pitch: false,
+        override_italic_angle: false, italic_angle: 0.0,
+        override_x_height: XH_AUTO, x_height: 0.0,
+        output_flags: G_ENCODING | G_METRICS | G_VMETRICS | G_PSFONTSMAP | G_TYPE1 | G_DOTLESSJ | G_UPDMAP | G_TRUETYPE,
+        automatic: false, verbose: false, no_create: false, quiet: false, force: false,
+        vendor: "", typeface: "", map_file: "",
+        odirs: Vec.filled(NUMODIR, ""), odirs_kpse: Vec.filled(NUMODIR, ""),
+        writable_texdir_tried: false, writable_texdir: "", tds_1_1: -1,
+        base_encodings: [], nerrors: 0, stdout_buf: [], stderr_lines: [],
+    }
+}
+
+fn OtfToTfmCtx.err(mut ctx: OtfToTfmCtx, msg: str) {
+    ctx.nerrors += 1
+    if !ctx.quiet { ctx.stderr_lines.push("${ctx.prog}: $msg") }
+}
+
+fn OtfToTfmCtx.warn(mut ctx: OtfToTfmCtx, msg: str) {
+    if !ctx.quiet { ctx.stderr_lines.push("${ctx.prog}: warning: $msg") }
+}
+
+fn OtfToTfmCtx.msg(mut ctx: OtfToTfmCtx, msg: str) {
+    if !ctx.quiet { ctx.stderr_lines.push("${ctx.prog}: $msg") }
+}
+
+fn OtfToTfmCtx.raw_msg(mut ctx: OtfToTfmCtx, msg: str) {
+    if !ctx.quiet { ctx.stderr_lines.push(msg.clone()) }
+}
+
+fn path_basename(p: str) -> str {
+    let b: [u8] = p
+    let i = b.len
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { return p[i + 1..].clone() }
+    }
+    p.clone()
+}
+
+fn suffix_font_name(font_name: str, suffix: str) -> str {
+    let b: [u8] = font_name
+    let end = b.len
+    while end > 0 && b[end - 1] >= '0' && b[end - 1] <= '9' { end -= 1 }
+    if end < b.len && end > 0 && b[end - 1] != '-' && b[end - 1] != '+' {
+        end = b.len
+    } else {
+        while end > 0 && (b[end - 1] == '-' || b[end - 1] == '+') { end -= 1 }
+    }
+    if end == 0 { end = b.len }
+    "${font_name[..end]}$suffix${font_name[end..]}"
+}
+
+fn odir_name(o: u64) -> str {
+    let names: [str; 11] = [
+        "encoding", "TFM", "PL", "VF", "VPL", "Type 1",
+        "DVIPS map", "DVIPS updmap", "TrueType", "OpenType", "Type 42"
+    ]
+    if o < 11 { names[o].clone() } else { "default" }
+}
+
+fn odir_envvar(o: u64) -> str {
+    let vars: [str; 11] = [
+        "ENCODINGDESTDIR", "TFMDESTDIR", "PLDESTDIR", "VFDESTDIR", "VPLDESTDIR",
+        "T1DESTDIR", "DVIPS directory", "DVIPS directory", "TTFDESTDIR", "OPENTYPEDESTDIR", "T42DESTDIR"
+    ]
+    if o < 11 { vars[o].clone() } else { "" }
+}
+
+fn odir_texdir(o: u64) -> str {
+    let dirs: [str; 11] = [
+        "#fonts/enc/dvips/@#dvips/@", "fonts/tfm/%", "fonts/pl/%", "fonts/vf/%", "fonts/vpl/%",
+        "fonts/type1/%", "#fonts/map/dvips/@#dvips/@", "dvips", "fonts/truetype/%",
+        "fonts/opentype/%", "fonts/type42/%"
+    ]
+    if o < 11 { dirs[o].clone() } else { "" }
+}
+
+fn OtfToTfmCtx.get_vendor(ctx: OtfToTfmCtx) -> str {
+    if ctx.vendor.is_empty() { "lcdftools" } else { ctx.vendor.clone() }
+}
+
+fn OtfToTfmCtx.get_typeface(ctx: OtfToTfmCtx) -> str {
+    if ctx.typeface.is_empty() { "unknown" } else { ctx.typeface.clone() }
+}
+
+fn fs_read_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) catch { _ => return .None }
+    .Some(b)
+}
+
+fn fs_write_ok(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let v: Vec<u8> = Vec.with_capacity(data.len)
+    v.push_bytes(data)
+    std.sys.Fs.write(path, v) catch { _ => return false }
+    true
+}
+
+fn fs_mkdir_ok(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.create_dir(path) catch { _ => return false }
+    true
+}
+
+fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    st.kind == .Dir
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat(path) catch { _ => return false }
+    true
+}
+
+fn try_mkdir_p(path: str) -> bool needs { std.sys.Fs } {
+    if dir_exists(path) { return true }
+    let b: [u8] = path
+    let i: u64 = 1
+    while i <= b.len {
+        if i == b.len || b[i] == '/' {
+            let sub = path[..i].clone()
+            if !sub.is_empty() && !dir_exists(sub) {
+                if !fs_mkdir_ok(sub) { return false }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+fn OtfToTfmCtx.look_writable_texdir(mut ctx: OtfToTfmCtx, mut k: kpath.Kpse, expr: str, create: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    let expanded = k.expand_path(expr)
+    let elems = kpath.elements(expanded)
+    for elem in elems {
+        if !ctx.writable_texdir.is_empty() { break }
+        if elem.is_empty() { continue }
+        if dir_exists(elem) {
+            ctx.writable_texdir = elem.clone()
+        } else if create && !ctx.no_create {
+            if fs_mkdir_ok(elem) { ctx.writable_texdir = elem.clone() }
+        }
+    }
+    if !ctx.writable_texdir.is_empty() && !ctx.writable_texdir.ends_with("/") {
+        ctx.writable_texdir = "${ctx.writable_texdir}/"
+    }
+}
+
+fn OtfToTfmCtx.getodir(mut ctx: OtfToTfmCtx, o: u64, mut k: kpath.Kpse) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    if ctx.odirs[o].is_empty() && ctx.automatic {
+        let ev = odir_envvar(o)
+        if !ev.is_empty() && !ev.contains(" ") {
+            if std.sys.Env.var(ev) is .Some(val) {
+                if !val.is_empty() { ctx.odirs[o] = val }
+            }
+        }
+    }
+    if ctx.odirs[o].is_empty() && ctx.automatic && !ctx.writable_texdir_tried {
+        if k.value("TEXMFVAR") is .Some(_) {
+            ctx.look_writable_texdir(mut k, "$$TEXMFVAR", true)
+        } else {
+            ctx.look_writable_texdir(mut k, "$$TEXMFLOCAL", true)
+        }
+        if ctx.writable_texdir.is_empty() { ctx.look_writable_texdir(mut k, "$$VARTEXMF", false) }
+        if ctx.writable_texdir.is_empty() { ctx.look_writable_texdir(mut k, "$$TEXMF", false) }
+        if ctx.writable_texdir.is_empty() {
+            ctx.warn("no writable directory found in $$TEXMFVAR or $$TEXMF")
+            let tpath = k.expand_path("$$TEXMF")
+            ctx.raw_msg("(You probably need to set your TEXMF environment variable; see\nthe manual for more information. The current TEXMF path is\n'$tpath'.)")
+        }
+        ctx.writable_texdir_tried = true
+    }
+    if ctx.odirs[o].is_empty() && ctx.automatic && !ctx.writable_texdir.is_empty() {
+        let suffix = odir_texdir(o)
+        if suffix.starts_with("#") {
+            if ctx.tds_1_1 < 0 {
+                let ef = k.expand_path("$$TEXMFMAIN/fonts/enc")
+                if ef.is_empty() { ef = k.expand_path("$$TEXMFDIST/fonts/enc") }
+                ctx.tds_1_1 = if !ef.is_empty() { 1 } else { 0 }
+            }
+            let sb: [u8] = suffix
+            let sep = std.bytes.find_byte(sb, 1, sb.len, '#')
+            suffix = if ctx.tds_1_1 == 0 && sep + 1 < sb.len { suffix[sep + 1..].clone() }
+                else { suffix[1..sep].clone() }
+        }
+        let dir = "${ctx.writable_texdir}$suffix"
+        if dir.ends_with("%") {
+            dir = "${dir[..dir.len() - 1]}${ctx.get_vendor()}/${ctx.get_typeface()}"
+        } else if dir.ends_with("@") {
+            dir = "${dir[..dir.len() - 1]}${ctx.get_vendor()}"
+        }
+        if ctx.no_create || try_mkdir_p(dir) {
+            ctx.odirs[o] = dir.clone()
+            ctx.odirs_kpse[o] = dir
+        }
+    }
+    if ctx.odirs[o].is_empty() {
+        if ctx.automatic {
+            ctx.warn("${odir_envvar(o)} not specified, placing ${odir_name(o)} files in '.'")
+        }
+        ctx.odirs[o] = "."
+    }
+    while ctx.odirs[o].len() > 0 && ctx.odirs[o].ends_with("/") {
+        ctx.odirs[o] = ctx.odirs[o][..ctx.odirs[o].len() - 1].clone()
+    }
+    if ctx.verbose {
+        ctx.msg("placing ${odir_name(o)} files in '${ctx.odirs[o]}'")
+    }
+    ctx.odirs[o].clone()
+}
+
+fn OtfToTfmCtx.update_odir(mut ctx: OtfToTfmCtx, o: u64, file_in: str) needs { std.sys.Fs } {
+    let file = if !file_in.contains("/") { "${ctx.odirs[o]}/$file_in" } else { file_in.clone() }
+    if ctx.odirs_kpse[o].is_empty() { return }
+    let od = ctx.odirs[o]
+    if file.len() <= od.len() || !file.starts_with(od) { return }
+    let fb: [u8] = file
+    if fb[od.len()] != '/' { return }
+    let rel = file[ctx.writable_texdir.len()..].clone()
+    while rel.starts_with("/") { rel = rel[1..].clone() }
+    let rb: [u8] = rel
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < rb.len { if rb[i] == '/' { slash = i.to_i64() }; i += 1 }
+    let dir = if slash >= 0 { rel[..slash.to_u64()].clone() } else { "" }
+    let base = if slash >= 0 { rel[slash.to_u64() + 1..].clone() } else { rel }
+    if base.is_empty() { return }
+    if ctx.no_create {
+        ctx.msg("would update ${ctx.writable_texdir}ls-R for $dir/$base")
+        return
+    }
+    if ctx.verbose { ctx.msg("updating ${ctx.writable_texdir}ls-R for $dir/$base") }
+    let lsr = "${ctx.writable_texdir}ls-R"
+    if fs_read_opt(lsr) is .Some(old) {
+        let out = old
+        out.push_str("./$dir:\n$base\n")
+        let _ = fs_write_ok(lsr, out)
+    }
+}
+
+fn OtfToTfmCtx.installed_metrics_font_name(ctx: OtfToTfmCtx, base_fn: str, sec: str) -> str {
+    for be in ctx.base_encodings {
+        if be.secondary == sec && ctx.font_name == base_fn { return be.font_name.clone() }
+    }
+    ""
+}
+
+fn OtfToTfmCtx.installed_type1(mut ctx: OtfToTfmCtx, ps_name: str, allow_gen: bool, fi: OtfFontInfo, mut k: kpath.Kpse) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    if ps_name.is_empty() { return "" }
+    let force_gen = ctx.force && allow_gen && !ctx.otf_filename.is_empty() && ctx.otf_filename != "-"
+    if !force_gen {
+        let f1 = "$ps_name.pfb"
+        if k.find(f1, .Type1, false) is .Some(p) {
+            if p != "./$f1" && p != f1 {
+                if ctx.verbose { ctx.msg("Type 1 file $f1 found with kpathsea at $p") }
+                return p
+            } else if ctx.verbose { ctx.msg("ignoring Type 1 file $p found with kpathsea in '.'") }
+        }
+        let f2 = "$ps_name.pfa"
+        if k.find(f2, .Type1, false) is .Some(p) {
+            if p != "./$f2" && p != f2 {
+                if ctx.verbose { ctx.msg("Type 1 file $f2 found with kpathsea at $p") }
+                return p
+            } else if ctx.verbose { ctx.msg("ignoring Type 1 file $p found with kpathsea in '.'") }
+        }
+    }
+    if allow_gen && !ctx.otf_filename.is_empty() && ctx.otf_filename != "-" {
+        let t1dir = ctx.getodir(O_TYPE1, mut k)
+        if !t1dir.is_empty() {
+            let pfb_fn = "$t1dir/$ps_name.pfb"
+            if pfb_fn.contains("'") || ctx.otf_filename.contains("'") { return "" }
+            if ctx.no_create {
+                ctx.msg("would run cfftot1 '${ctx.otf_filename}' -n '$ps_name' '$pfb_fn'")
+                return pfb_fn
+            }
+            if ctx.verbose { ctx.msg("running cfftot1 '${ctx.otf_filename}' -n '$ps_name' '$pfb_fn'") }
+            // In-process cfftot1!
+            if fi.cff is .Some(cff) && fi.cff_font is .Some(cf) {
+                let res = glyphs.cff_to_t1(cff, cf)
+                let pfb_bytes = res.font.write_bytes(true)
+                if fs_write_ok(pfb_fn, pfb_bytes) {
+                    ctx.update_odir(O_TYPE1, pfb_fn)
+                    return pfb_fn
+                } else {
+                    ctx.err("$pfb_fn: write failed")
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn OtfToTfmCtx.installed_type1_dotlessj(mut ctx: OtfToTfmCtx, ps_name: str, allow_gen: bool, fi: OtfFontInfo, mut k: kpath.Kpse) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    if ps_name.is_empty() { return "" }
+    if ctx.verbose { ctx.msg("searching for dotless-j font for $ps_name") }
+    let j_ps = "${ps_name}LCDFJ"
+    let force_gen = ctx.force && allow_gen
+    if !force_gen {
+        let f1 = "$j_ps.pfb"
+        if k.find(f1, .Type1, false) is .Some(p) {
+            if p != "./$f1" && p != f1 {
+                if ctx.verbose { ctx.msg("Type 1 file $f1 found with kpathsea at $p") }
+                return p
+            } else if ctx.verbose { ctx.msg("ignoring Type 1 file $p found with kpathsea in '.'") }
+        }
+        let f2 = "$j_ps.pfa"
+        if k.find(f2, .Type1, false) is .Some(p) {
+            if p != "./$f2" && p != f2 {
+                if ctx.verbose { ctx.msg("Type 1 file $f2 found with kpathsea at $p") }
+                return p
+            } else if ctx.verbose { ctx.msg("ignoring Type 1 file $p found with kpathsea in '.'") }
+        }
+    }
+    if allow_gen {
+        let t1dir = ctx.getodir(O_TYPE1, mut k)
+        if !t1dir.is_empty() {
+            let base_fn = ctx.installed_type1(ps_name, allow_gen, fi, mut k)
+            if !base_fn.is_empty() {
+                let pfb_fn = "$t1dir/$j_ps.pfb"
+                if pfb_fn.contains("'") || base_fn.contains("'") { return "" }
+                if ctx.no_create {
+                    ctx.msg("would run t1dotlessj '$base_fn' -n '$j_ps' '$pfb_fn'")
+                    return pfb_fn
+                }
+                if ctx.verbose { ctx.msg("running t1dotlessj '$base_fn' -n '$j_ps' '$pfb_fn'") }
+                if fs_read_opt(base_fn) is .Some(raw) {
+                    let parsed = glyphs.T1Font.parse(raw)
+                    if parsed.glyphs.len() == 0 {
+                        ctx.warn("output font will not contain a dotless-j character")
+                        return ""
+                    }
+                    let res = t1dotlessj_run(parsed, .Some(j_ps), true)
+                    if res.exit_code == 2 { return "\x00" }
+                    if res.exit_code == 0 {
+                        if fs_write_ok(pfb_fn, res.out_bytes) {
+                            ctx.update_odir(O_TYPE1, pfb_fn)
+                            return pfb_fn
+                        }
+                    }
+                    ctx.warn("output font will not contain a dotless-j character")
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn OtfToTfmCtx.installed_truetype(mut ctx: OtfToTfmCtx, allow_gen: bool, mut k: kpath.Kpse) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    let file = path_basename(ctx.otf_filename)
+    let force_gen = ctx.force && allow_gen && !ctx.otf_filename.is_empty() && ctx.otf_filename != "-"
+    if !force_gen {
+        if k.find(file, .Truetype, false) is .Some(p) {
+            if p != "./$file" && p != file {
+                if ctx.verbose { ctx.msg("TrueType file $file found with kpathsea at $p") }
+                return p
+            } else if ctx.verbose { ctx.msg("ignoring TrueType file $p found with kpathsea in '.'") }
+        }
+    }
+    if allow_gen && !ctx.otf_filename.is_empty() && ctx.otf_filename != "-" {
+        let dir = ctx.getodir(O_TRUETYPE, mut k)
+        if !dir.is_empty() {
+            let dst = "$dir/$file"
+            if dst.contains("'") || dst.contains("\"") { return "" }
+            if dst == ctx.otf_filename || dst == "./${ctx.otf_filename}" {
+                if ctx.verbose { ctx.msg("TrueType file $dst already located in output directory") }
+                ctx.update_odir(O_TRUETYPE, dst)
+                return dst
+            }
+            if ctx.no_create {
+                ctx.msg("would copy '${ctx.otf_filename}' to '$dst'")
+                return dst
+            }
+            if fs_read_opt(ctx.otf_filename) is .Some(raw) {
+                if fs_write_ok(dst, raw) {
+                    ctx.update_odir(O_TRUETYPE, dst)
+                    return dst
+                }
+            }
+            ctx.err("copying '${ctx.otf_filename}' to '$dst' failed")
+        }
+    }
+    ""
+}
+
+fn OtfToTfmCtx.installed_type42(mut ctx: OtfToTfmCtx, ps_name: str, allow_gen: bool, fi: OtfFontInfo, mut k: kpath.Kpse) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    if ps_name.is_empty() { return "" }
+    let force_gen = ctx.force && allow_gen && !ctx.otf_filename.is_empty() && ctx.otf_filename != "-"
+    if !force_gen {
+        let f1 = "$ps_name.t42"
+        if k.find(f1, .Type42, false) is .Some(p) {
+            if p != "./$f1" && p != f1 {
+                if ctx.verbose { ctx.msg("Type 42 file $f1 found with kpathsea at $p") }
+                return p
+            } else if ctx.verbose { ctx.msg("ignoring Type 42 file $p found with kpathsea in '.'") }
+        }
+    }
+    if allow_gen && !ctx.otf_filename.is_empty() && ctx.otf_filename != "-" {
+        let dir = ctx.getodir(O_TYPE42, mut k)
+        if !dir.is_empty() {
+            let dst = "$dir/$ps_name.t42"
+            if dst.contains("'") || ctx.otf_filename.contains("'") { return "" }
+            if ctx.no_create {
+                ctx.msg("would run ttftotype42 '${ctx.otf_filename}' '$dst'")
+                return dst
+            }
+            let res = run_ttftotype42(fi.otf.data)
+            if res.fatal.is_empty() && res.errors.len() == 0 {
+                if fs_write_ok(dst, res.bytes) {
+                    ctx.update_odir(O_TYPE42, dst)
+                    return dst
+                }
+            }
+            ctx.err("ttftotype42 '${ctx.otf_filename}' '$dst' failed")
+        }
+    }
+    ""
+}
+
+fn OtfToTfmCtx.update_autofont_map(mut ctx: OtfToTfmCtx, fontname: str, mapline: str, mut k: kpath.Kpse)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    if ctx.automatic && ctx.map_file.is_empty() {
+        let md = ctx.getodir(O_MAP, mut k)
+        if !md.is_empty() { ctx.map_file = "$md/${ctx.get_vendor()}.map" }
+    }
+    if ctx.map_file.is_empty() || ctx.map_file == "-" {
+        ctx.stdout_buf.push_str(mapline)
+        return
+    }
+    if ctx.no_create {
+        ctx.msg("would update ${ctx.map_file} for $fontname")
+        return
+    }
+    if ctx.verbose { ctx.msg("updating ${ctx.map_file} for $fontname") }
+    let text = ""
+    let created = true
+    if fs_read_opt(ctx.map_file) is .Some(raw) {
+        if raw.len() > 0 {
+            text = std.text.from_utf8_lossy(raw)
+            created = false
+        }
+    }
+    if created {
+        text = "% Automatically maintained by otftotfm or other programs. Do not edit.\n\n"
+    }
+    if !text.ends_with("\n") { text = "$text\n" }
+
+    let out_lines: Vec<str> = []
+    let tb: [u8] = text
+    let fl: u64 = 0
+    let changed = created
+    let unchanged = false
+    while fl < tb.len {
+        let nl = std.bytes.find_byte(tb, fl, tb.len, '\n')
+        let end = if nl < tb.len { nl + 1 } else { tb.len }
+        let line = text[fl..end].clone()
+        let prefix = "$fontname "
+        if line.starts_with(prefix) {
+            if line == mapline {
+                unchanged = true
+                break
+            } else {
+                changed = true
+            }
+        } else {
+            out_lines.push(line)
+        }
+        fl = end
+    }
+    if unchanged {
+        if ctx.verbose { ctx.msg("${ctx.map_file} unchanged") }
+        return
+    }
+    if mapline.is_empty() && !changed {
+        if ctx.verbose { ctx.msg("${ctx.map_file} unchanged") }
+        return
+    }
+    let out: Vec<u8> = []
+    for l in out_lines { out.push_str(l) }
+    out.push_str(mapline)
+    if !fs_write_ok(ctx.map_file, out) {
+        ctx.err("${ctx.map_file}: write failed")
+        return
+    }
+    if created { ctx.update_odir(O_MAP, ctx.map_file) }
+}
+
+// ============================================================
+// PL / VPL Printer & Output
+// ============================================================
+
+struct PlPrinter {
+    out: Vec<u8>
+    du: f64
+    round: bool
+    max_real: f64
+}
+
+fn PlPrinter.new(design_units: u32, upem: u32) -> PlPrinter {
+    PlPrinter {
+        out: Vec.with_capacity(16384),
+        du: design_units.to_f64() / upem.to_f64(),
+        round: design_units == 1000,
+        max_real: 0.0,
+    }
+}
+
+fn fmt_fixed_4(val: f64) -> str {
+    let neg = val < 0.0
+    let av = if neg { -val } else { val }
+    let scaled = (av * 10000.0 + 0.5).to_i64()
+    if scaled == 0 { return if neg { "-0.0000" } else { "0.0000" } }
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let fs = "$frac"
+    while fs.len() < 4 { fs = "0$fs" }
+    "${if neg { "-" } else { "" }}$whole.$fs"
+}
+
+fn fmt_fixed_1(val: f64) -> str {
+    let neg = val < 0.0
+    let av = if neg { -val } else { val }
+    let x = av * 10.0
+    let fl = x.to_i64()
+    let rem = x - fl.to_f64()
+    let scaled = if rem > 0.5 || (rem == 0.5 && (fl & 1) == 1) { fl + 1 } else { fl }
+    let whole = scaled / 10
+    let frac = scaled % 10
+    "${if neg { "-" } else { "" }}$whole.$frac"
+}
+
+fn PlPrinter.transform(p: PlPrinter, val: f64) -> f64 {
+    let v = val * p.du
+    if p.round { glyphs.f64_ceil_i64(v).to_f64() } else { v }
+}
+
+fn PlPrinter.render_transformed(mut p: PlPrinter, val: f64) -> str {
+    let av = if val < 0.0 { -val } else { val }
+    if av > p.max_real { p.max_real = av }
+    let fl = val.to_i64().to_f64()
+    let floor_v = if val < fl { fl - 1.0 } else { fl }
+    if p.round || val == 0.0 || (val > 0.01 && val - floor_v < 0.01) {
+        fmt_g(val, 6)
+    } else {
+        fmt_fixed_4(val)
+    }
+}
+
+fn PlPrinter.render(mut p: PlPrinter, val: f64) -> str {
+    p.render_transformed(p.transform(val))
+}
+
+fn PlPrinter.print_transformed(mut p: PlPrinter, prefix: str, val: f64) {
+    let s = p.render_transformed(val)
+    p.out.push_str("$prefix R $s)\n")
+}
+
+fn PlPrinter.print(mut p: PlPrinter, prefix: str, val: f64) {
+    p.print_transformed(prefix, p.transform(val))
+}
+
+fn lig_context_str(ctx: i32) -> str {
+    if ctx == 0 { "LIG" } else if ctx < 0 { "/LIG" } else { "LIG/" }
+}
+
+fn font_slant(fi: OtfFontInfo, extra_slant: f64) -> f64 {
+    -f64_tan_deg(fi.italic_angle()) + extra_slant
+}
+
+fn get_design_size(fi: OtfFontInfo, scripts: [u32]) -> f64 {
+    if fi.otf.table_bytes("GPOS") is .Some(gpos) {
+        return gpos_design_size(gpos, scripts)
+    }
+    10.0
+}
+
+fn build_pl_bytes(
+    mut ctx: OtfToTfmCtx,
+    mut m: OtfMetrics,
+    ps_name: str,
+    boundary_char: i32,
+    mut fi: OtfFontInfo,
+    vpl: bool,
+) -> (bool, Vec<u8>) {
+    loop {
+        let du = m.design_units
+        if ctx.design_size <= 0.0 { ctx.design_size = get_design_size(fi, ctx.scripts) }
+        let pr = PlPrinter.new(du, m.units_per_em)
+
+        pr.out.push_str("(COMMENT Created by '${ctx.invocation}'${ctx.current_time})\n")
+        let fam = "TeX-$ps_name"
+        if fam.len() > 19 { fam = "${fam[..9]}${fam[fam.len() - 10..]}" }
+        pr.out.push_str("(FAMILY $fam)\n")
+        if !m.coding_scheme.is_empty() {
+            let cs = if m.coding_scheme.len() > 39 { m.coding_scheme[..39].clone() } else { m.coding_scheme.clone() }
+            pr.out.push_str("(CODINGSCHEME $cs)\n")
+        }
+        let ds_str = fmt_fixed_1(ctx.design_size)
+        pr.out.push_str("(DESIGNSIZE R $ds_str)\n(DESIGNUNITS R $du.0)\n(COMMENT DESIGNSIZE (1 em) IS IN POINTS)\n(COMMENT OTHER DIMENSIONS ARE MULTIPLES OF DESIGNSIZE/$du)\n(FONTDIMEN\n")
+
+        let font_xf = glyphs.Transform.identity()
+        if ctx.extend != 0.0 { font_xf.scale(ctx.extend, 1.0) }
+        if ctx.slant != 0.0 { font_xf.shear(ctx.slant) }
+
+        let actual_slant = font_slant(fi, ctx.slant)
+        if actual_slant != 0.0 {
+            pr.out.push_str("   (SLANT R ${fmt_g(actual_slant, 6)})\n")
+        }
+        let (has_sp, sp_br) = fi.char_bounds_uni(32, font_xf)
+        if has_sp {
+            let sw = (sp_br.width_x + (if vpl { ctx.letterspace.to_f64() } else { 0.0 })) * ctx.space_factor
+            pr.print("   (SPACE", sw)
+            if fi.is_fixed_pitch() {
+                pr.print("   (STRETCH", 0.0)
+                pr.print("   (SHRINK", 0.0)
+                pr.print("   (EXTRASPACE", sw)
+            } else {
+                pr.print("   (STRETCH", sw / 2.0)
+                pr.print("   (SHRINK", sw / 3.0)
+                pr.print("   (EXTRASPACE", sw / 6.0)
+            }
+        }
+        let xh_warns: Vec<str> = []
+        let xh = fi.x_height(font_xf, mut xh_warns)
+        for w in xh_warns { ctx.raw_msg("${ctx.prog}: $w") }
+        if xh < fi.units_per_em().to_f64() { pr.print("   (XHEIGHT", xh) }
+        pr.print("   (QUAD", fi.units_per_em().to_f64())
+        pr.out.push_str("   )\n")
+
+        if boundary_char >= 0 { pr.out.push_str("(BOUNDARYCHAR D $boundary_char)\n") }
+
+        // Font mapping
+        let mapped_font0: i32 = 0
+        let n_mf = m.mapped_font_names.len()
+        let font_mapping: Vec<i32> = Vec.filled(n_mf, 0)
+        if vpl {
+            let vpl_first: u64 = if m.need_base() { 0 } else { 1 }
+            if vpl_first == 1 && font_mapping.len() == 1 { font_mapping.push(0) }
+            let set_tmp: Vec<Setting> = []
+            let ci: i32 = 0
+            while ci < 256 {
+                if m.setting(ci, mut set_tmp, false, false, ctx.letterspace) {
+                    let fnum: u64 = 0
+                    for s in set_tmp {
+                        if s.op == SET_SHOW { font_mapping[fnum] = font_mapping[fnum] + 1 }
+                        else if s.op == SET_FONT { fnum = s.x.to_u64() }
+                    }
+                }
+                ci += 1
+            }
+            let best_idx: u64 = 0
+            let best_cnt = font_mapping[0]
+            let mi: u64 = 1
+            while mi < font_mapping.len() {
+                if font_mapping[mi] > best_cnt { best_cnt = font_mapping[mi]; best_idx = mi }
+                mi += 1
+            }
+            mapped_font0 = best_idx.to_i32()
+            let fi2 = vpl_first
+            while fi2 < font_mapping.len() {
+                font_mapping[fi2] = (fi2 - vpl_first).to_i32()
+                fi2 += 1
+            }
+            font_mapping[best_idx] = 0
+            font_mapping[vpl_first] = (best_idx - vpl_first).to_i32()
+            if vpl_first != 0 { font_mapping[0] = (font_mapping.len() - 1).to_i32() }
+
+            let mi2: u64 = 0
+            while mi2 + vpl_first < n_mf {
+                let j: u64 = 0
+                while j < font_mapping.len() && font_mapping[j] != mi2.to_i32() { j += 1 }
+                let nm = if j < n_mf { m.mapped_font_names[j].clone() } else { "" }
+                if nm.is_empty() { nm = suffix_font_name(ctx.font_name, "--base") }
+                pr.out.push_str("(MAPFONT D $mi2\n   (FONTNAME $nm)\n   (FONTDSIZE R $ds_str)\n   )\n")
+                mi2 += 1
+            }
+        } else {
+            let mi: u64 = 0
+            while mi < n_mf { font_mapping[mi] = mi.to_i32(); mi += 1 }
+        }
+
+        // Glyph IDs and comments
+        let digit_names: [str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+        let glyph_ids: Vec<str> = Vec.with_capacity(257)
+        let glyph_comments: Vec<str> = Vec.filled(257, "")
+        let glyph_base_comments: Vec<str> = Vec.filled(257, "")
+        let ci: u64 = 0
+        while ci < m.enc.len() {
+            if m.enc[ci].glyph != 0 {
+                let nm = m.code_name(ci.to_i32(), fi.gnames)
+                let exp = if ci >= 48 && ci <= 57 { digit_names[ci - 48] }
+                    else if (ci >= 65 && ci <= 90) || (ci >= 97 && ci <= 122) {
+                        let cb: Vec<u8> = [ci.to_u8()]
+                        std.text.from_utf8_lossy(cb)
+                    } else { "" }
+                let gc = if nm != exp { " (COMMENT $nm)" } else { "" }
+                let bc = m.enc[ci].base_code
+                if bc >= 0 && bc < 256 { glyph_base_comments[bc.to_u64()] = gc.clone() }
+                if ci < 256 {
+                    let is_uni00 = nm.len() == 7 && nm.starts_with("uni00") && {
+                        if parse_unicode_num(nm, 2) is .Some(uv) { uv == ci.to_u32() } else { false }
+                    }
+                    if !exp.is_empty() && (nm == exp || is_uni00) {
+                        let cb: Vec<u8> = [ci.to_u8()]
+                        let cs = std.text.from_utf8_lossy(cb)
+                        glyph_ids.push("C $cs")
+                    } else {
+                        glyph_ids.push("D $ci")
+                    }
+                    glyph_comments[ci] = gc.clone()
+                    glyph_base_comments[ci] = gc
+                }
+            } else if ci < 256 {
+                glyph_ids.push("D $ci")
+            }
+            ci += 1
+        }
+        while glyph_ids.len() < 256 { glyph_ids.push("D ${glyph_ids.len()}") }
+        glyph_ids.push("BOUNDARYCHAR")
+
+        // LIGTABLE
+        pr.out.push_str("(LIGTABLE\n")
+        let any_ligs = false
+        let omitted_clig: Vec<u8> = []
+        let li_c: u64 = 0
+        while li_c <= 256 {
+            if li_c < m.enc.len() && m.enc[li_c].glyph != 0 && ctx.minimum_kern < 10000.0 {
+                // Collect ligs and kerns in stored order (matching Metrics::ligatures/kerns)
+                let l_in2: Vec<i32> = []; let l_out: Vec<i32> = []; let l_ctx: Vec<i32> = []
+                for lg in m.enc[li_c].ligs {
+                    if lg.in2 >= 0 && lg.in2 < 257 {
+                        l_in2.push(lg.in2)
+                        let outc = lg.out
+                        let lctx: i32 = 0
+                        if outc >= 0 && outc.to_u64() < m.enc.len() {
+                            let och = m.enc[outc.to_u64()]
+                            if och.context_setting(li_c.to_i32(), lg.in2) {
+                                if och.built_in1 == li_c.to_i32() {
+                                    // Find second glyph in vsetting
+                                    let alt_out: i32 = -1
+                                    for ss in och.vsetting {
+                                        if ss.op == SET_SHOW { alt_out = ss.x }
+                                    }
+                                    if alt_out >= 0 { outc = alt_out; lctx = -1 }
+                                } else {
+                                    let alt_out: i32 = -1
+                                    for ss in och.vsetting {
+                                        if ss.op == SET_SHOW { alt_out = ss.x; break }
+                                    }
+                                    if alt_out >= 0 { outc = alt_out; lctx = 1 }
+                                }
+                            }
+                        }
+                        l_out.push(outc); l_ctx.push(lctx)
+                    }
+                }
+                let k_copy = m.enc[li_c].kerns.clone()
+
+                if l_in2.len() > 0 || k_copy.len() > 0 {
+                    let ksa: Vec<u8> = []
+                    let used: [u32; 9] = [0; 9]
+                    let j: u64 = 0
+                    while j < l_in2.len() {
+                        let i2 = l_in2[j].to_u64()
+                        let oc = l_out[j]
+                        if oc < 257 {
+                            let ocu = oc.to_u64()
+                            ksa.push_str("   (${lig_context_str(l_ctx[j])} ${glyph_ids[i2]} ${glyph_ids[ocu]})${glyph_comments[i2]}${glyph_comments[ocu]}\n")
+                            used[i2 >> 5] = used[i2 >> 5] | (1u32 << (i2 & 31).to_u32())
+                        } else {
+                            omitted_clig.push_str("(COMMENT omitted ${lig_context_str(l_ctx[j])} ${m.code_name(li_c.to_i32(), fi.gnames)} ${m.code_name(l_in2[j], fi.gnames)} ${m.code_name(oc, fi.gnames)})\n")
+                        }
+                        j += 1
+                    }
+                    for kr in k_copy {
+                        if kr.in2 >= 0 && kr.in2 < 257 {
+                            let k2u = kr.in2.to_u64()
+                            if (used[k2u >> 5] & (1u32 << (k2u & 31).to_u32())) == 0 {
+                                let kv = kr.kern.to_f64()
+                                let akv = if kv < 0.0 { -kv } else { kv }
+                                if akv >= ctx.minimum_kern {
+                                    let ks = pr.render(kv)
+                                    ksa.push_str("   (KRN ${glyph_ids[k2u]} R $ks)${glyph_comments[k2u]}\n")
+                                }
+                            }
+                        }
+                    }
+                    if ksa.len() > 0 {
+                        if any_ligs { pr.out.push('\n') }
+                        pr.out.push_str("   (LABEL ${glyph_ids[li_c]})${glyph_comments[li_c]}\n")
+                        pr.out.push_bytes(ksa)
+                        pr.out.push_str("   (STOP)\n")
+                        any_ligs = true
+                    }
+                }
+            }
+            li_c += 1
+        }
+        pr.out.push_str("   )\n")
+        if omitted_clig.len() > 0 {
+            pr.out.push_bytes(omitted_clig)
+            pr.out.push('\n')
+        }
+
+        // CHARACTERs
+        let settings: Vec<Setting> = []
+        let sa: Vec<u8> = []
+        let push_stack: Vec<glyphs.Pt> = []
+        let ch_i: i32 = 0
+        while ch_i < 256 {
+            if m.setting(ch_i, mut settings, false, false, ctx.letterspace) {
+                pr.out.push_str("(CHARACTER ${glyph_ids[ch_i.to_u64()]}${glyph_comments[ch_i.to_u64()]}\n")
+                sa.clear()
+                push_stack.clear()
+                let ba = BoundsAccum.new(font_xf)
+                let pnum = mapped_font0
+                let si: u64 = 0
+                while si < settings.len() {
+                    let s = settings[si]
+                    if s.op == SET_SHOW {
+                        if vpl || pnum == 0 {
+                            let br = if pnum == 0 {
+                                fi.char_bounds_gid(s.y.to_u64(), ba.xf)
+                            } else {
+                                if m.mapped_t1_fonts[pnum.to_u64()] is .Some(t1f) {
+                                    let gi = s.y.to_u64()
+                                    if gi < t1f.glyphs.len() {
+                                        glyphs.t1_char_bounds(t1f, t1f.glyphs[gi].cs, ba.xf)
+                                    } else {
+                                        glyphs.BoundsResult { known: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, width_x: 0.0, width_y: 0.0 }
+                                    }
+                                } else {
+                                    glyphs.BoundsResult { known: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, width_x: 0.0, width_y: 0.0 }
+                                }
+                            }
+                            ba.add_result(br, true)
+                        }
+                        if pnum == 0 {
+                            sa.push_str("      (SETCHAR ${glyph_ids[s.x.to_u64()]})${glyph_base_comments[s.x.to_u64()]}\n")
+                        } else {
+                            sa.push_str("      (SETCHAR D ${s.x})\n")
+                        }
+                    } else if s.op == SET_MOVE {
+                        let mx = s.x; let my = s.y
+                        while si + 1 < settings.len() && settings[si + 1].op == SET_MOVE {
+                            si += 1
+                            mx += settings[si].x; my += settings[si].y
+                        }
+                        if vpl { ba.translate(mx.to_f64(), my.to_f64()) }
+                        if mx != 0 { sa.push_str("      (MOVERIGHT R ${pr.render(mx.to_f64())})\n") }
+                        if my != 0 { sa.push_str("      (MOVEUP R ${pr.render(my.to_f64())})\n") }
+                    } else if s.op == SET_RULE {
+                        if vpl {
+                            ba.mark_pt(0.0, 0.0)
+                            ba.mark_pt(s.x.to_f64(), s.y.to_f64())
+                            ba.translate(s.x.to_f64(), 0.0)
+                        }
+                        let ry = pr.render(s.y.to_f64())
+                        let rx = pr.render(s.x.to_f64())
+                        sa.push_str("      (SETRULE R $ry R $rx)\n")
+                    } else if s.op == SET_FONT {
+                        if s.x != pnum {
+                            pnum = s.x
+                            sa.push_str("      (SELECTFONT D ${font_mapping[pnum.to_u64()]})\n")
+                        }
+                    } else if s.op == SET_PUSH {
+                        push_stack.push(ba.xf.apply(glyphs.pt(0.0, 0.0)))
+                        sa.push_str("      (PUSH)\n")
+                    } else if s.op == SET_POP {
+                        if push_stack.len() > 0 {
+                            let saved = push_stack.pop() ?? glyphs.pt(0.0, 0.0)
+                            let cur = ba.xf.apply(glyphs.pt(0.0, 0.0))
+                            if vpl { ba.translate(saved.x - cur.x, saved.y - cur.y) }
+                        }
+                        sa.push_str("      (POP)\n")
+                    } else if s.op == SET_SPECIAL {
+                        let sb: [u8] = s.s
+                        let needhex = false
+                        for b in sb {
+                            if b < ' ' || b > '~' || b == '(' || b == ')' { needhex = true; break }
+                        }
+                        if needhex {
+                            let hex: [u8] = "0123456789ABCDEF"
+                            sa.push_str("      (SPECIALHEX ")
+                            for b in sb { sa.push(hex[(b >> 4).to_u64()]); sa.push(hex[(b & 0xF).to_u64()]) }
+                            sa.push_str(")\n")
+                        } else {
+                            sa.push_str("      (SPECIAL ${s.s})\n")
+                        }
+                    }
+                    si += 1
+                }
+                pr.print("   (CHARWD", ba.width.x)
+                if ba.bbox.known {
+                    if ba.bbox.y1 > 0.0 { pr.print("   (CHARHT", ba.bbox.y1) }
+                    if ba.bbox.y0 < 0.0 { pr.print("   (CHARDP", -ba.bbox.y0) }
+                    if ba.bbox.x1 > ba.width.x {
+                        pr.print_transformed("   (CHARIC", pr.transform(ba.bbox.x1) - pr.transform(ba.width.x))
+                    }
+                }
+                if vpl && (settings.len() > 1 || settings[0].op != SET_SHOW) {
+                    pr.out.push_str("   (MAP\n")
+                    pr.out.push_bytes(sa)
+                    pr.out.push_str("      )\n")
+                }
+                pr.out.push_str("   )\n")
+            }
+            ch_i += 1
+        }
+
+        if pr.max_real >= 2047.0 {
+            if m.design_units <= 1 {
+                ctx.err("This font appears to be broken.  It has characters so big that the PL format\ncannot represent them.")
+                return (false, [])
+            }
+            m.design_units = if m.design_units > 200 { m.design_units - 250 } else { 1 }
+            if ctx.verbose {
+                ctx.msg("the font's metrics overflow the limits of PL files\n(reducing DESIGNUNITS to ${m.design_units} and trying again)")
+            }
+            continue
+        }
+        return (true, pr.out)
+    }
+}
+
+// ============================================================
+// Encoding Output
+// ============================================================
+
+fn output_encoding(mut ctx: OtfToTfmCtx, m: OtfMetrics, gnames: [str], mut k: kpath.Kpse) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin }
+{
+    let hex: [u8] = "0123456789ABCDEF"
+    let (any, glyphs) = m.base_glyphs(256)
+    if !any { return false }
+
+    let sa: Vec<u8> = Vec.with_capacity(4096)
+    let i: u64 = 0
+    while i < 256 {
+        if (i & 0xF) == 0 {
+            if i > 0 { sa.push('\n') }
+            sa.push('%'); sa.push(hex[(i >> 4) & 0xF]); sa.push('0'); sa.push('\n'); sa.push(' ')
+        } else if (i & 0x7) == 0 {
+            sa.push('\n'); sa.push(' ')
+        }
+        let g = glyphs[i]
+        if g > 0 && g.to_u64() < gnames.len {
+            sa.push(' '); sa.push('/'); sa.push_str(gnames[g.to_u64()])
+        } else {
+            sa.push_str(" /.notdef")
+        }
+        i += 1
+    }
+    sa.push('\n')
+
+    let dig = md5_text(sa)
+    ctx.out_encoding_name = "AutoEnc_$dig"
+    let enc_only = !ctx.out_encoding_file.is_empty()
+    if !enc_only {
+        let ed = ctx.getodir(O_ENCODING, mut k)
+        ctx.out_encoding_file = "$ed/a_${dig[..6]}.enc"
+    }
+    if (ctx.output_flags & G_ENCODING) == 0 { return true }
+
+    let contents: Vec<u8> = Vec.with_capacity(sa.len() + 512)
+    if !enc_only {
+        contents.push_str("% THIS FILE WAS AUTOMATICALLY GENERATED -- DO NOT EDIT\n\n%%${ctx.out_encoding_name}\n")
+    }
+    contents.push_str("% Encoding created by otftotfm${ctx.current_time}\n% Command line follows encoding\n/${ctx.out_encoding_name} [\n")
+    contents.push_bytes(sa)
+    contents.push_str("] def\n")
+
+    // Command line banner wrapped at 75 chars
+    let banner_raw = "Command line: '${ctx.invocation}'"
+    let bb: [u8] = banner_raw
+    let clean: Vec<u8> = Vec.with_capacity(bb.len)
+    for c in bb {
+        if c < ' ' || c > 126 {
+            if c == '\n' || c == '\r' { clean.push(' ') } else { clean.push('.') }
+        } else { clean.push(c) }
+    }
+    let banner = std.text.from_utf8_lossy(clean)
+    while banner.len() > 0 {
+        let cb: [u8] = banner
+        let pos = std.bytes.find_byte(cb, 0, cb.len, ' ')
+        let last_pos = pos
+        while pos < 75 && pos < cb.len {
+            last_pos = pos
+            pos = std.bytes.find_byte(cb, pos + 1, cb.len, ' ')
+        }
+        if last_pos >= cb.len || (pos >= cb.len && cb.len < 75) { last_pos = cb.len }
+        contents.push_str("% ${banner[..last_pos]}\n")
+        banner = if last_pos + 1 < cb.len { banner[last_pos + 1..].clone() } else { "" }
+    }
+
+    if ctx.out_encoding_file == "-" {
+        ctx.stdout_buf.push_bytes(contents)
+        return true
+    }
+
+    let existed = file_exists(ctx.out_encoding_file)
+    if ctx.no_create {
+        ctx.msg(if existed { "would update encoding file ${ctx.out_encoding_file}" } else { "would create encoding file ${ctx.out_encoding_file}" })
+        return true
+    }
+    if ctx.verbose {
+        ctx.msg(if existed { "updating encoding file ${ctx.out_encoding_file}" } else { "creating encoding file ${ctx.out_encoding_file}" })
+    }
+    let created = true
+    if fs_read_opt(ctx.out_encoding_file) is .Some(old_bytes) {
+        if old_bytes.len() > 0 {
+            created = false
+            let old = std.text.from_utf8_lossy(old_bytes)
+            let ob: [u8] = old
+            let needle = "\n%%"
+            let pos1 = find_substr(ob, needle, 0)
+            while pos1 < ob.len {
+                let pos2 = find_substr(ob, needle, pos1 + 1)
+                if pos1 + 3 + ctx.out_encoding_name.len() <= ob.len
+                    && old[pos1 + 3..pos1 + 3 + ctx.out_encoding_name.len()] == ctx.out_encoding_name
+                {
+                    if ctx.verbose { ctx.msg("${ctx.out_encoding_file} unchanged") }
+                    return true
+                }
+                contents.push_str(old[pos1..pos2])
+                pos1 = pos2
+            }
+        }
+    }
+    if !fs_write_ok(ctx.out_encoding_file, contents) {
+        ctx.err("${ctx.out_encoding_file}: write failed")
+        return true
+    }
+    if created { ctx.update_odir(O_ENCODING, ctx.out_encoding_file) }
+    true
+}
+
+fn find_substr(hay: [u8], needle_s: str, start: u64) -> u64 {
+    let nd: [u8] = needle_s
+    if nd.len == 0 || start + nd.len > hay.len { return hay.len }
+    let i = start
+    while i + nd.len <= hay.len {
+        let j: u64 = 0
+        while j < nd.len && hay[i + j] == nd[j] { j += 1 }
+        if j == nd.len { return i }
+        i += 1
+    }
+    hay.len
+}
+
+// ============================================================
+// Metrics output (PL/VPL + in-process TFM/VF + DVIPS map)
+// ============================================================
+
+fn write_pl_or_tfm(
+    mut ctx: OtfToTfmCtx,
+    mut m: OtfMetrics,
+    ps_name: str,
+    boundary_char: i32,
+    mut fi: OtfFontInfo,
+    vpl: bool,
+    base_name: str,
+    mut k: kpath.Kpse,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let want_ascii = (ctx.output_flags & G_ASCII) != 0
+    let want_bin = (ctx.output_flags & G_BINARY) != 0
+    if !want_ascii && !want_bin { return }
+
+    let pl_path = ""
+    if want_ascii {
+        let dir = ctx.getodir(if vpl { O_VPL } else { O_PL }, mut k)
+        pl_path = "$dir/$base_name.${if vpl { "vpl" } else { "pl" }}"
+    }
+
+    if ctx.no_create {
+        if want_ascii { ctx.msg("would create $pl_path") }
+        if want_bin {
+            if !want_ascii { ctx.msg("would write ${if vpl { "VPL" } else { "PL" }} to temporary file") }
+            let tfm_dir = ctx.getodir(O_TFM, mut k)
+            let tfm_p = "$tfm_dir/$base_name.tfm"
+            if vpl {
+                let vf_dir = ctx.getodir(O_VF, mut k)
+                ctx.msg("would run vptovf '$pl_path' '$vf_dir/$base_name.vf' '$tfm_p'")
+            } else {
+                ctx.msg("would run pltotf '$pl_path' '$tfm_p'")
+            }
+        }
+        return
+    }
+
+    let (ok, pl_bytes) = build_pl_bytes(mut ctx, mut m, ps_name, boundary_char, mut fi, vpl)
+    if !ok { return }
+
+    if want_ascii {
+        if ctx.verbose { ctx.msg("creating $pl_path") }
+        if !fs_write_ok(pl_path, pl_bytes) {
+            ctx.err("$pl_path: write failed")
+        } else {
+            ctx.update_odir(if vpl { O_VPL } else { O_PL }, pl_path)
+        }
+    }
+
+    if want_bin {
+        let tfm_dir = ctx.getodir(O_TFM, mut k)
+        let tfm_p = "$tfm_dir/$base_name.tfm"
+        let vf_p = if vpl { "${ctx.getodir(O_VF, mut k)}/$base_name.vf" } else { "" }
+
+        let tell = metric.Tell {}
+        let coder = kanji.Coder.new("otftotfm", .None)
+        let dialect = if vpl { metric.Dialect.Virtual } else { metric.Dialect.Plain }
+        let made = metric.make(move pl_bytes, dialect, mut tell, mut coder)
+        if tell.err.len() > 0 && !ctx.quiet {
+            let msg = std.text.from_utf8_lossy(tell.err)
+            if msg.ends_with("\n") { msg = msg[..msg.len() - 1].clone() }
+            if !msg.is_empty() { ctx.raw_msg(msg) }
+        }
+        if !made.ok {
+            ctx.err("${if vpl { "vptovf" } else { "pltotf" }} execution failed")
+            return
+        }
+        if !fs_write_ok(tfm_p, made.tfm) {
+            ctx.err("$tfm_p: write failed")
+            return
+        }
+        ctx.update_odir(O_TFM, tfm_p)
+        if vpl {
+            if !fs_write_ok(vf_p, made.vf) {
+                ctx.err("$vf_p: write failed")
+                return
+            }
+            ctx.update_odir(O_VF, vf_p)
+        }
+    }
+}
+
+fn output_metrics(
+    mut ctx: OtfToTfmCtx,
+    mut m: OtfMetrics,
+    ps_name: str,
+    boundary_char: i32,
+    mut fi: OtfFontInfo,
+    enc_name: str,
+    enc_file: str,
+    font_name: str,
+    is_dotlessj: bool,
+    dotlessj_file: str,
+    mut k: kpath.Kpse,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let base_fn = font_name.clone()
+    let need_v = m.need_virtual(257)
+    if need_v {
+        if (ctx.output_flags & G_VMETRICS) != 0 {
+            base_fn = suffix_font_name(font_name, "--base")
+        } else if (ctx.output_flags & G_METRICS) != 0 {
+            ctx.warn("features require virtual fonts")
+        }
+    }
+    if (ctx.output_flags & G_VMETRICS) != 0 {
+        if !need_v {
+            if ctx.automatic {
+                let vf = "${ctx.getodir(O_VF, mut k)}/$font_name.vf"
+                if ctx.no_create { ctx.msg("would remove potential VF file '$vf'") }
+                else if file_exists(vf) {
+                    if ctx.verbose { ctx.msg("removing potential VF file '$vf'") }
+                    std.sys.Fs.remove(vf) catch { _ => {} }
+                }
+            }
+        } else {
+            write_pl_or_tfm(mut ctx, mut m, ps_name, boundary_char, mut fi, true, font_name, mut k)
+        }
+    }
+
+    m.make_base(257)
+    if !m.need_base() { return }
+
+    let save_mk = ctx.minimum_kern
+    if need_v { ctx.minimum_kern = 100000.0 }
+    if (ctx.output_flags & G_METRICS) != 0 {
+        write_pl_or_tfm(mut ctx, mut m, ps_name, boundary_char, mut fi, false, base_fn, mut k)
+    }
+    ctx.minimum_kern = save_mk
+
+    if ctx.nerrors == 0 && (ctx.output_flags & G_PSFONTSMAP) != 0 {
+        let sa: Vec<u8> = []
+        sa.push_str("$base_fn $ps_name \"")
+        if ctx.extend != 0.0 { sa.push_str("${fmt_g(ctx.extend, 6)} ExtendFont ") }
+        if ctx.slant != 0.0 { sa.push_str("${fmt_g(ctx.slant, 6)} SlantFont ") }
+        if !enc_name.is_empty() {
+            sa.push_str("$enc_name ReEncodeFont\" <[${path_basename(enc_file)}")
+        } else {
+            sa.push('"')
+        }
+        let inc = if is_dotlessj {
+            "<${path_basename(dotlessj_file)}"
+        } else {
+            let t1fn = ctx.installed_type1(ps_name, (ctx.output_flags & G_TYPE1) != 0, fi, mut k)
+            if !t1fn.is_empty() { "<${path_basename(t1fn)}" }
+            else if !fi.has_cff {
+                let ttf_fn = ctx.installed_truetype((ctx.output_flags & G_TRUETYPE) != 0, mut k)
+                let t42_fn = ctx.installed_type42(ps_name, (ctx.output_flags & G_TYPE42) != 0, fi, mut k)
+                if !t42_fn.is_empty() && (ttf_fn.is_empty() || (ctx.output_flags & G_TYPE42) != 0) {
+                    "<${path_basename(t42_fn)}"
+                } else if !ttf_fn.is_empty() {
+                    "<${path_basename(ttf_fn)}"
+                } else {
+                    "<${path_basename(ctx.otf_filename)}"
+                }
+            } else {
+                "<${path_basename(ctx.otf_filename)}"
+            }
+        }
+        sa.push_str(" $inc\n")
+        let mapline = std.text.from_utf8_lossy(sa)
+        ctx.update_autofont_map(base_fn, mapline, mut k)
+        if base_fn != font_name { ctx.update_autofont_map(font_name, "", mut k) }
+    }
+}
+
+// ============================================================
+// Secondary + DvipsEncoding.make_metrics
+// ============================================================
+
+fn dotlessj_font(
+    mut ctx: OtfToTfmCtx,
+    mut fi: OtfFontInfo,
+    mut m: OtfMetrics,
+    mut k: kpath.Kpse,
+) -> (i32, i32) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if ctx.font_name.is_empty() || !fi.has_cff { return (-1, 0) }
+    let dj_name = ctx.installed_metrics_font_name(ctx.font_name, "dotlessj")
+    let install_metrics = dj_name.is_empty()
+    if install_metrics { dj_name = suffix_font_name(ctx.font_name, "--lcdfj") }
+    let mi: u64 = 0
+    while mi < m.mapped_font_names.len() {
+        if m.mapped_font_names[mi] == dj_name {
+            // Find uni0237 in mapped t1 font
+            let gid: i32 = 0
+            if m.mapped_t1_fonts[mi] is .Some(t1f) {
+                if t1f.glyph_index("uni0237") is .Some(gi) { gid = gi.to_i32() }
+            }
+            return (mi.to_i32(), gid)
+        }
+        mi += 1
+    }
+    let ps_name = fi.postscript_name()
+    let fn_dj = ctx.installed_type1_dotlessj(ps_name, (ctx.output_flags & G_DOTLESSJ) != 0, fi, mut k)
+    if fn_dj.is_empty() { return (-1, 0) }
+    if fn_dj == "\x00" { return (J_NODOT, 0) }
+    let .Some(raw) = fs_read_opt(fn_dj) else {
+        ctx.err("$fn_dj: cannot read file"); return (-1, 0)
+    }
+    let t1f = glyphs.T1Font.parse(raw)
+    if t1f.glyphs.len() == 0 {
+        ctx.err("$fn_dj: no glyphs in dotless-J font")
+        return (-1, 0)
+    }
+    let .Some(dj_gi) = t1f.glyph_index("uni0237") else {
+        ctx.err("$fn_dj: dotless-J font has no 'uni0237' glyph")
+        return (-1, 0)
+    }
+    let dj_g = dj_gi.to_i32()
+    if install_metrics {
+        let djm = OtfMetrics.new(256, fi.units_per_em())
+        djm.encode(106, U_DOTLESSJ, dj_g) // 'j'
+        djm.mapped_t1_fonts[0] = .Some(t1f.clone())
+        let dj_ps = t1f.font_name.clone()
+        output_metrics(mut ctx, mut djm, dj_ps, -1, mut fi, "", "", dj_name, true, fn_dj, mut k)
+    } else if ctx.verbose {
+        ctx.msg("using '$dj_name' for dotless-J font metrics")
+    }
+    let idx = m.mapped_font_names.len().to_i32()
+    m.mapped_font_names.push(dj_name)
+    m.mapped_t1_fonts.push(.Some(t1f))
+    (idx, dj_g)
+}
+
+fn secondary_setting(
+    uni: u32,
+    mut ss: SettingSet,
+    mut ctx: OtfToTfmCtx,
+    mut fi: OtfFontInfo,
+    mut m: OtfMetrics,
+    xh: i32,
+    sw: i32,
+    mut k: kpath.Kpse,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let xform = glyphs.Transform.identity()
+    let upem = fi.units_per_em().to_i32()
+    ss.show(uni, fi, mut m)
+    if ss.check() { return 1 }
+
+    if uni == U_CWM || uni == U_ALTSELECTOR {
+        ss.push_op(SET_RULE, 0, xh)
+        return 1
+    } else if uni == U_CAPITALCWM {
+        ss.push_op(SET_RULE, 0, fi.cap_height(xform).to_i32())
+        return 1
+    } else if uni == U_ASCENDERCWM {
+        let aw: Vec<str> = []
+        let asc = fi.ascender(xform, mut aw)
+        ss.push_op(SET_RULE, 0, asc.to_i32())
+        return 1
+    } else if uni == U_VISIBLESPACE {
+        let sb = (0.050 * upem.to_f64()).to_i32()
+        let h = (0.150 * upem.to_f64()).to_i32()
+        let lw = (0.040 * upem.to_f64()).to_i32()
+        ss.move_xy(sb, -h)
+        ss.push_op(SET_RULE, lw, h)
+        ss.push_op(SET_RULE, sw, lw)
+        ss.push_op(SET_RULE, lw, h)
+        ss.move_xy(sb, h)
+        return 2
+    } else if uni == U_SS {
+        ss.show(83, fi, mut m); ss.show(83, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_SSSMALL {
+        ss.show(U_SSMALL, fi, mut m); ss.show(U_SSMALL, fi, mut m)
+        if ss.check() { return 1 }
+        ss.show(115, fi, mut m); ss.show(115, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_FFSMALL {
+        ss.show(U_FSMALL, fi, mut m); ss.show(U_FSMALL, fi, mut m)
+        if ss.check() { return 1 }
+        ss.show(102, fi, mut m); ss.show(102, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_FISMALL {
+        ss.show(U_FSMALL, fi, mut m); ss.show(U_ISMALL, fi, mut m)
+        if ss.check() { return 1 }
+        ss.show(102, fi, mut m); ss.show(105, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_FLSMALL {
+        ss.show(U_FSMALL, fi, mut m); ss.show(U_LSMALL, fi, mut m)
+        if ss.check() { return 1 }
+        ss.show(102, fi, mut m); ss.show(108, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_FFISMALL {
+        ss.show(U_FSMALL, fi, mut m); ss.show(U_FSMALL, fi, mut m); ss.show(U_ISMALL, fi, mut m)
+        if ss.check() { return 1 }
+        ss.show(102, fi, mut m); ss.show(102, fi, mut m); ss.show(105, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_FFLSMALL {
+        ss.show(U_FSMALL, fi, mut m); ss.show(U_FSMALL, fi, mut m); ss.show(U_LSMALL, fi, mut m)
+        if ss.check() { return 1 }
+        ss.show(102, fi, mut m); ss.show(102, fi, mut m); ss.show(108, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_IJ {
+        ss.show(73, fi, mut m); ss.show(74, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_ij {
+        ss.show(105, fi, mut m); ss.show(106, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_DOTLESSJ || uni == U_DOTLESSJ_2 || uni == U_MATHDOTLESSJ {
+        let (which, dj_g) = dotlessj_font(mut ctx, mut fi, mut m, mut k)
+        if which >= 0 {
+            ss.push_op(SET_FONT, which, 0)
+            ss.push_op(SET_SHOW, 106, dj_g)
+            return 2
+        } else if which == J_NODOT {
+            ss.show(106, fi, mut m)
+            if ss.check() { return 1 }
+        }
+    } else if uni == U_DBLBRACKETLEFT {
+        ss.show(91, fi, mut m)
+        if ss.check() {
+            if !fi.is_fixed_pitch() {
+                let d = char_one_bound(fi, xform, 4, true, 0.0, [91])
+                ss.move_xy((-0.666 * d - ctx.letterspace.to_f64()).to_i32(), 0)
+            }
+            ss.show(91, fi, mut m)
+            return 1
+        }
+    } else if uni == U_DBLBRACKETRIGHT {
+        ss.show(93, fi, mut m)
+        if ss.check() {
+            if !fi.is_fixed_pitch() {
+                let d = char_one_bound(fi, xform, 4, true, 0.0, [93])
+                ss.move_xy((-0.666 * d - ctx.letterspace.to_f64()).to_i32(), 0)
+            }
+            ss.show(93, fi, mut m)
+            return 1
+        }
+    } else if uni == U_BARDBL {
+        ss.show(124, fi, mut m)
+        if ss.check() {
+            if !fi.is_fixed_pitch() {
+                let d = char_one_bound(fi, xform, 4, true, 0.0, [124])
+                ss.move_xy((-0.333 * d - ctx.letterspace.to_f64()).to_i32(), 0)
+            }
+            ss.show(124, fi, mut m)
+            return 1
+        }
+    } else if uni == U_ASTERISKMATH {
+        let dd: f64 = 0.0
+        let (ok1, b1) = fi.char_bounds_uni(42, xform)
+        if ok1 {
+            dd = dd + (if b1.y1 > 0.0 { b1.y1 } else { 0.0 }) + (if b1.y0 < 0.0 { b1.y0 } else { 0.0 })
+        }
+        let (ok2, b2) = fi.char_bounds_uni(40, xform)
+        if ok2 {
+            dd = dd - ((if b2.y1 > 0.0 { b2.y1 } else { 0.0 }) + (if b2.y0 < 0.0 { b2.y0 } else { 0.0 }))
+        }
+        let dy = (-dd / 2.0).to_i32()
+        ss.move_xy(0, dy); ss.show(42, fi, mut m); ss.move_xy(0, -dy)
+        if ss.check() { return 1 }
+    } else if uni == U_TWELVEUDASH {
+        ss.show(U_ENDASH, fi, mut m)
+        if ss.check() {
+            if !fi.is_fixed_pitch() {
+                let d = char_one_bound(fi, xform, 4, true, 0.0, [U_ENDASH])
+                ss.move_xy((upem.to_f64() * 0.667 - 2.0 * d - ctx.letterspace.to_f64()).to_i32(), 0)
+            }
+            ss.show(U_ENDASH, fi, mut m)
+            return 1
+        }
+    } else if uni == U_THREEQUARTERSEMDASH {
+        ss.show(U_ENDASH, fi, mut m)
+        if ss.check() {
+            if !fi.is_fixed_pitch() {
+                let d = char_one_bound(fi, xform, 4, true, 0.0, [U_ENDASH])
+                ss.move_xy((upem.to_f64() * 0.750 - 2.0 * d - ctx.letterspace.to_f64()).to_i32(), 0)
+            }
+            ss.show(U_ENDASH, fi, mut m)
+            return 1
+        }
+    } else if uni == U_CENTIGRADE {
+        ss.show(U_DEGREE, fi, mut m); ss.kern_type = SET_KERNX; ss.show(67, fi, mut m); ss.kern_type = SET_KERN
+        if ss.check() { return 1 }
+    } else if uni == U_INTERROBANG {
+        let off = (char_one_bound(fi, xform, 4, true, 0.0, [63]) - char_one_bound(fi, xform, 4, true, 0.0, [33])) * 0.5 + 0.050 * upem.to_f64()
+        ss.push_op(SET_PUSH); ss.move_xy(off.to_i32(), 0); ss.show(33, fi, mut m); ss.push_op(SET_POP); ss.show(63, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_INTERROBANGDOWN {
+        let off = (char_one_bound(fi, xform, 4, true, 0.0, [U_QUESTIONDOWN]) - char_one_bound(fi, xform, 4, true, 0.0, [U_EXCLAMDOWN])) * 0.5 + 0.050 * upem.to_f64()
+        ss.push_op(SET_PUSH); ss.move_xy(off.to_i32(), 0); ss.show(U_EXCLAMDOWN, fi, mut m); ss.push_op(SET_POP); ss.show(U_QUESTIONDOWN, fi, mut m)
+        if ss.check() { return 1 }
+    } else if uni == U_PERTENTHOUSAND {
+        ss.show(0xF661, fi, mut m); ss.kern_type = SET_KERNX; ss.show(U_FRACTION, fi, mut m)
+        ss.show(0xF655, fi, mut m); ss.show(0xF655, fi, mut m); ss.show(0xF655, fi, mut m); ss.kern_type = SET_KERN
+        if ss.check() { return 1 }
+    } else if uni == U_RINGFITTED {
+        let a_w = char_one_bound(fi, xform, 4, true, -upem.to_f64(), [65]).to_i32()
+        let r_ch = U_RINGABOVE
+        let r_w = char_one_bound(fi, xform, 4, true, -upem.to_f64(), [r_ch]).to_i32()
+        if r_w <= -upem {
+            r_ch = U_COMBININGRINGABOVE
+            r_w = char_one_bound(fi, xform, 4, true, -upem.to_f64(), [r_ch]).to_i32()
+        }
+        if a_w > -upem && r_w > -upem {
+            let off = (a_w - r_w) / 2
+            ss.move_xy(off, 0); ss.show(r_ch, fi, mut m); ss.move_xy(a_w - r_w - off, 0)
+            if ss.check() { return 1 }
+        }
+    } else if (uni >= U_VS1 && uni <= U_VS16) || (uni >= U_VS17 && uni <= U_VS256) {
+        return secondary_setting(U_ALTSELECTOR, mut ss, mut ctx, mut fi, mut m, xh, sw, mut k)
+    }
+    0
+}
+
+fn secondary_encode_uni(
+    code: i32,
+    name_in: str,
+    unis: [u32],
+    mut ctx: OtfToTfmCtx,
+    mut fi: OtfFontInfo,
+    mut m: OtfMetrics,
+    xh: i32,
+    sw: i32,
+    mut k: kpath.Kpse,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let uni = if unis.len == 1 { unis[0] } else { 0 }
+    let ss = SettingSet.new()
+    let max_s: i32 = 0
+    for u in unis {
+        let s = secondary_setting(u, mut ss, mut ctx, mut fi, mut m, xh, sw, mut k)
+        if s == 0 { return false }
+        if s > max_s { max_s = s }
+        ss.checkpoint()
+    }
+    let nm = name_in.clone()
+    if uni == U_ALTSELECTOR || (uni >= U_VS1 && uni <= U_VS16) || (uni >= U_VS17 && uni <= U_VS256) {
+        let sel: i32 = if uni >= U_VS1 && uni <= U_VS16 { (uni - U_VS1 + 1).to_i32() }
+            else if uni >= U_VS17 && uni <= U_VS256 { (uni - U_VS17 + 17).to_i32() }
+            else { 0 }
+        m.add_altselector(code, sel)
+        nm = if sel != 0 { "<vs$sel>" } else { "<altselector>" }
+    }
+    m.encode_virtual(code, nm, 0, ss.v, max_s > 1)
+    true
+}
+
+fn de_make_metrics(
+    mut de: DvipsEncoding,
+    mut m: OtfMetrics,
+    mut fi: OtfFontInfo,
+    gl: GlyphList,
+    literal: bool,
+    mut ctx: OtfToTfmCtx,
+    mut k: kpath.Kpse,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if !de.coding_scheme.is_empty() { m.coding_scheme = de.coding_scheme.clone() }
+    let xh_warns: Vec<str> = []
+    let xh = glyphs.f64_ceil_i64(fi.x_height(glyphs.Transform.identity(), mut xh_warns)).to_i32()
+    for w in xh_warns { ctx.raw_msg("${ctx.prog}: $w") }
+    let sw = fi.units_per_em().to_i32()
+    let (has_sp, sp_br) = fi.char_bounds_uni(32, glyphs.Transform.identity())
+    if has_sp { sw = glyphs.f64_ceil_i64(sp_br.width_x).to_i32() }
+
+    // First pass: direct glyph (literal) or Unicode cmap mapping
+    let unis: Vec<u32> = []
+    let code: u64 = 0
+    while code < de.e.len() {
+        let ch = de.e[code]
+        if ch == ".notdef" { code += 1; continue }
+        let g: u64 = 0
+        let chosen_u: u32 = 0
+        if !literal {
+            unis.clear()
+            let _ = de.x_unicodes(ch, gl, mut unis)
+            let pos: u64 = 0
+            while pos < unis.len() && g == 0 {
+                let this_u = unis[pos]
+                pos += 1
+                if pos < unis.len() {
+                    if unis[pos] != GLYPHLIST_ALT { break }
+                    pos += 1
+                }
+                let mg = if this_u == U_EMPTYSLOT { m.emptyslot_glyph.to_u32() } else { fi.cmap.map_uni(this_u) }
+                if chosen_u == 0 || mg > 0 { chosen_u = this_u }
+                if mg > 0 { g = mg.to_u64() }
+            }
+        }
+        let named_g = fi.glyphid(ch)
+        if literal { g = named_g }
+        if g > 0 && named_g > 0 && ch.contains(".") { g = named_g }
+        if g > 0 { m.encode(code.to_i32(), chosen_u, g.to_i32()) }
+        code += 1
+    }
+
+    // Second pass: secondary synthetic glyphs, then named glyph fallback
+    if !literal {
+        let code2: u64 = 0
+        while code2 < de.e.len() {
+            let ch = de.e[code2]
+            if ch == ".notdef" || (code2 < m.enc.len() && m.enc[code2].glyph != 0) {
+                code2 += 1; continue
+            }
+            unis.clear()
+            let has_uc = de.x_unicodes(ch, gl, mut unis)
+            let named_g = fi.glyphid(ch)
+            let ok = false
+            if has_uc || named_g == 0 {
+                let pos: u64 = 0
+                while pos < unis.len() && !ok {
+                    let end = pos + 1
+                    while end < unis.len() && unis[end] != GLYPHLIST_ALT { end += 1 }
+                    let slice: Vec<u32> = []
+                    let j = pos
+                    while j < end { slice.push(unis[j]); j += 1 }
+                    if secondary_encode_uni(code2.to_i32(), ch, slice, mut ctx, mut fi, mut m, xh, sw, mut k) {
+                        ok = true
+                    }
+                    pos = if end < unis.len() { end + 1 } else { end }
+                }
+            }
+            if !ok && named_g > 0 && (!has_uc || unis.len() > 0) {
+                let uni: u32 = if unis.len() == 1 || (unis.len() > 1 && unis[1] == GLYPHLIST_ALT) { unis[0] } else { 0 }
+                m.encode(code2.to_i32(), uni, named_g.to_i32())
+            }
+            code2 += 1
+        }
+    }
+
+    // Altselector
+    if de.altselector_char >= 0 && de.altselector_char.to_u64() < de.e.len() {
+        let ac = de.altselector_char
+        m.add_altselector(ac, 0)
+        if !literal && m.enc[ac.to_u64()].glyph == 0 {
+            let _ = secondary_encode_uni(ac, "<altselector>", [U_ALTSELECTOR], mut ctx, mut fi, mut m, xh, sw, mut k)
+        }
+    }
+
+    // Final pass: clear bad ligkerns + warn_missing
+    let unenc_set: std.Map<str, bool> = std.Map.new()
+    let unenc_list: Vec<str> = []
+    let code3: u64 = 0
+    while code3 < de.e.len() {
+        let ch = de.e[code3]
+        if ch != ".notdef" && (code3 >= m.enc.len() || m.enc[code3].glyph == 0) {
+            let c3 = code3.to_i32()
+            let li: u64 = 0
+            while li < de.ligs.len() {
+                if de.ligs[li].c1 == c3 || de.ligs[li].c2 == c3 {
+                    de.ligs[li].join = 0
+                } else if (de.ligs[li].join & JT_ADDLIG) != 0 && de.ligs[li].d == c3 {
+                    de.ligs[li].join = de.ligs[li].join & (~JT_LIGALL)
+                }
+                li += 1
+            }
+            if de.warn_missing {
+                unis.clear()
+                let has_uc = de.x_unicodes(ch, gl, mut unis)
+                if !has_uc || unis.len() > 0 {
+                    let v: Vec<Setting> = [
+                        Setting { op: SET_RULE, x: 500, y: 500, s: "" },
+                        Setting { op: SET_SPECIAL, x: 0, y: 0, s: "Warning: missing glyph '$ch'" },
+                    ]
+                    m.encode_virtual(c3, ch, 0, v, true)
+                    if !unenc_set.contains_str(ch) {
+                        unenc_set.insert(ch.clone(), true)
+                        unenc_list.push(ch.clone())
+                    }
+                }
+            }
+        }
+        code3 += 1
+    }
+    if unenc_list.len() == 1 {
+        ctx.warn("'${unenc_list[0]}' glyph not found in font")
+        ctx.raw_msg("${ctx.prog}: (This glyph will appear as a blot and cause warnings if used.)")
+    } else if unenc_list.len() > 1 {
+        unenc_list.sort()
+        let sa: Vec<u8> = []
+        let ui: u64 = 0
+        while ui < unenc_list.len() {
+            if ui > 0 { sa.push(' ') }
+            sa.push_str(unenc_list[ui])
+            ui += 1
+        }
+        let s = std.text.from_utf8_lossy(sa)
+        ctx.warn("${unenc_list.len()} glyphs not found in font:")
+        ctx.raw_msg("${ctx.prog}:   $s\n(These glyphs will appear as blots and cause warnings if used.)")
+    }
+}
+
+fn de_apply_ligkern_lig(de: DvipsEncoding, mut m: OtfMetrics, gnames: [str], mut ctx: OtfToTfmCtx) {
+    let warned_complex = false
+    for l in de.ligs {
+        if l.c1 < 0 || l.c2 < 0 || l.join < 0 || (l.join & JT_LIG) == 0 { continue }
+        m.remove_ligatures(l.c1, l.c2)
+        if (l.join & JT_ADDLIG) == 0 {
+            // nada
+        } else if (l.join & JT_LIGALL) == JL_LIG {
+            m.add_ligature(l.c1, l.c2, l.d)
+        } else if (l.join & JT_LIGALL) == JL_LIGC {
+            let pc = m.pair_code(l.d, l.c2, -1, gnames)
+            m.add_ligature(l.c1, l.c2, pc)
+        } else if (l.join & JT_LIGALL) == JL_CLIG {
+            let pc = m.pair_code(l.c1, l.d, -1, gnames)
+            m.add_ligature(l.c1, l.c2, pc)
+        } else if !warned_complex {
+            ctx.warn("complex LIGKERN ligature removed (I only support '=:', '=:|', and '|=:')")
+            warned_complex = true
+        }
+    }
+}
+
+fn de_apply_ligkern_kern(de: DvipsEncoding, mut m: OtfMetrics) {
+    for l in de.ligs {
+        if l.c1 >= 0 && l.c2 >= 0 && (l.join & JT_KERN) != 0 {
+            m.set_kern(l.c1, l.c2, l.k)
+        }
+    }
+}
+
+fn de_apply_position(de: DvipsEncoding, mut m: OtfMetrics) {
+    for p in de.pos {
+        if p.c1 >= 0 && p.c1 < 256 && m.enc[p.c1.to_u64()].glyph != 0 {
+            m.add_single_pos(p.c1, p.c2, p.join, p.k)
+        }
+    }
+}
+
+fn de_make_base_mappings(de: DvipsEncoding, fi: OtfFontInfo) -> Vec<i32> {
+    let mapp: Vec<i32> = Vec.filled(fi.nglyphs, -1)
+    let i: u64 = 0
+    while i < de.e.len() {
+        let nm = de.e[i]
+        if nm != ".notdef" {
+            let g = fi.glyphid(nm)
+            if g > 0 && g < fi.nglyphs && mapp[g] < 0 { mapp[g] = i.to_i32() }
+        }
+        i += 1
+    }
+    mapp
+}
+
+fn apply_base_encoding(mut m: OtfMetrics, font_name: str, mapp: [i32]) {
+    let fidx = m.mapped_font_names.len().to_i32()
+    let used = false
+    let c: u64 = 0
+    while c < m.enc.len() {
+        let ch = m.enc[c]
+        if ch.glyph > 0 && !ch.has_vchar && ch.glyph.to_u64() < mapp.len {
+            let bc = mapp[ch.glyph.to_u64()]
+            if bc >= 0 {
+                let v: Vec<Setting> = [
+                    Setting { op: SET_FONT, x: fidx, y: 0, s: "" },
+                    Setting { op: SET_SHOW, x: bc, y: ch.glyph, s: "" },
+                ]
+                m.enc[c].has_vchar = true
+                m.enc[c].vsetting = v
+                m.enc[c].base_code = -1
+                used = true
+            }
+        }
+        c += 1
+    }
+    if used {
+        m.mapped_font_names.push(font_name.clone())
+        m.mapped_t1_fonts.push(.None)
+    }
+}
+
+// ============================================================
+// Feature usage reporting
+// ============================================================
+
+const F_GSUB_TRY: u32 = 1
+const F_GSUB_PART: u32 = 2
+const F_GSUB_ALL: u32 = 4
+const F_GPOS_TRY: u32 = 8
+const F_GPOS_PART: u32 = 16
+const F_GPOS_ALL: u32 = 32
+
+fn break_lines_58(s: str) -> str {
+    let b: [u8] = s
+    if b.len <= 58 { return s.clone() }
+    let out: Vec<u8> = Vec.with_capacity(b.len + 16)
+    let pos: u64 = 0
+    while pos < b.len {
+        if b.len - pos <= 58 {
+            out.push_bytes(b[pos..])
+            break
+        }
+        let br = pos + 58
+        while br > pos && b[br] != ' ' { br -= 1 }
+        if br == pos {
+            br = std.bytes.find_byte(b, pos + 58, b.len, ' ')
+        }
+        out.push_bytes(b[pos..br])
+        if br < b.len { out.push('\n'); pos = br + 1 } else { break }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn report_underused_features(mut ctx: OtfToTfmCtx, usage: std.Map<u32, u32>) {
+    let x0: Vec<str> = []; let x1: Vec<str> = []; let x2: Vec<str> = []
+    let x3: Vec<str> = []; let x4: Vec<str> = []; let x5: Vec<str> = []
+    for f in ctx.features {
+        let fu = usage.lookup(f) ?? 0
+        let ft = "'${otf_tag_text(f)}'"
+        if fu == 0 { x0.push(ft) }
+        else if (fu & (F_GSUB_TRY | F_GPOS_TRY)) == fu { x1.push(ft) }
+        else {
+            if (fu & F_GSUB_TRY) != 0 {
+                if (fu & (F_GSUB_PART | F_GSUB_ALL)) == 0 { x2.push(ft.clone()) }
+                else if (fu & F_GSUB_PART) != 0 { x3.push(ft.clone()) }
+            }
+            if (fu & F_GPOS_TRY) != 0 {
+                if (fu & (F_GPOS_PART | F_GPOS_ALL)) == 0 { x4.push(ft) }
+                else if (fu & F_GPOS_PART) != 0 { x5.push(ft) }
+            }
+        }
+    }
+    let buckets: [Vec<str>; 6] = [x0, x1, x2, x3, x4, x5]
+    let prefixes: [str; 6] = ["", "", "complex substitutions from ", "some complex substitutions from ", "complex positionings from ", "some complex positionings from "]
+    let suffixes: [str; 6] = [" ignored, not supported by font", " ignored, too complex for me", " ignored", " ignored", " ignored", " ignored"]
+    let i: u64 = 0
+    while i < 6 {
+        let b = buckets[i]
+        if b.len() > 0 {
+            let sa: Vec<u8> = []
+            sa.push_str(prefixes[i])
+            let sep = if b.len() > 2 { ", " } else { " " }
+            let j: u64 = 0
+            while j + 1 < b.len() { sa.push_str(b[j]); sa.push_str(sep); j += 1 }
+            if b.len() > 1 { sa.push_str("and ") }
+            sa.push_str(b[b.len() - 1])
+            sa.push_str(if b.len() > 1 { " features" } else { " feature" })
+            sa.push_str(suffixes[i])
+            let msg = break_lines_58(std.text.from_utf8_lossy(sa))
+            ctx.warn(msg)
+        }
+        i += 1
+    }
+}
+
+// ============================================================
+// Main `do_file` driver
+// ============================================================
+
+fn find_feature_filter(features: [u32], filters: [GlyphFilter], tag: u32) -> GlyphFilter {
+    let i: u64 = 0
+    while i < features.len {
+        if features[i] == tag { return filters[i].clone() }
+        i += 1
+    }
+    GlyphFilter.empty()
+}
+
+fn do_gsub(
+    mut ctx: OtfToTfmCtx,
+    mut m: OtfMetrics,
+    otf: OtfFont,
+    de: DvipsEncoding,
+    literal: bool,
+    mut usage: std.Map<u32, u32>,
+    gnames: [str],
+) {
+    let .Some(gsub) = otf.table_bytes("GSUB") else { return }
+    let lookups = otf_find_lookups(gsub, ctx.scripts, ctx.features)
+
+    let used: Vec<u8> = Vec.filled(gnames.len, 0)
+    let c: u64 = 0
+    while c < m.enc.len() {
+        let g = m.enc[c].glyph
+        if g >= 0 && g.to_u64() < used.len() { used[g.to_u64()] = 1 }
+        c += 1
+    }
+    let li: u64 = 0
+    while li < lookups.len() {
+        if lookups[li].used { gsub_mark_out_glyphs(gsub, li, mut used, 0) }
+        li += 1
+    }
+
+    let fina_t = otf_tag_parse("fina") ?? 0
+    let fin2_t = otf_tag_parse("fin2") ?? 0
+    let fin3_t = otf_tag_parse("fin3") ?? 0
+    let init_t = otf_tag_parse("init") ?? 0
+
+    let subs: Vec<OtfSub> = []
+    let li2: u64 = 0
+    while li2 < lookups.len() {
+        if lookups[li2].used {
+            subs.clear()
+            let understood = gsub_unparse_lookup(gsub, li2, used, false, mut subs)
+            let feat: u32 = if lookups[li2].features.len() == 1 { lookups[li2].features[0] } else { 0 }
+            if feat == fina_t || feat == fin2_t || feat == fin3_t {
+                if de.boundary_char < 0 {
+                    ctx.warn("'-ffina' requires a boundary character\n(The input encoding didn't specify a boundary character, but\nI need one to implement '-ffina' features correctly.  Try\nthe '--boundary-char' option.)")
+                } else {
+                    let bg = m.boundary_glyph.to_u16()
+                    let si: u64 = 0
+                    while si < subs.len() { subs[si].right.push(bg); si += 1 }
+                }
+            } else if feat == init_t {
+                let bg = m.boundary_glyph.to_u16()
+                let si: u64 = 0
+                while si < subs.len() { subs[si].left.push(bg); si += 1 }
+            }
+
+            let gf = if lookups[li2].required || lookups[li2].features.len() == 0 {
+                GlyphFilter.empty()
+            } else {
+                find_feature_filter(ctx.features, ctx.feature_filters, lookups[li2].features[0])
+            }
+            let nund = m.apply_gsub(subs, !literal, li2.to_i32(), gf, gnames)
+            let d: u32 = F_GSUB_TRY + (if understood && nund == subs.len() { F_GSUB_ALL } else if nund > 0 { F_GSUB_PART } else { 0 })
+            for f in lookups[li2].features {
+                let prev = usage.lookup(f) ?? 0
+                usage.insert(f, prev | d)
+            }
+        }
+        li2 += 1
+    }
+
+    // Alternate selectors
+    if m.altselectors.len() > 0 && !literal {
+        let alt_lookups = otf_find_lookups(gsub, ctx.scripts, ctx.alt_features)
+        let alt_subs: Vec<OtfSub> = []
+        let ai: u64 = 0
+        while ai < alt_lookups.len() {
+            if alt_lookups[ai].used {
+                alt_subs.clear()
+                let _ = gsub_unparse_lookup(gsub, ai, used, false, mut alt_subs)
+                let gf = if alt_lookups[ai].required || alt_lookups[ai].features.len() == 0 {
+                    GlyphFilter.empty()
+                } else {
+                    find_feature_filter(ctx.alt_features, ctx.alt_filters, alt_lookups[ai].features[0])
+                }
+                m.apply_alternates(alt_subs, ai.to_i32(), gf, gnames)
+            }
+            ai += 1
+        }
+    }
+}
+
+fn kern_requested(features: [u32]) -> bool {
+    let kt = otf_tag_parse("kern") ?? 0
+    for f in features { if f == kt { return true } }
+    false
+}
+
+fn do_try_ttf_kern(ctx: OtfToTfmCtx, mut m: OtfMetrics, otf: OtfFont, mut usage: std.Map<u32, u32>) {
+    if !kern_requested(ctx.features) { return }
+    let .Some(kern) = otf.table_bytes("kern") else { return }
+    let poss: Vec<OtfPos> = []
+    let understood = otf_kern_unparse(kern, mut poss)
+    let nund = m.apply_gpos(poss)
+    let kt = otf_tag_parse("kern") ?? 0
+    let d: u32 = F_GPOS_TRY + (if understood && nund == poss.len() { F_GPOS_ALL } else if nund > 0 { F_GPOS_PART } else { 0 })
+    let prev = usage.lookup(kt) ?? 0
+    usage.insert(kt, prev | d)
+}
+
+fn do_gpos(ctx: OtfToTfmCtx, mut m: OtfMetrics, otf: OtfFont, max_gid: u64, mut usage: std.Map<u32, u32>) {
+    let .Some(gpos) = otf.table_bytes("GPOS") else {
+        do_try_ttf_kern(ctx, mut m, otf, mut usage)
+        return
+    }
+    let lookups = otf_find_lookups(gpos, ctx.scripts, ctx.features)
+    if kern_requested(ctx.features) {
+        let kt = otf_tag_parse("kern") ?? 0
+        let has_kern = false
+        for l in lookups {
+            for f in l.features { if f == kt { has_kern = true; break } }
+            if has_kern { break }
+        }
+        if !has_kern { do_try_ttf_kern(ctx, mut m, otf, mut usage) }
+    }
+    let poss: Vec<OtfPos> = []
+    let li: u64 = 0
+    while li < lookups.len() {
+        if lookups[li].used {
+            poss.clear()
+            let understood = gpos_unparse_lookup(gpos, li, max_gid, mut poss)
+            let nund = m.apply_gpos(poss)
+            let d: u32 = F_GPOS_TRY + (if understood && nund == poss.len() { F_GPOS_ALL } else if nund > 0 { F_GPOS_PART } else { 0 })
+            for f in lookups[li].features {
+                let prev = usage.lookup(f) ?? 0
+                usage.insert(f, prev | d)
+            }
+        }
+        li += 1
+    }
+}
+
+fn do_math_spacing(mut ctx: OtfToTfmCtx, mut m: OtfMetrics, mut fi: OtfFontInfo, de: DvipsEncoding) {
+    let xf = glyphs.Transform.identity()
+    if ctx.extend != 0.0 { xf.scale(ctx.extend, 1.0) }
+    if ctx.slant != 0.0 { xf.shear(ctx.slant) }
+    let xw: Vec<str> = []
+    let xh = fi.x_height(xf, mut xw)
+    let actual_slant = font_slant(fi, ctx.slant)
+    let bc = de.boundary_char
+
+    let code: u64 = 0
+    while code < m.enc.len() {
+        let ch = m.enc[code]
+        if ch.glyph > 0 && !ch.has_vchar && code.to_i32() != bc {
+            let (ok, br) = fi.char_bounds_uni(ch.unicode, xf)
+            if ok {
+                let lsb = if br.x0 < 0.0 { glyphs.f64_ceil_i64(-br.x0).to_i32() } else { 0 }
+                m.add_single_pos(code.to_i32(), lsb, 0, lsb)
+                if ctx.skew_char >= 0 && code < 256 {
+                    let sh = (if br.y1 > xh { br.y1 } else { xh }) - 0.5 * xh
+                    let rsb = if br.x1 - br.width_x > 0.0 { br.x1 - br.width_x } else { 0.0 }
+                    let desired = lsb.to_f64() + 0.5 * br.width_x + actual_slant * sh + 0.25 * rsb
+                    let computed = 0.5 * (lsb.to_f64() + br.width_x + rsb)
+                    let skew = (desired - computed).to_i32()
+                    m.add_kern(code.to_i32(), ctx.skew_char, skew)
+                }
+            }
+        }
+        code += 1
+    }
+}
+
+pub fn otftotfm_do_file(
+    mut ctx: OtfToTfmCtx,
+    move otf: OtfFont,
+    de_in: DvipsEncoding,
+    literal: bool,
+    gl: GlyphList,
+    mut k: kpath.Kpse,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let fi_errs: Vec<str> = []
+    let .Some(fi) = OtfFontInfo.new(move otf, mut fi_errs) else {
+        for e in fi_errs { ctx.err(e) }
+        return
+    }
+    if !fi.has_cff { ctx.warn("TrueType-flavored font support is experimental") }
+    if ctx.override_is_fixed_pitch {
+        fi.override_is_fixed_pitch = true; fi.is_fixed_pitch_v = ctx.is_fixed_pitch
+    }
+    if ctx.override_italic_angle {
+        fi.override_italic_angle = true; fi.italic_angle_v = ctx.italic_angle
+    }
+    if ctx.override_x_height != XH_AUTO {
+        fi.override_x_height = ctx.override_x_height; fi.x_height_v = ctx.x_height
+    }
+
+    // Set typeface from family name if not overridden
+    if ctx.typeface.is_empty() {
+        let fam = fi.family_name()
+        let fb: [u8] = fam
+        let clean: Vec<u8> = []
+        for c in fb {
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c == '_' || c == '-' || c == '.' || c == ',' || c == '+'
+            { clean.push(c) }
+        }
+        ctx.typeface = if clean.len() > 0 { std.text.from_utf8_lossy(clean) } else { ctx.font_name.clone() }
+    }
+
+    let de = de_in.clone()
+    let m = OtfMetrics.new(fi.nglyphs, fi.units_per_em())
+    m.encode(256, 10, m.boundary_glyph) // '\n'
+    de_make_metrics(mut de, mut m, mut fi, gl, literal, mut ctx, mut k)
+
+    let usage: std.Map<u32, u32> = std.Map.new()
+    do_gsub(mut ctx, mut m, fi.otf, de, literal, mut usage, fi.gnames)
+    de_apply_ligkern_lig(de, mut m, fi.gnames, mut ctx)
+
+    if !literal {
+        let sw: Vec<str> = []
+        let de_copy = de_in.clone()
+        m.shrink_encoding(257, mut de_copy, fi.gnames, mut sw)
+        for w in sw { ctx.raw_msg("${ctx.prog}: $w") }
+    }
+
+    do_gpos(ctx, mut m, fi.otf, fi.nglyphs, mut usage)
+    de_apply_ligkern_kern(de, mut m)
+    de_apply_position(de, mut m)
+
+    for be in ctx.base_encodings {
+        if be.secondary.is_empty() {
+            let mapp = de_make_base_mappings(be.enc, fi)
+            apply_base_encoding(mut m, be.font_name, mapp)
+        }
+    }
+
+    m.cut_encoding(257)
+    let bc = de.boundary_char
+
+    if ctx.letterspace != 0 {
+        let code: u64 = 0
+        while code < m.enc.len() {
+            let ch = m.enc[code]
+            if ch.glyph > 0 && !ch.has_vchar && code.to_i32() != bc {
+                m.add_single_pos(code.to_i32(), ctx.letterspace / 2, 0, ctx.letterspace)
+                if code < 256 {
+                    m.add_kern(code.to_i32(), 256, -ctx.letterspace / 2)
+                    m.add_kern(256, code.to_i32(), -ctx.letterspace / 2)
+                }
+            }
+            code += 1
+        }
+    }
+
+    if ctx.math_spacing { do_math_spacing(mut ctx, mut m, mut fi, de) }
+
+    if m.reencode_right_ligkern(256, bc) > 0 && bc < 0 {
+        ctx.warn("no boundary character, ignoring some ligatures and/or kerns")
+        ctx.raw_msg("${ctx.prog}: (You may want to try the --boundary-char option.)")
+    }
+
+    report_underused_features(mut ctx, usage)
+
+    // Default FONTNAME
+    if ctx.font_name.is_empty() {
+        let fn_out: Vec<u8> = []
+        fn_out.push_str(fi.postscript_name())
+        if !ctx.encoding_file.is_empty() {
+            let eb: [u8] = ctx.encoding_file
+            let slash: u64 = 0
+            let dot: u64 = eb.len
+            let i: u64 = 0
+            while i < eb.len { if eb[i] == '/' { slash = i + 1 }; i += 1 }
+            let j = eb.len
+            while j > slash { j -= 1; if eb[j] == '.' { dot = j; break } }
+            fn_out.push_str("--${ctx.encoding_file[slash..dot]}")
+        }
+        let latn = otf_tag_parse("latn") ?? 0
+        if ctx.scripts.len() != 2 || ctx.scripts[0] != latn || ctx.scripts[1] != 0 {
+            let si: u64 = 0
+            while si + 1 < ctx.scripts.len() {
+                fn_out.push_str("--S${otf_tag_text(ctx.scripts[si])}")
+                if ctx.scripts[si + 1] != 0 { fn_out.push_str(".${otf_tag_text(ctx.scripts[si + 1])}") }
+                si += 2
+            }
+        }
+        for f in ctx.features {
+            if (usage.lookup(f) ?? 0) != 0 { fn_out.push_str("--F${otf_tag_text(f)}") }
+        }
+        ctx.font_name = std.text.from_utf8_lossy(fn_out)
+    }
+
+    if literal {
+        ctx.out_encoding_name = de_in.name.clone()
+        ctx.out_encoding_file = de_in.filename.clone()
+    } else {
+        let _ = output_encoding(mut ctx, m, fi.gnames, mut k)
+    }
+
+    if !m.coding_scheme.is_empty() { m.design_units = 1 }
+    else { m.coding_scheme = ctx.out_encoding_name.clone() }
+
+    if !fi.has_cff && (ctx.output_flags & G_TYPE1) != 0 {
+        ctx.warn("assuming --no-type1 since this font is TrueType-flavored")
+        ctx.output_flags = ctx.output_flags & (~G_TYPE1)
+    }
+
+    let ps_name = fi.postscript_name()
+    let fn_cur = ctx.font_name.clone()
+    let oen = ctx.out_encoding_name.clone()
+    let oef = ctx.out_encoding_file.clone()
+    output_metrics(mut ctx, mut m, ps_name, bc, mut fi, oen, oef, fn_cur, false, "", mut k)
+}

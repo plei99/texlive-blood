@@ -1,0 +1,1028 @@
+/// Shared OpenType / SFNT table model used by `otfinfo`, `ttftotype42`, `cfftot1`, `otftotfm`, `ttf2tfm`.
+namespace fonttools
+
+// ============================================================
+// Tag helpers & C-compatible `%g` float formatting
+// ============================================================
+
+pub fn otf_tag_parse(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len == 0 || b.len > 4 { return .None }
+    let tag: u32 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c < 32 || c > 126 { return .None }
+        tag = (tag << 8) | c.to_u32()
+        i += 1
+    }
+    while i < 4 {
+        tag = (tag << 8) | 0x20
+        i += 1
+    }
+    .Some(tag)
+}
+
+pub fn otf_tag_text(tag: u32) -> str {
+    let out: Vec<u8> = []
+    let t = tag
+    let i: u64 = 0
+    while i < 4 {
+        if t == 0x20202020 { break }
+        let c = ((t >> 24) & 0xFF).to_u8()
+        if c < 32 || c > 126 {
+            out.push('\\')
+            out.push('0' + ((c >> 6) & 7))
+            out.push('0' + ((c >> 3) & 7))
+            out.push('0' + (c & 7))
+        } else {
+            out.push(c)
+        }
+        t = (t << 8) | 0x20
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Formats `f64` like C `printf("%g")` (sig=6) or `printf("%.9g")` (sig=9).
+pub fn fmt_g(val: f64, sig: u64 = 6) -> str {
+    if val != val { return "nan" }
+    let neg = false
+    let x = val
+    if x < 0.0 {
+        neg = true
+        x = -x
+    } else if x == 0.0 {
+        // Distinguish -0.0 via bit check? For font metrics 0.0 is "0"
+        return "0"
+    }
+    if x > 1e308 { return if neg { "-inf" } else { "inf" } }
+
+    // Find decimal exponent e such that 1 <= x / 10^e < 10
+    let exp: i64 = 0
+    let m = x
+    while m >= 10.0 { m = m / 10.0; exp += 1 }
+    while m < 1.0 && m > 0.0 { m = m * 10.0; exp -= 1 }
+
+    // Scale to sig significant digits with rounding
+    let p10: f64 = 1.0
+    let k: u64 = 1
+    while k < sig { p10 = p10 * 10.0; k += 1 }
+    let scaled = m * p10
+    let rounded = (scaled + 0.5).to_u64()
+    // Handle half-to-even tie slightly: check if scaled - floor == 0.5
+    let fl = scaled.to_u64()
+    let diff = scaled - fl.to_f64()
+    if diff == 0.5 && (fl % 2 == 0) {
+        rounded = fl
+    }
+    let limit = (p10 * 10.0).to_u64()
+    if rounded >= limit {
+        rounded = rounded / 10
+        exp += 1
+    }
+
+    // Extract `sig` decimal digits
+    let digits: Vec<u8> = Vec.filled(sig, '0')
+    let rem = rounded
+    let idx = sig
+    while idx > 0 {
+        idx -= 1
+        digits[idx] = (48 + (rem % 10)).to_u8()
+        rem = rem / 10
+    }
+
+    // Strip trailing zeros
+    let last_nz = sig
+    while last_nz > 1 && digits[last_nz - 1] == '0' { last_nz -= 1 }
+
+    let out: Vec<u8> = []
+    if neg { out.push('-') }
+
+    if exp < -4 || exp >= sig.to_i64() {
+        // Scientific notation: d[.ddd]e[+-]dd
+        out.push(digits[0])
+        if last_nz > 1 {
+            out.push('.')
+            out.push_bytes(digits[1..last_nz])
+        }
+        out.push('e')
+        if exp < 0 { out.push('-'); exp = -exp } else { out.push('+') }
+        if exp < 10 { out.push('0') }
+        sfnt.push_u64(mut out, exp.to_u64())
+    } else if exp >= 0 {
+        let int_digits = (exp + 1).to_u64()
+        let i: u64 = 0
+        while i < int_digits {
+            out.push(if i < sig { digits[i] } else { '0' })
+            i += 1
+        }
+        if last_nz > int_digits {
+            out.push('.')
+            out.push_bytes(digits[int_digits..last_nz])
+        }
+    } else {
+        out.push('0')
+        out.push('.')
+        let z = (-exp - 1).to_u64()
+        let i: u64 = 0
+        while i < z { out.push('0'); i += 1 }
+        out.push_bytes(digits[..last_nz])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ============================================================
+// OtfFont: SFNT container + checksums + builder
+// ============================================================
+
+pub struct OtfFont {
+    pub data: Vec<u8>
+    pub sfnt_version: u32
+    pub tables: Vec<sfnt.TableRecord>
+    pub units_per_em: u32
+}
+
+@overflow(wrap)
+pub fn otf_checksum(d: [u8]) -> u32 {
+    let sum: u32 = 0
+    let p: u64 = 0
+    while p + 4 <= d.len {
+        let w = (d[p].to_u32() << 24) | (d[p + 1].to_u32() << 16) | (d[p + 2].to_u32() << 8) | d[p + 3].to_u32()
+        sum = sum + w
+        p += 4
+    }
+    if p < d.len {
+        let rem: u32 = 0
+        let k: u64 = 0
+        while k < 4 {
+            rem = (rem << 8) | (if p + k < d.len { d[p + k].to_u32() } else { 0 })
+            k += 1
+        }
+        sum = sum + rem
+    }
+    sum
+}
+
+pub fn OtfFont.parse_header(raw: [u8]) -> OtfFont fails { sfnt.Error } {
+    if raw.len < 12 { fail .InvalidData { msg: "OTF file corrupted (too small)" } }
+    let ver = (raw[0].to_u32() << 24) | (raw[1].to_u32() << 16) | (raw[2].to_u32() << 8) | raw[3].to_u32()
+    if ver != 0x4F54544F && !(raw[0] == 0 && raw[1] == 1) {
+        fail .InvalidData { msg: "not an OpenType font (bad magic number)" }
+    }
+    let ot = sfnt.parse_offset_table(raw, 0)?
+    if ot.num_tables == 0 { fail .InvalidData { msg: "OTF contains no tables" } }
+    if 12 + 16 * ot.num_tables.to_u64() > raw.len {
+        fail .InvalidData { msg: "OTF table directory out of range" }
+    }
+    let last_tag: u32 = 0
+    let upem: u32 = 0
+    let head_tag = sfnt.tag_from_str("head")
+    for rec in ot.tables {
+        if rec.tag <= last_tag { fail .InvalidData { msg: "tags out of order" } }
+        if rec.offset.to_u64() + rec.length.to_u64() > raw.len {
+            let tn = otf_tag_text(rec.tag)
+            fail .InvalidData { msg: "OTF data for '$tn' out of range" }
+        }
+        if rec.tag == head_tag && rec.length >= 20 {
+            let ho = rec.offset.to_u64()
+            upem = ((raw[ho + 18].to_u32() << 8) | raw[ho + 19].to_u32())
+        }
+        last_tag = rec.tag
+    }
+    OtfFont { data: [], sfnt_version: ver, tables: ot.tables, units_per_em: upem }
+}
+
+pub fn OtfFont.from_vec(move raw: Vec<u8>) -> OtfFont fails { sfnt.Error } {
+    let hdr = OtfFont.parse_header(raw)?
+    OtfFont { data: raw, sfnt_version: hdr.sfnt_version, tables: hdr.tables, units_per_em: hdr.units_per_em }
+}
+
+pub fn OtfFont.parse(raw: [u8]) -> OtfFont fails { sfnt.Error } {
+    let hdr = OtfFont.parse_header(raw)?
+    let data: Vec<u8> = Vec.with_capacity(raw.len)
+    data.push_bytes(raw)
+    OtfFont { data, sfnt_version: hdr.sfnt_version, tables: hdr.tables, units_per_em: hdr.units_per_em }
+}
+
+pub fn OtfFont.table_range(f: OtfFont, name: str) -> Option<(u64, u64)> {
+    let tag = otf_tag_parse(name)?
+    f.table_bounds(tag)
+}
+
+pub fn OtfFont.table_bounds(f: OtfFont, tag: u32) -> Option<(u64, u64)> {
+    // Binary search on sorted table tags
+    let lo: u64 = 0
+    let hi = f.tables.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let t = f.tables[mid].tag
+        if tag < t { hi = mid }
+        else if tag > t { lo = mid + 1 }
+        else {
+            let off = f.tables[mid].offset.to_u64()
+            return .Some((off, off + f.tables[mid].length.to_u64()))
+        }
+    }
+    .None
+}
+
+pub fn OtfFont.table_bytes(f: OtfFont, name: str) -> Option<Vec<u8>> {
+    let tag = otf_tag_parse(name) ?? return .None
+    let (s, e) = f.table_bounds(tag) ?? return .None
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    out.push_bytes(f.data[s..e])
+    .Some(out)
+}
+
+pub fn OtfFont.has_table_tag(f: OtfFont, tag: u32) -> bool {
+    f.table_bounds(tag) is .Some(_)
+}
+
+pub fn OtfFont.has_table(f: OtfFont, name: str) -> bool {
+    let tag = otf_tag_parse(name) ?? return false
+    f.has_table_tag(tag)
+}
+
+@overflow(wrap)
+pub fn OtfFont.check_checksums(f: OtfFont) -> Vec<str> {
+    let errs: Vec<str> = []
+    let head_tag: u32 = 0x68656164
+    for rec in f.tables {
+        let off = rec.offset.to_u64()
+        let len = rec.length.to_u64()
+        let tbl = f.data[off..off + len]
+        let sum = otf_checksum(tbl)
+        if rec.tag == head_tag && len >= 12 {
+            let adj = (tbl[8].to_u32() << 24) | (tbl[9].to_u32() << 16) | (tbl[10].to_u32() << 8) | tbl[11].to_u32()
+            sum = sum - adj
+        }
+        if sum != rec.checksum {
+            let tn = otf_tag_text(rec.tag)
+            let s1: Vec<u8> = []
+            let s2: Vec<u8> = []
+            push_hex_lower_trim(mut s1, sum.to_u64())
+            push_hex_lower_trim(mut s2, rec.checksum.to_u64())
+            let hs1 = std.text.from_utf8_lossy(s1)
+            let hs2 = std.text.from_utf8_lossy(s2)
+            errs.push("table '$tn' checksum error: $hs1 vs. $hs2")
+        }
+    }
+    errs
+}
+
+fn push_hex_lower_trim(mut out: Vec<u8>, v: u64) {
+    if v == 0 { out.push('0'); return }
+    let hex: [u8] = "0123456789abcdef"
+    let buf: [u8; 16] = [0; 16]
+    let n: u64 = 0
+    let x = v
+    while x > 0 {
+        buf[n] = hex[x & 0xF]
+        x >>= 4
+        n += 1
+    }
+    while n > 0 { n -= 1; out.push(buf[n]) }
+}
+
+/// Builds a new SFNT container with sorted tables, valid checksums, and patched `head.checkSumAdjustment`.
+@overflow(wrap)
+pub fn otf_make_font(truetype: bool, tags: Vec<u32>, tables: Vec<Vec<u8>>) -> Vec<u8> {
+    let n = tags.len()
+    // Sort indices by tag
+    let perm: Vec<u64> = []
+    let i: u64 = 0
+    while i < n { perm.push(i); i += 1 }
+    // Insertion sort (at most ~20 tables)
+    let a: u64 = 1
+    while a < n {
+        let key = perm[a]
+        let b = a
+        while b > 0 && tags[perm[b - 1]] > tags[key] {
+            perm[b] = perm[b - 1]
+            b -= 1
+        }
+        perm[b] = key
+        a += 1
+    }
+
+    let out: Vec<u8> = []
+    push_be32(mut out, if truetype { 0x00010000 } else { 0x4F54544F })
+    push_be16(mut out, n.to_u32())
+    let es: u32 = 0
+    while (2u64 << es.to_u64()) <= n { es += 1 }
+    let sr: u32 = (1u32 << es) * 16
+    push_be16(mut out, sr)
+    push_be16(mut out, es)
+    push_be16(mut out, (n.to_u32() - (1u32 << es)) * 16)
+
+    let offset: u32 = (12 + 16 * n).to_u32()
+    let head_tag: u32 = 0x68656164
+    let head_off: Option<u64> = .None
+    for idx in perm {
+        let tag = tags[idx]
+        let tbl = tables[idx]
+        let sum = otf_checksum(tbl)
+        if tag == head_tag && tbl.len() >= 12 {
+            let adj = (tbl[8].to_u32() << 24) | (tbl[9].to_u32() << 16) | (tbl[10].to_u32() << 8) | tbl[11].to_u32()
+            sum = sum - adj
+            head_off = .Some(offset.to_u64())
+        }
+        push_be32(mut out, tag)
+        push_be32(mut out, sum)
+        push_be32(mut out, offset)
+        push_be32(mut out, tbl.len().to_u32())
+        offset += ((tbl.len().to_u32() + 3) & 0xFFFFFFFC)
+    }
+
+    for idx in perm {
+        out.push_bytes(tables[idx])
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+
+    if head_off is .Some(ho) {
+        out[ho + 8] = 0; out[ho + 9] = 0; out[ho + 10] = 0; out[ho + 11] = 0
+        let allsum = otf_checksum(out)
+        let adj: u32 = 0xB1B0AFBAu32 - allsum
+        out[ho + 8] = ((adj >> 24) & 0xFF).to_u8()
+        out[ho + 9] = ((adj >> 16) & 0xFF).to_u8()
+        out[ho + 10] = ((adj >> 8) & 0xFF).to_u8()
+        out[ho + 11] = (adj & 0xFF).to_u8()
+    }
+    out
+}
+
+// ============================================================
+// OpenType `name` table
+// ============================================================
+
+const MAC_ROMAN_UNI: [u16; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
+    0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF,
+    0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211,
+    0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA,
+    0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1,
+    0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+]
+
+pub fn push_utf8(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub struct OtfNameRec {
+    pub platform: u16
+    pub encoding: u16
+    pub language: u16
+    pub name_id: u16
+    pub length: u16
+    pub offset: u16
+}
+
+pub struct OtfName {
+    data: Vec<u8>
+    str_off: u64
+    pub records: Vec<OtfNameRec>
+}
+
+pub fn OtfName.parse(raw: [u8]) -> OtfName fails { sfnt.Error } {
+    if raw.len == 0 { fail .InvalidData { msg: "font has no 'name' table" } }
+    if raw.len < 6 { fail .InvalidData { msg: "'name' table too small" } }
+    if raw[0] != 0 || raw[1] != 0 { fail .InvalidData { msg: "bad 'name' version number" } }
+    let count = ((raw[2].to_u64() << 8) | raw[3].to_u64())
+    let str_off = ((raw[4].to_u64() << 8) | raw[5].to_u64())
+    if 6 + count * 12 > raw.len { fail .InvalidData { msg: "'name' table too small" } }
+    let records: Vec<OtfNameRec> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let p = 6 + i * 12
+        records.push(OtfNameRec {
+            platform: (raw[p].to_u16() << 8) | raw[p + 1].to_u16(),
+            encoding: (raw[p + 2].to_u16() << 8) | raw[p + 3].to_u16(),
+            language: (raw[p + 4].to_u16() << 8) | raw[p + 5].to_u16(),
+            name_id: (raw[p + 6].to_u16() << 8) | raw[p + 7].to_u16(),
+            length: (raw[p + 8].to_u16() << 8) | raw[p + 9].to_u16(),
+            offset: (raw[p + 10].to_u16() << 8) | raw[p + 11].to_u16(),
+        })
+        i += 1
+    }
+    let data: Vec<u8> = Vec.with_capacity(raw.len)
+    data.push_bytes(raw)
+    OtfName { data, str_off, records }
+}
+
+pub fn OtfName.decode_record(n: OtfName, rec: OtfNameRec) -> str {
+    let s = n.str_off + rec.offset.to_u64()
+    let e = s + rec.length.to_u64()
+    if e > n.data.len() { return "" }
+    let slice = n.data[s..e]
+    if rec.platform == 3 && (rec.encoding == 1 || rec.encoding == 10) {
+        let out: Vec<u8> = Vec.with_capacity(slice.len)
+        let i: u64 = 0
+        while i + 1 < slice.len {
+            let d = (slice[i].to_u32() << 8) | slice[i + 1].to_u32()
+            i += 2
+            if d >= 0xD800 && d < 0xE000 {
+                if d < 0xDC00 && i + 1 < slice.len {
+                    let d2 = (slice[i].to_u32() << 8) | slice[i + 1].to_u32()
+                    if d2 >= 0xDC00 && d2 < 0xE000 {
+                        d = 0x10000 + ((d - 0xD800) << 10) + (d2 - 0xDC00)
+                        i += 2
+                    } else { d = 0xFFFD }
+                } else { d = 0xFFFD }
+            }
+            push_utf8(mut out, d)
+        }
+        std.text.from_utf8_lossy(out)
+    } else if rec.platform == 1 && rec.encoding == 0 {
+        let out: Vec<u8> = Vec.with_capacity(slice.len)
+        for b in slice {
+            if b >= 0x80 { push_utf8(mut out, MAC_ROMAN_UNI[(b & 0x7F).to_u64()].to_u32()) }
+            else { out.push(b) }
+        }
+        std.text.from_utf8_lossy(out)
+    } else {
+        std.text.from_utf8_lossy(slice)
+    }
+}
+
+pub fn OtfName.english_name(n: OtfName, name_id: u16) -> str {
+    // 1. MS Unicode BMP US English (3, 1, 0x0409)
+    for rec in n.records {
+        if rec.name_id == name_id && rec.platform == 3 && rec.encoding == 1 && rec.language == 0x0409 {
+            return n.decode_record(rec)
+        }
+    }
+    // 2. MS Unicode Full US English (3, 10, 0x0409)
+    for rec in n.records {
+        if rec.name_id == name_id && rec.platform == 3 && rec.encoding == 10 && rec.language == 0x0409 {
+            return n.decode_record(rec)
+        }
+    }
+    // 3. Mac Roman English (1, 0, 0)
+    for rec in n.records {
+        if rec.name_id == name_id && rec.platform == 1 && rec.encoding == 0 && rec.language == 0 {
+            return n.decode_record(rec)
+        }
+    }
+    ""
+}
+
+// ============================================================
+// OpenType `post` table
+// ============================================================
+
+const OTF_POST_MAC_PACKED: str = ".notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave acircumflex adieresis atilde aring ccedilla eacute egrave ecircumflex edieresis iacute igrave icircumflex idieresis ntilde oacute ograve ocircumflex odieresis otilde uacute ugrave ucircumflex udieresis dagger degree cent sterling section bullet paragraph germandbls registered copyright trademark acute dieresis notequal AE Oslash infinity plusminus lessequal greaterequal yen mu partialdiff summation product pi integral ordfeminine ordmasculine Omega ae oslash questiondown exclamdown logicalnot radical florin approxequal Delta guillemotleft guillemotright ellipsis nonbreakingspace Agrave Atilde Otilde OE oe endash emdash quotedblleft quotedblright quoteleft quoteright divide lozenge ydieresis Ydieresis fraction currency guilsinglleft guilsinglright fi fl daggerdbl periodcentered quotesinglbase quotedblbase perthousand Acircumflex Ecircumflex Aacute Edieresis Egrave Iacute Icircumflex Idieresis Igrave Oacute Ocircumflex apple Ograve Uacute Ucircumflex Ugrave dotlessi circumflex tilde macron breve dotaccent ring cedilla hungarumlaut ogonek caron Lslash lslash Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior twosuperior threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat"
+
+pub fn otf_post_mac_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(258)
+    let b: [u8] = OTF_POST_MAC_PACKED
+    let pos: u64 = 0
+    while pos < b.len {
+        let sp = std.bytes.find_byte(b, pos, b.len, ' ')
+        out.push(OTF_POST_MAC_PACKED[pos..sp].clone())
+        pos = if sp < b.len { sp + 1 } else { b.len }
+    }
+    out
+}
+
+pub struct OtfPost {
+    pub version_major: u16
+    pub italic_angle: f64
+    pub underline_position: i16
+    pub underline_thickness: i16
+    pub is_fixed_pitch: bool
+    pub min_mem_type42: u32
+    pub max_mem_type42: u32
+    pub glyph_names: Vec<str>
+    pub has_names: bool
+}
+
+pub fn OtfPost.parse(raw: [u8]) -> OtfPost fails { sfnt.Error } {
+    if raw.len < 32 { fail .InvalidData { msg: "OTF post table too small" } }
+    let maj = (raw[0].to_u16() << 8) | raw[1].to_u16()
+    let min = (raw[2].to_u16() << 8) | raw[3].to_u16()
+    if maj < 1 || maj > 3 || (maj == 2 && min == 0x5000) {
+        fail .InvalidData { msg: "bad post version number" }
+    }
+    let ia_raw = ((raw[4].to_u32() << 24) | (raw[5].to_u32() << 16) | (raw[6].to_u32() << 8) | raw[7].to_u32()).to_i32()
+    let ia = ia_raw.to_f64() / 65536.0
+    let upos = ((raw[8].to_u16() << 8) | raw[9].to_u16()).to_i16()
+    let uthick = ((raw[10].to_u16() << 8) | raw[11].to_u16()).to_i16()
+    let fixed = ((raw[12].to_u32() << 24) | (raw[13].to_u32() << 16) | (raw[14].to_u32() << 8) | raw[15].to_u32()) != 0
+    let min42 = (raw[16].to_u32() << 24) | (raw[17].to_u32() << 16) | (raw[18].to_u32() << 8) | raw[19].to_u32()
+    let max42 = (raw[20].to_u32() << 24) | (raw[21].to_u32() << 16) | (raw[22].to_u32() << 8) | raw[23].to_u32()
+
+    let gnames: Vec<str> = []
+    let has_names = false
+    if maj == 1 {
+        gnames = otf_post_mac_names()
+        has_names = true
+    } else if maj == 2 {
+        if raw.len < 34 { fail .InvalidData { msg: "OTF post table too small for glyph map" } }
+        let ng = ((raw[32].to_u64() << 8) | raw[33].to_u64())
+        if 34 + 2 * ng > raw.len { fail .InvalidData { msg: "OTF post table too small for glyph map" } }
+        let ext: Vec<str> = []
+        let pos = 34 + 2 * ng
+        while pos < raw.len && pos + raw[pos].to_u64() < raw.len {
+            let slen = raw[pos].to_u64()
+            ext.push(std.text.from_utf8_lossy(raw[pos + 1..pos + 1 + slen]))
+            pos += 1 + slen
+        }
+        let mac = otf_post_mac_names()
+        let i: u64 = 0
+        while i < ng {
+            let g = ((raw[34 + i * 2].to_u64() << 8) | raw[35 + i * 2].to_u64())
+            if g < 258 {
+                gnames.push(mac[g].clone())
+            } else if g - 258 < ext.len() {
+                gnames.push(ext[g - 258].clone())
+            } else {
+                fail .InvalidData { msg: "bad glyph name index in post" }
+            }
+            i += 1
+        }
+        has_names = true
+    }
+
+    OtfPost {
+        version_major: maj,
+        italic_angle: ia,
+        underline_position: upos,
+        underline_thickness: uthick,
+        is_fixed_pitch: fixed,
+        min_mem_type42: min42,
+        max_mem_type42: max42,
+        glyph_names: gnames,
+        has_names,
+    }
+}
+
+// ============================================================
+// OpenType `cmap` table
+// ============================================================
+
+pub struct OtfCmap {
+    data: Vec<u8>
+    pub ntables: u64
+    pub best_unicode: i64
+}
+
+pub fn OtfCmap.parse(raw: [u8]) -> OtfCmap fails { sfnt.Error } {
+    if raw.len < 4 { fail .InvalidData { msg: "OTF cmap too small" } }
+    if raw[0] != 0 || raw[1] != 0 { fail .InvalidData { msg: "bad cmap version number" } }
+    let nt = ((raw[2].to_u64() << 8) | raw[3].to_u64())
+    if nt == 0 { fail .InvalidData { msg: "OTF cmap contains no tables" } }
+    if 4 + 8 * nt > raw.len { fail .InvalidData { msg: "cmap directory out of range" } }
+
+    let best: i64 = -1
+    let best_prio: i32 = 0
+    let i: u64 = 0
+    while i < nt {
+        let loc = 4 + 8 * i
+        let plat = ((raw[loc].to_u32() << 8) | raw[loc + 1].to_u32())
+        let enc = ((raw[loc + 2].to_u32() << 8) | raw[loc + 3].to_u32())
+        let off = ((raw[loc + 4].to_u64() << 24) | (raw[loc + 5].to_u64() << 16)
+            | (raw[loc + 6].to_u64() << 8) | raw[loc + 7].to_u64())
+        if off + 8 > raw.len { fail .InvalidData { msg: "encoding data for entry $i out of range" } }
+        let fmt = ((raw[off].to_u32() << 8) | raw[off + 1].to_u32())
+        if fmt == 0 || fmt == 2 || fmt == 4 || fmt == 6 {
+            let sublen = ((raw[off + 2].to_u32() << 8) | raw[off + 3].to_u32())
+            if sublen < 6 { fail .InvalidData { msg: "encoding data for entry $i out of range" } }
+        } else if fmt == 8 || fmt == 10 || fmt == 12 {
+            if off + 12 > raw.len { fail .InvalidData { msg: "encoding data for entry $i out of range" } }
+            let sublen = (raw[off + 4].to_u32() << 24) | (raw[off + 5].to_u32() << 16) | (raw[off + 6].to_u32() << 8) | raw[off + 7].to_u32()
+            if sublen < 12 { fail .InvalidData { msg: "encoding data for entry $i out of range" } }
+        } else {
+            i += 1
+            continue
+        }
+        let prio: i32 = if plat == 0 && enc == 4 { 5 }
+            else if plat == 3 && enc == 10 { 4 }
+            else if plat == 0 && enc == 6 { 1 }
+            else if (plat == 0 && enc != 5) || (plat == 3 && enc == 1) { 3 }
+            else { 0 }
+        if prio > best_prio {
+            best_prio = prio
+            best = i.to_i64()
+        }
+        i += 1
+    }
+    let data: Vec<u8> = Vec.with_capacity(raw.len)
+    data.push_bytes(raw)
+    OtfCmap { data, ntables: nt, best_unicode: best }
+}
+
+fn OtfCmap.subtable_off(cm: OtfCmap, t_in: i64) -> Option<u64> {
+    let t = if t_in < 0 { if cm.best_unicode >= 0 { cm.best_unicode } else { 0 } } else { t_in }
+    if t < 0 || t.to_u64() >= cm.ntables { return .None }
+    let loc = 4 + 8 * t.to_u64()
+    .Some((cm.data[loc + 4].to_u64() << 24) | (cm.data[loc + 5].to_u64() << 16)
+        | (cm.data[loc + 6].to_u64() << 8) | cm.data[loc + 7].to_u64())
+}
+
+pub fn OtfCmap.check_best(cm: OtfCmap, mut msgs: Vec<str>) -> bool {
+    let t = cm.best_unicode
+    if t == -1 {
+        msgs.push("warning: font appears not to support Unicode")
+        t = 0
+    }
+    let .Some(off) = cm.subtable_off(t) else {
+        msgs.push("no such table")
+        return false
+    }
+    if off + 4 > cm.data.len() {
+        msgs.push("bad table $t length")
+        return false
+    }
+    let d: [u8] = cm.data[off..]
+    let fmt = (d[0].to_u32() << 8) | d[1].to_u32()
+    if fmt == 0 {
+        let len = (d[2].to_u64() << 8) | d[3].to_u64()
+        if len > d.len || len != 259 {
+            msgs.push("bad table $t length (format $fmt)")
+            return false
+        }
+    }
+    true
+}
+
+pub fn OtfCmap.map_uni(cm: OtfCmap, uni: u32) -> u32 {
+    let .Some(off) = cm.subtable_off(-1) else { return 0 }
+    if off + 6 > cm.data.len() { return 0 }
+    let d: [u8] = cm.data[off..]
+    let fmt = (d[0].to_u32() << 8) | d[1].to_u32()
+    if fmt == 0 {
+        if uni < 256 && 6 + uni.to_u64() < d.len { return d[6 + uni.to_u64()].to_u32() }
+        return 0
+    } else if fmt == 4 {
+        if uni >= 65536 || d.len < 16 { return 0 }
+        let seg_x2 = ((d[6].to_u64() << 8) | d[7].to_u64())
+        let seg_cnt = seg_x2 / 2
+        let end_off: u64 = 14
+        let start_off = end_off + seg_x2 + 2
+        let delta_off = start_off + seg_x2
+        let range_off = delta_off + seg_x2
+        if range_off + seg_x2 > d.len { return 0 }
+        let lo: u64 = 0
+        let hi = seg_cnt
+        while lo < hi {
+            let m = lo + (hi - lo) / 2
+            let ec = ((d[end_off + m * 2].to_u32() << 8) | d[end_off + m * 2 + 1].to_u32())
+            let sc = ((d[start_off + m * 2].to_u32() << 8) | d[start_off + m * 2 + 1].to_u32())
+            if uni < sc { hi = m }
+            else if uni <= ec {
+                let delta = ((d[delta_off + m * 2].to_u16() << 8) | d[delta_off + m * 2 + 1].to_u16()).to_i16().to_i32()
+                let ro = ((d[range_off + m * 2].to_u64() << 8) | d[range_off + m * 2 + 1].to_u64())
+                if ro == 0 { return ((uni.to_i32() + delta) & 0xFFFF).to_u32() }
+                if ro == 65535 { return 0 }
+                let gpos = range_off + m * 2 + ro + (uni - sc).to_u64() * 2
+                if gpos + 2 > d.len { return 0 }
+                let g = ((d[gpos].to_u32() << 8) | d[gpos + 1].to_u32())
+                if g == 0 { return 0 }
+                return ((g.to_i32() + delta) & 0xFFFF).to_u32()
+            } else { lo = m + 1 }
+        }
+        return 0
+    } else if fmt == 6 {
+        if d.len < 10 { return 0 }
+        let fc = ((d[6].to_u32() << 8) | d[7].to_u32())
+        let ec = ((d[8].to_u32() << 8) | d[9].to_u32())
+        if uni < fc || uni >= fc + ec { return 0 }
+        let p = 10 + (uni - fc).to_u64() * 2
+        if p + 2 > d.len { return 0 }
+        return (d[p].to_u32() << 8) | d[p + 1].to_u32()
+    } else if fmt == 12 || fmt == 13 {
+        if d.len < 16 { return 0 }
+        let ng = (d[12].to_u64() << 24) | (d[13].to_u64() << 16) | (d[14].to_u64() << 8) | d[15].to_u64()
+        let lo: u64 = 0
+        let hi = ng
+        while lo < hi {
+            let m = lo + (hi - lo) / 2
+            let p = 16 + m * 12
+            if p + 12 > d.len { return 0 }
+            let sc = (d[p].to_u32() << 24) | (d[p + 1].to_u32() << 16) | (d[p + 2].to_u32() << 8) | d[p + 3].to_u32()
+            let ec = (d[p + 4].to_u32() << 24) | (d[p + 5].to_u32() << 16) | (d[p + 6].to_u32() << 8) | d[p + 7].to_u32()
+            if uni < sc { hi = m }
+            else if uni <= ec {
+                let sg = (d[p + 8].to_u32() << 24) | (d[p + 9].to_u32() << 16) | (d[p + 10].to_u32() << 8) | d[p + 11].to_u32()
+                return if fmt == 12 { sg + (uni - sc) } else { sg }
+            } else { lo = m + 1 }
+        }
+        return 0
+    }
+    0
+}
+
+pub fn OtfCmap.unmap_all(cm: OtfCmap) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let .Some(off) = cm.subtable_off(-1) else { return out }
+    if off + 6 > cm.data.len() { return out }
+    let d: [u8] = cm.data[off..]
+    let fmt = (d[0].to_u32() << 8) | d[1].to_u32()
+    if fmt == 0 {
+        let u: u32 = 0
+        while u < 256 && 6 + u.to_u64() < d.len {
+            let g = d[6 + u.to_u64()].to_u32()
+            if g != 0 { out.push((u, g)) }
+            u += 1
+        }
+    } else if fmt == 4 && d.len >= 16 {
+        let seg_x2 = ((d[6].to_u64() << 8) | d[7].to_u64())
+        let end_off: u64 = 14
+        let start_off = end_off + seg_x2 + 2
+        let delta_off = start_off + seg_x2
+        let range_off = delta_off + seg_x2
+        if range_off + seg_x2 <= d.len {
+            let i: u64 = 0
+            while i < seg_x2 {
+                let ec = ((d[end_off + i].to_u32() << 8) | d[end_off + i + 1].to_u32())
+                let sc = ((d[start_off + i].to_u32() << 8) | d[start_off + i + 1].to_u32())
+                let delta = ((d[delta_off + i].to_u16() << 8) | d[delta_off + i + 1].to_u16()).to_i16().to_i32()
+                let ro = ((d[range_off + i].to_u64() << 8) | d[range_off + i + 1].to_u64())
+                if ro == 0 {
+                    let u = sc
+                    while u <= ec {
+                        let g = ((u.to_i32() + delta) & 0xFFFF).to_u32()
+                        out.push((u, g))
+                        if u == 0xFFFF { break }
+                        u += 1
+                    }
+                } else if ro != 65535 {
+                    let u = sc
+                    let gpos = range_off + i + ro
+                    while u <= ec && gpos + 2 <= d.len {
+                        let g = ((d[gpos].to_u32() << 8) | d[gpos + 1].to_u32())
+                        if g != 0 {
+                            let mg = ((g.to_i32() + delta) & 0xFFFF).to_u32()
+                            out.push((u, mg))
+                        }
+                        gpos += 2
+                        if u == 0xFFFF { break }
+                        u += 1
+                    }
+                }
+                i += 2
+            }
+        }
+    } else if fmt == 6 && d.len >= 10 {
+        let fc = ((d[6].to_u32() << 8) | d[7].to_u32())
+        let ec = ((d[8].to_u64() << 8) | d[9].to_u64())
+        let i: u64 = 0
+        while i < ec && 10 + i * 2 + 2 <= d.len {
+            let g = ((d[10 + i * 2].to_u32() << 8) | d[11 + i * 2].to_u32())
+            if g != 0 { out.push((fc + i.to_u32(), g)) }
+            i += 1
+        }
+    } else if (fmt == 12 || fmt == 13) && d.len >= 16 {
+        let ng = (d[12].to_u64() << 24) | (d[13].to_u64() << 16) | (d[14].to_u64() << 8) | d[15].to_u64()
+        let i: u64 = 0
+        while i < ng && 16 + i * 12 + 12 <= d.len {
+            let p = 16 + i * 12
+            let sc = (d[p].to_u32() << 24) | (d[p + 1].to_u32() << 16) | (d[p + 2].to_u32() << 8) | d[p + 3].to_u32()
+            let ec = (d[p + 4].to_u32() << 24) | (d[p + 5].to_u32() << 16) | (d[p + 6].to_u32() << 8) | d[p + 7].to_u32()
+            let sg = (d[p + 8].to_u32() << 24) | (d[p + 9].to_u32() << 16) | (d[p + 10].to_u32() << 8) | d[p + 11].to_u32()
+            let u = sc
+            while u <= ec {
+                out.push((u, if fmt == 12 { sg + (u - sc) } else { sg }))
+                if u == 0xFFFFFFFF { break }
+                u += 1
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+// ============================================================
+// OpenType GSUB / GPOS ScriptList & FeatureList
+// ============================================================
+
+pub fn otf_script_langsys_list(gsub_or_gpos: [u8]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if gsub_or_gpos.len < 10 { return out }
+    let sl_off = ((gsub_or_gpos[4].to_u64() << 8) | gsub_or_gpos[5].to_u64())
+    if sl_off + 2 > gsub_or_gpos.len { return out }
+    let d = gsub_or_gpos[sl_off..]
+    let nscripts = ((d[0].to_u64() << 8) | d[1].to_u64())
+    if 2 + nscripts * 6 > d.len { return out }
+    let i: u64 = 0
+    while i < nscripts {
+        let p = 2 + i * 6
+        let stag = (d[p].to_u32() << 24) | (d[p + 1].to_u32() << 16) | (d[p + 2].to_u32() << 8) | d[p + 3].to_u32()
+        let soff = ((d[p + 4].to_u64() << 8) | d[p + 5].to_u64())
+        if soff + 4 <= d.len {
+            let def_ls = ((d[soff].to_u64() << 8) | d[soff + 1].to_u64())
+            if def_ls != 0 { out.push((stag, 0)) }
+            let nls = ((d[soff + 2].to_u64() << 8) | d[soff + 3].to_u64())
+            let j: u64 = 0
+            while j < nls && soff + 4 + j * 6 + 6 <= d.len {
+                let lp = soff + 4 + j * 6
+                let ltag = (d[lp].to_u32() << 24) | (d[lp + 1].to_u32() << 16) | (d[lp + 2].to_u32() << 8) | d[lp + 3].to_u32()
+                out.push((stag, ltag))
+                j += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn otf_script_features(gsub_or_gpos: [u8], script_tag: u32, lang_tag: u32) -> (i32, Vec<u16>) {
+    let fids: Vec<u16> = []
+    if gsub_or_gpos.len < 10 { return (-1, fids) }
+    let sl_off = ((gsub_or_gpos[4].to_u64() << 8) | gsub_or_gpos[5].to_u64())
+    if sl_off + 2 > gsub_or_gpos.len { return (-1, fids) }
+    let d = gsub_or_gpos[sl_off..]
+    let nscripts = ((d[0].to_u64() << 8) | d[1].to_u64())
+    if 2 + nscripts * 6 > d.len { return (-1, fids) }
+
+    let soff = find_tag_off16(d[2..2 + nscripts * 6], script_tag)
+    if soff == 0 {
+        soff = find_tag_off16(d[2..2 + nscripts * 6], 0x44464C54) // "DFLT"
+    }
+    if soff == 0 || soff + 4 > d.len { return (-1, fids) }
+
+    let ls_off: u64 = 0
+    if lang_tag != 0 {
+        let nls = ((d[soff + 2].to_u64() << 8) | d[soff + 3].to_u64())
+        if soff + 4 + nls * 6 <= d.len {
+            let rel = find_tag_off16(d[soff + 4..soff + 4 + nls * 6], lang_tag)
+            if rel != 0 { ls_off = soff + rel }
+        }
+    }
+    if ls_off == 0 {
+        let def_ls = ((d[soff].to_u64() << 8) | d[soff + 1].to_u64())
+        if def_ls == 0 { return (-1, fids) }
+        ls_off = soff + def_ls
+    }
+    if ls_off + 6 > d.len { return (-1, fids) }
+    let req_raw = ((d[ls_off + 2].to_u32() << 8) | d[ls_off + 3].to_u32())
+    let req: i32 = if req_raw == 0xFFFF { -1 } else { req_raw.to_i32() }
+    let fcnt = ((d[ls_off + 4].to_u64() << 8) | d[ls_off + 5].to_u64())
+    let i: u64 = 0
+    while i < fcnt && ls_off + 6 + i * 2 + 2 <= d.len {
+        fids.push((d[ls_off + 6 + i * 2].to_u16() << 8) | d[ls_off + 7 + i * 2].to_u16())
+        i += 1
+    }
+    (req, fids)
+}
+
+fn find_tag_off16(recs: [u8], tag: u32) -> u64 {
+    let n = recs.len / 6
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        let p = m * 6
+        let t = (recs[p].to_u32() << 24) | (recs[p + 1].to_u32() << 16) | (recs[p + 2].to_u32() << 8) | recs[p + 3].to_u32()
+        if tag < t { hi = m }
+        else if tag > t { lo = m + 1 }
+        else { return (recs[p + 4].to_u64() << 8) | recs[p + 5].to_u64() }
+    }
+    0
+}
+
+pub fn otf_feature_tag(gsub_or_gpos: [u8], fid: u16) -> u32 {
+    if gsub_or_gpos.len < 10 { return 0 }
+    let fl_off = ((gsub_or_gpos[6].to_u64() << 8) | gsub_or_gpos[7].to_u64())
+    if fl_off + 2 > gsub_or_gpos.len { return 0 }
+    let d = gsub_or_gpos[fl_off..]
+    let nfeat = ((d[0].to_u64() << 8) | d[1].to_u64())
+    if fid.to_u64() >= nfeat || 2 + fid.to_u64() * 6 + 6 > d.len { return 0 }
+    let p = 2 + fid.to_u64() * 6
+    (d[p].to_u32() << 24) | (d[p + 1].to_u32() << 16) | (d[p + 2].to_u32() << 8) | d[p + 3].to_u32()
+}
+
+pub fn otf_feature_params(gsub_or_gpos: [u8], fid: u16, length: u64, old_style: bool) -> Option<Vec<u8>> {
+    if gsub_or_gpos.len < 10 { return .None }
+    let fl_off = ((gsub_or_gpos[6].to_u64() << 8) | gsub_or_gpos[7].to_u64())
+    if fl_off + 2 > gsub_or_gpos.len { return .None }
+    let d = gsub_or_gpos[fl_off..]
+    let nfeat = ((d[0].to_u64() << 8) | d[1].to_u64())
+    if fid.to_u64() >= nfeat || 2 + fid.to_u64() * 6 + 6 > d.len { return .None }
+    let foff = ((d[2 + fid.to_u64() * 6 + 4].to_u64() << 8) | d[2 + fid.to_u64() * 6 + 5].to_u64())
+    if foff + 4 > d.len { return .None }
+    let poff = ((d[foff].to_u64() << 8) | d[foff + 1].to_u64())
+    if poff == 0 { return .None }
+    let abs = if old_style { poff } else { foff + poff }
+    if abs + length > d.len { return .None }
+    let out: Vec<u8> = Vec.with_capacity(length)
+    out.push_bytes(d[abs..abs + length])
+    .Some(out)
+}
+
+/// TrueType glyph naming matching `TrueTypeBoundsCharstringProgram::glyph_names` (used by `ttftotype42` and `otftotfm`).
+pub fn ttf_glyph_names(otf: OtfFont) -> Vec<str> {
+    let nglyphs: u64 = 0
+    if otf.table_bytes("maxp") is .Some(maxp) {
+        if maxp.len() >= 6 { nglyphs = ((maxp[4].to_u64() << 8) | maxp[5].to_u64()) }
+    }
+    let loca_long = false
+    if otf.table_bytes("head") is .Some(head) {
+        if head.len() >= 52 { loca_long = ((head[50].to_u16() << 8) | head[51].to_u16()) != 0 }
+    }
+    if otf.table_bytes("loca") is .Some(loca) {
+        let lsz: u64 = if loca_long { 4 } else { 2 }
+        if loca.len() >= lsz && nglyphs >= loca.len() / lsz {
+            nglyphs = loca.len() / lsz - 1
+        }
+    }
+
+    // 1. Try 'post' table names, rejecting duplicate names (except gid 0)
+    let post_names: Vec<str> = []
+    if otf.table_bytes("post") is .Some(pb) {
+        let p = OtfPost.parse(pb) catch { _ => OtfPost { version_major: 0, italic_angle: 0.0, underline_position: 0, underline_thickness: 0, is_fixed_pitch: false, min_mem_type42: 0, max_mem_type42: 0, glyph_names: [], has_names: false } }
+        if p.has_names { post_names = p.glyph_names }
+    }
+    if post_names.len() > 0 {
+        let seen: std.Map<str, u64> = std.Map.new()
+        let gi: u64 = 0
+        while gi < post_names.len() {
+            let nm = post_names[gi].clone()
+            if seen.lookup_str(nm) is .Some(prev) {
+                if prev == 0 {
+                    post_names[gi] = ""
+                } else {
+                    post_names[gi] = ""
+                    post_names[prev] = ""
+                }
+            } else {
+                seen.insert(nm, gi)
+            }
+            gi += 1
+        }
+    }
+
+    // 2. Build reverse cmap (unique unicode -> gid, smallest unicode wins)
+    let unicodes: Vec<u32> = Vec.filled(nglyphs, 0)
+    if otf.table_bytes("cmap") is .Some(cb) {
+        let cm_res: Option<OtfCmap> = try { .Some(OtfCmap.parse(cb)?) } catch { _ => .None }
+        if cm_res is .Some(cm) {
+            let pairs = cm.unmap_all()
+            pairs.sort_by(|a: (u32, u32), b: (u32, u32)| -> std.Ordering {
+                let (au, ag) = a
+                let (bu, bg) = b
+                if au < bu { .Less } else if au > bu { .Greater }
+                else if ag < bg { .Less } else if ag > bg { .Greater }
+                else { .Equal }
+            })
+            let i: u64 = 0
+            while i < pairs.len() {
+                let (u, g) = pairs[i]
+                let j = i + 1
+                while j < pairs.len() {
+                    let (uj, _) = pairs[j]
+                    if uj != u { break }
+                    j += 1
+                }
+                if j == i + 1 && g.to_u64() < nglyphs && unicodes[g.to_u64()] == 0 {
+                    unicodes[g.to_u64()] = u
+                }
+                i = j
+            }
+        }
+    }
+
+    let out: Vec<str> = Vec.with_capacity(nglyphs)
+    let gi: u64 = 0
+    while gi < nglyphs {
+        if gi == 0 {
+            out.push(".notdef")
+        } else if gi < post_names.len() && !post_names[gi].is_empty() {
+            out.push(post_names[gi].clone())
+        } else if unicodes[gi] > 0 && unicodes[gi] <= 0xFFFF {
+            let hb: Vec<u8> = []
+            hb.push_str("uni")
+            sfnt.push_hex_upper(mut hb, unicodes[gi].to_u64(), 4)
+            out.push(std.text.from_utf8_lossy(hb))
+        } else {
+            out.push("index$gi")
+        }
+        gi += 1
+    }
+    out
+}

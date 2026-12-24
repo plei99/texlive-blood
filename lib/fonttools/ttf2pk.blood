@@ -1,0 +1,401 @@
+/// Complete `ttf2pk` PK packer + TFM reader + glyph pipeline
+/// (matching `texk/ttf2pk2/{pklib,ttflib,ttf2pk}.c`).
+namespace fonttools
+
+// ============================================================
+// TFM reader for PK output (matching `pklib.c::TFMopen`)
+// ============================================================
+
+pub struct PkTfmInfo {
+    pub checksum: u32
+    pub design: u32
+    pub width_index: Vec<u8> // length 256
+    pub tfm_widths: Vec<i64>
+}
+
+pub fn pk_read_tfm(raw: [u8]) -> Option<PkTfmInfo> {
+    if raw.len < 24 { return .None }
+    let lh = u16_be(raw, 2).to_u64()
+    let bc = u16_be(raw, 4).to_u64()
+    let ec = u16_be(raw, 6).to_u64()
+    let nw = u16_be(raw, 8).to_u64()
+    if raw.len < 32 { return .None }
+    let checksum = u32_be(raw, 24)
+    let design = u32_be(raw, 28)
+    let ci_off = 4 * (lh + 6)
+    let w_off = ci_off + (ec - bc + 1) * 4
+    if w_off + nw * 4 > raw.len { return .None }
+    let width_index: Vec<u8> = Vec.filled(256, 0)
+    let cc = bc
+    while cc <= ec && cc < 256 {
+        width_index[cc] = raw[ci_off + (cc - bc) * 4]
+        cc += 1
+    }
+    let tfm_widths: Vec<i64> = Vec.with_capacity(nw)
+    let i: u64 = 0
+    while i < nw {
+        tfm_widths.push(u32_be(raw, w_off + i * 4).to_i32().to_i64())
+        i += 1
+    }
+    .Some(PkTfmInfo { checksum, design, width_index, tfm_widths })
+}
+
+// ============================================================
+// PK writer (matching `pklib.c::PKopen`, `PKputglyph`, `PKclose`)
+// ============================================================
+
+pub struct PkWriter {
+    pub out: Vec<u8>
+    pub dpi: i64
+    pub tfm: PkTfmInfo
+}
+
+pub fn PkWriter.new(ident: str, dpi: i64, tfm: PkTfmInfo) -> PkWriter {
+    let out: Vec<u8> = Vec.with_capacity(16384)
+    out.push(247) // PK_PRE
+    out.push(89)  // PK_ID
+    let ib: [u8] = ident
+    out.push(ib.len.to_u8())
+    out.push_bytes(ib)
+    tfm_be32(mut out, tfm.design.to_u64())
+    tfm_be32(mut out, tfm.checksum.to_u64())
+    let ppp = (dpi.to_f64() / 72.27 * 65536.0 + 0.5).to_i64()
+    tfm_be32(mut out, ppp.to_u64())
+    tfm_be32(mut out, ppp.to_u64())
+    PkWriter { out, dpi, tfm: tfm.clone() }
+}
+
+fn pk_tallyup(n_in: i64, mut base: i64, mut deltas: Vec<i64>) {
+    let n = n_in
+    if n > 208 {
+        base += 1
+        n -= 192
+        let m: i64 = 0x100
+        while m != 0 && m < n { base += 2; m = m << 4 }
+        if m != 0 {
+            let idx = (m - n) / 15
+            if idx >= 0 && idx < 13 { deltas[idx.to_u64()] = deltas[idx.to_u64()] + 2 }
+        }
+    } else if n > 13 {
+        let idx = (208 - n) / 15
+        if idx >= 0 && idx < 13 { deltas[idx.to_u64()] = deltas[idx.to_u64()] + 1 }
+    } else if n >= 1 {
+        deltas[(n - 1).to_u64()] = deltas[(n - 1).to_u64()] - 1
+    }
+}
+
+struct NybBuf {
+    out: Vec<u8>
+    odd: bool
+    part: u8
+}
+
+fn NybBuf.put(mut nb: NybBuf, n: i64) {
+    let v = (n & 0xF).to_u8()
+    if nb.odd { nb.out.push((nb.part << 4) | v); nb.odd = false }
+    else { nb.part = v; nb.odd = true }
+}
+
+fn NybBuf.put_long(mut nb: NybBuf, n: i64) {
+    if n >= 16 { nb.put(0); nb.put_long(n / 16) }
+    nb.put(n % 16)
+}
+
+fn NybBuf.put_count(mut nb: NybBuf, n: i64, dyn_f: i64, dyn_g: i64) {
+    if n > dyn_f {
+        if n > dyn_g { nb.put_long(n - dyn_g + 15) }
+        else {
+            nb.put(dyn_f + (n - dyn_f + 15) / 16)
+            nb.put((n - dyn_f - 1) % 16)
+        }
+    } else { nb.put(n) }
+}
+
+fn pk_row_eq(buf: [u8], r1: u64, r2: u64, bytes_wide: u64) -> bool {
+    let i: u64 = 0
+    while i < bytes_wide {
+        if buf[r1 + i] != buf[r2 + i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn pk_rll_pack(buf: [u8], start_off: u64, end_off: u64, width: i64, height: i64, skip: i64, bytes_wide: u64) -> (bool, u8, Vec<u8>) {
+    let max_counts = ((width * height + 3) / 4).to_u64()
+    let counts: Vec<i64> = []
+    let base: i64 = 0
+    let deltas: Vec<i64> = Vec.filled(13, 0)
+    let rowptr = start_off
+    let rowdup: i64 = -1
+    let p = rowptr
+    let mask: u8 = 0x80u8 >> skip.to_u8()
+    let flag: u8 = 0
+    let paint: u8 = 0
+    if (buf[p] & mask) != 0 { flag = 8; paint = 0xFF }
+    let bits_left = width
+
+    while rowptr < end_off {
+        let shift_count = bits_left
+        loop {
+            if bits_left == 0 {
+                rowptr += bytes_wide
+                p = rowptr
+                if rowptr >= end_off { break }
+                mask = 0x80u8 >> skip.to_u8()
+                bits_left = width
+                shift_count += width
+            }
+            if ((buf[p] ^ paint) & mask) != 0 { break }
+            bits_left -= 1
+            mask = mask >> 1
+            if mask == 0 {
+                p += 1
+                while p < end_off && buf[p] == paint && bits_left >= 8 {
+                    p += 1; bits_left -= 8
+                }
+                mask = 0x80
+            }
+        }
+        if counts.len() >= max_counts { return (false, 0, []) }
+        shift_count -= bits_left
+        counts.push(shift_count)
+        pk_tallyup(shift_count, mut base, mut deltas)
+
+        if rowptr < end_off && rowptr.to_i64() != rowdup && bits_left != width {
+            let rep: i64 = 0
+            let q = rowptr + bytes_wide
+            while q < end_off && pk_row_eq(buf, rowptr, q, bytes_wide) {
+                rep += 1; q += bytes_wide
+            }
+            if rep > 0 {
+                if counts.len() >= max_counts { return (false, 0, []) }
+                counts.push(-rep)
+                if rep == 1 { base -= 1 }
+                else { base += 1; pk_tallyup(rep, mut base, mut deltas) }
+                rowptr += rep.to_u64() * bytes_wide
+            }
+            rowdup = rowptr.to_i64()
+        }
+        paint = ~paint
+    }
+
+    let dyn_f: i64 = 0
+    base = base + 2 * counts.len().to_i64()
+    let cost = base
+    let i: u64 = 1
+    while i < 14 {
+        base += deltas[i - 1]
+        if base < cost { dyn_f = i.to_i64(); cost = base }
+        i += 1
+    }
+    if cost * 4 > width * height { return (false, 0, []) }
+
+    let dyn_g = 208 - 15 * dyn_f
+    flag = flag | (dyn_f.to_u8() << 4)
+    let nb = NybBuf { out: [], odd: false, part: 0 }
+    for cnt in counts {
+        if cnt > 0 { nb.put_count(cnt, dyn_f, dyn_g) }
+        else if cnt == -1 { nb.put(15) }
+        else { nb.put(14); nb.put_count(-cnt, dyn_f, dyn_g) }
+    }
+    if nb.odd { nb.put(0) }
+    (true, flag, nb.out)
+}
+
+fn pk_bm_pack(buf: [u8], start_off: u64, end_off: u64, width: i64, skip: i64, bytes_wide: u64) -> (u8, Vec<u8>) {
+    let out: Vec<u8> = []
+    let blib2: i64 = 8
+    let nextbyte: u8 = 0
+    let rowptr = start_off
+    while rowptr < end_off {
+        let p = rowptr
+        let blib1 = 8 - skip
+        let bits_left = width
+        if blib2 != 8 {
+            let n = if blib1 < blib2 {
+                nextbyte = nextbyte | (buf[p] << (blib2 - blib1).to_u8())
+                blib1
+            } else {
+                nextbyte = nextbyte | (buf[p] >> (blib1 - blib2).to_u8())
+                blib2
+            }
+            blib2 -= n
+            bits_left -= n
+            if bits_left < 0 { blib2 -= bits_left; rowptr += bytes_wide; continue }
+            blib1 -= n
+            if blib1 == 0 {
+                blib1 = 8; p += 1
+                if blib2 > 0 {
+                    let b_cur: u8 = if p < buf.len { buf[p] } else { 0 }
+                    nextbyte = nextbyte | (b_cur >> (8 - blib2).to_u8())
+                    blib1 -= blib2; bits_left -= blib2
+                    if bits_left < 0 { blib2 = -bits_left; rowptr += bytes_wide; continue }
+                }
+            }
+            out.push(nextbyte)
+        }
+        while bits_left >= 8 {
+            let b0 = buf[p]; p += 1
+            let b1: u8 = if p < buf.len { buf[p] } else { 0 }
+            let nb = (b0 << (8 - blib1).to_u8()) | (if blib1 < 8 { b1 >> blib1.to_u8() } else { 0 })
+            out.push(nb)
+            bits_left -= 8
+        }
+        let b0: u8 = if p < buf.len { buf[p] } else { 0 }
+        nextbyte = b0 << (8 - blib1).to_u8()
+        if bits_left > blib1 && p + 1 < buf.len {
+            nextbyte = nextbyte | (buf[p + 1] >> blib1.to_u8())
+        }
+        blib2 = 8 - bits_left
+        rowptr += bytes_wide
+    }
+    if blib2 != 8 { out.push(nextbyte) }
+    (14u8 << 4, out)
+}
+
+pub fn PkWriter.put_glyph(
+    mut pk: PkWriter,
+    cc: u64,
+    llx: i64, lly: i64, urx: i64, ury: i64,
+    w_in: i64, h_in: i64,
+    raw_bm: [u8],
+) {
+    let width = w_in
+    let height = h_in
+    let hoff = -llx
+    let voff = ury - 2
+    let _ = lly
+    let _ = urx
+    let bytes_wide = ((width + 7) / 8).to_u64()
+    let bm_size = bytes_wide * height.to_u64()
+    let copy_n = if bm_size <= raw_bm.len { bm_size } else { raw_bm.len }
+    let buf: Vec<u8> = Vec.with_capacity(bm_size + bytes_wide + 2)
+    if copy_n > 0 { buf.push_bytes(raw_bm[..copy_n]) }
+    let pad = bm_size + bytes_wide + 2 - copy_n
+    let pi: u64 = 0
+    while pi < pad { buf.push(0); pi += 1 }
+    if width > 0 && (width % 8) != 0 {
+        let masks: [u8; 9] = [0, 1, 3, 7, 15, 31, 63, 127, 255]
+        let mask = ~masks[(8 - (width % 8)).to_u64()]
+        let p = bytes_wide - 1
+        while p < bm_size { buf[p] = buf[p] & mask; p += bytes_wide }
+    }
+
+    // Trim top
+    let start_off: u64 = 0
+    let end_off = bm_size
+    let skip_top: i64 = 0
+    let empty = false
+    loop {
+        if start_off >= end_off {
+            width = 0; height = 0; hoff = 0; voff = 0; empty = true; break
+        }
+        let m: u8 = 0
+        let p = start_off
+        while p < start_off + bytes_wide { m = m | buf[p]; p += 1 }
+        if m != 0 { break }
+        skip_top += 1; start_off += bytes_wide
+    }
+    let skip: i64 = 0
+    if !empty {
+        height -= skip_top; voff -= skip_top
+        // Trim bottom
+        let skip_bot: i64 = 0
+        loop {
+            let m: u8 = 0
+            let p = end_off - bytes_wide
+            while p < end_off { m = m | buf[p]; p += 1 }
+            if m != 0 { break }
+            skip_bot += 1; end_off -= bytes_wide
+        }
+        height -= skip_bot
+        // Trim right
+        width -= 1
+        loop {
+            let m: u8 = 0
+            let p = start_off + (width / 8).to_u64()
+            while p < end_off { m = m | buf[p]; p += bytes_wide }
+            if (m & (0x80u8 >> (width % 8).to_u8())) != 0 { break }
+            width -= 1
+        }
+        width += 1
+        // Trim left
+        let skip_l: i64 = 0
+        loop {
+            let m: u8 = 0
+            let p = start_off + (skip_l / 8).to_u64()
+            while p < end_off { m = m | buf[p]; p += bytes_wide }
+            if (m & (0x80u8 >> (skip_l % 8).to_u8())) != 0 { break }
+            skip_l += 1
+        }
+        width -= skip_l; hoff -= skip_l
+        start_off += (skip_l / 8).to_u64()
+        skip = skip_l % 8
+    }
+
+    let flag: u8 = 14u8 << 4
+    let payload: Vec<u8> = []
+    if height > 0 {
+        let (ok_rll, rf, rp) = pk_rll_pack(buf, start_off, end_off, width, height, skip, bytes_wide)
+        if ok_rll { flag = rf; payload = rp }
+        else {
+            let (bf, bp) = pk_bm_pack(buf, start_off, end_off, width, skip, bytes_wide)
+            flag = bf; payload = bp
+        }
+    }
+
+    if cc >= 256 || pk.tfm.width_index[cc] == 0 { return }
+    let tfm_wid = pk.tfm.tfm_widths[pk.tfm.width_index[cc].to_u64()]
+    let char_w = (tfm_wid.to_f64() / 1048576.0 * pk.tfm.design.to_f64() / 1048576.0 * pk.dpi.to_f64() / 72.27).to_f32().to_f64()
+    let dm = (char_w + 0.5).to_i64() - (if char_w < -0.5 { 1 } else { 0 })
+    let pk_len = payload.len().to_i64()
+
+    if pk_len + 8 < 1024 && tfm_wid < 16777216 && dm >= 0 && dm < 256
+        && width < 256 && height < 256 && hoff >= -128 && hoff < 128 && voff >= -128 && voff < 128
+    {
+        pk.out.push(flag | (((pk_len + 8) >> 8).to_u8()))
+        pk.out.push(((pk_len + 8) & 0xFF).to_u8())
+        pk.out.push(cc.to_u8())
+        pk.out.push(((tfm_wid >> 16) & 0xFF).to_u8())
+        pk.out.push(((tfm_wid >> 8) & 0xFF).to_u8())
+        pk.out.push((tfm_wid & 0xFF).to_u8())
+        pk.out.push((dm & 0xFF).to_u8())
+        pk.out.push((width & 0xFF).to_u8())
+        pk.out.push((height & 0xFF).to_u8())
+        pk.out.push((hoff & 0xFF).to_u8())
+        pk.out.push((voff & 0xFF).to_u8())
+    } else if pk_len + 13 < 3 * 65536 && tfm_wid < 16777216 && dm >= 0 && dm < 65536
+        && width < 65536 && height < 65536 && hoff >= -65536 && hoff < 65536 && voff >= -65536 && voff < 65536
+    {
+        pk.out.push(flag | 4 | (((pk_len + 13) >> 16).to_u8()))
+        tfm_be16(mut pk.out, (pk_len + 13).to_u64())
+        pk.out.push(cc.to_u8())
+        pk.out.push(((tfm_wid >> 16) & 0xFF).to_u8())
+        pk.out.push(((tfm_wid >> 8) & 0xFF).to_u8())
+        pk.out.push((tfm_wid & 0xFF).to_u8())
+        tfm_be16(mut pk.out, dm.to_u64())
+        tfm_be16(mut pk.out, width.to_u64())
+        tfm_be16(mut pk.out, height.to_u64())
+        tfm_be16(mut pk.out, hoff.to_u64())
+        tfm_be16(mut pk.out, voff.to_u64())
+    } else {
+        pk.out.push(flag | 7)
+        tfm_be32(mut pk.out, (pk_len + 28).to_u64())
+        tfm_be32(mut pk.out, cc)
+        tfm_be32(mut pk.out, tfm_wid.to_u64())
+        let dx = (char_w * 65536.0 + 0.5).to_i64() - (if char_w < -0.5 { 1 } else { 0 })
+        tfm_be32(mut pk.out, dx.to_u64())
+        tfm_be32(mut pk.out, 0)
+        tfm_be32(mut pk.out, width.to_u64())
+        tfm_be32(mut pk.out, height.to_u64())
+        tfm_be32(mut pk.out, hoff.to_u64())
+        tfm_be32(mut pk.out, voff.to_u64())
+    }
+    pk.out.push_bytes(payload)
+}
+
+pub fn PkWriter.finish(mut pk: PkWriter) -> Vec<u8> {
+    pk.out.push(245) // PK_POST
+    while (pk.out.len() % 4) != 0 { pk.out.push(246) } // PK_NOP
+    pk.out.clone()
+}

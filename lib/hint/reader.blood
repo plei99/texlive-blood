@@ -1,0 +1,1913 @@
+/// Binary HINT 2.2 reader, structural checker, and ASCII long-format stretcher (`histretch`).
+namespace hint
+
+@derive(Copy)
+pub struct StretchOpts {
+    pub option_utf8: bool = false
+    pub option_hex: bool = false
+    /// When `false`, validates the file without building the ASCII text output.
+    pub emit_text: bool = true
+    /// When `true`, copies auxiliary section bytes (3..=max_section_no) into `aux`.
+    pub extract_aux: bool = false
+}
+
+pub struct AuxSection {
+    pub section_no: u16
+    pub file_name: str
+    pub data: Vec<u8>
+}
+
+pub struct StretchResult {
+    pub text: Vec<u8>
+    pub logs: Vec<str>
+    pub aux: Vec<AuxSection>
+}
+
+/// Binary HINT 2.2 reader holding the parsed directory, decompressed section buffers,
+/// definition metadata, and active read cursor.
+pub struct Reader {
+    pub raw: Vec<u8> = []
+    pub dir: Vec<DirEntry> = []
+    pub max_section_no: u16 = 0
+    pub section_no: u16 = 0
+    pub pos: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub in_decompressed: bool = false
+    pub max_ref: [i32; 32] = MAX_DEFAULT
+    pub max_outline: i32 = -1
+    pub def_bits: [u32; 256] = [0; 256]
+    pub labels: Vec<Label> = []
+    pub first_label: i32 = -1
+    pub outline_no: i32 = -1
+    pub range_pos: Vec<RangePos> = []
+    pub next_range: u64 = 1
+    pub max_range: u64 = 1
+    pub color_def_0: [u32; 12] = COLOR_DEFAULT_0
+    pub first_color: bool = true
+    pub node_sizes: [i8; 256] = DEFAULT_NODE_SIZE
+    pub font_names: Vec<str> = []
+    pub nesting: i32 = 0
+    pub opts: StretchOpts = StretchOpts {}
+    pub out: Vec<u8> = []
+    pub logs: Vec<str> = []
+}
+
+/// Opens and validates the banner and directory of a binary `.hnt` buffer.
+pub fn Reader.open(data: [u8], opts: StretchOpts) -> Reader fails { HintError } {
+    let raw: Vec<u8> = []
+    raw.push_bytes(data)
+    let r = Reader { raw: move raw, end: data.len, opts }
+    r.read_banner_and_directory()?
+    r
+}
+
+/// Stretches a binary `.hnt` buffer to long ASCII `.hint` format (matching `histretch`).
+pub fn stretch(data: [u8], opts: StretchOpts) -> StretchResult fails { HintError } {
+    let r = Reader.open(data, opts)?
+    if r.opts.emit_text {
+        let banner = "HINT $VERSION_STRING created by stretch\n"
+        if banner.len() > MAX_BANNER { r.fail_err("Banner too big")? }
+        r.out.push_str(banner)
+    }
+    r.write_directory()
+    r.read_definition_section()?
+    r.write_content_section()?
+    let aux: Vec<AuxSection> = []
+    if r.opts.extract_aux && r.max_section_no >= 3 {
+        for i in 3u16..(r.max_section_no + 1) {
+            r.select_section(i)?
+            let bytes: Vec<u8> = []
+            if r.in_decompressed {
+                bytes.push_bytes(r.dir[i.to_u64()].data)
+            } else {
+                bytes.push_bytes(r.raw[r.start..r.end])
+            }
+            aux.push(AuxSection {
+                section_no: i
+                file_name: r.dir[i.to_u64()].file_name.clone()
+                data: move bytes
+            })
+        }
+    }
+    StretchResult { text: move r.out, logs: move r.logs, aux: move aux }
+}
+
+/// Validates a binary `.hnt` buffer without generating ASCII output.
+pub fn check(data: [u8]) -> Vec<str> fails { HintError } {
+    let res = stretch(data, StretchOpts { emit_text: false, extract_aux: false })?
+    res.logs
+}
+
+fn Reader.fail_err(r: Reader, msg: str) fails { HintError } {
+    fail HintError { msg: msg.clone(), logs: r.logs.clone(), partial: r.out.clone() }
+}
+
+fn Reader.check_range(r: Reader, name: str, val: i64, lo: i64, hi: i64) fails { HintError } {
+    if val < lo || val > hi {
+        r.fail_err("$name $val out of range [$lo - $hi]")?
+    }
+}
+
+fn Reader.check_ref_range(r: Reader, k: u8, n: i64) fails { HintError } {
+    let mx = r.max_ref[k.to_u64()].to_i64()
+    if n > mx {
+        r.fail_err("Reference $n to ${DEFINITION_NAME[k.to_u64()]} out of range [0 - $mx]")?
+    }
+}
+
+fn Reader.set_dbit(mut r: Reader, n: u32, k: u8) {
+    if n <= 0xFF {
+        let idx = ((n >> 5).to_u64() << 5) | k.to_u64()
+        r.def_bits[idx] = r.def_bits[idx] | (1u32 << (n & 31))
+    }
+}
+
+fn Reader.get_dbit(r: Reader, n: u32, k: u8) -> bool {
+    if n > 0xFF { return true }
+    let idx = ((n >> 5).to_u64() << 5) | k.to_u64()
+    ((r.def_bits[idx] >> (n & 31)) & 1) != 0
+}
+
+fn Reader.check_ref(r: Reader, k: u8, n: u32) fails { HintError } {
+    r.check_ref_range(k, n.to_i64())?
+    if !r.get_dbit(n, k) {
+        r.fail_err("Reference $n to ${DEFINITION_NAME[k.to_u64()]} before definition")?
+    }
+}
+
+// --- Low-level byte reading over active section ---
+
+@inline(always)
+fn Reader.cur_slice(r: Reader) -> [u8] {
+    if r.in_decompressed {
+        r.dir[r.section_no.to_u64()].data
+    } else {
+        r.raw
+    }
+}
+
+@inline(always)
+fn Reader.rel_pos(r: Reader) -> u64 { r.pos - r.start }
+
+@inline(always)
+fn Reader.peek_u8(r: Reader) -> u8 fails { HintError } {
+    if r.pos >= r.end {
+        r.fail_err("HGET overrun in section ${r.section_no} at 0x${hex_str(r.rel_pos())}\n")?
+    }
+    r.cur_slice()[r.pos]
+}
+
+@inline(always)
+fn Reader.get_u8(mut r: Reader) -> u8 fails { HintError } {
+    if r.pos >= r.end {
+        r.fail_err("HGET overrun in section ${r.section_no} at 0x${hex_str(r.rel_pos())}\n")?
+    }
+    let v = r.cur_slice()[r.pos]
+    r.pos += 1
+    v
+}
+
+@inline(always)
+fn Reader.get_u16(mut r: Reader) -> u32 fails { HintError } {
+    if r.pos + 2 > r.end {
+        r.pos += 2
+        r.fail_err("HGET overrun in section ${r.section_no} at 0x${hex_str(r.rel_pos())}\n")?
+    }
+    let s = r.cur_slice()
+    let v = (s[r.pos].to_u32() << 8) | s[r.pos + 1].to_u32()
+    r.pos += 2
+    v
+}
+
+@inline(always)
+fn Reader.get_u24(mut r: Reader) -> u32 fails { HintError } {
+    if r.pos + 3 > r.end {
+        r.pos += 3
+        r.fail_err("HGET overrun in section ${r.section_no} at 0x${hex_str(r.rel_pos())}\n")?
+    }
+    let s = r.cur_slice()
+    let v = (s[r.pos].to_u32() << 16) | (s[r.pos + 1].to_u32() << 8) | s[r.pos + 2].to_u32()
+    r.pos += 3
+    v
+}
+
+@inline(always)
+fn Reader.get_u32(mut r: Reader) -> u32 fails { HintError } {
+    if r.pos + 4 > r.end {
+        r.pos += 4
+        r.fail_err("HGET overrun in section ${r.section_no} at 0x${hex_str(r.rel_pos())}\n")?
+    }
+    let s = r.cur_slice()
+    let v = (s[r.pos].to_u32() << 24) | (s[r.pos + 1].to_u32() << 16)
+        | (s[r.pos + 2].to_u32() << 8) | s[r.pos + 3].to_u32()
+    r.pos += 4
+    v
+}
+
+@inline(always)
+fn Reader.get_i32(mut r: Reader) -> i32 fails { HintError } {
+    r.get_u32()?.to_i32()
+}
+
+@inline(always)
+fn Reader.get_float32(mut r: Reader) -> f32 fails { HintError } {
+    std.f32.from_bits(r.get_u32()?)
+}
+
+fn Reader.get_n(mut r: Reader, info: u8) -> u32 fails { HintError } {
+    if info == 1 { r.get_u8()?.to_u32() }
+    else if info == 2 { r.get_u16()? }
+    else if info == 3 { r.get_u24()? }
+    else if info == 4 { r.get_u32()? }
+    else { 0 }
+}
+
+fn Reader.get_string(mut r: Reader) -> str fails { HintError } {
+    let start = r.pos
+    let buf: Vec<u8> = []
+    while r.pos < r.end {
+        let c = r.cur_slice()[r.pos]
+        if c == 0 {
+            r.pos += 1
+            return std.text.from_utf8_lossy(buf)
+        }
+        r.check_range("String character", c.to_i64(), 0x20, 0x7E)?
+        buf.push(c)
+        r.pos += 1
+    }
+    r.pos += 1
+    let _ = start
+    std.text.from_utf8_lossy(buf)
+}
+
+fn Reader.get_utf8_cont(mut r: Reader) -> u32 fails { HintError } {
+    let b = r.get_u8()?
+    if (b & 0xC0) != 0x80 {
+        let hx_pos = hex_str(r.rel_pos() - 1)
+        let hx_b: Vec<u8> = []
+        push_hex_upper(mut hx_b, b.to_u64(), 2)
+        let bs = std.text.from_utf8_lossy(hx_b)
+        r.fail_err("UTF8 continuation byte expected at 0x$hx_pos got 0x$bs\n")?
+    }
+    (b & 0x3F).to_u32()
+}
+
+fn Reader.get_utf8(mut r: Reader) -> u32 fails { HintError } {
+    let a = r.get_u8()?
+    if a < 0x80 { return a.to_u32() }
+    if (a & 0xE0) == 0xC0 {
+        let b = r.get_utf8_cont()?
+        return ((a & 0x1F).to_u32() << 6) + b
+    }
+    if (a & 0xF0) == 0xE0 {
+        let b = r.get_utf8_cont()?
+        let c = r.get_utf8_cont()?
+        return ((a & 0x0F).to_u32() << 12) + (b << 6) + c
+    }
+    if (a & 0xF8) == 0xF0 {
+        let b = r.get_utf8_cont()?
+        let c = r.get_utf8_cont()?
+        let d = r.get_utf8_cont()?
+        return ((a & 0x07).to_u32() << 18) + (b << 12) + (c << 6) + d
+    }
+    r.fail_err("UTF8 byte sequence expected")?
+    0
+}
+
+fn Reader.read_open_tag(mut r: Reader) -> (u8, u32) fails { HintError } {
+    let node_pos = r.rel_pos().to_u32()
+    if r.pos >= r.end {
+        r.fail_err("Attempt to read a start byte at the end of the section")?
+    }
+    let a = r.get_u8()?
+    (a, node_pos)
+}
+
+fn Reader.read_close_tag(mut r: Reader, a: u8, node_pos: u32) fails { HintError } {
+    let z = r.get_u8()?
+    if a != z {
+        let na = CONTENT_NAME[tag_kind(a).to_u64()]
+        let ia = tag_info(a)
+        let nz = CONTENT_NAME[tag_kind(z).to_u64()]
+        let iz = tag_info(z)
+        let p1 = hex_str(node_pos.to_u64())
+        let p2 = hex_str(r.rel_pos() - 1)
+        r.fail_err("Tag mismatch [$na,$ia]!=[$nz,$iz] at 0x$p1 to 0x$p2\n")?
+    }
+}
+
+fn Reader.tag_err(r: Reader, a: u8) fails { HintError } {
+    let nm = CONTENT_NAME[tag_kind(a).to_u64()]
+    let inf = tag_info(a)
+    let p = hex_str(r.rel_pos())
+    r.fail_err("Unknown tag [$nm,$inf] at 0x$p\n")?
+}
+
+// --- Banner, Directory, Section Selection & Decompression ---
+
+fn Reader.read_banner_and_directory(mut r: Reader) fails { HintError } {
+    let bstart = r.pos
+    while (r.pos - bstart) < MAX_BANNER && r.pos < r.end {
+        let c = r.get_u8()?
+        if c == '\n' { break }
+    }
+    let banner_end = r.pos
+    if !check_banner(r.raw[bstart..banner_end], "hint", mut r.logs) {
+        r.fail_err("Invalid banner")?
+    }
+    // Read root directory entry
+    let root = r.read_entry()?
+    root.pos = r.rel_pos()
+    r.max_section_no = root.section_no
+    root.section_no = 0
+    if r.max_section_no < 2 {
+        r.fail_err("Sections 0, 1, and 2 are mandatory")?
+    }
+    let entries = r.max_section_no.to_u32() + 1
+    r.check_range("Directory entries", entries.to_i64(), 3, 0x10000)?
+    r.dir = []
+    for i in 0..entries { r.dir.push(DirEntry { section_no: i.to_u16() }) }
+    r.dir[0] = move root
+    // Read section 0 entries
+    r.select_section(0)?
+    for i in 1u64..(r.max_section_no.to_u64() + 1) {
+        let e = r.read_entry()?
+        e.pos = r.dir[i - 1].pos + r.dir[i - 1].size.to_u64()
+        r.dir[i] = move e
+    }
+}
+
+fn Reader.read_entry(mut r: Reader) -> DirEntry fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    if tag_kind(a) != 0 { r.tag_err(a)? }
+    let info = tag_info(a)
+    let sec = r.get_u16()?.to_u16()
+    let sz: u32 = 0
+    let xsz: u32 = 0
+    let w = info & 3
+    if (info & 4) != 0 {
+        if w == 0 { sz = r.get_u8()?.to_u32(); xsz = r.get_u8()?.to_u32() }
+        else if w == 1 { sz = r.get_u16()?; xsz = r.get_u16()? }
+        else if w == 2 { sz = r.get_u24()?; xsz = r.get_u24()? }
+        else { sz = r.get_u32()?; xsz = r.get_u32()? }
+    } else {
+        if w == 0 { sz = r.get_u8()?.to_u32() }
+        else if w == 1 { sz = r.get_u16()? }
+        else if w == 2 { sz = r.get_u24()? }
+        else { sz = r.get_u32()? }
+    }
+    let fname = r.get_string()?
+    r.read_close_tag(a, node_pos)?
+    DirEntry { section_no: sec, size: sz, xsize: xsz, file_name: move fname }
+}
+
+pub fn Reader.select_section(mut r: Reader, n: u16) fails { HintError } {
+    r.check_range("Section number", n.to_i64(), 0, r.max_section_no.to_i64())?
+    r.section_no = n
+    let nu = n.to_u64()
+    if r.dir[nu].xsize > 0 && !r.dir[nu].data.is_empty() {
+        r.in_decompressed = true
+        r.start = 0
+        r.pos = 0
+        r.end = r.dir[nu].xsize.to_u64()
+        return
+    }
+    let sec_start = r.dir[nu].pos
+    let sec_end = sec_start + r.dir[nu].size.to_u64()
+    if sec_end > r.raw.len() {
+        r.fail_err("HGET overrun in section $n at 0x${hex_str(r.raw.len() - sec_start)}\n")?
+    }
+    if r.dir[nu].xsize > 0 {
+        let inf = flate.inflate(r.raw[sec_start..sec_end])
+        if inf.ending != .Whole {
+            r.fail_err("Unable to complete decompression: (null)")?
+        }
+        if inf.used != (sec_end - sec_start) {
+            r.fail_err("Decompression missed input data")?
+        }
+        if inf.data.len().to_u32() != r.dir[nu].xsize {
+            let got = hex_str(inf.data.len())
+            let exp = hex_str(r.dir[nu].xsize.to_u64())
+            r.fail_err("Decompression output size mismatch 0x$got != 0x$exp")?
+        }
+        r.dir[nu].data = move inf.data
+        r.in_decompressed = true
+        r.start = 0
+        r.pos = 0
+        r.end = r.dir[nu].xsize.to_u64()
+    } else {
+        r.in_decompressed = false
+        r.start = sec_start
+        r.pos = sec_start
+        r.end = sec_end
+    }
+}
+
+// --- ASCII output helpers ---
+
+@inline(always) fn Reader.wc(mut r: Reader, c: u8) { if r.opts.emit_text { r.out.push(c) } }
+@inline(always) fn Reader.ws(mut r: Reader, s: str) { if r.opts.emit_text { r.out.push_str(s) } }
+
+fn Reader.write_nesting(mut r: Reader) {
+    if !r.opts.emit_text { return }
+    r.out.push('\n')
+    let n = r.nesting
+    if n > 0 {
+        for _ in 0..n.to_u64() { r.out.push(' ') }
+    }
+}
+
+fn Reader.write_start(mut r: Reader) {
+    r.write_nesting()
+    r.wc('<')
+    r.nesting += 1
+}
+
+fn Reader.write_end(mut r: Reader) {
+    r.nesting -= 1
+    r.wc('>')
+    if r.section_no == 2 {
+        if r.nesting == 0 { r.write_range() }
+        r.write_label()
+    }
+}
+
+fn Reader.write_comment(mut r: Reader, s: str) {
+    if !r.opts.emit_text || s.is_empty() { return }
+    r.out.push_str(" (")
+    let b: [u8] = s
+    for i in 0..b.len {
+        let c = b[i]
+        if c == '(' || c == ')' { r.out.push('_') }
+        else if c == '\n' { r.out.push_str("\n(") }
+        else { r.out.push(c) }
+    }
+    r.out.push(')')
+}
+
+fn Reader.write_ref(mut r: Reader, n: i64) {
+    if !r.opts.emit_text { return }
+    r.out.push_str(" *")
+    push_i64(mut r.out, n)
+}
+
+fn Reader.write_ref_node(mut r: Reader, k: u8, n: u8) {
+    r.write_start()
+    r.ws(CONTENT_NAME[k.to_u64()])
+    r.write_ref(n.to_i64())
+    r.write_end()
+}
+
+fn Reader.write_signed(mut r: Reader, v: i32) {
+    if !r.opts.emit_text { return }
+    if v < 0 {
+        r.out.push_str(" -")
+        push_i64(mut r.out, -v.to_i64())
+    } else {
+        r.out.push_str(" +")
+        push_i64(mut r.out, v.to_i64())
+    }
+}
+
+fn Reader.write_string(mut r: Reader, s: str) {
+    if !r.opts.emit_text { return }
+    r.out.push(' ')
+    r.out.push('\'')
+    let b: [u8] = s
+    for i in 0..b.len {
+        let c = b[i]
+        if c == '\'' { r.out.push('\'') }
+        r.out.push(c)
+    }
+    r.out.push('\'')
+}
+
+fn Reader.write_utf8(mut r: Reader, c: u32) -> i32 fails { HintError } {
+    if c < 0x80 {
+        r.wc(c.to_u8())
+        return 1
+    } else if c < 0x800 {
+        r.wc((0xC0 | (c >> 6)).to_u8())
+        r.wc((0x80 | (c & 0x3F)).to_u8())
+        return 2
+    } else if c < 0x10000 {
+        r.wc((0xE0 | (c >> 12)).to_u8())
+        r.wc((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        r.wc((0x80 | (c & 0x3F)).to_u8())
+        return 3
+    } else if c < 0x200000 {
+        r.wc((0xF0 | (c >> 18)).to_u8())
+        r.wc((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        r.wc((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        r.wc((0x80 | (c & 0x3F)).to_u8())
+        return 4
+    } else {
+        r.check_range("character code", c.to_i64(), 0, 0x1FFFFF)?
+        return 0
+    }
+}
+
+fn Reader.write_charcode(mut r: Reader, c: u32) fails { HintError } {
+    if !r.opts.emit_text {
+        if c >= 0x200000 { r.check_range("character code", c.to_i64(), 0, 0x1FFFFF)? }
+        return
+    }
+    if c < 0x20 {
+        if r.opts.option_hex {
+            r.out.push_str(" 0x")
+            push_hex_upper(mut r.out, c.to_u64(), 2)
+        } else {
+            r.out.push(' ')
+            push_u64(mut r.out, c.to_u64())
+        }
+    } else if c == '\'' {
+        r.out.push_str(" ''''")
+    } else if c <= 0x7E {
+        r.out.push_str(" '")
+        r.out.push(c.to_u8())
+        r.out.push('\'')
+    } else if r.opts.option_utf8 {
+        r.out.push_str(" '")
+        let _ = r.write_utf8(c)?
+        r.out.push('\'')
+    } else if r.opts.option_hex {
+        r.out.push_str(" 0x")
+        push_hex_upper(mut r.out, c.to_u64(), 4)
+    } else {
+        r.out.push(' ')
+        push_u64(mut r.out, c.to_u64())
+    }
+}
+
+fn Reader.write_glyph(mut r: Reader, g: Glyph) fails { HintError } {
+    r.write_charcode(g.c)?
+    r.write_ref(g.f.to_i64())
+    let fu = g.f.to_u64()
+    if fu < r.font_names.len() && !r.font_names[fu].is_empty() {
+        r.write_comment(r.font_names[fu].clone())
+    }
+}
+
+fn Reader.write_float64(mut r: Reader, d: f64, suffix: bool) {
+    if r.opts.emit_text { push_float64(mut r.out, d, suffix) }
+}
+
+fn Reader.write_dimension(mut r: Reader, d: i32) {
+    if r.opts.emit_text {
+        push_float64(mut r.out, d.to_f64() / ONE.to_f64(), false)
+        r.out.push_str("pt")
+    }
+}
+
+fn Reader.write_xdimen(mut r: Reader, x: Xdimen) {
+    r.write_dimension(x.w)
+    if x.h != 0.0 { r.write_float64(x.h.to_f64(), true); r.wc('h') }
+    if x.v != 0.0 { r.write_float64(x.v.to_f64(), true); r.wc('v') }
+}
+
+fn Reader.write_xdimen_node(mut r: Reader, x: Xdimen) {
+    r.write_start()
+    r.ws("xdimen")
+    r.write_xdimen(x)
+    r.write_end()
+}
+
+fn Reader.write_order(mut r: Reader, o: u8) fails { HintError } {
+    if o == 0 { r.ws("pt") }
+    else if o == 1 { r.ws("fil") }
+    else if o == 2 { r.ws("fill") }
+    else if o == 3 { r.ws("filll") }
+    else { r.fail_err("Illegal order $o")? }
+}
+
+fn Reader.write_stretch(mut r: Reader, s: Stretch) fails { HintError } {
+    r.write_float64(s.f, false)
+    r.write_order(s.o)?
+}
+
+fn Reader.write_plus(mut r: Reader, p: Stretch) fails { HintError } {
+    if p.f != 0.0 { r.ws(" plus"); r.write_stretch(p)? }
+}
+
+fn Reader.write_minus(mut r: Reader, m: Stretch) fails { HintError } {
+    if m.f != 0.0 { r.ws(" minus"); r.write_stretch(m)? }
+}
+
+fn Reader.write_rule_dim(mut r: Reader, d: i32, c: u8) {
+    if d == RUNNING_DIMEN { r.wc(' '); r.wc(c) } else { r.write_dimension(d) }
+}
+
+fn Reader.write_rule(mut r: Reader, rl: Rule) {
+    r.write_rule_dim(rl.h, '|')
+    r.write_rule_dim(rl.d, '|')
+    r.write_rule_dim(rl.w, '_')
+}
+
+fn Reader.write_kern(mut r: Reader, k: Kern) {
+    if k.explicit { r.ws(" !") }
+    if k.d.h == 0.0 && k.d.v == 0.0 && k.d.w == 0 { r.write_ref(ZERO_DIMEN_NO.to_i64()) }
+    else { r.write_xdimen(k.d) }
+}
+
+fn Reader.write_glue(mut r: Reader, g: Glue) fails { HintError } {
+    r.write_xdimen(g.w)
+    r.write_plus(g.p)?
+    r.write_minus(g.m)?
+}
+
+fn Reader.write_glue_node(mut r: Reader, g: Glue) fails { HintError } {
+    if g.is_zero() { r.write_ref_node(KIND_GLUE, ZERO_SKIP_NO) }
+    else { r.write_start(); r.ws("glue"); r.write_glue(g)?; r.write_end() }
+}
+
+fn Reader.write_txt_cc(mut r: Reader, c: u32) -> i32 fails { HintError } {
+    if c < 0x20 {
+        let before = r.out.len()
+        r.ws("\\C")
+        if r.opts.emit_text { push_u64(mut r.out, c.to_u64()) }
+        r.wc('\\')
+        return (r.out.len() - before).to_i32()
+    }
+    if c == '\\' { r.ws("\\\\"); return 2 }
+    if c == '"' { r.ws("\\\""); return 2 }
+    if c == '<' { r.ws("\\<"); return 2 }
+    if c == '>' { r.ws("\\>"); return 2 }
+    if c == ' ' { r.ws("\\ "); return 2 }
+    if c == '-' { r.ws("\\-"); return 2 }
+    if r.opts.option_utf8 {
+        return r.write_utf8(c)?
+    }
+    let before = r.out.len()
+    r.ws("\\C")
+    if r.opts.emit_text { push_u64(mut r.out, c.to_u64()) }
+    r.wc('\\')
+    (r.out.len() - before).to_i32()
+}
+
+fn Reader.write_box(mut r: Reader, b: BoxSpec) fails { HintError } {
+    r.write_dimension(b.h)
+    r.write_dimension(b.d)
+    r.write_dimension(b.w)
+    if b.a != 0 { r.ws(" shifted"); r.write_dimension(b.a) }
+    if b.r != 0.0 && b.s != 0 {
+        if b.s > 0 { r.ws(" plus") } else { r.ws(" minus") }
+        r.write_float64(b.r.to_f64(), false)
+        r.write_order(b.o)?
+    }
+    r.write_list(b.l)?
+}
+
+fn Reader.write_ligature(mut r: Reader, l: Lig) fails { HintError } {
+    let saved_pos = r.pos
+    r.write_ref(l.f.to_i64())
+    r.pos = r.start + l.l.pos.to_u64()
+    let end_p = r.start + l.l.pos.to_u64() + l.l.size.to_u64()
+    let first_c = r.get_utf8()?
+    r.write_charcode(first_c)?
+    r.ws(" \"")
+    while r.pos < end_p {
+        let ch = r.get_utf8()?
+        let _ = r.write_txt_cc(ch)?
+    }
+    r.wc('"')
+    r.pos = saved_pos
+}
+
+fn Reader.write_disc(mut r: Reader, d: Disc) fails { HintError } {
+    if d.x { r.ws(" !") }
+    if d.r != 0 {
+        r.wc(' ')
+        if r.opts.emit_text { push_u64(mut r.out, d.r.to_u64()) }
+    }
+    if d.p.size != 0 || d.q.size != 0 { r.write_list(d.p)? }
+    if d.q.size != 0 { r.write_list(d.q)? }
+}
+
+fn Reader.write_disc_node(mut r: Reader, d: Disc) fails { HintError } {
+    r.write_start()
+    r.ws("disc")
+    r.write_disc(d)?
+    r.write_end()
+}
+
+fn Reader.write_image(mut r: Reader, x: ImageSpec) fails { HintError } {
+    r.check_range("Section number", x.n.to_i64(), 3, r.max_section_no.to_i64())?
+    r.wc(' ')
+    if r.opts.emit_text { push_u64(mut r.out, x.n.to_u64()) }
+    if x.a != 0.0 { r.write_float64(x.a.to_f64(), false) }
+    if x.wr != 0 {
+        r.ws(" width *")
+        if r.opts.emit_text { push_u64(mut r.out, x.wr.to_u64()) }
+    } else if x.w.w != 0 || x.w.h != 0.0 || x.w.v != 0.0 {
+        r.ws(" width")
+        r.write_xdimen(x.w)
+    }
+    if x.hr != 0 {
+        r.ws(" height *")
+        if r.opts.emit_text { push_u64(mut r.out, x.hr.to_u64()) }
+    } else if x.h.w != 0 || x.h.h != 0.0 || x.h.v != 0.0 {
+        r.ws(" height")
+        r.write_xdimen(x.h)
+    }
+}
+
+fn Reader.write_label(mut r: Reader) {
+    let cur = r.rel_pos().to_u32()
+    while r.first_label >= 0 && cur >= r.labels[r.first_label.to_u64()].pos {
+        let idx = r.first_label
+        let t = r.labels[idx.to_u64()]
+        r.write_start()
+        r.ws("label *")
+        if r.opts.emit_text { push_i64(mut r.out, idx.to_i64()) }
+        if t.where == LABEL_TOP { r.ws(" top") }
+        else if t.where == LABEL_BOT { r.ws(" bot") }
+        r.nesting -= 1
+        r.wc('>')
+        r.first_label = t.next
+    }
+}
+
+fn Reader.sort_labels(mut r: Reader) {
+    if r.max_ref[KIND_LABEL.to_u64()] < 0 { r.first_label = -1; return }
+    let fl = r.max_ref[KIND_LABEL.to_u64()]
+    while fl >= 0 && r.labels[fl.to_u64()].where == LABEL_UNDEF { fl -= 1 }
+    r.first_label = fl
+    if fl < 0 { return }
+    r.labels[fl.to_u64()].next = -1
+    let i = fl - 1
+    while i >= 0 {
+        if r.labels[i.to_u64()].where != LABEL_UNDEF {
+            let p = r.labels[i.to_u64()].pos
+            if r.labels[r.first_label.to_u64()].pos >= p {
+                r.labels[i.to_u64()].next = r.first_label
+                r.first_label = i
+            } else {
+                let j = r.first_label
+                while r.labels[j.to_u64()].next >= 0 && r.labels[r.labels[j.to_u64()].next.to_u64()].pos < p {
+                    j = r.labels[j.to_u64()].next
+                }
+                r.labels[i.to_u64()].next = r.labels[j.to_u64()].next
+                r.labels[j.to_u64()].next = i
+            }
+        }
+        i -= 1
+    }
+}
+
+fn Reader.write_range(mut r: Reader) {
+    let p = r.rel_pos().to_u32()
+    while r.next_range < r.max_range && r.range_pos[r.next_range].pos <= p {
+        let rp = r.range_pos[r.next_range]
+        r.write_start()
+        r.ws("range *")
+        if r.opts.emit_text { push_u64(mut r.out, rp.pg.to_u64()) }
+        if rp.on { r.ws(" on") } else { r.ws(" off") }
+        r.nesting -= 1
+        r.wc('>')
+        r.next_range += 1
+    }
+}
+
+fn Reader.sort_ranges(mut r: Reader) {
+    // Insertion sort range_pos[1..next_range] by pos (stable).
+    for i in 2u64..r.next_range {
+        let t = r.range_pos[i]
+        let j = i
+        while j > 1 && t.pos < r.range_pos[j - 1].pos {
+            r.range_pos[j] = r.range_pos[j - 1]
+            j -= 1
+        }
+        r.range_pos[j] = t
+    }
+    r.max_range = r.next_range
+    r.next_range = 1
+}
+
+fn Reader.write_link(mut r: Reader, n: u32, c: u32, on: bool) fails { HintError } {
+    r.check_ref_range(KIND_LABEL, n.to_i64())?
+    if r.labels[n.to_u64()].where == LABEL_UNDEF {
+        r.logs.push("HINT WARNING: Link to an undefined label $n\n")
+    }
+    r.write_ref(n.to_i64())
+    if on { r.ws(" on") } else { r.ws(" off") }
+    if (on && c != 1) || (!on && c != 0xFF) {
+        r.check_ref_range(KIND_COLOR, c.to_i64())?
+        r.write_ref(c.to_i64())
+    }
+}
+
+fn Reader.write_directory(mut r: Reader) {
+    r.section_no = 0
+    r.ws("<directory ")
+    if r.opts.emit_text { push_u64(mut r.out, r.max_section_no.to_u64()) }
+    if r.max_section_no >= 3 {
+        for i in 3u64..(r.max_section_no.to_u64() + 1) {
+            r.write_start()
+            r.ws("section ")
+            if r.opts.emit_text { push_u64(mut r.out, r.dir[i].section_no.to_u64()) }
+            r.write_string(r.dir[i].file_name.clone())
+            r.write_end()
+        }
+    }
+    r.ws("\n>\n")
+}
+
+fn Reader.write_max_definitions(mut r: Reader) {
+    r.write_start()
+    r.ws("max")
+    for k in 0u8..32 {
+        let ku = k.to_u64()
+        if r.max_ref[ku] > MAX_DEFAULT[ku] {
+            if k == KIND_LABEL {
+                if r.max_ref[ku] > -1 {
+                    r.write_start()
+                    r.ws("label ")
+                    if r.opts.emit_text { push_i64(mut r.out, r.max_ref[ku].to_i64()) }
+                    r.write_end()
+                }
+                if r.max_outline > -1 {
+                    r.write_start()
+                    r.ws("outline ")
+                    if r.opts.emit_text { push_i64(mut r.out, r.max_outline.to_i64()) }
+                    r.write_end()
+                }
+            } else {
+                r.write_start()
+                r.ws(DEFINITION_NAME[ku])
+                r.wc(' ')
+                if r.opts.emit_text { push_i64(mut r.out, r.max_ref[ku].to_i64()) }
+                r.write_end()
+            }
+        }
+    }
+    r.write_end()
+}
+
+// --- List & Text Reading ---
+
+fn Reader.get_size_boundary(mut r: Reader, info_in: u8) fails { HintError } {
+    let info = info_in & 3
+    if info == 0 { return }
+    let n = r.get_u8()?
+    let expected = (0x100u32 - info.to_u32()).to_u8()
+    if n != expected {
+        let hn = hex_str(n.to_u64())
+        let hp = hex_str(r.rel_pos() - 1)
+        r.fail_err("Non matching boundary byte 0x$hn with info value $info at 0x$hp")?
+    }
+}
+
+fn Reader.get_list_size(mut r: Reader, info_in: u8) -> u32 fails { HintError } {
+    let info = info_in & 3
+    if info == 0 { 0 }
+    else if info == 1 { r.get_u8()?.to_u32() }
+    else if info == 2 { r.get_u16()? }
+    else if info == 3 { r.get_u32()? }
+    else { r.fail_err("List info $info must be 0, 1, 2, or 3")?; 0 }
+}
+
+fn Reader.get_list_body(mut r: Reader, tag_byte: u8, node_pos: u32) -> ListSpan fails { HintError } {
+    let info = tag_info(tag_byte)
+    if (info & 3) == 0 {
+        let n = r.get_u8()?
+        r.check_ref_range(tag_kind(tag_byte), n.to_i64())?
+        return ListSpan { tag: tag_byte, pos: 0, size: 0 }
+    }
+    let sz = r.get_list_size(info)?
+    r.get_size_boundary(info)?
+    let body_pos = r.rel_pos().to_u32()
+    if r.pos + sz.to_u64() > r.end {
+        r.pos += sz.to_u64()
+        r.fail_err("HGET overrun in section ${r.section_no} at 0x${hex_str(r.rel_pos())}\n")?
+    }
+    r.pos += sz.to_u64()
+    r.get_size_boundary(info)?
+    let sz2 = r.get_list_size(info)?
+    if sz2 != sz {
+        let p1 = hex_str((node_pos + 1).to_u64())
+        let p2 = hex_str(r.rel_pos() - info.to_u64() - 1)
+        let s1 = hex_str(sz.to_u64())
+        let s2 = hex_str(sz2.to_u64())
+        r.fail_err("List sizes at 0x$p1 and 0x$p2 do not match 0x$s1 != 0x$s2")?
+    }
+    ListSpan { tag: tag_byte, pos: body_pos, size: sz }
+}
+
+fn Reader.get_list(mut r: Reader) -> ListSpan fails { HintError } {
+    let nxt = r.peek_u8()?
+    if tag_kind(nxt) != KIND_LIST && tag_kind(nxt) != KIND_PARAM {
+        r.fail_err("List expected at 0x${hex_str(r.rel_pos())}")?
+    }
+    let (a, node_pos) = r.read_open_tag()?
+    let l = r.get_list_body(a, node_pos)?
+    r.read_close_tag(a, node_pos)?
+    l
+}
+
+fn Reader.get_param_list(mut r: Reader) -> ListSpan fails { HintError } {
+    let nxt = r.peek_u8()?
+    if tag_kind(nxt) != KIND_PARAM {
+        r.fail_err("Parameter list expected at 0x${hex_str(r.rel_pos())}")?
+    }
+    r.get_list()?
+}
+
+fn Reader.write_parameters(mut r: Reader, l: ListSpan) fails { HintError } {
+    let saved_pos = r.pos
+    let saved_end = r.end
+    r.pos = r.start + l.pos.to_u64()
+    r.end = r.pos + l.size.to_u64()
+    if l.size > 0xFF {
+        r.wc(' ')
+        if r.opts.emit_text { push_u64(mut r.out, l.size.to_u64()) }
+    }
+    while r.pos < r.end { r.read_def_node()? }
+    r.pos = saved_pos
+    r.end = saved_end
+}
+
+fn Reader.write_param_list(mut r: Reader, l: ListSpan) fails { HintError } {
+    r.write_start()
+    r.write_parameters(l)?
+    r.write_end()
+}
+
+fn Reader.write_named_param_list(mut r: Reader, l: ListSpan) fails { HintError } {
+    r.write_start()
+    r.ws("param")
+    r.write_parameters(l)?
+    r.write_end()
+}
+
+fn Reader.write_list(mut r: Reader, l: ListSpan) fails { HintError } {
+    let saved_pos = r.pos
+    let saved_end = r.end
+    r.pos = r.start + l.pos.to_u64()
+    r.end = r.pos + l.size.to_u64()
+    if tag_kind(l.tag) != KIND_LIST {
+        r.fail_err("List expected got ${CONTENT_NAME[tag_kind(l.tag).to_u64()]}")?
+    }
+    if (tag_info(l.tag) & 4) != 0 {
+        // Text list
+        if l.size == 0 {
+            r.ws(" \"\"")
+        } else {
+            let line_pos = r.nesting + 20
+            r.ws(" \"")
+            while r.pos < r.end {
+                let i = r.get_txt()?
+                if i < 0 {
+                    if line_pos < 70 { r.wc(' '); line_pos += 1 }
+                    else { r.write_nesting(); line_pos = r.nesting }
+                } else if i == 1 && line_pos >= 100 {
+                    r.wc('\\')
+                    r.write_nesting()
+                    line_pos = r.nesting
+                } else {
+                    line_pos += i
+                }
+            }
+            r.wc('"')
+        }
+    } else {
+        // Node list
+        if l.size == 0 {
+            r.ws(" <>")
+        } else {
+            r.write_start()
+            if r.section_no == 2 { r.write_label() }
+            if l.size > 0xFF && r.opts.emit_text { push_u64(mut r.out, l.size.to_u64()) }
+            while r.pos < r.end {
+                let _ = r.read_content_node()?
+            }
+            r.write_end()
+        }
+    }
+    r.pos = saved_pos
+    r.end = saved_end
+}
+
+fn Reader.get_txt_gref(mut r: Reader, k: u8, prefix: str) -> i32 fails { HintError } {
+    let n = r.get_u8()?
+    r.check_ref(k, n.to_u32())?
+    let before = r.out.len()
+    r.wc('\\')
+    r.ws(prefix)
+    if r.opts.emit_text { push_u64(mut r.out, n.to_u64()) }
+    r.wc('\\')
+    (r.out.len() - before).to_i32()
+}
+
+fn Reader.get_txt(mut r: Reader) -> i32 fails { HintError } {
+    let peek = r.peek_u8()?
+    if peek >= 0x80 && peek <= 0xF7 {
+        let ch = r.get_utf8()?
+        if r.opts.option_utf8 {
+            return r.write_utf8(ch)?
+        } else {
+            let before = r.out.len()
+            r.ws("\\C")
+            if r.opts.emit_text { push_u64(mut r.out, ch.to_u64()) }
+            r.wc('\\')
+            return (r.out.len() - before).to_i32()
+        }
+    }
+    let a = r.get_u8()?
+    if a <= 7 {
+        r.wc('\\'); r.wc('0' + a)
+        return 2
+    }
+    if a == TXT_GLOBAL + 0 { return r.get_txt_gref(KIND_FONT, "F")? }
+    if a == TXT_GLOBAL + 1 { return r.get_txt_gref(KIND_PENALTY, "P")? }
+    if a == TXT_GLOBAL + 2 { return r.get_txt_gref(KIND_KERN, "K")? }
+    if a == TXT_GLOBAL + 3 { return r.get_txt_gref(KIND_LIGATURE, "L")? }
+    if a == TXT_GLOBAL + 4 { return r.get_txt_gref(KIND_DISC, "D")? }
+    if a == TXT_GLOBAL + 5 { return r.get_txt_gref(KIND_GLUE, "G")? }
+    if a == TXT_GLOBAL + 6 { return r.get_txt_gref(KIND_LANGUAGE, "S")? }
+    if a == TXT_GLOBAL + 7 { return r.get_txt_gref(KIND_RULE, "R")? }
+    if a == TXT_GLOBAL + 8 { return r.get_txt_gref(KIND_IMAGE, "I")? }
+    if a >= TXT_LOCAL && a <= TXT_LOCAL + 11 {
+        r.wc('\\'); r.wc('a' + (a - TXT_LOCAL))
+        return 2
+    }
+    if a == TXT_CC {
+        let ch = r.get_utf8()?
+        return r.write_txt_cc(ch)?
+    }
+    if a == TXT_NODE {
+        let (t, node_pos) = r.read_open_tag()?
+        let nm = CONTENT_NAME[tag_kind(t).to_u64()]
+        r.wc('<')
+        r.ws(nm)
+        r.read_content(t)?
+        r.read_close_tag(t, node_pos)?
+        r.wc('>')
+        return 1 + nm.len().to_i32() + 10
+    }
+    if a == TXT_HYPHEN { r.wc('-'); return 1 }
+    if a == TXT_GLUE { return -1 }
+    if a == '<' { r.ws("\\<"); return 2 }
+    if a == '>' { r.ws("\\>"); return 2 }
+    if a == '"' { r.ws("\\\""); return 2 }
+    if a == '-' { r.ws("\\-"); return 2 }
+    if a == TXT_IGNORE { r.ws("\\@"); return 2 }
+    r.wc(a)
+    1
+}
+
+// --- Node Reading ---
+
+fn Reader.get_stretch(mut r: Reader) -> Stretch fails { HintError } {
+    let u = r.get_u32()?
+    let o = (u & 3).to_u8()
+    let f = std.f32.from_bits(u & ~3u32).to_f64()
+    Stretch { f, o }
+}
+
+fn Reader.get_xdimen_val(mut r: Reader, a: u8) -> Xdimen fails { HintError } {
+    let info = tag_info(a)
+    if tag_kind(a) != KIND_XDIMEN || info == 0 {
+        r.fail_err("Extent expected got [${CONTENT_NAME[tag_kind(a).to_u64()]},$info]")?
+    }
+    let w: i32 = if (info & 4) != 0 { r.get_i32()? } else { 0 }
+    let h: f32 = if (info & 2) != 0 { r.get_float32()? } else { 0.0 }
+    let v: f32 = if (info & 1) != 0 { r.get_float32()? } else { 0.0 }
+    Xdimen { w, h, v }
+}
+
+fn Reader.get_xdimen_node(mut r: Reader) -> Xdimen fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    if tag_kind(a) != KIND_XDIMEN {
+        r.fail_err("Extent expected at 0x${hex_str(node_pos.to_u64())} got ${CONTENT_NAME[tag_kind(a).to_u64()]}")?
+    }
+    let x = r.get_xdimen_val(a)?
+    r.read_close_tag(a, node_pos)?
+    x
+}
+
+fn Reader.get_rule_val(mut r: Reader, info: u8) -> Rule fails { HintError } {
+    let h = if (info & 4) != 0 { r.get_i32()? } else { RUNNING_DIMEN }
+    let d = if (info & 2) != 0 { r.get_i32()? } else { RUNNING_DIMEN }
+    let w = if (info & 1) != 0 { r.get_i32()? } else { RUNNING_DIMEN }
+    Rule { h, d, w }
+}
+
+fn Reader.get_rule_node(mut r: Reader) fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    if tag_kind(a) != KIND_RULE {
+        r.fail_err("Rule expected at 0x${hex_str(node_pos.to_u64())} got ${CONTENT_NAME[tag_kind(a).to_u64()]}")?
+    }
+    let rl = r.get_rule_val(tag_info(a))?
+    r.write_start(); r.ws("rule"); r.write_rule(rl); r.write_end()
+    r.read_close_tag(a, node_pos)?
+}
+
+fn Reader.get_glue_val(mut r: Reader, info: u8) -> Glue fails { HintError } {
+    let g = Glue {}
+    if info != 7 {
+        if (info & 4) != 0 { g.w.w = r.get_i32()? }
+    }
+    if (info & 2) != 0 { g.p = r.get_stretch()? }
+    if (info & 1) != 0 { g.m = r.get_stretch()? }
+    if info == 7 { g.w = r.get_xdimen_node()? }
+    g
+}
+
+fn Reader.get_glue_node(mut r: Reader) fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    if tag_kind(a) != KIND_GLUE {
+        r.pos -= 1
+        r.write_ref_node(KIND_GLUE, ZERO_SKIP_NO)
+        return
+    }
+    if tag_info(a) == 0 {
+        let n = r.get_u8()?
+        r.check_ref(KIND_GLUE, n.to_u32())?
+        r.write_ref_node(KIND_GLUE, n)
+    } else {
+        let g = r.get_glue_val(tag_info(a))?
+        r.write_glue_node(g)?
+    }
+    r.read_close_tag(a, node_pos)?
+}
+
+fn Reader.get_box_val(mut r: Reader, info: u8) -> BoxSpec fails { HintError } {
+    let b = BoxSpec {}
+    b.h = r.get_i32()?
+    if (info & 1) != 0 { b.d = r.get_i32()? }
+    b.w = r.get_i32()?
+    if (info & 2) != 0 { b.a = r.get_i32()? }
+    if (info & 4) != 0 {
+        b.r = r.get_float32()?
+        let sb = r.get_u8()?.to_i8()
+        b.o = (sb.to_u8() & 0xF)
+        b.s = sb >> 4
+    }
+    b.l = r.get_list()?
+    b
+}
+
+fn Reader.get_hbox_node(mut r: Reader) fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    if tag_kind(a) != KIND_HBOX {
+        r.fail_err("Hbox expected at 0x${hex_str(node_pos.to_u64())} got ${CONTENT_NAME[tag_kind(a).to_u64()]}")?
+    }
+    let b = r.get_box_val(tag_info(a))?
+    r.read_close_tag(a, node_pos)?
+    r.write_start(); r.ws("hbox"); r.write_box(b)?; r.write_end()
+}
+
+fn Reader.get_vbox_node(mut r: Reader) fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    if tag_kind(a) != KIND_VBOX {
+        r.fail_err("Vbox expected at 0x${hex_str(node_pos.to_u64())} got ${CONTENT_NAME[tag_kind(a).to_u64()]}")?
+    }
+    let b = r.get_box_val(tag_info(a))?
+    r.read_close_tag(a, node_pos)?
+    r.write_start(); r.ws("vbox"); r.write_box(b)?; r.write_end()
+}
+
+fn Reader.get_disc_val(mut r: Reader, info: u8) -> Disc fails { HintError } {
+    let d = Disc {}
+    if (info & 4) != 0 {
+        let rb = r.get_u8()?
+        d.r = rb & 0x7F
+        r.check_range("Replace count", d.r.to_i64(), 0, 31)?
+        d.x = (rb & 0x80) != 0
+    }
+    if (info & 2) != 0 { d.p = r.get_list()? }
+    else { d.p = ListSpan { tag: tag(KIND_LIST, 0), pos: r.rel_pos().to_u32(), size: 0 } }
+    if (info & 1) != 0 { d.q = r.get_list()? }
+    else { d.q = ListSpan { tag: tag(KIND_LIST, 0), pos: r.rel_pos().to_u32(), size: 0 } }
+    d
+}
+
+fn Reader.get_disc_node(mut r: Reader) -> Disc fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    if tag_kind(a) != KIND_DISC || tag_info(a) == 0 {
+        r.fail_err("Hyphen expected at 0x${hex_str(node_pos.to_u64())} got ${CONTENT_NAME[tag_kind(a).to_u64()]},${tag_info(a)}")?
+    }
+    let d = r.get_disc_val(tag_info(a))?
+    r.read_close_tag(a, node_pos)?
+    d
+}
+
+fn Reader.get_ref(mut r: Reader, k: u8) fails { HintError } {
+    let n = r.get_u8()?
+    r.check_ref(k, n.to_u32())?
+    r.write_ref(n.to_i64())
+}
+
+fn Reader.read_content_node(mut r: Reader) -> u8 fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    r.write_start()
+    let k = tag_kind(a)
+    let inf = tag_info(a)
+    if (CONTENT_KNOWN[k.to_u64()] & (1u8 << inf)) != 0 {
+        r.ws(CONTENT_NAME[k.to_u64()])
+    }
+    r.read_content(a)?
+    r.read_close_tag(a, node_pos)?
+    r.write_end()
+    a
+}
+
+@overflow(wrap)
+fn Reader.read_content(mut r: Reader, a: u8) fails { HintError } {
+    let k = tag_kind(a)
+    let inf = tag_info(a)
+
+    if k == KIND_GLYPH && inf >= 1 && inf <= 4 {
+        let c = r.get_n(inf)?
+        let f = r.get_u8()?
+        r.check_ref_range(KIND_FONT, f.to_i64())?
+        r.write_glyph(Glyph { c, f })?
+        return
+    }
+    if k == KIND_PENALTY {
+        if inf == 0 { r.get_ref(KIND_PENALTY)?; return }
+        if inf == 1 {
+            let p = r.get_u8()?.to_i8().to_i32()
+            r.write_signed(p)
+            return
+        }
+        if inf == 2 {
+            let p = r.get_u16()?.to_i16().to_i32()
+            r.check_range("Penalty", p.to_i64(), -20000, 20000)?
+            r.write_signed(p)
+            return
+        }
+        if inf == 3 {
+            let p = r.get_i32()?
+            r.check_range("Penalty", p.to_i64(), -20000, 20000)?
+            r.write_signed(p)
+            return
+        }
+    }
+    if k == KIND_LANGUAGE {
+        if inf == 0 { r.get_ref(KIND_LANGUAGE)?; return }
+        let lang = (inf - 1).to_u32()
+        r.check_ref(KIND_LANGUAGE, lang)?
+        r.write_ref(lang.to_i64())
+        return
+    }
+    if k == KIND_RULE {
+        if inf == 0 { r.get_ref(KIND_RULE)?; return }
+        if inf == 1 || inf == 3 || inf == 5 || inf == 6 || inf == 7 {
+            let rl = r.get_rule_val(inf)?
+            r.write_rule(rl)
+            return
+        }
+    }
+    if k == KIND_KERN {
+        if inf == 0 { r.get_ref(KIND_DIMEN)?; return }
+        if inf == 4 { r.ws(" !"); r.get_ref(KIND_DIMEN)?; return }
+        if inf == 1 { r.ws(" xdimen"); r.get_ref(KIND_XDIMEN)?; return }
+        if inf == 5 { r.ws(" ! xdimen"); r.get_ref(KIND_XDIMEN)?; return }
+        if (inf & 3) == 2 {
+            let w = r.get_i32()?
+            r.write_kern(Kern { explicit: (inf & 4) != 0, d: Xdimen { w, h: 0.0, v: 0.0 } })
+            return
+        }
+        if (inf & 3) == 3 {
+            let xd = r.get_xdimen_node()?
+            r.write_kern(Kern { explicit: (inf & 4) != 0, d: xd })
+            return
+        }
+    }
+    if k == KIND_GLUE {
+        if inf == 0 { r.get_ref(KIND_GLUE)?; return }
+        let g = r.get_glue_val(inf)?
+        r.write_glue(g)?
+        return
+    }
+    if k == KIND_HBOX || k == KIND_VBOX {
+        let b = r.get_box_val(inf)?
+        r.write_box(b)?
+        return
+    }
+    if k == KIND_HSET || k == KIND_VSET {
+        let h = r.get_i32()?
+        let d = if (inf & 1) != 0 { r.get_i32()? } else { 0 }
+        if k == KIND_VSET && (d > MAX_DIMEN || d < -MAX_DIMEN) {
+            r.ws(" top")
+            d = (d.to_u32() ^ 0x4000_0000).to_i32()
+        }
+        r.write_dimension(h)
+        r.write_dimension(d)
+        let w = r.get_i32()?
+        r.write_dimension(w)
+        if (inf & 2) != 0 {
+            let sh = r.get_i32()?
+            r.ws(" shifted")
+            r.write_dimension(sh)
+        }
+        let p = r.get_stretch()?
+        r.write_plus(p)?
+        let m = r.get_stretch()?
+        r.write_minus(m)?
+        if (inf & 4) != 0 {
+            let xd = r.get_xdimen_node()?
+            r.write_xdimen_node(xd)
+        } else {
+            r.get_ref(KIND_XDIMEN)?
+        }
+        let l = r.get_list()?
+        r.write_list(l)?
+        return
+    }
+    if k == KIND_HPACK || k == KIND_VPACK {
+        if k == KIND_VPACK {
+            let d = r.get_i32()?
+            if d > MAX_DIMEN || d < -MAX_DIMEN {
+                r.ws(" top")
+                d = (d.to_u32() ^ 0x4000_0000).to_i32()
+            }
+            if d != MAX_DIMEN {
+                r.ws(" max depth")
+                r.write_dimension(d)
+            }
+        }
+        if (inf & 2) != 0 {
+            let s = r.get_i32()?
+            r.ws(" shifted")
+            r.write_dimension(s)
+        }
+        if (inf & 1) != 0 { r.ws(" add") } else { r.ws(" to") }
+        if (inf & 4) != 0 {
+            let xd = r.get_xdimen_node()?
+            r.write_xdimen_node(xd)
+        } else {
+            r.get_ref(KIND_XDIMEN)?
+        }
+        let l = r.get_list()?
+        r.write_list(l)?
+        return
+    }
+    if k == KIND_LEADERS {
+        if inf == 0 { r.get_ref(KIND_LEADERS)?; return }
+        if (inf & 3) >= 1 && (inf & 3) <= 3 {
+            if (inf & 4) != 0 { r.get_glue_node()? }
+            let lt = inf & 3
+            if lt == 2 { r.ws(" center") } else if lt == 3 { r.ws(" expand") }
+            let nxt = r.peek_u8()?
+            if tag_kind(nxt) == KIND_RULE { r.get_rule_node()? }
+            else if tag_kind(nxt) == KIND_HBOX { r.get_hbox_node()? }
+            else { r.get_vbox_node()? }
+            return
+        }
+    }
+    if k == KIND_BASELINE {
+        if inf == 0 { r.get_ref(KIND_BASELINE)?; return }
+        let lsl = if (inf & 1) != 0 { r.get_i32()? } else { 0 }
+        r.write_dimension(lsl)
+        if (inf & 4) != 0 { r.get_glue_node()? }
+        else { r.write_glue_node(Glue {})? }
+        if (inf & 2) != 0 { r.get_glue_node()? }
+        else { r.write_glue_node(Glue {})? }
+        return
+    }
+    if k == KIND_LIGATURE {
+        if inf == 0 { r.get_ref(KIND_LIGATURE)?; return }
+        let f = r.get_u8()?
+        r.check_ref(KIND_FONT, f.to_u32())?
+        let l = if inf == 7 {
+            r.get_list()?
+        } else {
+            let lp = r.rel_pos().to_u32()
+            if r.pos + inf.to_u64() > r.end {
+                r.pos += inf.to_u64()
+                r.fail_err("HGET overrun in section ${r.section_no} at 0x${hex_str(r.rel_pos())}\n")?
+            }
+            r.pos += inf.to_u64()
+            ListSpan { tag: 0, pos: lp, size: inf.to_u32() }
+        }
+        r.write_ligature(Lig { f, l })?
+        return
+    }
+    if k == KIND_DISC {
+        if inf == 0 { r.get_ref(KIND_DISC)?; return }
+        let d = r.get_disc_val(inf)?
+        r.write_disc(d)?
+        return
+    }
+    if k == KIND_PAR && (inf == 0 || inf == 2 || inf == 4 || inf == 6) {
+        let saved_n: u8 = 0
+        if inf == 4 {
+            saved_n = r.get_u8()?
+            r.check_ref(KIND_PARAM, saved_n.to_u32())?
+        }
+        if (inf & 4) != 0 {
+            let xd = r.get_xdimen_node()?
+            r.write_xdimen(xd)
+        } else {
+            r.get_ref(KIND_XDIMEN)?
+        }
+        if (inf & 2) != 0 {
+            let pl = r.get_param_list()?
+            r.write_param_list(pl)?
+        } else if inf != 4 {
+            r.get_ref(KIND_PARAM)?
+        } else {
+            r.write_ref(saved_n.to_i64())
+        }
+        let l = r.get_list()?
+        r.write_list(l)?
+        return
+    }
+    if k == KIND_MATH {
+        if inf == 7 { r.ws(" on"); return }
+        if inf == 3 { r.ws(" off"); return }
+        if (inf & 4) != 0 {
+            let pl = r.get_param_list()?
+            r.write_param_list(pl)?
+        } else {
+            r.get_ref(KIND_PARAM)?
+        }
+        if (inf & 2) != 0 { r.get_hbox_node()? }
+        let l = r.get_list()?
+        r.write_list(l)?
+        if (inf & 1) != 0 { r.get_hbox_node()? }
+        return
+    }
+    if k == KIND_ADJUST && inf == 1 {
+        let l = r.get_list()?
+        r.write_list(l)?
+        return
+    }
+    if k == KIND_TABLE {
+        if (inf & 2) != 0 { r.ws(" v") } else { r.ws(" h") }
+        if (inf & 1) != 0 { r.ws(" add") } else { r.ws(" to") }
+        if (inf & 4) != 0 {
+            let xd = r.get_xdimen_node()?
+            r.write_xdimen_node(xd)
+        } else {
+            r.get_ref(KIND_XDIMEN)?
+        }
+        let l1 = r.get_list()?
+        r.write_list(l1)?
+        let l2 = r.get_list()?
+        r.write_list(l2)?
+        return
+    }
+    if k == KIND_ITEM {
+        if inf == 0 {
+            let l = r.get_list()?
+            r.write_list(l)?
+            return
+        }
+        if inf == 1 { let _ = r.read_content_node()?; return }
+        if inf >= 2 && inf <= 6 {
+            r.wc(' ')
+            if r.opts.emit_text { push_u64(mut r.out, inf.to_u64()) }
+            let _ = r.read_content_node()?
+            return
+        }
+        if inf == 7 {
+            let sc = r.get_u8()?
+            r.wc(' ')
+            if r.opts.emit_text { push_u64(mut r.out, sc.to_u64()) }
+            let _ = r.read_content_node()?
+            return
+        }
+    }
+    if k == KIND_IMAGE {
+        if inf == 0 { r.get_ref(KIND_IMAGE)?; return }
+        let x = ImageSpec {}
+        x.n = r.get_u16()?.to_u16()
+        if (inf & 4) != 0 {
+            x.a = r.get_float32()?
+            if inf == 7 { x.w = r.get_xdimen_node()?; x.h = r.get_xdimen_node()? }
+            else if inf == 6 { x.hr = r.get_u8()?; x.w = r.get_xdimen_node()? }
+            else if inf == 5 { x.wr = r.get_u8()?; x.h = r.get_xdimen_node()? }
+            else { x.wr = r.get_u8()?; x.hr = r.get_u8()? }
+        } else if inf == 3 {
+            x.w.w = r.get_i32()?; x.h.w = r.get_i32()?
+        } else if inf == 2 {
+            x.a = r.get_float32()?; x.w.w = r.get_i32()?
+        } else if inf == 1 {
+            x.a = r.get_float32()?; x.h.w = r.get_i32()?
+        }
+        r.write_image(x)?
+        let d = r.get_list()?
+        r.write_list(d)?
+        return
+    }
+    if k == KIND_LINK {
+        let n = if (inf & 1) != 0 { r.get_u16()? } else { r.get_u8()?.to_u32() }
+        let on = (inf & 2) != 0
+        let c = if (inf & 4) != 0 { r.get_u8()?.to_u32() } else if on { 1 } else { 0xFF }
+        r.write_link(n, c, on)?
+        return
+    }
+    if k == KIND_COLOR && inf == 0 {
+        let n = r.get_u8()?
+        if n == 0xFF { r.ws(" off") }
+        else { r.check_ref(KIND_COLOR, n.to_u32())?; r.write_ref(n.to_i64()) }
+        return
+    }
+    if k == KIND_STREAM {
+        if inf == 4 {
+            let n = r.get_u8()?
+            r.check_ref_range(KIND_STREAM, n.to_i64())?
+            r.write_ref(n.to_i64())
+            return
+        }
+        if inf == 0 || inf == 2 {
+            let n = r.get_u8()?
+            r.check_ref_range(KIND_STREAM, n.to_i64())?
+            r.write_ref(n.to_i64())
+            if (inf & 2) != 0 {
+                let pl = r.get_param_list()?
+                r.write_param_list(pl)?
+            } else {
+                r.get_ref(KIND_PARAM)?
+            }
+            let l = r.get_list()?
+            r.write_list(l)?
+            return
+        }
+    }
+    // Try unknown node
+    if !r.read_unknown(a)? {
+        r.tag_err(a)?
+    }
+}
+
+fn Reader.read_unknown(mut r: Reader, a: u8) -> bool fails { HintError } {
+    let s = r.node_sizes[a.to_u64()]
+    if s == 0 { return false }
+    let b = node_head(s)
+    let n = node_tail(s)
+    r.ws("unknown 0x")
+    if r.opts.emit_text { push_hex_upper(mut r.out, a.to_u64(), 2) }
+    for _ in 0..b.to_u64() {
+        let v = r.get_u8()?
+        r.ws(" 0x")
+        if r.opts.emit_text { push_hex_upper(mut r.out, v.to_u64(), 2) }
+    }
+    for _ in 0..n.to_u64() {
+        let nxt = r.peek_u8()?
+        let nk = tag_kind(nxt)
+        if nk == KIND_XDIMEN {
+            let xd = r.get_xdimen_node()?
+            r.write_xdimen_node(xd)
+        } else if nk == KIND_PARAM {
+            let pl = r.get_param_list()?
+            r.write_named_param_list(pl)?
+        } else if nk <= KIND_LIST {
+            let l = r.get_list()?
+            r.write_list(l)?
+        } else {
+            let _ = r.read_content_node()?
+        }
+    }
+    true
+}
+
+// --- Definition Section ---
+
+fn Reader.read_max_definitions(mut r: Reader) fails { HintError } {
+    let (a, _np) = r.read_open_tag()?
+    if a != tag(KIND_LIST, 0) {
+        r.fail_err("Start of maximum list expected")?
+    }
+    r.max_ref = MAX_DEFAULT
+    r.max_outline = -1
+    loop {
+        if r.pos >= r.end { r.fail_err("Unexpected end of maximum list")? }
+        let (t, node_pos) = r.read_open_tag()?
+        let k = tag_kind(t)
+        if k == KIND_LIST {
+            if tag_info(t) != 0 { r.fail_err("End of maximum list with info ${tag_info(t)}")? }
+            break
+        }
+        let n: i32 = if (tag_info(t) & 1) != 0 { r.get_u16()?.to_i32() } else { r.get_u8()?.to_i32() }
+        if t == tag(KIND_OUTLINE, 4) || t == tag(KIND_OUTLINE, 5) {
+            r.max_outline = n
+        } else {
+            let ku = k.to_u64()
+            if MAX_FIXED[ku] > MAX_DEFAULT[ku] {
+                r.logs.push("HINT Maximum value for kind ${DEFINITION_NAME[ku]} not supported\n")
+            } else {
+                r.check_range("Maximum number", n.to_i64(), MAX_DEFAULT[ku].to_i64(), max_ref_limit(k).to_i64())?
+                r.max_ref[ku] = n
+            }
+        }
+        r.read_close_tag(t, node_pos)?
+    }
+}
+
+fn Reader.read_definition_section(mut r: Reader) fails { HintError } {
+    r.select_section(1)?
+    r.ws("<definitions")
+    r.read_max_definitions()?
+
+    if r.max_ref[KIND_LABEL.to_u64()] >= 0 {
+        r.labels = Vec.filled((r.max_ref[KIND_LABEL.to_u64()] + 1).to_u64(), Label {})
+    }
+    r.color_def_0 = COLOR_DEFAULT_0
+    r.first_color = true
+    r.range_pos = Vec.filled((2 * (r.max_ref[KIND_RANGE.to_u64()] + 1)).to_u64(), RangePos {})
+    r.next_range = 1
+
+    r.def_bits[KIND_LIST.to_u64()] = (1u32 << (MAX_LIST_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_PARAM.to_u64()] = (1u32 << (MAX_LIST_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_INT.to_u64()] = (1u32 << (MAX_INT_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_DIMEN.to_u64()] = (1u32 << (MAX_DIMEN_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_XDIMEN.to_u64()] = (1u32 << (MAX_XDIMEN_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_GLUE.to_u64()] = (1u32 << (MAX_GLUE_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_BASELINE.to_u64()] = (1u32 << (MAX_BASELINE_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_PAGE.to_u64()] = (1u32 << (MAX_PAGE_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_STREAM.to_u64()] = (1u32 << (MAX_STREAM_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_RANGE.to_u64()] = (1u32 << (MAX_RANGE_DEFAULT + 1).to_u32()) - 1
+    r.def_bits[KIND_COLOR.to_u64()] = (1u32 << (MAX_COLOR_DEFAULT + 1).to_u32()) - 1
+
+    let nfont = (r.max_ref[KIND_FONT.to_u64()] + 1).to_u64()
+    r.font_names = []
+    for _ in 0..nfont { r.font_names.push("") }
+
+    r.write_max_definitions()
+    while r.pos < r.end {
+        r.read_def_node()?
+    }
+    r.ws("\n>\n")
+}
+
+fn Reader.write_color_pair(mut r: Reader, f: u32, b: u32) {
+    if !r.opts.emit_text { return }
+    r.out.push('<')
+    if f == 0 { r.out.push('0') } else { r.out.push_str("0x"); push_hex_upper(mut r.out, f.to_u64(), 8) }
+    if b != 0 { r.out.push_str(" 0x"); push_hex_upper(mut r.out, b.to_u64(), 8) }
+    r.out.push('>')
+}
+
+fn Reader.read_color_set(mut r: Reader) -> [u32; 12] fails { HintError } {
+    let cs: [u32; 12] = [0; 12]
+    for i in 0u64..12 { cs[i] = r.get_u32()? }
+    for m in 0u64..2 {
+        let base = m * 6
+        if m == 1 {
+            let same = true
+            for k in 0u64..6 {
+                if cs[base + k] != r.color_def_0[base + k] { same = false; break }
+            }
+            if same { return cs }
+        }
+        r.write_start()
+        let diff_high = cs[base + 2] != r.color_def_0[base + 2] || cs[base + 3] != r.color_def_0[base + 3]
+        let diff_focus = cs[base + 4] != r.color_def_0[base + 4] || cs[base + 5] != r.color_def_0[base + 5]
+        r.write_color_pair(cs[base], cs[base + 1])
+        if diff_high || diff_focus {
+            r.wc(' ')
+            r.write_color_pair(cs[base + 2], cs[base + 3])
+        }
+        if diff_focus {
+            r.wc(' ')
+            r.write_color_pair(cs[base + 4], cs[base + 5])
+        }
+        r.write_end()
+    }
+    cs
+}
+
+fn Reader.read_stream_def(mut r: Reader) -> bool fails { HintError } {
+    if r.pos >= r.end { return false }
+    let nxt = r.peek_u8()?
+    if tag_kind(nxt) != KIND_STREAM || (tag_info(nxt) & 4) == 0 { return false }
+    let (a, node_pos) = r.read_open_tag()?
+    let n = r.get_u8()?
+    r.set_dbit(n.to_u32(), KIND_STREAM)
+    r.check_range("Definition", n.to_i64(), MAX_FIXED[KIND_STREAM.to_u64()].to_i64() + 1, r.max_ref[KIND_STREAM.to_u64()].to_i64())?
+    r.write_start(); r.ws("stream"); r.write_ref(n.to_i64())
+    if n > 0 {
+        let inf = tag_info(a)
+        if inf == 4 {
+            let xd = r.get_xdimen_node()?
+            r.write_xdimen_node(xd)
+            let f = r.get_u16()?
+            r.check_range("magnification factor", f.to_i64(), 0, 1000)?
+            r.wc(' '); if r.opts.emit_text { push_u64(mut r.out, f.to_u64()) }
+            let n1 = r.get_u8()?
+            if n1 == 255 { r.ws(" *") } else { r.check_ref_range(KIND_STREAM, n1.to_i64())?; r.write_ref(n1.to_i64()) }
+            let n2 = r.get_u8()?
+            if n2 == 255 { r.ws(" *") } else { r.check_ref_range(KIND_STREAM, n2.to_i64())?; r.write_ref(n2.to_i64()) }
+            let ratio = r.get_u16()?
+            r.check_range("split ratio", ratio.to_i64(), 0, 1000)?
+            r.wc(' '); if r.opts.emit_text { push_u64(mut r.out, ratio.to_u64()) }
+        } else if inf == 5 { r.ws(" first") }
+        else if inf == 6 { r.ws(" last") }
+        else if inf == 7 { r.ws(" top") }
+        let l1 = r.get_list()?; r.write_list(l1)?
+        let xd2 = r.get_xdimen_node()?; r.write_xdimen_node(xd2)
+        r.get_glue_node()?
+        let l2 = r.get_list()?; r.write_list(l2)?
+        r.get_glue_node()?
+    }
+    r.read_close_tag(a, node_pos)?
+    r.write_end()
+    true
+}
+
+fn Reader.read_page(mut r: Reader) fails { HintError } {
+    let name = r.get_string()?
+    r.write_string(name)
+    let p = r.get_u8()?
+    if p != 1 { r.wc(' '); if r.opts.emit_text { push_u64(mut r.out, p.to_u64()) } }
+    r.get_glue_node()?
+    let d = r.get_i32()?
+    r.write_dimension(d)
+    let x1 = r.get_xdimen_node()?; r.write_xdimen_node(x1)
+    let x2 = r.get_xdimen_node()?; r.write_xdimen_node(x2)
+    let l = r.get_list()?; r.write_list(l)?
+    while r.read_stream_def()? {}
+}
+
+fn Reader.read_font_def(mut r: Reader, info: u8, f: u8) fails { HintError } {
+    let name = r.get_string()?
+    r.write_string(name.clone())
+    r.font_names[f.to_u64()] = move name
+    let sz = r.get_i32()?
+    r.write_dimension(sz)
+    let m: u32 = 0
+    if info == 0 {
+        m = r.get_u16()?
+        r.check_range("Font metrics", m.to_i64(), 3, r.max_section_no.to_i64())?
+    }
+    let y = r.get_u16()?
+    r.check_range("Font glyphs", y.to_i64(), 3, r.max_section_no.to_i64())?
+    if info == 0 { r.wc(' '); if r.opts.emit_text { push_u64(mut r.out, m.to_u64()) } }
+    r.wc(' '); if r.opts.emit_text { push_u64(mut r.out, y.to_u64()) }
+    // Font params
+    r.get_glue_node()?
+    let d = r.get_disc_node()?
+    r.write_disc_node(d)?
+    while r.pos < r.end && tag_kind(r.peek_u8()?) != KIND_FONT {
+        let (a, node_pos) = r.read_open_tag()?
+        let dk = tag_kind(a)
+        let dn = r.get_u8()?
+        if dk != KIND_PENALTY && dk != KIND_KERN && dk != KIND_LIGATURE
+            && dk != KIND_DISC && dk != KIND_GLUE && dk != KIND_LANGUAGE
+            && dk != KIND_RULE && dk != KIND_IMAGE {
+            r.fail_err("Font parameter $dn has invalid type ${CONTENT_NAME[dn.to_u64() & 31]}")?
+        }
+        r.check_range("Font parameter", dn.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        r.write_start()
+        r.ws(CONTENT_NAME[dk.to_u64()])
+        r.ws(" *")
+        if r.opts.emit_text { push_u64(mut r.out, dn.to_u64()) }
+        r.read_definition(dn.to_i32(), a, node_pos)?
+        r.write_end()
+        r.read_close_tag(a, node_pos)?
+    }
+}
+
+fn Reader.read_definition(mut r: Reader, n: i32, a: u8, node_pos: u32) fails { HintError } {
+    let k = tag_kind(a)
+    let inf = tag_info(a)
+    if k == KIND_FONT {
+        r.read_font_def(inf, n.to_u8())?
+    } else if k == KIND_PARAM {
+        let l = r.get_list_body(a, node_pos)?
+        r.write_parameters(l)?
+    } else if k == KIND_PAGE {
+        r.read_page()?
+    } else if k == KIND_DIMEN {
+        if inf == 0 {
+            let rf = r.get_u8()?
+            r.check_ref(KIND_DIMEN, rf.to_u32())?
+            r.write_ref(rf.to_i64())
+        } else {
+            let d = r.get_i32()?
+            r.write_dimension(d)
+        }
+    } else if k == KIND_XDIMEN {
+        let x = r.get_xdimen_val(a)?
+        r.write_xdimen(x)
+    } else if k == KIND_LANGUAGE {
+        if inf != 0 { r.fail_err("Info value of language definition must be zero")? }
+        let s = r.get_string()?
+        r.write_string(s)
+    } else if k == KIND_COLOR {
+        if inf != 0 { r.fail_err("Undefined tag $inf for color_kind definition at 0x${hex_str(node_pos.to_u64())}")? }
+        let kcnt = r.get_u8()?
+        if kcnt < 6 { r.fail_err("Definition $n of color set needs 6 color pairs only $kcnt given\n")? }
+        let cs = r.read_color_set()?
+        if n == 0 {
+            if !r.first_color { r.fail_err("Definition of color set zero must be first")? }
+            r.color_def_0 = cs
+        }
+        r.first_color = false
+    } else {
+        r.read_content(a)?
+    }
+}
+
+fn Reader.read_def_node(mut r: Reader) fails { HintError } {
+    let (a, node_pos) = r.read_open_tag()?
+    let k = tag_kind(a)
+    let inf = tag_info(a)
+    if k == KIND_UNKNOWN && inf == 4 {
+        let t = r.get_u8()?
+        let sz = r.get_u8()?.to_i8()
+        if sz == 0 {
+            r.fail_err("Zero not allowed for unknown node size at 0x${hex_str(r.rel_pos() - 2)}\n")?
+        }
+        r.write_start(); r.ws("unknown")
+        let b = node_head(sz)
+        let n = node_tail(sz)
+        r.ws(" 0x")
+        if r.opts.emit_text { push_hex_upper(mut r.out, t.to_u64(), 2) }
+        r.wc(' ')
+        if r.opts.emit_text { push_i64(mut r.out, b.to_i64()) }
+        if n != 0 {
+            r.wc(' ')
+            if r.opts.emit_text { push_i64(mut r.out, n.to_i64()) }
+        }
+        if r.node_sizes[t.to_u64()] == 0 { r.node_sizes[t.to_u64()] = sz }
+        r.write_end()
+    } else if k == KIND_LABEL {
+        if (inf & 4) != 0 {
+            // Outline definition
+            r.write_start(); r.ws("outline")
+            r.outline_no += 1
+            r.check_range("outline", r.outline_no.to_i64(), 0, r.max_outline.to_i64())?
+            let lbl = if (inf & 1) != 0 { r.get_u16()? } else { r.get_u8()?.to_u32() }
+            r.check_ref_range(KIND_LINK, lbl.to_i64())?
+            if r.labels[lbl.to_u64()].where == LABEL_UNDEF {
+                r.logs.push("HINT WARNING: Outline with undefined label $lbl at 0x${hex_str(node_pos.to_u64())}\n")
+            }
+            r.write_ref(lbl.to_i64())
+            let depth = r.get_u8()?
+            r.wc(' ')
+            if r.opts.emit_text { push_u64(mut r.out, depth.to_u64()) }
+            let l = r.get_list()?
+            r.write_list(l)?
+            r.write_end()
+        } else {
+            // Label definition
+            let n = if (inf & 1) != 0 { r.get_u16()? } else { r.get_u8()?.to_u32() }
+            r.check_ref_range(KIND_LABEL, n.to_i64())?
+            let nu = n.to_u64()
+            r.labels[nu].pos = r.get_u32()?
+            r.labels[nu].where = r.get_u8()?
+            if (inf & 2) != 0 {
+                r.labels[nu].pos0 = r.get_u32()?
+                r.labels[nu].f = r.get_u8()?
+            } else {
+                r.labels[nu].pos0 = r.labels[nu].pos
+            }
+        }
+    } else {
+        let n = r.get_u8()?.to_i32()
+        if k != KIND_RANGE { r.check_ref_range(k, n.to_i64())? }
+        r.set_dbit(n.to_u32(), k)
+        if k == KIND_RANGE {
+            r.check_ref(KIND_PAGE, n.to_u32())?
+            r.check_ref(KIND_RANGE, ((r.next_range - 1) / 2).to_u32())?
+            let from: u32 = if (inf & 4) != 0 {
+                if (inf & 1) != 0 { r.get_u32()? } else { r.get_u16()? }
+            } else { 0 }
+            let to: u32 = if (inf & 2) != 0 {
+                if (inf & 1) != 0 { r.get_u32()? } else { r.get_u16()? }
+            } else { HINT_NO_POS }
+            r.range_pos[r.next_range] = RangePos { pg: n.to_u8(), on: true, pos: from }
+            r.next_range += 1
+            if to != HINT_NO_POS {
+                r.range_pos[r.next_range] = RangePos { pg: n.to_u8(), on: false, pos: to }
+                r.next_range += 1
+            }
+        } else {
+            r.write_start()
+            r.ws(DEFINITION_NAME[k.to_u64()])
+            r.write_ref(n.to_i64())
+            r.read_definition(n, a, node_pos)?
+            r.write_end()
+        }
+        let ku = k.to_u64()
+        if n > r.max_ref[ku] || n <= MAX_FIXED[ku] {
+            r.fail_err("Definition $n for ${DEFINITION_NAME[ku]} out of range [${MAX_FIXED[ku] + 1} - ${r.max_ref[ku]}]")?
+        }
+        if MAX_FIXED[ku] > MAX_DEFAULT[ku] {
+            r.fail_err("Definitions for kind ${DEFINITION_NAME[ku]} not supported")?
+        }
+    }
+    r.read_close_tag(a, node_pos)?
+}
+
+// --- Content Section ---
+
+fn Reader.write_content_section(mut r: Reader) fails { HintError } {
+    r.section_no = 2
+    r.ws("<content")
+    r.sort_ranges()
+    r.sort_labels()
+    r.select_section(2)?
+    r.write_range()
+    r.write_label()
+    while r.pos < r.end {
+        let _ = r.read_content_node()?
+    }
+    r.ws("\n>\n")
+}

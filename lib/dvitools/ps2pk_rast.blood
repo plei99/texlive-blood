@@ -1,0 +1,1353 @@
+/// IBM Type 1 Imager / Rasterizer for ps2pk (arith, spaces, paths, curves, lines, regions, continuity, fill).
+namespace dvitools
+
+const T1_FRACTBITS: i32 = 16
+const T1_FPHALF: i32 = 32768
+const T1_FRACTFLOAT: f64 = 65536.0
+const T1_MINPEL: i32 = -32768
+const T1_MAXPEL: i32 = 32767
+const T1_PREC: i32 = 8
+const T1_CLOSEFUDGE: i32 = 3
+
+const SEG_MOVE: u8 = 0
+const SEG_LINE: u8 = 1
+const SEG_BEZIER: u8 = 2
+
+const EDGE_DOWN: u8 = 0x80
+const EDGE_AMBIG: u8 = 0x40
+const EDGE_TOP: u8 = 0x20
+const EDGE_BOTTOM: u8 = 0x10
+const EDGE_LEFT: u8 = 0x08
+
+const CD_FIRST: i32 = -1
+const CD_CONTINUE: i32 = 0
+const CD_LAST: i32 = 1
+
+const IF_FLOAT: i32 = 0
+const IF_IXY: i32 = 1
+const IF_IX: i32 = 2
+const IF_IY: i32 = 3
+const IF_FPXY: i32 = 4
+const IF_FPX: i32 = 5
+const IF_FPY: i32 = 6
+
+const FF_BOTH: i32 = 0
+const FF_XONLY: i32 = 1
+const FF_YONLY: i32 = 2
+
+pub fn t1_fabs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+pub fn t1_floor(x: f64) -> f64 {
+    let i = x.to_i64()
+    let fi = i.to_f64()
+    if x < fi { fi - 1.0 } else { fi }
+}
+
+pub fn t1_ceil(x: f64) -> f64 {
+    let i = x.to_i64()
+    let fi = i.to_f64()
+    if x > fi { fi + 1.0 } else { fi }
+}
+
+pub fn t1_round(x: f64) -> f64 {
+    t1_floor(x + 0.5)
+}
+
+// Matches arm64 clang -ffp-contract=on for floor(a * b + 0.5) via Dekker two-product.
+pub fn t1_round_prod(a: f64, b: f64) -> f64 {
+    let split = 134217729.0
+    let ca = split * a
+    let a_hi = ca - (ca - a)
+    let a_lo = a - a_hi
+    let cb = split * b
+    let b_hi = cb - (cb - b)
+    let b_lo = b - b_hi
+    let p = a * b
+    let err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    let s = p + 0.5
+    let fl = t1_floor(s)
+    if s == fl && err < 0.0 { fl - 1.0 } else { fl }
+}
+
+pub fn t1_nearestpel(fp: i32) -> i32 {
+    (fp + T1_FPHALF) >> 16
+}
+
+pub fn t1_tofractpel(p: i32) -> i32 {
+    p << 16
+}
+
+fn t1_fp_mult(u0: i32, v0: i32) -> i32 {
+    if u0 == 0 || v0 == 0 { return 0 }
+    let neg = false
+    let u = u0.to_i64()
+    let v = v0.to_i64()
+    if u < 0 { u = -u; neg = !neg }
+    if v < 0 { v = -v; neg = !neg }
+    if u == 65536 {
+        return if neg { -v.to_i32() } else { v.to_i32() }
+    }
+    if v == 65536 {
+        return if neg { -u.to_i32() } else { u.to_i32() }
+    }
+    let w = (u * v) >> 16
+    if w > 0x7FFFFFFF {
+        w = 65535i64 << 16
+    }
+    if neg { -w.to_i32() } else { w.to_i32() }
+}
+
+pub struct T1Space {
+    pub m00: f64 = 65536.0
+    pub m01: f64 = 0.0
+    pub m10: f64 = 0.0
+    pub m11: f64 = 65536.0
+    pub inv00: f64 = 0.0
+    pub inv01: f64 = 0.0
+    pub inv10: f64 = 0.0
+    pub inv11: f64 = 0.0
+    pub has_inv: bool = false
+    pub im00: i32 = 0
+    pub im01: i32 = 0
+    pub im10: i32 = 0
+    pub im11: i32 = 0
+    pub fx_mode: i32 = 0
+    pub fy_mode: i32 = 0
+    pub ix_mode: i32 = 0
+    pub iy_mode: i32 = 0
+    pub force_float: bool = false
+}
+
+fn find_ffcn(cx: f64, cy: f64) -> i32 {
+    if cx == 0.0 { FF_YONLY }
+    else if cy == 0.0 { FF_XONLY }
+    else { FF_BOTH }
+}
+
+fn find_ifcn(cx0: f64, cy0: f64) -> (i32, i32, i32) {
+    let icx = cx0.to_i32()
+    let icy = cy0.to_i32()
+    let mode = IF_IXY
+    if cx0 != icx.to_f32().to_f64() || cy0 != icy.to_f32().to_f64() {
+        let ax = if icx < 0 { -icx } else { icx }
+        let ay = if icy < 0 { -icy } else { icy }
+        let imax = if ax > ay { ax } else { ay }
+        if imax < 32768 {
+            if imax == 0 {
+                return (icx, icy, IF_FLOAT)
+            }
+            icx = (cx0 * T1_FRACTFLOAT).to_i32()
+            icy = (cy0 * T1_FRACTFLOAT).to_i32()
+            mode = IF_FPXY
+        } else {
+            mode = IF_IXY
+        }
+    }
+    if icx == 0 {
+        mode = if mode == IF_FPXY { IF_FPY } else { IF_IY }
+    } else if icy == 0 {
+        mode = if mode == IF_FPXY { IF_FPX } else { IF_IX }
+    }
+    (icx, icy, mode)
+}
+
+fn space_fill_fcns(mut s: T1Space) {
+    s.fx_mode = find_ffcn(s.m00, s.m10)
+    s.fy_mode = find_ffcn(s.m01, s.m11)
+    let rx = find_ifcn(s.m00, s.m10)
+    s.im00 = rx.0
+    s.im10 = rx.1
+    s.ix_mode = rx.2
+    let ry = find_ifcn(s.m01, s.m11)
+    s.im01 = ry.0
+    s.im11 = ry.1
+    s.iy_mode = ry.2
+    s.force_float = (s.ix_mode == IF_FLOAT) || (s.iy_mode == IF_FLOAT)
+}
+
+pub fn t1_space_identity() -> T1Space {
+    let s = T1Space {
+        m00: T1_FRACTFLOAT, m01: 0.0,
+        m10: 0.0, m11: T1_FRACTFLOAT,
+        inv00: 1.0 / T1_FRACTFLOAT, inv01: 0.0,
+        inv10: 0.0, inv11: 1.0 / T1_FRACTFLOAT,
+        has_inv: true,
+    }
+    space_fill_fcns(mut s)
+    s
+}
+
+pub fn t1_space_transform(s: T1Space, cxx: f64, cyx: f64, cxy: f64, cyy: f64) -> T1Space {
+    let txx = s.m00 * cxx + s.m01 * cxy
+    let txy = s.m10 * cxx + s.m11 * cxy
+    let tyx = s.m00 * cyx + s.m01 * cyy
+    let tyy = s.m10 * cyx + s.m11 * cyy
+    let r = T1Space {
+        m00: txx, m01: tyx,
+        m10: txy, m11: tyy,
+        has_inv: false,
+    }
+    space_fill_fcns(mut r)
+    r
+}
+
+pub fn t1_space_scale(s: T1Space, sx: f64, sy: f64) -> T1Space {
+    t1_space_transform(s, sx, 0.0, 0.0, sy)
+}
+
+pub fn t1_space_fconvert(s: T1Space, x: f64, y: f64) -> (i32, i32) {
+    let rx = if s.fx_mode == FF_YONLY {
+        (y * s.m10).to_i32()
+    } else if s.fx_mode == FF_XONLY {
+        (x * s.m00).to_i32()
+    } else {
+        (x * s.m00 + y * s.m10).to_i32()
+    }
+    let ry = if s.fy_mode == FF_YONLY {
+        (y * s.m11).to_i32()
+    } else if s.fy_mode == FF_XONLY {
+        (x * s.m01).to_i32()
+    } else {
+        (x * s.m01 + y * s.m11).to_i32()
+    }
+    (rx, ry)
+}
+
+fn eval_ifcn(mode: i32, cx: i32, cy: i32, x: i32, y: i32) -> i32 {
+    if mode == IF_IXY { return x * cx + y * cy }
+    if mode == IF_IX { return x * cx }
+    if mode == IF_IY { return y * cy }
+    if mode == IF_FPXY { return t1_fp_mult(x, cx) + t1_fp_mult(y, cy) }
+    if mode == IF_FPX { return t1_fp_mult(x, cx) }
+    if mode == IF_FPY { return t1_fp_mult(y, cy) }
+    0
+}
+
+pub fn t1_space_iconvert(s: T1Space, x: i32, y: i32) -> (i32, i32) {
+    if s.force_float {
+        return t1_space_fconvert(s, x.to_f64(), y.to_f64())
+    }
+    let rx = eval_ifcn(s.ix_mode, s.im00, s.im10, x, y)
+    let ry = eval_ifcn(s.iy_mode, s.im01, s.im11, x, y)
+    (rx, ry)
+}
+
+pub fn t1_space_ensure_inv(mut s: T1Space) {
+    if s.has_inv { return }
+    let d = s.m11 * s.m00 - s.m10 * s.m01
+    if d != 0.0 {
+        s.inv00 = s.m11 / d
+        s.inv10 = -s.m10 / d
+        s.inv01 = -s.m01 / d
+        s.inv11 = s.m00 / d
+    }
+    s.has_inv = true
+}
+
+pub fn t1_space_unconvert(mut s: T1Space, fx: i32, fy: i32) -> (f64, f64) {
+    t1_space_ensure_inv(mut s)
+    let x = fx.to_f64()
+    let y = fy.to_f64()
+    (s.inv00 * x + s.inv10 * y, s.inv01 * x + s.inv11 * y)
+}
+
+pub fn t1_space_query(s: T1Space) -> (f64, f64, f64, f64) {
+    let inv = 1.0 / T1_FRACTFLOAT
+    (s.m00 * inv, s.m01 * inv, s.m10 * inv, s.m11 * inv)
+}
+
+// Path segments
+@derive(Copy)
+pub struct T1Seg {
+    pub kind: u8 = 0
+    pub closed: bool = false
+    pub last_closed: bool = false
+    pub dx: i32 = 0
+    pub dy: i32 = 0
+    pub bx: i32 = 0
+    pub by: i32 = 0
+    pub cx: i32 = 0
+    pub cy: i32 = 0
+}
+
+pub struct T1Path {
+    pub segs: Vec<T1Seg> = []
+}
+
+pub fn t1_path_new() -> T1Path {
+    T1Path {}
+}
+
+pub fn t1_seg_move(dx: i32, dy: i32) -> T1Seg {
+    T1Seg { kind: SEG_MOVE, dx: dx, dy: dy }
+}
+
+pub fn t1_seg_line(dx: i32, dy: i32) -> T1Seg {
+    T1Seg { kind: SEG_LINE, dx: dx, dy: dy }
+}
+
+pub fn t1_seg_bezier(bx: i32, by: i32, cx: i32, cy: i32, dx: i32, dy: i32) -> T1Seg {
+    T1Seg { kind: SEG_BEZIER, dx: dx, dy: dy, bx: bx, by: by, cx: cx, cy: cy }
+}
+
+pub fn t1_path_join_seg(mut p: T1Path, s: T1Seg) {
+    let n = p.segs.len()
+    if n > 0 && p.segs[n - 1].kind == SEG_MOVE && s.kind == SEG_MOVE {
+        p.segs[n - 1].closed = p.segs[n - 1].closed || s.closed
+        p.segs[n - 1].last_closed = p.segs[n - 1].last_closed || s.last_closed
+        p.segs[n - 1].dx += s.dx
+        p.segs[n - 1].dy += s.dy
+        return
+    }
+    p.segs.push(s)
+}
+
+pub fn t1_path_join(mut p1: T1Path, p2: T1Path) {
+    let n2 = p2.segs.len()
+    let i: u64 = 0
+    while i < n2 {
+        t1_path_join_seg(mut p1, p2.segs[i])
+        i += 1
+    }
+}
+
+pub fn t1_path_delta(p: T1Path) -> (i32, i32) {
+    let x: i32 = 0
+    let y: i32 = 0
+    let n = p.segs.len()
+    let i: u64 = 0
+    while i < n {
+        x += p.segs[i].dx
+        y += p.segs[i].dy
+        i += 1
+    }
+    (x, y)
+}
+
+pub fn t1_path_snap(mut p: T1Path) {
+    if p.segs.len() == 0 { return }
+    let d = t1_path_delta(p)
+    let n = p.segs.len()
+    if p.segs[n - 1].kind == SEG_MOVE {
+        p.segs[n - 1].dx -= d.0
+        p.segs[n - 1].dy -= d.1
+    } else {
+        p.segs.push(t1_seg_move(-d.0, -d.1))
+    }
+}
+
+pub fn t1_path_close(mut p: T1Path) {
+    let out: Vec<T1Seg> = []
+    if p.segs.len() == 0 || p.segs[0].kind != SEG_MOVE {
+        out.push(t1_seg_move(0, 0))
+    }
+    let n0 = p.segs.len()
+    let k: u64 = 0
+    while k < n0 {
+        out.push(p.segs[k])
+        k += 1
+    }
+    let ol = out.len()
+    if out[ol - 1].kind != SEG_MOVE {
+        out.push(t1_seg_move(0, 0))
+    }
+
+    let res: Vec<T1Seg> = []
+    let x: i32 = 0
+    let y: i32 = 0
+    let start_idx: i64 = -1
+    let firstx: i32 = 0
+    let firsty: i32 = 0
+    let last_nonhint: i64 = -1
+
+    let total = out.len()
+    let i: u64 = 0
+    while i < total {
+        let seg = out[i]
+        let is_last = (i + 1 == total)
+        if seg.kind == SEG_MOVE {
+            if start_idx >= 0 {
+                let last_idx = res.len() - 1
+                let already_closed = res[start_idx.to_u64()].closed && res[last_idx].last_closed
+                if !already_closed {
+                    res[start_idx.to_u64()].closed = true
+                    let cdx = firstx - x
+                    let cdy = firsty - y
+                    if cdx != 0 || cdy != 0 {
+                        if cdx <= T1_CLOSEFUDGE && cdx >= -T1_CLOSEFUDGE &&
+                           cdy <= T1_CLOSEFUDGE && cdy >= -T1_CLOSEFUDGE {
+                            if last_nonhint >= 0 {
+                                res[last_nonhint.to_u64()].dx += cdx
+                                res[last_nonhint.to_u64()].dy += cdy
+                                cdx = 0
+                                cdy = 0
+                            }
+                        }
+                    }
+                    let cseg = t1_seg_line(cdx, cdy)
+                    cseg.last_closed = true
+                    res.push(cseg)
+                    if !is_last {
+                        seg.dx += x - firstx
+                        seg.dy += y - firsty
+                        x = firstx
+                        y = firsty
+                    }
+                }
+            }
+            start_idx = res.len().to_i64()
+            firstx = x + seg.dx
+            firsty = y + seg.dy
+            x += seg.dx
+            y += seg.dy
+            res.push(seg)
+        } else {
+            last_nonhint = res.len().to_i64()
+            x += seg.dx
+            y += seg.dy
+            res.push(seg)
+        }
+        i += 1
+    }
+    p.segs = res
+}
+
+// Region & Edge structures (flat xpool avoids per-edge heap allocations)
+struct T1Edge {
+    link: i32 = -1
+    subpath: i32 = -1
+    flag: u8 = 0
+    xmin: i32 = 0
+    xmax: i32 = 0
+    ymin: i32 = 0
+    ymax: i32 = 0
+    xoff: i32 = 0
+}
+
+pub struct T1Region {
+    pub origin_x: i32 = 0
+    pub origin_y: i32 = 0
+    pub ending_x: i32 = 0
+    pub ending_y: i32 = 0
+    pub xmin: i32 = 32767
+    pub ymin: i32 = 32767
+    pub xmax: i32 = -32768
+    pub ymax: i32 = -32768
+    anchor: i32 = -1
+    edges: Vec<T1Edge> = []
+    xpool: Vec<i32> = []
+    lastdy: i32 = 0
+    firstx: i32 = 0
+    firsty: i32 = 0
+    edgexmin: i32 = 0
+    edgexmax: i32 = 0
+    lastedge: i32 = -1
+    firstedge: i32 = -1
+    work: Vec<i32> = []
+    work_base: i32 = 0
+    edge_ystop: i32 = 0
+}
+
+pub fn t1_reg_new() -> T1Region {
+    let w: Vec<i32> = Vec.with_capacity(1000)
+    let i: u64 = 0
+    while i < 1000 { w.push(0); i += 1 }
+    T1Region {
+        edges: Vec.with_capacity(256),
+        xpool: Vec.with_capacity(2048),
+        work: w,
+    }
+}
+
+pub fn t1_reg_reset(mut r: T1Region) {
+    r.origin_x = 0; r.origin_y = 0
+    r.ending_x = 0; r.ending_y = 0
+    r.xmin = T1_MAXPEL; r.ymin = T1_MAXPEL
+    r.xmax = T1_MINPEL; r.ymax = T1_MINPEL
+    r.anchor = -1
+    r.edges.clear()
+    r.xpool.clear()
+    r.lastdy = 0; r.firstx = 0; r.firsty = 0
+    r.edgexmin = 0; r.edgexmax = 0
+    r.lastedge = -1; r.firstedge = -1
+    r.work_base = 0; r.edge_ystop = 0
+}
+
+fn reg_valid(r: T1Region, e: i32) -> bool {
+    if e < 0 { return false }
+    let eu = e.to_u64()
+    r.edges[eu].ymin < r.edges[eu].ymax
+}
+
+fn reg_xval(r: T1Region, e: i32, idx: i32) -> i32 {
+    let o = r.edges[e.to_u64()].xoff + idx
+    r.xpool[o.to_u64()]
+}
+
+fn reg_xofy(r: T1Region, e: i32, y: i32) -> i32 {
+    let eu = e.to_u64()
+    let o = r.edges[eu].xoff + (y - r.edges[eu].ymin)
+    r.xpool[o.to_u64()]
+}
+
+fn reg_write_xofy(mut r: T1Region, e: i32, y: i32, x: i32) {
+    let eu = e.to_u64()
+    if r.edges[eu].xmin > x { r.edges[eu].xmin = x }
+    if r.edges[eu].xmax < x { r.edges[eu].xmax = x }
+    let o = r.edges[eu].xoff + (y - r.edges[eu].ymin)
+    r.xpool[o.to_u64()] = x
+}
+
+fn reg_new_edge(mut r: T1Region, xmin: i32, xmax: i32, ymin: i32, ymax: i32, isdown: bool) -> i32 {
+    let xstart = r.xpool.len().to_i32()
+    let y = ymin
+    while y < ymax {
+        r.xpool.push(r.work[(r.work_base + y).to_u64()])
+        y += 1
+    }
+    let id = r.edges.len().to_i32()
+    r.edges.push(T1Edge {
+        link: -1,
+        subpath: -1,
+        flag: if isdown { EDGE_DOWN } else { 0 },
+        xmin: xmin, xmax: xmax,
+        ymin: ymin, ymax: ymax,
+        xoff: xstart,
+    })
+    id
+}
+
+fn reg_vertjoin(mut r: T1Region, top: i32, bottom: i32) {
+    let p = top
+    while r.edges[p.to_u64()].link >= 0 {
+        p = r.edges[p.to_u64()].link
+    }
+    r.edges[p.to_u64()].link = bottom
+}
+
+fn reg_splitedge(mut r: T1Region, list0: i32, y: i32) -> i32 {
+    let list = list0
+    let new_head: i32 = -1
+    let last_new: i32 = -1
+    let last_list: i32 = -1
+
+    while list >= 0 {
+        let lu = list.to_u64()
+        if y < r.edges[lu].ymin { break }
+        let old_ymin = r.edges[lu].ymin
+        let old_ymax = r.edges[lu].ymax
+        let old_flag = r.edges[lu].flag
+        let old_xmin = r.edges[lu].xmin
+        let old_xmax = r.edges[lu].xmax
+        let old_xoff = r.edges[lu].xoff
+        let old_sub = r.edges[lu].subpath
+        let old_link = r.edges[lu].link
+
+        let nid = r.edges.len().to_i32()
+        r.edges.push(T1Edge {
+            link: -1,
+            subpath: old_sub,
+            flag: old_flag,
+            xmin: old_xmin, xmax: old_xmax,
+            ymin: y, ymax: old_ymax,
+            xoff: old_xoff + (y - old_ymin),
+        })
+        r.edges[lu].ymax = y
+        r.edges[lu].subpath = nid
+
+        if new_head < 0 { new_head = nid }
+        else { r.edges[last_new.to_u64()].link = nid }
+        last_new = nid
+        last_list = list
+        list = old_link
+    }
+    if last_list >= 0 {
+        r.edges[last_list.to_u64()].link = -1
+    }
+    if last_new >= 0 {
+        r.edges[last_new.to_u64()].link = list
+    }
+    new_head
+}
+
+fn reg_crosses(r: T1Region, h0: i32, left: i32, right: i32, yoff: i32) -> i32 {
+    let h = h0
+    let idx = yoff
+    let lo = r.edges[left.to_u64()].xoff
+    let ro = r.edges[right.to_u64()].xoff
+    while h > 0 {
+        if r.xpool[(lo + idx).to_u64()] > r.xpool[(ro + idx).to_u64()] {
+            break
+        }
+        idx += 1
+        h -= 1
+    }
+    h
+}
+
+fn reg_swathxsort(mut r: T1Region, before0: i32, edge: i32) -> i32 {
+    let before = before0
+    let after = r.edges[before.to_u64()].link
+    let etop = r.edges[edge.to_u64()].ymin
+    let ebot = r.edges[edge.to_u64()].ymax
+    let y: i32 = 0
+
+    while after >= 0 && r.edges[after.to_u64()].ymin == etop {
+        y = etop
+        let idx: i32 = 0
+        let ao = r.edges[after.to_u64()].xoff
+        let eo = r.edges[edge.to_u64()].xoff
+        while y < ebot && r.xpool[(ao + idx).to_u64()] == r.xpool[(eo + idx).to_u64()] {
+            idx += 1
+            y += 1
+        }
+        if y >= ebot {
+            r.edges[edge.to_u64()].flag |= EDGE_AMBIG
+            r.edges[after.to_u64()].flag |= EDGE_AMBIG
+            break
+        }
+        if r.xpool[(ao + idx).to_u64()] >= r.xpool[(eo + idx).to_u64()] {
+            break
+        }
+        before = after
+        after = r.edges[after.to_u64()].link
+    }
+
+    let h0 = ebot - y
+    let h = h0
+    let yoff = y - etop
+    if h0 <= 0 {
+        return before
+    }
+    if r.edges[before.to_u64()].ymin == etop {
+        h -= reg_crosses(r, h, before, edge, yoff)
+    }
+    if after >= 0 && r.edges[after.to_u64()].ymin == etop {
+        h -= reg_crosses(r, h, edge, after, yoff)
+    }
+    if h < h0 {
+        let split_e = reg_splitedge(mut r, edge, etop + yoff + h)
+        let head = r.edges[before0.to_u64()].link
+        let _ = reg_sortswath(mut r, head, split_e)
+    }
+    before
+}
+
+fn reg_sortswath(mut r: T1Region, anchor: i32, edge: i32) -> i32 {
+    if anchor < 0 { return edge }
+
+    let base_id = r.edges.len().to_i32()
+    r.edges.push(T1Edge {
+        link: anchor, subpath: -1, flag: 0,
+        xmin: 0, xmax: 0, ymin: T1_MINPEL, ymax: T1_MINPEL,
+        xoff: 0,
+    })
+
+    let before = base_id
+    let after = anchor
+
+    if r.edges[edge.to_u64()].ymin < r.edges[after.to_u64()].ymin {
+        if r.edges[edge.to_u64()].ymax > r.edges[after.to_u64()].ymin {
+            let ay = r.edges[after.to_u64()].ymin
+            let sp = reg_splitedge(mut r, edge, ay)
+            after = reg_sortswath(mut r, after, sp)
+        }
+        reg_vertjoin(mut r, edge, after)
+        return edge
+    }
+
+    while reg_valid(r, after) {
+        let atop = r.edges[after.to_u64()].ymin
+        let abot = r.edges[after.to_u64()].ymax
+        let etop = r.edges[edge.to_u64()].ymin
+        let ebot = r.edges[edge.to_u64()].ymax
+        if atop == etop {
+            if abot > ebot {
+                let sp = reg_splitedge(mut r, after, ebot)
+                reg_vertjoin(mut r, after, sp)
+            } else if abot < ebot {
+                let sp = reg_splitedge(mut r, edge, abot)
+                after = reg_sortswath(mut r, after, sp)
+            }
+            break
+        } else if atop > etop {
+            if ebot > atop {
+                let sp = reg_splitedge(mut r, edge, atop)
+                after = reg_sortswath(mut r, after, sp)
+            }
+            break
+        } else if abot > etop {
+            let sp = reg_splitedge(mut r, after, etop)
+            reg_vertjoin(mut r, after, sp)
+        }
+        before = after
+        after = r.edges[after.to_u64()].link
+    }
+
+    if after >= 0 && r.edges[after.to_u64()].ymin == r.edges[edge.to_u64()].ymin {
+        before = reg_swathxsort(mut r, before, edge)
+        after = r.edges[before.to_u64()].link
+    }
+
+    r.edges[before.to_u64()].link = edge
+    let tail = edge
+    while r.edges[tail.to_u64()].link >= 0 {
+        tail = r.edges[tail.to_u64()].link
+    }
+    r.edges[tail.to_u64()].link = after
+    r.edges[base_id.to_u64()].link
+}
+
+fn reg_newfilledge(mut r: T1Region, xmin: i32, xmax: i32, ymin: i32, ymax: i32, isdown: bool) {
+    let pelymin = t1_nearestpel(ymin)
+    let pelymax = t1_nearestpel(ymax)
+    if pelymin == pelymax { return }
+    let pelxmin = t1_nearestpel(xmin)
+    let pelxmax = t1_nearestpel(xmax)
+    if pelxmin < r.xmin { r.xmin = pelxmin }
+    if pelxmax > r.xmax { r.xmax = pelxmax }
+    if pelymin < r.ymin { r.ymin = pelymin }
+    if pelymax > r.ymax { r.ymax = pelymax }
+
+    let edge = reg_new_edge(mut r, pelxmin, pelxmax, pelymin, pelymax, isdown)
+    r.edges[edge.to_u64()].subpath = r.lastedge
+    r.lastedge = edge
+    if r.firstedge < 0 { r.firstedge = edge }
+    let anc = r.anchor
+    r.anchor = reg_sortswath(mut r, anc, edge)
+}
+
+fn reg_change_direction(mut r: T1Region, kind: i32, x: i32, y: i32, dy: i32) {
+    if kind != CD_FIRST {
+        let ymin: i32 = 0
+        let ymax: i32 = 0
+        if r.lastdy > 0 {
+            ymin = r.firsty
+            ymax = y
+        } else {
+            ymin = y
+            ymax = r.firsty
+        }
+        if ymax >= ymin {
+            let exmin = r.edgexmin
+            let exmax = r.edgexmax
+            let isdown = r.lastdy > 0
+            reg_newfilledge(mut r, exmin, exmax, ymin, ymax, isdown)
+        }
+    }
+
+    r.firsty = y
+    r.firstx = x
+    r.lastdy = dy
+
+    let iy = t1_nearestpel(y)
+    let ydiff = r.work.len().to_i32() - 1
+    if dy > 0 {
+        r.work_base = -iy
+        r.edge_ystop = t1_tofractpel(ydiff + iy) + T1_FPHALF
+    } else {
+        r.work_base = ydiff - iy
+        r.edge_ystop = t1_tofractpel(iy - ydiff) - T1_FPHALF
+    }
+    r.edgexmin = x
+    r.edgexmax = x
+
+    if kind == CD_LAST && r.lastedge >= 0 {
+        let e = r.firstedge
+        while r.edges[e.to_u64()].subpath >= 0 {
+            e = r.edges[e.to_u64()].subpath
+        }
+        r.edges[e.to_u64()].subpath = r.lastedge
+        r.lastedge = -1
+        r.firstedge = -1
+    }
+}
+
+fn reg_more_workarea(mut r: T1Region, x1: i32, y1: i32, x2: i32, y2: i32) {
+    let idy = t1_nearestpel(y1) - t1_nearestpel(y2)
+    if idy < 0 { idy = -idy }
+    idy += 1
+    if idy.to_u64() > r.work.len() {
+        let need = idy.to_u64()
+        while r.work.len() < need {
+            r.work.push(0)
+        }
+    }
+    reg_change_direction(mut r, CD_CONTINUE, x1, y1, y2 - y1)
+}
+
+fn reg_bresenham(mut r: T1Region, x1_0: i32, y1_0: i32, x2_0: i32, y2_0: i32) {
+    let x1 = x1_0 >> (T1_FRACTBITS - T1_PREC)
+    let y1 = y1_0 >> (T1_FRACTBITS - T1_PREC)
+    let x2 = x2_0 >> (T1_FRACTBITS - T1_PREC)
+    let y2 = y2_0 >> (T1_FRACTBITS - T1_PREC)
+
+    let dx = x2 - x1
+    let dy = y2 - y1
+
+    let x = (x1 + 128) >> T1_PREC
+    let y = (y1 + 128) >> T1_PREC
+    let ep = r.work_base + y
+    let count = ((y2 + 128) >> T1_PREC) - y
+
+    if dx < 0 {
+        dx = -dx
+        let d = (dy * (x1 - (x << 8) + 128) - dx * ((y << 8) - y1 + 128)) >> 8
+        while count > 0 {
+            count -= 1
+            while d < 0 {
+                x -= 1
+                d += dy
+            }
+            r.work[ep.to_u64()] = x
+            ep += 1
+            d -= dx
+        }
+    } else {
+        let d = (dy * ((x << 8) - x1 + 128) - dx * ((y << 8) - y1 + 128)) >> 8
+        while count > 0 {
+            count -= 1
+            while d < 0 {
+                x += 1
+                d += dy
+            }
+            r.work[ep.to_u64()] = x
+            ep += 1
+            d -= dx
+        }
+    }
+}
+
+fn reg_step_line(mut r: T1Region, x1: i32, y1: i32, x2: i32, y2: i32) {
+    let dy = y2 - y1
+    if dy < 0 {
+        if r.lastdy >= 0 {
+            reg_change_direction(mut r, CD_CONTINUE, x1, y1, dy)
+        }
+        if y2 < r.edge_ystop {
+            reg_more_workarea(mut r, x1, y1, x2, y2)
+        }
+    } else if dy > 0 {
+        if r.lastdy <= 0 {
+            reg_change_direction(mut r, CD_CONTINUE, x1, y1, dy)
+        }
+        if y2 > r.edge_ystop {
+            reg_more_workarea(mut r, x1, y1, x2, y2)
+        }
+    } else {
+        reg_change_direction(mut r, CD_CONTINUE, x1, y1, dy)
+    }
+    if x2 < r.edgexmin { r.edgexmin = x2 }
+    else if x2 > r.edgexmax { r.edgexmax = x2 }
+
+    if dy == 0 { return }
+    if dy < 0 {
+        reg_bresenham(mut r, x2, y2, x1, y1)
+    } else {
+        reg_bresenham(mut r, x1, y1, x2, y2)
+    }
+}
+
+fn t1_i32_abs(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+fn bezier_done(xa: i32, ya: i32, xb: i32, yb: i32, xc: i32, yc: i32, xd: i32, yd: i32) -> bool {
+    let dmax = t1_i32_abs(xa - xb)
+    let d1 = t1_i32_abs(ya - yb)
+    if d1 > dmax { dmax = d1 }
+    let d2 = t1_i32_abs(xd - xc)
+    if d2 > dmax { dmax = d2 }
+    let d3 = t1_i32_abs(yd - yc)
+    if d3 > dmax { dmax = d3 }
+    dmax <= T1_FPHALF
+}
+
+fn reg_step_bezier_rec(
+    mut r: T1Region, ox: i32, oy: i32,
+    xa: i32, ya: i32, xb: i32, yb: i32, xc: i32, yc: i32, xd: i32, yd: i32,
+) {
+    if bezier_done(xa, ya, xb, yb, xc, yc, xd, yd) {
+        reg_step_line(mut r, ox + xa, oy + ya, ox + xd, oy + yd)
+    } else {
+        let xab = xa + xb
+        let yab = ya + yb
+        let xbc = xb + xc
+        let ybc = yb + yc
+        let xcd = xc + xd
+        let ycd = yc + yd
+        let xabc = xab + xbc
+        let yabc = yab + ybc
+        let xbcd = xbc + xcd
+        let ybcd = ybc + ycd
+        let xabcd = (xabc + xbcd) >> 3
+        let yabcd = (yabc + ybcd) >> 3
+        xab >>= 1; yab >>= 1
+        xbc >>= 1; ybc >>= 1
+        xcd >>= 1; ycd >>= 1
+        xabc >>= 2; yabc >>= 2
+        xbcd >>= 2; ybcd >>= 2
+        reg_step_bezier_rec(mut r, ox, oy, xa, ya, xab, yab, xabc, yabc, xabcd, yabcd)
+        reg_step_bezier_rec(mut r, ox, oy, xabcd, yabcd, xbcd, ybcd, xcd, ycd, xd, yd)
+    }
+}
+
+fn reg_step_bezier(
+    mut r: T1Region,
+    xa: i32, ya: i32, xb: i32, yb: i32, xc: i32, yc: i32, xd: i32, yd: i32,
+) {
+    reg_step_bezier_rec(mut r, xa, ya, 0, 0, xb - xa, yb - ya, xc - xa, yc - ya, xd - xa, yd - ya)
+}
+
+// Continuity (hints.c)
+fn is_break(r: T1Region, top: i32, bot: i32) -> bool {
+    r.edges[top.to_u64()].ymax != r.edges[bot.to_u64()].ymin
+}
+
+fn search_xofy(r: T1Region, edge: i32, y: i32) -> i32 {
+    let eu = edge.to_u64()
+    if y < r.edges[eu].ymin {
+        if (r.edges[eu].flag & EDGE_TOP) != 0 { return T1_MINPEL }
+        let e = r.edges[eu].subpath
+        while r.edges[e.to_u64()].subpath != edge {
+            e = r.edges[e.to_u64()].subpath
+        }
+        if r.edges[e.to_u64()].ymax == r.edges[eu].ymin {
+            return reg_xofy(r, e, y)
+        }
+    } else if y >= r.edges[eu].ymax {
+        if (r.edges[eu].flag & EDGE_BOTTOM) != 0 { return T1_MINPEL }
+        let e = r.edges[eu].subpath
+        if r.edges[e.to_u64()].ymin == r.edges[eu].ymax {
+            return reg_xofy(r, e, y)
+        }
+    } else {
+        return reg_xofy(r, edge, y)
+    }
+    T1_MINPEL
+}
+
+fn find_xofy(r: T1Region, edge: i32, y: i32) -> i32 {
+    let eu = edge.to_u64()
+    if y < r.edges[eu].ymin || y >= r.edges[eu].ymax {
+        search_xofy(r, edge, y)
+    } else {
+        reg_xofy(r, edge, y)
+    }
+}
+
+fn implied_horiz_line(r: T1Region, e1_0: i32, e2_0: i32, y: i32) -> bool {
+    let e1 = e1_0
+    let e2 = e2_0
+    if ((r.edges[e1.to_u64()].flag & EDGE_DOWN) != 0) == ((r.edges[e2.to_u64()].flag & EDGE_DOWN) != 0) {
+        return false
+    }
+    let e3 = e1
+    while !is_break(r, e3, r.edges[e3.to_u64()].subpath) {
+        e3 = r.edges[e3.to_u64()].subpath
+    }
+    e3 = r.edges[e3.to_u64()].subpath
+    while e3 != e2 {
+        if is_break(r, e3, r.edges[e3.to_u64()].subpath) { break }
+        e3 = r.edges[e3.to_u64()].subpath
+    }
+
+    let e4 = e2
+    while !is_break(r, e4, r.edges[e4.to_u64()].subpath) {
+        e4 = r.edges[e4.to_u64()].subpath
+    }
+    e4 = r.edges[e4.to_u64()].subpath
+    while e4 != e1 {
+        if is_break(r, e4, r.edges[e4.to_u64()].subpath) { break }
+        e4 = r.edges[e4.to_u64()].subpath
+    }
+
+    if e3 == e2 && e4 == e1 { return true }
+    if e3 != e2 && e4 != e1 { return false }
+    if e4 != e1 {
+        e2 = e1
+        e1 = e3
+    }
+    if (r.edges[e1.to_u64()].flag & EDGE_TOP) != 0 && y == r.edges[e1.to_u64()].ymin {
+        return (r.edges[e2.to_u64()].flag & EDGE_DOWN) != 0
+    }
+    if (r.edges[e1.to_u64()].flag & EDGE_BOTTOM) != 0 && y == r.edges[e1.to_u64()].ymax {
+        return (r.edges[e2.to_u64()].flag & EDGE_DOWN) == 0
+    }
+    false
+}
+
+fn fix_subpaths(mut r: T1Region) {
+    let left = true
+    let edge = r.anchor
+    while edge >= 0 {
+        if left { r.edges[edge.to_u64()].flag |= EDGE_LEFT }
+        left = !left
+        let next = r.edges[edge.to_u64()].subpath
+        if next < 0 || !is_break(r, edge, next) {
+            edge = r.edges[edge.to_u64()].link
+            continue
+        }
+        r.edges[next.to_u64()].flag |= EDGE_TOP
+        r.edges[edge.to_u64()].flag |= EDGE_BOTTOM
+        if ((r.edges[edge.to_u64()].flag & EDGE_DOWN) != 0) != ((r.edges[next.to_u64()].flag & EDGE_DOWN) != 0) {
+            edge = r.edges[edge.to_u64()].link
+            continue
+        }
+        let break1 = next
+        while !is_break(r, break1, r.edges[break1.to_u64()].subpath) {
+            break1 = r.edges[break1.to_u64()].subpath
+        }
+        let break2: i32 = -1
+        let e = r.edges[break1.to_u64()].subpath
+        while e != edge {
+            if is_break(r, e, r.edges[e.to_u64()].subpath) {
+                break2 = e
+            }
+            e = r.edges[e.to_u64()].subpath
+        }
+        if break2 >= 0 {
+            let b1sub = r.edges[break1.to_u64()].subpath
+            let b2sub = r.edges[break2.to_u64()].subpath
+            r.edges[edge.to_u64()].subpath = b1sub
+            r.edges[break1.to_u64()].subpath = b2sub
+            r.edges[break2.to_u64()].subpath = next
+            r.edges[break1.to_u64()].flag &= ~EDGE_BOTTOM
+            if break1 != next {
+                r.edges[break1.to_u64()].flag &= ~EDGE_TOP
+            }
+        }
+        edge = r.edges[edge.to_u64()].link
+    }
+
+    let prev: i32 = -1
+    edge = r.anchor
+    while reg_valid(r, edge) {
+        if (r.edges[edge.to_u64()].flag & EDGE_AMBIG) == 0 {
+            prev = edge
+            edge = r.edges[edge.to_u64()].link
+            continue
+        }
+        let next = r.edges[edge.to_u64()].subpath
+        while (r.edges[next.to_u64()].flag & EDGE_AMBIG) != 0 && next != edge {
+            next = r.edges[next.to_u64()].subpath
+        }
+        let e_left = (r.edges[edge.to_u64()].flag & EDGE_LEFT) != 0
+        let n_left = (r.edges[next.to_u64()].flag & EDGE_LEFT) != 0
+        let e_down = (r.edges[edge.to_u64()].flag & EDGE_DOWN) != 0
+        let n_down = (r.edges[next.to_u64()].flag & EDGE_DOWN) != 0
+        if (e_left == n_left && e_down == n_down) || (e_left != n_left && e_down != n_down) {
+            prev = edge
+            edge = r.edges[edge.to_u64()].link
+            continue
+        }
+        let nxt = r.edges[edge.to_u64()].link
+        if nxt < 0 || r.edges[edge.to_u64()].ymin != r.edges[nxt.to_u64()].ymin {
+            prev = edge
+            edge = r.edges[edge.to_u64()].link
+            continue
+        }
+        if prev < 0 { r.anchor = nxt }
+        else { r.edges[prev.to_u64()].link = nxt }
+        r.edges[edge.to_u64()].link = r.edges[nxt.to_u64()].link
+        r.edges[nxt.to_u64()].link = edge
+        r.edges[edge.to_u64()].flag ^= EDGE_LEFT
+        r.edges[edge.to_u64()].flag &= ~EDGE_AMBIG
+        r.edges[nxt.to_u64()].flag ^= EDGE_LEFT
+        r.edges[nxt.to_u64()].flag &= ~EDGE_AMBIG
+        prev = nxt
+        edge = r.edges[nxt.to_u64()].link
+    }
+}
+
+fn collapse_white_run(mut r: T1Region, anchor: i32, yblack: i32, left: i32, right: i32, ywhite: i32) {
+    if reg_xofy(r, left, ywhite) >= reg_xofy(r, right, ywhite) { return }
+    let swathstart = anchor
+    while reg_valid(r, swathstart) {
+        if yblack < r.edges[swathstart.to_u64()].ymin {
+            let xr = reg_xofy(r, right, ywhite)
+            reg_write_xofy(mut r, left, ywhite, xr)
+            return
+        }
+        if yblack < r.edges[swathstart.to_u64()].ymax { break }
+        let l1 = r.edges[swathstart.to_u64()].link
+        swathstart = if l1 >= 0 { r.edges[l1.to_u64()].link } else { -1 }
+    }
+    if !reg_valid(r, swathstart) {
+        let xr = reg_xofy(r, right, ywhite)
+        reg_write_xofy(mut r, left, ywhite, xr)
+        return
+    }
+    let sw_ymin = r.edges[swathstart.to_u64()].ymin
+    let edge = swathstart
+    while reg_valid(r, edge) {
+        if r.edges[edge.to_u64()].ymin != sw_ymin { break }
+        let xb = reg_xofy(r, edge, yblack)
+        let xl = reg_xofy(r, left, ywhite)
+        if xb > xl {
+            if (r.edges[edge.to_u64()].flag & EDGE_LEFT) != 0 {
+                let x = xb
+                let xr = reg_xofy(r, right, ywhite)
+                if xr < x { x = xr }
+                reg_write_xofy(mut r, left, ywhite, x)
+            } else {
+                let x = xb
+                let ce = edge
+                while r.edges[ce.to_u64()].link >= 0 {
+                    let nxt = r.edges[ce.to_u64()].link
+                    if r.edges[nxt.to_u64()].ymin != r.edges[ce.to_u64()].ymin { break }
+                    if x < reg_xofy(r, nxt, yblack) { break }
+                    ce = r.edges[nxt.to_u64()].link
+                    if ce < 0 { break }
+                    x = reg_xofy(r, ce, yblack)
+                }
+                if x < reg_xofy(r, right, ywhite) {
+                    reg_write_xofy(mut r, right, ywhite, x)
+                }
+                return
+            }
+        }
+        edge = r.edges[edge.to_u64()].link
+    }
+    let xr = reg_xofy(r, right, ywhite)
+    reg_write_xofy(mut r, left, ywhite, xr)
+}
+
+fn reg_apply_continuity(mut r: T1Region) {
+    fix_subpaths(mut r)
+    let left = r.anchor
+    while reg_valid(r, left) {
+        let right = r.edges[left.to_u64()].link
+        if right < 0 { break }
+        let ymin = r.edges[left.to_u64()].ymin
+        let ymax = r.edges[left.to_u64()].ymax
+        let i = ymin
+        while i < ymax {
+            let left_x = find_xofy(r, left, i)
+            let right_x = find_xofy(r, right, i)
+            let left_xb = find_xofy(r, left, i + 1)
+            let right_xb = find_xofy(r, right, i + 1)
+            if right_x <= left_x {
+                let left_xa = find_xofy(r, left, i - 1)
+                let right_xa = find_xofy(r, right, i - 1)
+                let abovecenter = if left_xa != T1_MINPEL && right_xa != T1_MINPEL {
+                    left_xa + right_xa
+                } else {
+                    left_x + right_x
+                }
+                let belowcenter = if left_xb != T1_MINPEL && right_xb != T1_MINPEL {
+                    left_xb + right_xb
+                } else {
+                    left_x + right_x
+                }
+                let newcenter = abovecenter + belowcenter
+                if newcenter > 4 * left_x {
+                    right_x += 1
+                } else if newcenter < 4 * left_x {
+                    left_x -= 1
+                } else {
+                    right_x += 1
+                }
+                reg_write_xofy(mut r, right, i, right_x)
+                reg_write_xofy(mut r, left, i, left_x)
+                if right_x > r.xmax { r.xmax = right_x }
+                if left_x < r.xmin { r.xmin = left_x }
+            }
+            let left_at_bot = (r.edges[left.to_u64()].flag & EDGE_BOTTOM) != 0 && (r.edges[left.to_u64()].ymax - 1 == i)
+            if !left_at_bot && left_xb >= right_x {
+                reg_write_xofy(mut r, right, i, left_xb)
+            }
+            let right_at_bot = (r.edges[right.to_u64()].flag & EDGE_BOTTOM) != 0 && (r.edges[right.to_u64()].ymax - 1 == i)
+            if !right_at_bot && left_x >= right_xb {
+                reg_write_xofy(mut r, left, i, right_xb)
+            }
+            i += 1
+        }
+        left = r.edges[right.to_u64()].link
+    }
+
+    let anc = r.anchor
+    let edge = anc
+    while reg_valid(r, edge) {
+        let ef = r.edges[edge.to_u64()].flag
+        if ((ef & EDGE_TOP) == 0 && (ef & EDGE_BOTTOM) == 0) || (ef & EDGE_LEFT) != 0 {
+            edge = r.edges[edge.to_u64()].link
+            continue
+        }
+        let eymin = r.edges[edge.to_u64()].ymin
+        let eymax = r.edges[edge.to_u64()].ymax
+        let e2 = r.edges[edge.to_u64()].link
+        while reg_valid(r, e2) && r.edges[e2.to_u64()].ymin == eymin {
+            let e2f = r.edges[e2.to_u64()].flag
+            if (e2f & EDGE_TOP) != 0 && (ef & EDGE_TOP) != 0 && implied_horiz_line(r, edge, e2, eymin) {
+                if (e2f & EDGE_LEFT) != 0 {
+                    collapse_white_run(mut r, anc, eymin - 1, edge, e2, eymin)
+                }
+            }
+            if (e2f & EDGE_BOTTOM) != 0 && (ef & EDGE_BOTTOM) != 0 && implied_horiz_line(r, edge, e2, eymax) {
+                if (e2f & EDGE_LEFT) != 0 {
+                    collapse_white_run(mut r, anc, eymax, edge, e2, eymax - 1)
+                }
+            }
+            e2 = r.edges[e2.to_u64()].link
+        }
+        edge = r.edges[edge.to_u64()].link
+    }
+}
+
+fn reg_discard(mut r: T1Region, left: i32, right: i32) {
+    let beg = r.edges[left.to_u64()].link
+    if beg == right { return }
+    let p = beg
+    let end_e = beg
+    while p != right {
+        r.edges[p.to_u64()].ymin = 32767
+        r.edges[p.to_u64()].ymax = 32767
+        end_e = p
+        p = r.edges[p.to_u64()].link
+    }
+    if right >= 0 {
+        r.edges[left.to_u64()].link = right
+        let tail = right
+        while r.edges[tail.to_u64()].link >= 0 {
+            tail = r.edges[tail.to_u64()].link
+        }
+        r.edges[tail.to_u64()].link = beg
+    }
+    r.edges[end_e.to_u64()].link = -1
+}
+
+fn reg_unwind(mut r: T1Region) {
+    let area = r.anchor
+    while reg_valid(r, area) {
+        let count: i32 = 0
+        let y = r.edges[area.to_u64()].ymin
+        let last = area
+        while area >= 0 && r.edges[area.to_u64()].ymin == y {
+            let next = r.edges[area.to_u64()].link
+            let newcount = if (r.edges[area.to_u64()].flag & EDGE_DOWN) != 0 {
+                count + 1
+            } else {
+                count - 1
+            }
+            if count == 0 || newcount == 0 {
+                last = area
+            } else {
+                reg_discard(mut r, last, next)
+            }
+            count = newcount
+            area = next
+        }
+    }
+}
+
+pub fn t1_interior_into(mut r: T1Region, p: T1Path) {
+    t1_reg_reset(mut r)
+    let n = p.segs.len()
+    if n == 0 { return }
+    let lastx: i32 = 0
+    let lasty: i32 = 0
+    let i: u64 = 0
+    while i < n {
+        let x = lastx + p.segs[i].dx
+        let y = lasty + p.segs[i].dy
+        let k = p.segs[i].kind
+        if k == SEG_LINE {
+            reg_step_line(mut r, lastx, lasty, x, y)
+        } else if k == SEG_BEZIER {
+            let bx = lastx + p.segs[i].bx
+            let by = lasty + p.segs[i].by
+            let cx = lastx + p.segs[i].cx
+            let cy = lasty + p.segs[i].cy
+            reg_step_bezier(mut r, lastx, lasty, bx, by, cx, cy, x, y)
+        } else {
+            if i > 0 {
+                reg_change_direction(mut r, CD_LAST, lastx, lasty, 0)
+            }
+            reg_change_direction(mut r, CD_FIRST, x, y, 0)
+        }
+        lastx = x
+        lasty = y
+        i += 1
+    }
+    reg_change_direction(mut r, CD_LAST, lastx, lasty, 0)
+    r.ending_x = lastx
+    r.ending_y = lasty
+
+    reg_apply_continuity(mut r)
+    reg_unwind(mut r)
+}
+
+pub struct T1GlyphBitmap {
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub lsb: i32 = 0
+    pub ascent: i32 = 0
+    pub bits: Vec<u8> = []
+}
+
+pub fn t1_fill_bitmap(r: T1Region) -> T1GlyphBitmap {
+    let h = r.ymax - r.ymin
+    let w = r.xmax - r.xmin
+    if h <= 0 || w <= 0 {
+        return T1GlyphBitmap {}
+    }
+    let wbytes = (w + 7) / 8
+    let total = (h * wbytes).to_u64()
+    let bits: Vec<u8> = Vec.filled(total, 0)
+
+    let xmin = r.xmin
+    let ymin = r.ymin
+    let edge = r.anchor
+    while reg_valid(r, edge) {
+        let right = r.edges[edge.to_u64()].link
+        if right < 0 { break }
+        let eymin = r.edges[edge.to_u64()].ymin
+        let eymax = r.edges[edge.to_u64()].ymax
+        let y = eymin
+        let idx: i32 = 0
+        while y < eymax {
+            let x0 = reg_xval(r, edge, idx) - xmin
+            let x1 = reg_xval(r, right, idx) - xmin
+            if x1 > x0 {
+                let row_off = ((y - ymin) * wbytes).to_u64()
+                let byte_idx = row_off + (x0 / 8).to_u64()
+                let middle = (x1 / 8) - (x0 / 8)
+                let b0 = (x0 & 7).to_u32()
+                let b1 = (x1 & 7).to_u32()
+                let startmask = (0xFFu32 >> b0).to_u8()
+                let endmask = (~(0xFFu32 >> b1) & 0xFFu32).to_u8()
+                if middle == 0 {
+                    bits[byte_idx] |= startmask & endmask
+                } else {
+                    bits[byte_idx] |= startmask
+                    byte_idx += 1
+                    middle -= 1
+                    while middle > 0 {
+                        bits[byte_idx] = 0xFF
+                        byte_idx += 1
+                        middle -= 1
+                    }
+                    if endmask != 0 {
+                        bits[byte_idx] |= endmask
+                    }
+                }
+            }
+            y += 1
+            idx += 1
+        }
+        edge = r.edges[right.to_u64()].link
+    }
+
+    let descent = r.ymax - t1_nearestpel(r.origin_y)
+    let ascent = h - descent
+    T1GlyphBitmap {
+        w: w,
+        h: h,
+        lsb: r.xmin,
+        ascent: ascent,
+        bits: bits,
+    }
+}

@@ -1,0 +1,1789 @@
+/// Type 1 charstring interpreter, planar Transform, bounding box, smoke proof tracer,
+/// charstring linter, and Sectioner/T1CsGenInterp (matching `libefont/t1interp`,
+/// `t1bounds`, `t1csgen`, `t1lint/cscheck`, `t1dotlessj`, `t1testpage`).
+namespace glyphs
+
+pub fn f64_ceil_i64(x: f64) -> i64 {
+    let i = x.to_i64()
+    if i.to_f64() < x { i + 1 } else { i }
+}
+
+pub fn cs_command_name(cmd: i32) -> str {
+    let names: [str; 70] = [
+        "error", "hstem", "UNKNOWN_2", "vstem", "vmoveto",
+        "rlineto", "hlineto", "vlineto", "rrcurveto", "closepath",
+        "callsubr", "return", "escape", "hsbw", "endchar",
+        "UNKNOWN_15", "blend", "UNKNOWN_17", "hstemhm", "hintmask",
+        "cntrmask", "rmoveto", "hmoveto", "vstemhm", "rcurveline",
+        "rlinecurve", "vvcurveto", "hhcurveto", "shortint", "callgsubr",
+        "vhcurveto", "hvcurveto", "dotsection", "vstem3", "hstem3",
+        "and", "or", "not", "seac", "sbw",
+        "store", "abs", "add", "sub", "div",
+        "load", "neg", "eq", "callothersubr", "pop",
+        "drop", "UNKNOWN_12_19", "put", "get", "ifelse",
+        "random", "mul", "UNKNOWN_12_25", "sqrt", "dup",
+        "exch", "index", "roll", "UNKNOWN_12_31", "UNKNOWN_12_32",
+        "setcurrentpoint", "hflex", "flex", "hflex1", "flex1",
+    ]
+    if cmd >= 0 && cmd < 70 { return names[cmd.to_u64()].clone() }
+    if cmd >= 32 { return "UNKNOWN_12_${cmd - 32}" }
+    "UNKNOWN_$cmd"
+}
+
+// ============================================================
+// Planar Affine Transform (matching `liblcdf/transform.cc`)
+// ============================================================
+
+@derive(Copy)
+pub struct Transform {
+    pub m: [f64; 6]
+    pub is_null: bool
+}
+
+pub fn Transform.identity() -> Transform {
+    Transform { m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], is_null: true }
+}
+
+pub fn Transform.from_matrix(m: [f64; 6]) -> Transform {
+    let t = Transform { m, is_null: false }
+    t.check_null(0.0)
+    t
+}
+
+pub fn Transform.new(m0: f64, m1: f64, m2: f64, m3: f64, m4: f64, m5: f64) -> Transform {
+    Transform.from_matrix([m0, m1, m2, m3, m4, m5])
+}
+
+pub fn Transform.check_null(mut t: Transform, tol: f64) {
+    t.is_null = f64_abs(t.m[0] - 1.0) <= tol && f64_abs(t.m[1]) <= tol
+        && f64_abs(t.m[2]) <= tol && f64_abs(t.m[3] - 1.0) <= tol
+        && f64_abs(t.m[4]) <= tol && f64_abs(t.m[5]) <= tol
+    if tol > 0.0 {
+        t.is_null = f64_abs(t.m[0] - 1.0) < tol && f64_abs(t.m[1]) < tol
+            && f64_abs(t.m[2]) < tol && f64_abs(t.m[3] - 1.0) < tol
+            && f64_abs(t.m[4]) < tol && f64_abs(t.m[5]) < tol
+    }
+}
+
+pub fn Transform.scale(mut t: Transform, sx: f64, sy: f64) {
+    t.m[0] = t.m[0] * sx
+    t.m[1] = t.m[1] * sx
+    t.m[2] = t.m[2] * sy
+    t.m[3] = t.m[3] * sy
+    if sx != 1.0 || sy != 1.0 { t.is_null = false }
+}
+
+pub fn Transform.translate(mut t: Transform, x: f64, y: f64) {
+    t.m[4] = t.m[4] + t.m[0] * x + t.m[2] * y
+    t.m[5] = t.m[5] + t.m[1] * x + t.m[3] * y
+    if x != 0.0 || y != 0.0 { t.is_null = false }
+}
+
+pub fn Transform.raw_translate(mut t: Transform, x: f64, y: f64) {
+    t.m[4] = t.m[4] + x
+    t.m[5] = t.m[5] + y
+    if x != 0.0 || y != 0.0 { t.is_null = false }
+}
+
+pub fn Transform.shear(mut t: Transform, s: f64) {
+    let sh = Transform.new(1.0, 0.0, s, 1.0, 0.0, 0.0)
+    t = t.mul(sh)
+}
+
+pub fn Transform.mul(a: Transform, b: Transform) -> Transform {
+    if b.is_null { return a }
+    if a.is_null { return b }
+    Transform {
+        m: [
+            a.m[0] * b.m[0] + a.m[2] * b.m[1],
+            a.m[1] * b.m[0] + a.m[3] * b.m[1],
+            a.m[0] * b.m[2] + a.m[2] * b.m[3],
+            a.m[1] * b.m[2] + a.m[3] * b.m[3],
+            a.m[0] * b.m[4] + a.m[2] * b.m[5] + a.m[4],
+            a.m[1] * b.m[4] + a.m[3] * b.m[5] + a.m[5],
+        ],
+        is_null: false,
+    }
+}
+
+pub fn Transform.apply(t: Transform, p: Pt) -> Pt {
+    if t.is_null { return p }
+    pt(p.x * t.m[0] + p.y * t.m[2] + t.m[4], p.x * t.m[1] + p.y * t.m[3] + t.m[5])
+}
+
+// ============================================================
+// Shared Type 1 Charstring Interpreter
+// ============================================================
+
+// Modes for interpreter dispatch:
+// 0 = Bounds, 1 = Smoke, 2 = CsGenInterp, 3 = Sectioner (CsGenInterp + Bounds)
+const INTERP_BOUNDS: u8 = 0
+const INTERP_SMOKE: u8 = 1
+const INTERP_CSGEN: u8 = 2
+const INTERP_SECTIONER: u8 = 3
+
+const MAX_SUBR_DEPTH: u64 = 10
+
+struct T1Interp {
+    mode: u8
+    stack: [f64; 64]
+    sp: u64
+    ps_stack: [f64; 32]
+    psp: u64
+    scratch: Vec<f64>
+    weight_vec: Vec<f64>
+    lsb: Pt
+    cp: Pt
+    seac_origin: Pt
+    state: i32 // 0=INITIAL, 1=SEAC, 2=SBW, 6=IPATH, 7=PATH
+    flex: bool
+    subr_depth: u64
+    done: bool
+    err: i32
+    err_data: i32
+
+    // Bounds state
+    xf: Transform
+    bbox: BBox
+    width: Pt
+
+    // Smoke state
+    smoke_char: Vec<u8>
+    smoke_pts: Vec<u8>
+    smoke_cp: Pt
+
+    // CsGenInterp state
+    csgen: T1CsGen
+    hint_gen: T1CsGen
+    gen_state: i32 // 0=INITIAL, 1=CLOSED, 2=OPEN, 3=SEAC
+    stem_pos: Vec<f64>
+    stem_width: Vec<f64>
+    stem_hstem: Vec<bool>
+    last_hints: Vec<u8>
+    in_hr: bool
+    direct_hr: bool
+    hr_firstsubr: u64
+    had_flex: bool
+    had_bad_flex: bool
+    had_hr: bool
+
+    // Sectioner state
+    sections: Vec<Vec<u8>>
+    sec_bounds: Vec<i64>
+}
+
+fn T1Interp.new(mode: u8, xf: Transform, precision: i64 = 5) -> T1Interp {
+    T1Interp {
+        mode,
+        stack: [0.0; 64],
+        sp: 0,
+        ps_stack: [0.0; 32],
+        psp: 0,
+        scratch: Vec.filled(32, 0.0),
+        weight_vec: [],
+        lsb: pt(0.0, 0.0),
+        cp: pt(0.0, 0.0),
+        seac_origin: pt(0.0, 0.0),
+        state: 0,
+        flex: false,
+        subr_depth: 0,
+        done: false,
+        err: 0,
+        err_data: 0,
+        xf,
+        bbox: BBox.empty(),
+        width: pt(0.0, 0.0),
+        smoke_char: [],
+        smoke_pts: [],
+        smoke_cp: pt(-200000.0, 0.0),
+        csgen: T1CsGen.new(precision),
+        hint_gen: T1CsGen.new(precision),
+        gen_state: 0,
+        stem_pos: [],
+        stem_width: [],
+        stem_hstem: [],
+        last_hints: [],
+        in_hr: false,
+        direct_hr: false,
+        hr_firstsubr: 0,
+        had_flex: false,
+        had_bad_flex: false,
+        had_hr: false,
+        sections: [],
+        sec_bounds: [],
+    }
+}
+
+fn T1Interp.reset_interp(mut it: T1Interp) {
+    it.sp = 0
+    it.psp = 0
+    it.lsb = pt(0.0, 0.0)
+    it.cp = pt(0.0, 0.0)
+    it.seac_origin = pt(0.0, 0.0)
+    it.state = 0
+    it.flex = false
+    it.subr_depth = 0
+    it.done = false
+    it.err = 0
+    it.err_data = 0
+}
+
+fn T1Interp.set_err(mut it: T1Interp, code: i32, data: i32) -> bool {
+    it.err = code
+    it.err_data = data
+    false
+}
+
+fn push_pt_12(mut buf: Vec<u8>, p: Pt) {
+    buf.push_str(t1_fmt_double(p.x, 12))
+    buf.push(' ')
+    buf.push_str(t1_fmt_double(p.y, 12))
+}
+
+fn T1Interp.smoke_maybe_move(mut it: T1Interp, p: Pt) {
+    if it.smoke_cp.x < -100000.0 || it.smoke_cp.x != p.x || it.smoke_cp.y != p.y {
+        let xp = it.xf.apply(p)
+        push_pt_12(mut it.smoke_char, xp)
+        it.smoke_char.push_str(" moveto\n")
+        push_pt_12(mut it.smoke_pts, xp)
+        it.smoke_pts.push_str(" pA\n")
+    }
+}
+
+fn T1Interp.csgen_gen_hints(mut it: T1Interp, mask: [u8], nhints: u64) -> Vec<u8> {
+    it.hint_gen.clear()
+    let bi: u64 = 0
+    let bit: u8 = 0x80
+    let i: u64 = 0
+    while i < nhints {
+        let on = if mask.len == 0 { true } else { (mask[bi] & bit) != 0 }
+        if on {
+            let off = if it.stem_hstem[i] { it.lsb.y } else { it.lsb.x }
+            it.hint_gen.gen_number(it.stem_pos[i] - off, 0)
+            it.hint_gen.gen_number(it.stem_width[i], 0)
+            it.hint_gen.gen_command(if it.stem_hstem[i] { CS_HSTEM } else { CS_VSTEM })
+        }
+        bit = bit >> 1
+        if bit == 0 { bi += 1; bit = 0x80 }
+        i += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(it.hint_gen.out.len())
+    out.push_bytes(it.hint_gen.out)
+    it.hint_gen.clear()
+    out
+}
+
+fn T1Interp.csgen_sbw(mut it: T1Interp, hints_follow: bool, mut hr_font: Option<T1Font>) {
+    if !hints_follow && it.stem_hstem.len() > 0 {
+        it.csgen_hintmask(CS_HINTMASK, [], it.stem_hstem.len(), mut hr_font)
+    } else if it.lsb.y == 0.0 && it.width.y == 0.0 {
+        it.csgen.gen_number(it.lsb.x, 'X')
+        it.csgen.gen_number(it.width.x, 0)
+        it.csgen.gen_command(CS_HSBW)
+    } else {
+        it.csgen.gen_number(it.lsb.x, 'X')
+        it.csgen.gen_number(it.lsb.y, 'Y')
+        it.csgen.gen_number(it.width.x, 0)
+        it.csgen.gen_number(it.width.y, 0)
+        it.csgen.gen_command(CS_SBW)
+    }
+    it.gen_state = 1
+}
+
+fn T1Interp.csgen_hintmask(mut it: T1Interp, cmd: i32, mask: [u8], nhints: u64, mut hr_font: Option<T1Font>) {
+    if cmd == CS_CNTRMASK || nhints > it.stem_hstem.len() { return }
+    let hints = it.csgen_gen_hints(mask, nhints)
+    it.in_hr = false
+    if it.gen_state == 0 || it.direct_hr {
+        it.last_hints = hints.clone()
+        if it.gen_state == 0 { it.csgen_sbw(true, mut hr_font) }
+        it.csgen.out.push_bytes(hints)
+    } else if hr_font is .Some(hf_ro) && !vec_eq_u8(hints, it.last_hints) {
+        let hf = hf_ro.clone()
+        it.last_hints = hints.clone()
+        hints.push(CS_RETURN.to_u8())
+        let subrno: i64 = -1
+        let nsubrs = hf.subrs.len()
+        let i = it.hr_firstsubr
+        while i < nsubrs {
+            if hf.subrs[i] is .Some(s) {
+                if vec_eq_u8(s.cs, hints) { subrno = i.to_i64(); break }
+            }
+            i += 1
+        }
+        if subrno < 0 {
+            hf.set_subr(nsubrs, hints, "")
+            subrno = nsubrs.to_i64()
+        }
+        hr_font = .Some(hf)
+        if subrno >= 0 {
+            it.had_hr = true
+            it.csgen.gen_number(subrno.to_f64(), 0)
+            it.csgen.gen_number(4.0, 0)
+            it.csgen.gen_command(CS_CALLSUBR)
+        }
+    }
+}
+
+fn T1Interp.csgen_swap_hints(mut it: T1Interp) {
+    it.stem_pos.clear()
+    it.stem_width.clear()
+    it.stem_hstem.clear()
+    it.in_hr = true
+}
+
+fn T1Interp.act_width(mut it: T1Interp, w: Pt) {
+    if it.mode == INTERP_BOUNDS {
+        it.width = it.xf.apply(w)
+    } else if it.mode == INTERP_CSGEN || it.mode == INTERP_SECTIONER {
+        it.width = w
+    }
+}
+
+fn T1Interp.act_hstem(mut it: T1Interp, pos: f64, w: f64) {
+    if it.mode == INTERP_CSGEN || it.mode == INTERP_SECTIONER {
+        if it.gen_state != 0 && !it.in_hr { it.csgen_swap_hints() }
+        it.stem_pos.push(pos)
+        it.stem_width.push(w)
+        it.stem_hstem.push(true)
+    }
+}
+
+fn T1Interp.act_vstem(mut it: T1Interp, pos: f64, w: f64) {
+    if it.mode == INTERP_CSGEN || it.mode == INTERP_SECTIONER {
+        if it.gen_state != 0 && !it.in_hr { it.csgen_swap_hints() }
+        it.stem_pos.push(pos)
+        it.stem_width.push(w)
+        it.stem_hstem.push(false)
+    }
+}
+
+fn T1Interp.act_line(mut it: T1Interp, cmd: i32, p0: Pt, p1: Pt, mut hr_font: Option<T1Font>) {
+    if it.mode == INTERP_BOUNDS {
+        it.bbox.mark(it.xf.apply(p0))
+        it.bbox.mark(it.xf.apply(p1))
+    } else if it.mode == INTERP_SMOKE {
+        let xp1 = it.xf.apply(p1)
+        it.smoke_maybe_move(p0)
+        push_pt_12(mut it.smoke_char, xp1)
+        it.smoke_char.push_str(" lineto\n")
+        if cmd == CS_RLINETO || cmd == CS_HLINETO || cmd == CS_VLINETO {
+            push_pt_12(mut it.smoke_pts, xp1)
+            it.smoke_pts.push_str(" pA\n")
+        }
+        it.smoke_cp = p1
+    } else {
+        if it.gen_state == 0 { it.csgen_sbw(false, mut hr_font) }
+        else if it.in_hr { it.csgen_hintmask(cmd, [], it.stem_hstem.len(), mut hr_font) }
+        it.csgen.gen_moveto(p0, it.gen_state == 2, false)
+        it.gen_state = 2
+        if p0.x == p1.x {
+            it.csgen.gen_number(p1.y - p0.y, 'y')
+            it.csgen.gen_command(CS_VLINETO)
+        } else if p0.y == p1.y {
+            it.csgen.gen_number(p1.x - p0.x, 'x')
+            it.csgen.gen_command(CS_HLINETO)
+        } else {
+            it.csgen.gen_number(p1.x - p0.x, 'x')
+            it.csgen.gen_number(p1.y - p0.y, 'y')
+            it.csgen.gen_command(CS_RLINETO)
+        }
+        if it.mode == INTERP_SECTIONER {
+            it.bbox.mark(p0)
+            it.bbox.mark(p1)
+        }
+    }
+}
+
+fn T1Interp.act_curve(mut it: T1Interp, cmd: i32, p0: Pt, p1: Pt, p2: Pt, p3: Pt, mut hr_font: Option<T1Font>) {
+    if it.mode == INTERP_BOUNDS {
+        it.bbox.add_curve(it.xf.apply(p0), it.xf.apply(p1), it.xf.apply(p2), it.xf.apply(p3))
+    } else if it.mode == INTERP_SMOKE {
+        let xp1 = it.xf.apply(p1)
+        let xp2 = it.xf.apply(p2)
+        let xp3 = it.xf.apply(p3)
+        it.smoke_maybe_move(p0)
+        push_pt_12(mut it.smoke_char, xp1); it.smoke_char.push(' ')
+        push_pt_12(mut it.smoke_char, xp2); it.smoke_char.push(' ')
+        push_pt_12(mut it.smoke_char, xp3); it.smoke_char.push_str(" curveto\n")
+        push_pt_12(mut it.smoke_pts, xp1); it.smoke_pts.push_str(" pC ")
+        push_pt_12(mut it.smoke_pts, xp2); it.smoke_pts.push_str(" pC ")
+        push_pt_12(mut it.smoke_pts, xp3); it.smoke_pts.push_str(" pA\n")
+        it.smoke_cp = p3
+    } else {
+        if it.gen_state == 0 { it.csgen_sbw(false, mut hr_font) }
+        else if it.in_hr { it.csgen_hintmask(cmd, [], it.stem_hstem.len(), mut hr_font) }
+        it.csgen.gen_moveto(p0, it.gen_state == 2, false)
+        it.gen_state = 2
+        if p1.y == p0.y && p3.x == p2.x {
+            it.csgen.gen_number(p1.x - p0.x, 'x')
+            it.csgen.gen_number(p2.x - p1.x, 'x')
+            it.csgen.gen_number(p2.y - p1.y, 'y')
+            it.csgen.gen_number(p3.y - p2.y, 'y')
+            it.csgen.gen_command(CS_HVCURVETO)
+        } else if p1.x == p0.x && p3.y == p2.y {
+            it.csgen.gen_number(p1.y - p0.y, 'y')
+            it.csgen.gen_number(p2.x - p0.x, 'x')
+            it.csgen.gen_number(p2.y - p1.y, 'y')
+            it.csgen.gen_number(p3.x - p2.x, 'x')
+            it.csgen.gen_command(CS_VHCURVETO)
+        } else {
+            it.csgen.gen_number(p1.x - p0.x, 'x')
+            it.csgen.gen_number(p1.y - p0.y, 'y')
+            it.csgen.gen_number(p2.x - p1.x, 'x')
+            it.csgen.gen_number(p2.y - p1.y, 'y')
+            it.csgen.gen_number(p3.x - p2.x, 'x')
+            it.csgen.gen_number(p3.y - p2.y, 'y')
+            it.csgen.gen_command(CS_RRCURVETO)
+        }
+        if it.mode == INTERP_SECTIONER {
+            it.bbox.add_curve(p0, p1, p2, p3)
+        }
+    }
+}
+
+fn T1Interp.act_flex(mut it: T1Interp, cmd: i32, p0: Pt, p1: Pt, p2: Pt, p34: Pt, p5: Pt, p6: Pt, p7: Pt, depth: f64, mut hr_font: Option<T1Font>) {
+    if it.mode == INTERP_BOUNDS || it.mode == INTERP_SMOKE {
+        it.act_curve(cmd, p0, p1, p2, p34, mut hr_font)
+        it.act_curve(cmd, p34, p5, p6, p7, mut hr_font)
+        return
+    }
+    if it.gen_state == 0 { it.csgen_sbw(false, mut hr_font) }
+    else if it.in_hr { it.csgen_hintmask(cmd, [], it.stem_hstem.len(), mut hr_font) }
+    it.csgen.gen_moveto(p0, it.gen_state == 2, false)
+    it.gen_state = 2
+
+    let v_ok = p0.x == p7.x
+    let h_ok = p0.y == p7.y
+    if v_ok && p2.x == p34.x && p34.x == p5.x {
+        let dist = f64_abs(p34.x - p0.x)
+        let sgn = if p34.x < p0.x { -1.0 } else { 1.0 }
+        if sgn * (p1.x - p0.x) < 0.0 || sgn * (p1.x - p0.x) > dist
+            || sgn * (p6.x - p0.x) < 0.0 || sgn * (p6.x - p0.x) > dist { v_ok = false }
+    } else { v_ok = false }
+    if h_ok && p2.y == p34.y && p34.y == p5.y {
+        let dist = f64_abs(p34.y - p0.y)
+        let sgn = if p34.y < p0.y { -1.0 } else { 1.0 }
+        if sgn * (p1.y - p0.y) < 0.0 || sgn * (p1.y - p0.y) > dist
+            || sgn * (p6.y - p0.y) < 0.0 || sgn * (p6.y - p0.y) > dist { h_ok = false }
+    } else { h_ok = false }
+    if v_ok && f64_abs(p34.x - p0.x) > 20.0 { v_ok = false }
+    if h_ok && f64_abs(p34.y - p0.y) > 20.0 { h_ok = false }
+
+    if v_ok || h_ok {
+        it.had_flex = true
+        let pref = if h_ok { pt(p34.x, p0.y) } else { pt(p0.x, p34.y) }
+        it.csgen.gen_number(1.0, 0); it.csgen.gen_command(CS_CALLSUBR)
+        let pts: [Pt; 7] = [pref, p1, p2, p34, p5, p6, p7]
+        for q in pts {
+            it.csgen.gen_moveto(q, false, true)
+            it.csgen.gen_number(2.0, 0); it.csgen.gen_command(CS_CALLSUBR)
+        }
+        it.csgen.gen_number(depth, 0)
+        it.csgen.gen_number(p7.x, 'X')
+        it.csgen.gen_number(p7.y, 'Y')
+        it.csgen.gen_number(0.0, 0); it.csgen.gen_command(CS_CALLSUBR)
+    } else {
+        it.had_bad_flex = true
+        it.act_curve(cmd, p0, p1, p2, p34, mut hr_font)
+        it.act_curve(cmd, p34, p5, p6, p7, mut hr_font)
+        return
+    }
+    if it.mode == INTERP_SECTIONER {
+        it.bbox.add_curve(p0, p1, p2, p34)
+        it.bbox.add_curve(p34, p5, p6, p7)
+    }
+}
+
+fn T1Interp.append_section_bounds(mut it: T1Interp) {
+    if it.bbox.known {
+        it.sec_bounds.push(f64_floor_i64(it.bbox.x0))
+        it.sec_bounds.push(f64_floor_i64(it.bbox.y0))
+        it.sec_bounds.push(f64_ceil_i64(it.bbox.x1))
+        it.sec_bounds.push(f64_ceil_i64(it.bbox.y1))
+    } else {
+        it.sec_bounds.push(0); it.sec_bounds.push(0)
+        it.sec_bounds.push(0); it.sec_bounds.push(0)
+    }
+}
+
+fn T1Interp.act_closepath(mut it: T1Interp, cmd: i32, mut hr_font: Option<T1Font>) {
+    if it.mode == INTERP_SMOKE {
+        it.smoke_char.push_str("closepath\n")
+    } else if it.mode == INTERP_CSGEN || it.mode == INTERP_SECTIONER {
+        if it.in_hr { it.csgen_hintmask(cmd, [], it.stem_hstem.len(), mut hr_font) }
+        it.csgen.gen_command(CS_CLOSEPATH)
+        it.gen_state = 1
+        if it.mode == INTERP_SECTIONER {
+            let sec: Vec<u8> = Vec.with_capacity(it.csgen.out.len())
+            sec.push_bytes(it.csgen.out)
+            it.csgen.clear()
+            it.gen_state = 0
+            it.csgen_hintmask(CS_ENDCHAR, [], it.stem_hstem.len(), mut hr_font)
+            it.sections.push(sec)
+            it.append_section_bounds()
+            it.bbox = BBox.empty()
+        }
+    }
+}
+
+fn T1Interp.act_seac(mut it: T1Interp, font: T1Font, asb: f64, adx: f64, ady: f64, bchar: i32, achar: i32, mut hr_font: Option<T1Font>) {
+    if it.mode == INTERP_CSGEN || it.mode == INTERP_SECTIONER {
+        if it.gen_state == 0 { it.csgen_sbw(false, mut hr_font) }
+        it.csgen.gen_number(asb, 0)
+        it.csgen.gen_number(adx, 0)
+        it.csgen.gen_number(ady, 0)
+        it.csgen.gen_number(bchar.to_f64(), 0)
+        it.csgen.gen_number(achar.to_f64(), 0)
+        it.csgen.gen_command(CS_SEAC)
+        it.gen_state = 3
+        return
+    }
+    if achar < 0 || achar >= 256 || bchar < 0 || bchar >= 256 {
+        let _ = it.set_err(-9, CS_SEAC)
+        return
+    }
+    let std_enc = t1_standard_encoding()
+    let aname = std_enc[achar.to_u64()].clone()
+    let bname = std_enc[bchar.to_u64()].clone()
+    let .Some(ai) = font.glyph_index(aname) else { let _ = it.set_err(-9, CS_SEAC); return }
+    let .Some(bi) = font.glyph_index(bname) else { let _ = it.set_err(-9, CS_SEAC); return }
+    let apos = pt(adx + it.lsb.x - asb, ady + it.lsb.y)
+    let save_lsb = it.lsb
+    let save_origin = it.seac_origin
+    it.reset_interp()
+    it.seac_origin = apos
+    it.state = 1
+    it.process_t1(font, font.glyphs[ai].cs, mut hr_font)
+    if it.err == 0 {
+        it.reset_interp()
+        it.seac_origin = save_origin
+        it.state = 1
+        it.process_t1(font, font.glyphs[bi].cs, mut hr_font)
+    }
+    it.lsb = save_lsb
+}
+
+fn T1Interp.exec_arith(mut it: T1Interp, cmd: i32) -> bool {
+    let n = it.sp
+    if cmd == CS_ABS {
+        if n < 1 { return it.set_err(-5, cmd) }
+        it.stack[n - 1] = f64_abs(it.stack[n - 1])
+    } else if cmd == CS_ADD {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp -= 1; it.stack[n - 2] = it.stack[n - 2] + it.stack[n - 1]
+    } else if cmd == CS_SUB {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp -= 1; it.stack[n - 2] = it.stack[n - 2] - it.stack[n - 1]
+    } else if cmd == CS_DIV {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp -= 1; it.stack[n - 2] = it.stack[n - 2] / it.stack[n - 1]
+    } else if cmd == CS_NEG {
+        if n < 1 { return it.set_err(-5, cmd) }
+        it.stack[n - 1] = -it.stack[n - 1]
+    } else if cmd == CS_MUL {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp -= 1; it.stack[n - 2] = it.stack[n - 2] * it.stack[n - 1]
+    } else if cmd == CS_SQRT {
+        if n < 1 { return it.set_err(-5, cmd) }
+        if it.stack[n - 1] < 0.0 { return it.set_err(-7, cmd) }
+        it.stack[n - 1] = f64_sqrt(it.stack[n - 1])
+    } else if cmd == CS_DROP {
+        if n < 1 { return it.set_err(-5, cmd) }
+        it.sp -= 1
+    } else if cmd == CS_EXCH {
+        if n < 2 { return it.set_err(-5, cmd) }
+        let t = it.stack[n - 1]
+        it.stack[n - 1] = it.stack[n - 2]
+        it.stack[n - 2] = t
+    } else if cmd == CS_DUP {
+        if n < 1 { return it.set_err(-5, cmd) }
+        if n < 64 { it.stack[n] = it.stack[n - 1]; it.sp = n + 1 }
+    } else if cmd == CS_INDEX {
+        if n < 1 { return it.set_err(-5, cmd) }
+        let idx = it.stack[n - 1].to_i64()
+        if idx < 0 { return it.set_err(-7, cmd) }
+        if n < (idx + 2).to_u64() { return it.set_err(-5, cmd) }
+        it.stack[n - 1] = it.stack[n - 2 - idx.to_u64()]
+    } else if cmd == CS_ROLL {
+        if n < 2 { return it.set_err(-5, cmd) }
+        let amount = it.stack[n - 1].to_i64()
+        let cnt = it.stack[n - 2].to_i64()
+        it.sp = n - 2
+        if cnt <= 0 { return it.set_err(-7, cmd) }
+        let c = cnt.to_u64()
+        if it.sp < c { return it.set_err(-5, cmd) }
+        let base = it.sp - c
+        let a = amount % cnt
+        if a < 0 { a += cnt }
+        let tmp: [f64; 64] = [0.0; 64]
+        let i: u64 = 0
+        while i < c { tmp[i] = it.stack[base + ((i.to_i64() + a) % cnt).to_u64()]; i += 1 }
+        let j: u64 = 0
+        while j < c { it.stack[base + j] = tmp[j]; j += 1 }
+    } else if cmd == CS_AND {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp -= 1
+        it.stack[n - 2] = if it.stack[n - 2] != 0.0 && it.stack[n - 1] != 0.0 { 1.0 } else { 0.0 }
+    } else if cmd == CS_OR {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp -= 1
+        it.stack[n - 2] = if it.stack[n - 2] != 0.0 || it.stack[n - 1] != 0.0 { 1.0 } else { 0.0 }
+    } else if cmd == CS_NOT {
+        if n < 1 { return it.set_err(-5, cmd) }
+        it.stack[n - 1] = if it.stack[n - 1] == 0.0 { 1.0 } else { 0.0 }
+    } else if cmd == CS_EQ {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp -= 1
+        it.stack[n - 2] = if it.stack[n - 2] == it.stack[n - 1] { 1.0 } else { 0.0 }
+    } else if cmd == CS_IFELSE {
+        if n < 4 { return it.set_err(-5, cmd) }
+        if it.stack[n - 2] > it.stack[n - 1] { it.stack[n - 4] = it.stack[n - 3] }
+        it.sp = n - 3
+    } else if cmd == CS_POP {
+        if it.psp < 1 { return it.set_err(-5, cmd) }
+        it.psp -= 1
+        if it.sp < 64 { it.stack[it.sp] = it.ps_stack[it.psp]; it.sp += 1 }
+    } else if cmd == CS_PUT {
+        if n < 2 { return it.set_err(-5, cmd) }
+        let off = it.stack[n - 1].to_i64()
+        let val = it.stack[n - 2]
+        it.sp = n - 2
+        if off >= 0 && off.to_u64() < it.scratch.len() { it.scratch[off.to_u64()] = val }
+    } else if cmd == CS_GET {
+        if n < 1 { return it.set_err(-5, cmd) }
+        let off = it.stack[n - 1].to_i64()
+        it.stack[n - 1] = if off >= 0 && off.to_u64() < it.scratch.len() { it.scratch[off.to_u64()] } else { 0.0 }
+    } else if cmd == 15 {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.sp = n - 2
+    } else {
+        return it.set_err(-3, cmd)
+    }
+    true
+}
+
+fn T1Interp.exec_othersubr(mut it: T1Interp, num: i32, cnt: i32, mut hr_font: Option<T1Font>) -> bool {
+    let n = it.sp
+    let c = cnt.to_u64()
+    if num == 0 {
+        if cnt == 3 {
+            if !it.flex || it.psp != 16 { return it.set_err(-11, 0) }
+            it.state = 7
+            let p0 = pt(it.ps_stack[0], it.ps_stack[1])
+            let p1 = pt(it.ps_stack[4], it.ps_stack[5])
+            let p2 = pt(it.ps_stack[6], it.ps_stack[7])
+            let p34 = pt(it.ps_stack[8], it.ps_stack[9])
+            let p5 = pt(it.ps_stack[10], it.ps_stack[11])
+            let p6 = pt(it.ps_stack[12], it.ps_stack[13])
+            let p7 = pt(it.ps_stack[14], it.ps_stack[15])
+            let fd = it.stack[n - 3]
+            let rx = it.stack[n - 2]
+            let ry = it.stack[n - 1]
+            it.act_flex(CS_CALLOTHERSUBR, p0, p1, p2, p34, p5, p6, p7, fd, mut hr_font)
+            it.ps_stack[0] = ry; it.ps_stack[1] = rx; it.psp = 2
+            it.flex = false
+            it.state = 7
+            it.sp = n - c
+            return true
+        }
+    } else if num == 1 {
+        if cnt == 0 {
+            if it.flex { return it.set_err(-11, 0) }
+            it.ps_stack[0] = it.cp.x; it.ps_stack[1] = it.cp.y; it.psp = 2
+            it.flex = true
+            it.state = 6
+            return true
+        }
+    } else if num == 2 {
+        if cnt == 0 {
+            if !it.flex { return it.set_err(-11, 0) }
+            if it.psp + 2 <= 32 {
+                it.ps_stack[it.psp] = it.cp.x; it.ps_stack[it.psp + 1] = it.cp.y; it.psp += 2
+            }
+            return true
+        }
+    } else if num == 3 {
+        if cnt == 1 {
+            it.ps_stack[0] = it.stack[n - 1]; it.psp = 1
+            it.sp = n - 1
+            return true
+        }
+    } else if num >= 14 && num <= 18 {
+        if it.weight_vec.len() == 0 { return it.set_err(-6, num) }
+        let nargs: u64 = if num == 14 { 1 } else if num == 15 { 2 } else if num == 16 { 3 } else if num == 17 { 4 } else { 6 }
+        let nm = it.weight_vec.len()
+        if n < nargs * nm || c != nargs * nm { return it.set_err(-12, num) }
+        let base = n - c
+        let off = base + nargs
+        let j: u64 = 0
+        while j < nargs {
+            let i: u64 = 1
+            while i < nm {
+                it.stack[base + j] = it.stack[base + j] + it.weight_vec[i] * it.stack[off]
+                off += 1
+                i += 1
+            }
+            j += 1
+        }
+        let ri = nargs
+        while ri > 0 {
+            ri -= 1
+            if it.psp < 32 { it.ps_stack[it.psp] = it.stack[base + ri]; it.psp += 1 }
+        }
+        it.sp = n - c
+        return true
+    }
+    // unknown othersubr: push args onto ps_stack in reverse (top(0)..top(c-1))
+    it.psp = 0
+    let k: u64 = 0
+    while k < c && it.psp < 32 {
+        it.ps_stack[it.psp] = it.stack[n - 1 - k]
+        it.psp += 1
+        k += 1
+    }
+    it.sp = n - c
+    true
+}
+
+fn T1Interp.exec_cmd(mut it: T1Interp, font: T1Font, cmd: i32, mut hr_font: Option<T1Font>) -> bool {
+    let n = it.sp
+    if cmd == CS_RETURN { return false }
+    if cmd == CS_HSBW {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.lsb = pt(it.seac_origin.x + it.stack[0], it.seac_origin.y)
+        it.cp = it.lsb
+        if it.state == 0 { it.act_width(pt(it.stack[1], 0.0)) }
+        if it.state <= 1 { it.state = 2 }
+    } else if cmd == CS_SBW {
+        if n < 4 { return it.set_err(-5, cmd) }
+        it.lsb = pt(it.seac_origin.x + it.stack[0], it.seac_origin.y + it.stack[1])
+        it.cp = it.lsb
+        if it.state == 0 { it.act_width(pt(it.stack[2], it.stack[3])) }
+        if it.state <= 1 { it.state = 2 }
+    } else if cmd == CS_SEAC {
+        if n < 5 { return it.set_err(-5, cmd) }
+        if it.state > 2 { return it.set_err(-16, cmd) }
+        it.act_seac(font, it.stack[0], it.stack[1], it.stack[2], it.stack[3].to_i32(), it.stack[4].to_i32(), mut hr_font)
+        it.sp = 0
+        return false
+    } else if cmd == CS_CALLSUBR {
+        if n < 1 { return it.set_err(-5, cmd) }
+        it.sp = n - 1
+        let which = it.stack[n - 1].to_i64()
+        if which < 0 || which.to_u64() >= font.subrs.len() { return it.set_err(-8, which.to_i32()) }
+        let .Some(sub) = font.subrs[which.to_u64()] else { return it.set_err(-8, which.to_i32()) }
+        if it.subr_depth >= MAX_SUBR_DEPTH { return it.set_err(-18, which.to_i32()) }
+        it.subr_depth += 1
+        it.process_t1(font, sub.cs, mut hr_font)
+        it.subr_depth -= 1
+        return it.err == 0 && !it.done
+    } else if cmd == CS_CALLOTHERSUBR {
+        if n < 2 { return it.set_err(-5, cmd) }
+        let num = it.stack[n - 1].to_i32()
+        let cnt = it.stack[n - 2].to_i32()
+        it.sp = n - 2
+        if num < 0 || it.sp < cnt.to_u64() { return it.set_err(-15, cmd) }
+        return it.exec_othersubr(num, cnt, mut hr_font)
+    } else if cmd == CS_HLINETO {
+        if n < 1 { return it.set_err(-5, cmd) }
+        it.state = 7
+        let p0 = it.cp
+        it.cp = pt(p0.x + it.stack[0], p0.y)
+        it.act_line(cmd, p0, it.cp, mut hr_font)
+    } else if cmd == CS_VLINETO {
+        if n < 1 { return it.set_err(-5, cmd) }
+        it.state = 7
+        let p0 = it.cp
+        it.cp = pt(p0.x, p0.y + it.stack[0])
+        it.act_line(cmd, p0, it.cp, mut hr_font)
+    } else if cmd == CS_RLINETO {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.state = 7
+        let p0 = it.cp
+        it.cp = pt(p0.x + it.stack[0], p0.y + it.stack[1])
+        it.act_line(cmd, p0, it.cp, mut hr_font)
+    } else if cmd == CS_HMOVETO {
+        if n < 1 { return it.set_err(-5, cmd) }
+        if it.state == 7 { it.act_closepath(cmd, mut hr_font) }
+        it.state = 6
+        it.cp = pt(it.cp.x + it.stack[0], it.cp.y)
+    } else if cmd == CS_VMOVETO {
+        if n < 1 { return it.set_err(-5, cmd) }
+        if it.state == 7 { it.act_closepath(cmd, mut hr_font) }
+        it.state = 6
+        it.cp = pt(it.cp.x, it.cp.y + it.stack[0])
+    } else if cmd == CS_RMOVETO {
+        if n < 2 { return it.set_err(-5, cmd) }
+        if it.state == 7 { it.act_closepath(cmd, mut hr_font) }
+        it.state = 6
+        it.cp = pt(it.cp.x + it.stack[0], it.cp.y + it.stack[1])
+    } else if cmd == CS_HVCURVETO {
+        if n < 4 { return it.set_err(-5, cmd) }
+        it.state = 7
+        let p0 = it.cp
+        let p1 = pt(p0.x + it.stack[0], p0.y)
+        let p2 = pt(p1.x + it.stack[1], p1.y + it.stack[2])
+        it.cp = pt(p2.x, p2.y + it.stack[3])
+        it.act_curve(cmd, p0, p1, p2, it.cp, mut hr_font)
+    } else if cmd == CS_VHCURVETO {
+        if n < 4 { return it.set_err(-5, cmd) }
+        it.state = 7
+        let p0 = it.cp
+        let p1 = pt(p0.x, p0.y + it.stack[0])
+        let p2 = pt(p1.x + it.stack[1], p1.y + it.stack[2])
+        it.cp = pt(p2.x + it.stack[3], p2.y)
+        it.act_curve(cmd, p0, p1, p2, it.cp, mut hr_font)
+    } else if cmd == CS_RRCURVETO {
+        if n < 6 { return it.set_err(-5, cmd) }
+        it.state = 7
+        let p0 = it.cp
+        let p1 = pt(p0.x + it.stack[0], p0.y + it.stack[1])
+        let p2 = pt(p1.x + it.stack[2], p1.y + it.stack[3])
+        it.cp = pt(p2.x + it.stack[4], p2.y + it.stack[5])
+        it.act_curve(cmd, p0, p1, p2, it.cp, mut hr_font)
+    } else if cmd == CS_HSTEM {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.act_hstem(it.lsb.y + it.stack[0], it.stack[1])
+    } else if cmd == CS_VSTEM {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.act_vstem(it.lsb.x + it.stack[0], it.stack[1])
+    } else if cmd == CS_HSTEM3 {
+        if n < 6 { return it.set_err(-5, cmd) }
+        it.act_hstem(it.lsb.y + it.stack[0], it.stack[1])
+        it.act_hstem(it.lsb.y + it.stack[2], it.stack[3])
+        it.act_hstem(it.lsb.y + it.stack[4], it.stack[5])
+    } else if cmd == CS_VSTEM3 {
+        if n < 6 { return it.set_err(-5, cmd) }
+        it.act_vstem(it.lsb.x + it.stack[0], it.stack[1])
+        it.act_vstem(it.lsb.x + it.stack[2], it.stack[3])
+        it.act_vstem(it.lsb.x + it.stack[4], it.stack[5])
+    } else if cmd == CS_SETCURRENTPOINT {
+        if n < 2 { return it.set_err(-5, cmd) }
+        it.cp = pt(it.stack[0], it.stack[1])
+    } else if cmd == CS_CLOSEPATH {
+        if it.state == 7 { it.act_closepath(cmd, mut hr_font) }
+        it.state = 6
+    } else if cmd == CS_DOTSECTION {
+        // no-op
+    } else if cmd == CS_ENDCHAR {
+        if it.state == 7 { it.act_closepath(cmd, mut hr_font) }
+        it.state = 6
+        it.done = true
+        return false
+    } else {
+        return it.exec_arith(cmd)
+    }
+    it.sp = 0
+    it.err >= 0
+}
+
+fn T1Interp.process_t1(mut it: T1Interp, font: T1Font, cs: [u8], mut hr_font: Option<T1Font>) {
+    let i: u64 = 0
+    while i < cs.len {
+        let b = cs[i]
+        i += 1
+        if b >= 32 && b <= 246 {
+            if it.sp < 64 { it.stack[it.sp] = (b.to_i32() - 139).to_f64(); it.sp += 1 }
+        } else if b >= 247 && b <= 250 {
+            if i >= cs.len { let _ = it.set_err(-2, 0); return }
+            let w = cs[i].to_i32(); i += 1
+            if it.sp < 64 { it.stack[it.sp] = ((b.to_i32() - 247) * 256 + w + 108).to_f64(); it.sp += 1 }
+        } else if b >= 251 && b <= 254 {
+            if i >= cs.len { let _ = it.set_err(-2, 0); return }
+            let w = cs[i].to_i32(); i += 1
+            if it.sp < 64 { it.stack[it.sp] = (-((b.to_i32() - 251) * 256 + w + 108)).to_f64(); it.sp += 1 }
+        } else if b == 255 {
+            if i + 4 > cs.len { let _ = it.set_err(-2, 0); return }
+            let u = (cs[i].to_u32() << 24) | (cs[i + 1].to_u32() << 16)
+                | (cs[i + 2].to_u32() << 8) | cs[i + 3].to_u32()
+            i += 4
+            if it.sp < 64 { it.stack[it.sp] = u.to_i32().to_f64(); it.sp += 1 }
+        } else {
+            let cmd = b.to_i32()
+            if b == 12 {
+                if i >= cs.len { let _ = it.set_err(-2, 0); return }
+                cmd = 32 + cs[i].to_i32()
+                i += 1
+            }
+            if !it.exec_cmd(font, cmd, mut hr_font) { return }
+        }
+    }
+}
+
+// ============================================================
+// Public Bounds, Smoke, and Undot-j APIs
+// ============================================================
+
+pub struct BoundsResult {
+    pub known: bool
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub width_x: f64
+    pub width_y: f64
+}
+
+pub fn t1_font_xf(font: T1Font, nonfont_xf: Transform) -> Transform {
+    let fxf = Transform.from_matrix(font.font_matrix())
+    fxf.scale(1000.0, 1000.0)
+    fxf.check_null(0.001)
+    nonfont_xf.mul(fxf)
+}
+
+pub fn t1_char_bounds(font: T1Font, cs: [u8], nonfont_xf: Transform) -> BoundsResult {
+    let xf = t1_font_xf(font, nonfont_xf)
+    let it = T1Interp.new(INTERP_BOUNDS, xf)
+    let no_hr: Option<T1Font> = .None
+    it.process_t1(font, cs, mut no_hr)
+    BoundsResult {
+        known: it.bbox.known,
+        x0: if it.bbox.known { it.bbox.x0 } else { 0.0 },
+        y0: if it.bbox.known { it.bbox.y0 } else { 0.0 },
+        x1: if it.bbox.known { it.bbox.x1 } else { 0.0 },
+        y1: if it.bbox.known { it.bbox.y1 } else { 0.0 },
+        width_x: it.width.x,
+        width_y: it.width.y,
+    }
+}
+
+/// Evaluates bounds for all glyphs in `font` reusing a single `T1Interp` and precomputed `xf`.
+pub fn t1_all_char_bounds(font: T1Font, nonfont_xf: Transform) -> Vec<BoundsResult> {
+    let xf = t1_font_xf(font, nonfont_xf)
+    let it = T1Interp.new(INTERP_BOUNDS, xf)
+    let no_hr: Option<T1Font> = .None
+    let out: Vec<BoundsResult> = Vec.with_capacity(font.glyphs.len())
+    for g in font.glyphs {
+        it.reset_interp()
+        it.bbox = BBox.empty()
+        it.width = pt(0.0, 0.0)
+        it.process_t1(font, g.cs, mut no_hr)
+        out.push(BoundsResult {
+            known: it.bbox.known,
+            x0: if it.bbox.known { it.bbox.x0 } else { 0.0 },
+            y0: if it.bbox.known { it.bbox.y0 } else { 0.0 },
+            x1: if it.bbox.known { it.bbox.x1 } else { 0.0 },
+            y1: if it.bbox.known { it.bbox.y1 } else { 0.0 },
+            width_x: it.width.x,
+            width_y: it.width.y,
+        })
+    }
+    out
+}
+
+pub fn t1_smoke_glyph(font: T1Font, cs: [u8], xform: Transform) -> (str, str) {
+    let it = T1Interp.new(INTERP_SMOKE, xform)
+    let no_hr: Option<T1Font> = .None
+    it.process_t1(font, cs, mut no_hr)
+    (std.text.from_utf8_lossy(it.smoke_char), std.text.from_utf8_lossy(it.smoke_pts))
+}
+
+/// Runs `Sectioner` + `undot` + `gen` for `t1dotlessj`.
+/// Returns `.Some(dotlessj_cs)` on success, or `.None` if `j` is already dotless.
+pub fn t1_undot_j(font: T1Font, j_cs: [u8], mut dotless_font: T1Font) -> Option<Vec<u8>> {
+    // Pass 1: Sectioner
+    let sec = T1Interp.new(INTERP_SECTIONER, Transform.identity(), 5)
+    sec.direct_hr = true
+    let no_hr: Option<T1Font> = .None
+    sec.process_t1(font, j_cs, mut no_hr)
+    if sec.gen_state == 0 { sec.csgen_sbw(false, mut no_hr) }
+    else if sec.in_hr { sec.csgen_hintmask(CS_ENDCHAR, [], sec.stem_hstem.len(), mut no_hr) }
+    if sec.gen_state != 3 { sec.csgen.gen_command(CS_ENDCHAR) }
+    let last: Vec<u8> = Vec.with_capacity(sec.csgen.out.len())
+    last.push_bytes(sec.csgen.out)
+    sec.sections.push(last)
+    sec.append_section_bounds()
+
+    if sec.sections.len() < 3 { return .None }
+    let n_contours = sec.sections.len() - 1
+    let topmost: i64 = -1
+    let i: u64 = 0
+    while i < n_contours {
+        if topmost < 0 || sec.sec_bounds[i * 4 + 1] > sec.sec_bounds[topmost.to_u64() * 4 + 1] {
+            topmost = i.to_i64()
+        }
+        i += 1
+    }
+    let found_below = false
+    let j: u64 = 0
+    while j < n_contours {
+        if sec.sec_bounds[j * 4 + 1] < sec.sec_bounds[topmost.to_u64() * 4 + 1] {
+            found_below = true
+            break
+        }
+        j += 1
+    }
+    if !found_below { return .None }
+
+    // Concatenate remaining sections
+    let combined: Vec<u8> = []
+    let k: u64 = 0
+    while k < sec.sections.len() {
+        if k != topmost.to_u64() { combined.push_bytes(sec.sections[k]) }
+        k += 1
+    }
+
+    // Pass 2: Type1CharstringGenInterp with hint replacement storage on dotless_font
+    let gen = T1Interp.new(INTERP_CSGEN, Transform.identity(), 5)
+    gen.hr_firstsubr = dotless_font.subrs.len()
+    let hr: Option<T1Font> = .Some(dotless_font.clone())
+    gen.process_t1(font, combined, mut hr)
+    if gen.gen_state == 0 { gen.csgen_sbw(false, mut hr) }
+    else if gen.in_hr { gen.csgen_hintmask(CS_ENDCHAR, [], gen.stem_hstem.len(), mut hr) }
+    if gen.gen_state != 3 { gen.csgen.gen_command(CS_ENDCHAR) }
+    if hr is .Some(updated) { dotless_font = updated.clone() }
+
+    let out: Vec<u8> = Vec.with_capacity(gen.csgen.out.len())
+    out.push_bytes(gen.csgen.out)
+    .Some(out)
+}
+
+// ============================================================
+// CharstringChecker + CharstringSubrChecker (for `t1lint`)
+// ============================================================
+
+pub struct LintMsg {
+    pub is_error: bool // true = error, false = warning
+    pub text: str
+}
+
+struct CsChecker {
+    stack: [f64; 64]
+    sp: u64
+    ps_stack: [f64; 32]
+    psp: u64
+    scratch: Vec<f64>
+    weight_vec: Vec<f64>
+    cp: Pt
+    subr_depth: u64
+    done: bool
+    ncommand: i32
+    subrno: i32
+    started: bool
+    flex: bool
+    cp_exists: bool
+    hstem: bool
+    hstem3: bool
+    vstem: bool
+    vstem3: bool
+    just_flexed: bool
+    counter_controlled: bool
+    last_command: i32
+    h_hstem: [f64; 192]
+    nh_hstem: u64
+    h_vstem: [f64; 192]
+    nh_vstem: u64
+    h_hstem3: [f64; 6]
+    has_hstem3: bool
+    h_vstem3: [f64; 6]
+    has_vstem3: bool
+    msgs: Vec<LintMsg>
+}
+
+fn CsChecker.new(wv: [f64]) -> CsChecker {
+    let wcopy: Vec<f64> = Vec.with_capacity(wv.len)
+    for v in wv { wcopy.push(v) }
+    CsChecker {
+        stack: [0.0; 64],
+        sp: 0,
+        ps_stack: [0.0; 32],
+        psp: 0,
+        scratch: Vec.filled(32, 0.0),
+        weight_vec: wcopy,
+        cp: pt(0.0, 0.0),
+        subr_depth: 0,
+        done: false,
+        ncommand: 0,
+        subrno: -1,
+        started: false,
+        flex: false,
+        cp_exists: false,
+        hstem: false,
+        hstem3: false,
+        vstem: false,
+        vstem3: false,
+        just_flexed: false,
+        counter_controlled: false,
+        last_command: -1,
+        h_hstem: [0.0; 192],
+        nh_hstem: 0,
+        h_vstem: [0.0; 192],
+        nh_vstem: 0,
+        h_hstem3: [0.0; 6],
+        has_hstem3: false,
+        h_vstem3: [0.0; 6],
+        has_vstem3: false,
+        msgs: [],
+    }
+}
+
+fn CsChecker.decorate(c: CsChecker, msg: str) -> str {
+    let pfx: Vec<u8> = []
+    if c.subrno >= 0 { pfx.push_str("called from ") }
+    if c.ncommand >= 0 {
+        pfx.push_str("command ")
+        sfnt.push_i64(mut pfx, (c.ncommand - 1).to_i64())
+        pfx.push(':')
+    }
+    if pfx.len() > 0 { pfx.push(' ') }
+    let s = msg.clone()
+    if s.starts_with("charstring ") { s = s[11..].clone() }
+    pfx.push_str(s)
+    std.text.from_utf8_lossy(pfx)
+}
+
+fn CsChecker.err(mut c: CsChecker, msg: str) {
+    c.msgs.push(LintMsg { is_error: true, text: c.decorate(msg) })
+}
+
+fn CsChecker.warn(mut c: CsChecker, msg: str) {
+    c.msgs.push(LintMsg { is_error: false, text: c.decorate("warning: $msg") })
+}
+
+fn cs_error_str(code: i32, data: i32) -> str {
+    if code == -1 { return "charstring internal error in '${cs_command_name(data)}'" }
+    if code == -2 { return "charstring commands past end" }
+    if code == -3 { return "charstring command '${cs_command_name(data)}' unimplemented" }
+    if code == -4 { return "charstring stack overflow" }
+    if code == -5 { return "charstring stack underflow in '${cs_command_name(data)}'" }
+    if code == -6 { return "charstring bad vector operation in '${cs_command_name(data)}'" }
+    if code == -7 { return "charstring bad value in '${cs_command_name(data)}'" }
+    if code == -8 { return "charstring bad subroutine number $data" }
+    if code == -9 { return "charstring bad glyph number '$data'" }
+    if code == -10 { return "charstring no current point in '${cs_command_name(data)}'" }
+    if code == -11 { return "charstring flex error" }
+    if code == -12 { return "charstring multiple master error in '${cs_command_name(data)}'" }
+    if code == -15 { return "charstring bad othersubr number $data" }
+    if code == -18 { return "charstring subrs nested too deep at '$data'" }
+    "charstring unknown error number $code"
+}
+
+fn CsChecker.fail_err(mut c: CsChecker, code: i32, data: i32) -> bool {
+    c.err(cs_error_str(code, data))
+    false
+}
+
+fn CsChecker.stem(mut c: CsChecker, y_in: f64, dy_in: f64, cmd_name: str, is_v: bool) {
+    let y = y_in
+    let dy = dy_in
+    if dy < 0.0 { y = y + dy; dy = -dy }
+    if dy < 0.5 {
+        let dname = if is_v { "x" } else { "y" }
+        c.warn("small delta-$dname in '$cmd_name' (${t1_fmt_double(dy, 6)})")
+    }
+    if is_v {
+        let i: u64 = 0
+        while i + 1 < c.nh_vstem {
+            if (c.h_vstem[i] >= y && c.h_vstem[i + 1] <= y) || (c.h_vstem[i] >= y + dy && c.h_vstem[i + 1] <= y + dy) {
+                c.warn("overlapping '$cmd_name' hints")
+            }
+            i += 2
+        }
+        if c.nh_vstem + 2 <= 192 {
+            c.h_vstem[c.nh_vstem] = y; c.h_vstem[c.nh_vstem + 1] = y + dy; c.nh_vstem += 2
+        }
+    } else {
+        let i: u64 = 0
+        while i + 1 < c.nh_hstem {
+            if (c.h_hstem[i] >= y && c.h_hstem[i + 1] <= y) || (c.h_hstem[i] >= y + dy && c.h_hstem[i + 1] <= y + dy) {
+                c.warn("overlapping '$cmd_name' hints")
+            }
+            i += 2
+        }
+        if c.nh_hstem + 2 <= 192 {
+            c.h_hstem[c.nh_hstem] = y; c.h_hstem[c.nh_hstem + 1] = y + dy; c.nh_hstem += 2
+        }
+    }
+}
+
+fn CsChecker.check_stem3(mut c: CsChecker, cmd_name: str, is_v: bool) {
+    let nh = if is_v { c.nh_vstem } else { c.nh_hstem }
+    if nh != 6 { return }
+    let hints: [f64; 6] = if is_v {
+        [c.h_vstem[0], c.h_vstem[1], c.h_vstem[2], c.h_vstem[3], c.h_vstem[4], c.h_vstem[5]]
+    } else {
+        [c.h_hstem[0], c.h_hstem[1], c.h_hstem[2], c.h_hstem[3], c.h_hstem[4], c.h_hstem[5]]
+    }
+    let i0: u64 = 0
+    let i1: u64 = 2
+    let i2: u64 = 4
+    if hints[0] > hints[2] { i0 = 2; i1 = 0 }
+    if hints[4] < hints[i0] { i2 = i1; i1 = i0; i0 = 4 }
+    else if hints[4] < hints[i1] { i2 = i1; i1 = 4 }
+    let sw0 = hints[i0 + 1] - hints[i0]
+    let sw2 = hints[i2 + 1] - hints[i2]
+    if (1024.0 * (sw0 - sw2) + 0.5).to_i64() != 0 {
+        c.err("bad '$cmd_name': extreme stem widths unequal (${t1_fmt_double(sw0, 6)}, ${t1_fmt_double(sw2, 6)})")
+    }
+    let c0 = (hints[i0] + hints[i0 + 1]) * 0.5
+    let c1 = (hints[i1] + hints[i1 + 1]) * 0.5
+    let c2 = (hints[i2] + hints[i2 + 1]) * 0.5
+    if (1024.0 * ((c1 - c0) - (c2 - c1)) + 0.5).to_i64() != 0 {
+        c.err("bad '$cmd_name': stem gaps unequal (${t1_fmt_double(c1 - c0, 6)}, ${t1_fmt_double(c2 - c1, 6)})")
+    }
+    if is_v {
+        if c.has_vstem3 {
+            let k: u64 = 0
+            while k < 6 {
+                if hints[k] != c.h_vstem3[k] { c.warn("'$cmd_name' conflicts with old '$cmd_name'"); break }
+                k += 1
+            }
+        }
+        c.h_vstem3 = hints; c.has_vstem3 = true
+    } else {
+        if c.has_hstem3 {
+            let k: u64 = 0
+            while k < 6 {
+                if hints[k] != c.h_hstem3[k] { c.warn("'$cmd_name' conflicts with old '$cmd_name'"); break }
+                k += 1
+            }
+        }
+        c.h_hstem3 = hints; c.has_hstem3 = true
+    }
+}
+
+fn CsChecker.check_eq(mut c: CsChecker, cmd: i32, need: u64) -> bool {
+    if c.sp < need { return c.fail_err(-5, cmd) }
+    if c.sp > need {
+        c.warn("too many arguments to '${cs_command_name(cmd)}' (have ${c.sp}, expected $need)")
+    }
+    true
+}
+
+fn CsChecker.check_cpeq(mut c: CsChecker, cmd: i32, need: u64) -> bool {
+    if !c.check_eq(cmd, need) { return false }
+    if !c.cp_exists { return c.fail_err(-10, cmd) }
+    true
+}
+
+fn CsChecker.callothersubr(mut c: CsChecker) -> bool {
+    let n = c.sp
+    let num = c.stack[n - 1].to_i32()
+    let cnt = c.stack[n - 2].to_i32()
+    c.sp = n - 2
+    if num < 0 || c.sp < cnt.to_u64() { return false }
+    if !c.started && (num < 12 || num > 18) {
+        c.warn("first command not 'hsbw' or 'sbw'")
+    }
+    let retval = true
+    let is_mm = false
+    let cur_n = c.sp
+    let cu = cnt.to_u64()
+    if num == 0 {
+        if cnt != 3 {
+            c.err("wrong number of arguments to Flex")
+            c.warn("unknown callothersubr '$num'")
+            c.psp = 0
+            let k: u64 = 0
+            while k < cu && c.psp < 32 { c.ps_stack[c.psp] = c.stack[cur_n - 1 - k]; c.psp += 1; k += 1 }
+        } else if !c.flex {
+            c.err("no Flex in progress"); retval = false
+        } else if c.psp != 16 {
+            c.err("Flex needs 16 arguments, have ${c.psp}"); retval = false
+        } else {
+            let rx = c.stack[cur_n - 2]
+            let ry = c.stack[cur_n - 1]
+            c.ps_stack[0] = ry; c.ps_stack[1] = rx; c.psp = 2
+            c.flex = false
+        }
+    } else if num == 1 {
+        if cnt != 0 {
+            c.err("wrong number of arguments to Flex")
+            c.warn("unknown callothersubr '$num'")
+            c.psp = 0
+            let k: u64 = 0
+            while k < cu && c.psp < 32 { c.ps_stack[c.psp] = c.stack[cur_n - 1 - k]; c.psp += 1; k += 1 }
+        } else {
+            c.ps_stack[0] = c.cp.x; c.ps_stack[1] = c.cp.y; c.psp = 2
+            c.flex = true; c.just_flexed = true
+        }
+    } else if num == 2 {
+        if cnt != 0 {
+            c.err("wrong number of arguments to Flex")
+            c.warn("unknown callothersubr '$num'")
+            c.psp = 0
+            let k: u64 = 0
+            while k < cu && c.psp < 32 { c.ps_stack[c.psp] = c.stack[cur_n - 1 - k]; c.psp += 1; k += 1 }
+        } else if !c.flex {
+            retval = c.fail_err(-11, 0)
+        } else {
+            if c.just_flexed { c.err("Flex control points must be separated by a moveto") }
+            if c.psp + 2 <= 32 { c.ps_stack[c.psp] = c.cp.x; c.ps_stack[c.psp + 1] = c.cp.y; c.psp += 2 }
+            c.just_flexed = true
+        }
+    } else if num == 3 {
+        if cnt != 1 {
+            c.err("wrong number of arguments to hint replacement")
+            c.warn("unknown callothersubr '$num'")
+            c.psp = 0
+            let k: u64 = 0
+            while k < cu && c.psp < 32 { c.ps_stack[c.psp] = c.stack[cur_n - 1 - k]; c.psp += 1; k += 1 }
+        } else {
+            c.ps_stack[0] = c.stack[cur_n - 1]; c.psp = 1
+            c.nh_hstem = 0
+            c.nh_vstem = 0
+        }
+    } else if num == 12 || num == 13 {
+        if c.counter_controlled { c.err("duplicate counter control instructions") }
+        else if c.started && c.last_command != 256 + 12 && c.last_command != CS_SBW && c.last_command != CS_HSBW {
+            c.err("counter control must appear immediately after 'sbw' or 'hsbw'")
+        }
+        if cnt < 0 || cnt > 22 { c.err("too many arguments to counter control, max 22") }
+        else if cu != cur_n {
+            c.err("too few arguments to counter control, expected $cur_n")
+            cu = cur_n
+        }
+        c.psp = 0
+        c.counter_controlled = num == 13
+    } else if num >= 14 && num <= 18 {
+        is_mm = true
+        if c.weight_vec.len() == 0 { return c.fail_err(-6, num) }
+        let nargs: u64 = if num == 14 { 1 } else if num == 15 { 2 } else if num == 16 { 3 } else if num == 17 { 4 } else { 6 }
+        let nm = c.weight_vec.len()
+        if cur_n < nargs * nm || cu != nargs * nm { return c.fail_err(-12, num) }
+        let base = cur_n - cu
+        let off = base + nargs
+        let j: u64 = 0
+        while j < nargs {
+            let i: u64 = 1
+            while i < nm {
+                c.stack[base + j] = c.stack[base + j] + c.weight_vec[i] * c.stack[off]
+                off += 1
+                i += 1
+            }
+            j += 1
+        }
+        let ri = nargs
+        while ri > 0 { ri -= 1; if c.psp < 32 { c.ps_stack[c.psp] = c.stack[base + ri]; c.psp += 1 } }
+        c.sp = cur_n - cu
+    } else {
+        c.warn("unknown callothersubr '$num'")
+        c.psp = 0
+        let k: u64 = 0
+        while k < cu && c.psp < 32 { c.ps_stack[c.psp] = c.stack[cur_n - 1 - k]; c.psp += 1; k += 1 }
+    }
+    if !is_mm {
+        c.sp = cur_n - cu
+        if c.last_command == 256 + 12 && num != 13 {
+            c.err("partial counter control instruction")
+        }
+        c.last_command = 256 + num
+    }
+    retval
+}
+
+fn CsChecker.exec_cmd_arena(mut c: CsChecker, subr_arena: [u8], subr_off: [u32], subr_len: [i32], cmd: i32) -> bool {
+    if c.subrno < 0 { c.ncommand += 1 }
+    if cmd == CS_CALLSUBR {
+        let old_subrno = c.subrno
+        c.subrno = if c.sp > 1 { c.stack[c.sp - 1].to_i32() } else { -300 }
+        if c.sp < 1 { c.subrno = old_subrno; return c.fail_err(-5, cmd) }
+        c.sp -= 1
+        let which = c.stack[c.sp].to_i64()
+        if which < 0 || which.to_u64() >= subr_len.len {
+            c.subrno = old_subrno; return c.fail_err(-8, which.to_i32())
+        }
+        let sl = subr_len[which.to_u64()]
+        if sl < 0 {
+            c.subrno = old_subrno; return c.fail_err(-8, which.to_i32())
+        }
+        if c.subr_depth >= MAX_SUBR_DEPTH {
+            c.subrno = old_subrno; return c.fail_err(-18, which.to_i32())
+        }
+        let so = subr_off[which.to_u64()].to_u64()
+        c.subr_depth += 1
+        c.process_arena(subr_arena, subr_off, subr_len, subr_arena[so..so + sl.to_u64()])
+        c.subr_depth -= 1
+        c.subrno = old_subrno
+        return !c.done
+    } else if cmd == CS_CALLOTHERSUBR {
+        if c.sp < 2 { return c.fail_err(-5, cmd) }
+        return c.callothersubr()
+    } else if cmd == CS_RETURN {
+        return false
+    } else if cmd == CS_POP {
+        if c.psp < 1 { return c.fail_err(-5, cmd) }
+        c.psp -= 1
+        if c.sp < 64 { c.stack[c.sp] = c.ps_stack[c.psp]; c.sp += 1 }
+        return true
+    } else if cmd == CS_DIV {
+        if c.sp < 2 { return c.fail_err(-5, cmd) }
+        c.sp -= 1
+        c.stack[c.sp - 1] = c.stack[c.sp - 1] / c.stack[c.sp]
+        return true
+    }
+
+    if cmd != CS_HSBW && cmd != CS_SBW {
+        if !c.started { c.warn("first command not 'hsbw' or 'sbw'") }
+    } else {
+        if c.started { c.err("duplicate 'hsbw' or 'sbw'") }
+    }
+    c.started = true
+
+    if cmd == CS_HSBW {
+        if !c.check_eq(cmd, 2) { return false }
+        c.cp_exists = false; c.sp = 0
+    } else if cmd == CS_SBW {
+        if !c.check_eq(cmd, 4) { return false }
+        c.cp_exists = false; c.sp = 0
+    } else if cmd == CS_CLOSEPATH {
+        c.cp_exists = false; c.sp = 0
+    } else if cmd == CS_HLINETO || cmd == CS_VLINETO {
+        if !c.check_cpeq(cmd, 1) { return false }
+        c.sp = 0
+    } else if cmd == CS_RLINETO {
+        if !c.check_cpeq(cmd, 2) { return false }
+        c.sp = 0
+    } else if cmd == CS_HMOVETO || cmd == CS_VMOVETO {
+        if !c.check_eq(cmd, 1) { return false }
+        c.cp_exists = true; c.just_flexed = false; c.sp = 0
+    } else if cmd == CS_RMOVETO {
+        if !c.check_eq(cmd, 2) { return false }
+        c.cp_exists = true; c.just_flexed = false; c.sp = 0
+    } else if cmd == CS_HVCURVETO || cmd == CS_VHCURVETO {
+        if !c.check_cpeq(cmd, 4) { return false }
+        c.sp = 0
+    } else if cmd == CS_RRCURVETO {
+        if !c.check_cpeq(cmd, 6) { return false }
+        c.sp = 0
+    } else if cmd == CS_HSTEM {
+        if !c.check_eq(cmd, 2) { return false }
+        if c.hstem3 && !c.hstem { c.err("charstring has both 'hstem' and 'hstem3'") }
+        c.hstem = true
+        c.stem(c.stack[0], c.stack[1], "hstem", false)
+        c.sp = 0
+    } else if cmd == CS_VSTEM {
+        if !c.check_eq(cmd, 2) { return false }
+        if c.vstem3 && !c.vstem { c.err("charstring has both 'vstem' and 'vstem3'") }
+        c.vstem = true
+        c.stem(c.stack[0], c.stack[1], "vstem", true)
+        c.sp = 0
+    } else if cmd == CS_ENDCHAR {
+        c.done = true; c.last_command = cmd; return false
+    } else if cmd == CS_DOTSECTION {
+        // ok
+    } else if cmd == CS_VSTEM3 {
+        if !c.check_eq(cmd, 6) { return false }
+        if c.vstem && !c.vstem3 { c.err("charstring has both 'vstem' and 'vstem3'") }
+        c.vstem3 = true
+        c.nh_vstem = 0
+        c.stem(c.stack[0], c.stack[1], "vstem3", true)
+        c.stem(c.stack[2], c.stack[3], "vstem3", true)
+        c.stem(c.stack[4], c.stack[5], "vstem3", true)
+        c.check_stem3("vstem3", true)
+        c.sp = 0
+    } else if cmd == CS_HSTEM3 {
+        if !c.check_eq(cmd, 6) { return false }
+        if c.hstem && !c.hstem3 { c.err("charstring has both 'hstem' and 'hstem3'") }
+        c.hstem3 = true
+        c.nh_hstem = 0
+        c.stem(c.stack[0], c.stack[1], "hstem3", false)
+        c.stem(c.stack[2], c.stack[3], "hstem3", false)
+        c.stem(c.stack[4], c.stack[5], "hstem3", false)
+        c.check_stem3("hstem3", false)
+        c.sp = 0
+    } else if cmd == CS_SEAC {
+        if !c.check_eq(cmd, 5) { return false }
+        return false
+    } else if cmd == CS_SETCURRENTPOINT {
+        if !c.check_eq(cmd, 2) { return false }
+        c.cp = pt(c.stack[0], c.stack[1])
+        c.cp_exists = true
+        c.sp = 0
+    } else {
+        return c.fail_err(-3, cmd)
+    }
+    if c.last_command == 256 + 12 { c.err("partial counter control instruction") }
+    c.last_command = cmd
+    true
+}
+
+fn CsChecker.process_arena(mut c: CsChecker, subr_arena: [u8], subr_off: [u32], subr_len: [i32], cs: [u8]) {
+    let i: u64 = 0
+    while i < cs.len {
+        let b = cs[i]; i += 1
+        if b >= 32 {
+            if b <= 246 {
+                if c.sp < 64 { c.stack[c.sp] = (b.to_i32() - 139).to_f64(); c.sp += 1 }
+            } else if b <= 250 {
+                if i >= cs.len { let _ = c.fail_err(-2, 0); return }
+                let w = cs[i].to_i32(); i += 1
+                if c.sp < 64 { c.stack[c.sp] = ((b.to_i32() - 247) * 256 + w + 108).to_f64(); c.sp += 1 }
+            } else if b <= 254 {
+                if i >= cs.len { let _ = c.fail_err(-2, 0); return }
+                let w = cs[i].to_i32(); i += 1
+                if c.sp < 64 { c.stack[c.sp] = (-((b.to_i32() - 251) * 256 + w + 108)).to_f64(); c.sp += 1 }
+            } else {
+                if i + 4 > cs.len { let _ = c.fail_err(-2, 0); return }
+                let u = (cs[i].to_u32() << 24) | (cs[i + 1].to_u32() << 16)
+                    | (cs[i + 2].to_u32() << 8) | cs[i + 3].to_u32()
+                i += 4
+                if c.sp < 64 { c.stack[c.sp] = u.to_i32().to_f64(); c.sp += 1 }
+            }
+            continue
+        }
+        // Fast inline dispatch for the 95% most common Type 1 opcodes (zero call overhead!)
+        if b == 11 { // CS_RETURN
+            if c.subrno < 0 { c.ncommand += 1 }
+            return
+        }
+        if b == 8 && c.sp == 6 && c.cp_exists && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.sp = 0; c.last_command = 8; continue
+        }
+        if (b == 30 || b == 31) && c.sp == 4 && c.cp_exists && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.sp = 0; c.last_command = b.to_i32(); continue
+        }
+        if b == 5 && c.sp == 2 && c.cp_exists && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.sp = 0; c.last_command = 5; continue
+        }
+        if (b == 6 || b == 7) && c.sp == 1 && c.cp_exists && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.sp = 0; c.last_command = b.to_i32(); continue
+        }
+        if (b == 4 || b == 22) && c.sp == 1 && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.cp_exists = true; c.just_flexed = false; c.sp = 0; c.last_command = b.to_i32(); continue
+        }
+        if b == 21 && c.sp == 2 && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.cp_exists = true; c.just_flexed = false; c.sp = 0; c.last_command = 21; continue
+        }
+        if b == 9 && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.cp_exists = false; c.sp = 0; c.last_command = 9; continue
+        }
+        if b == 13 && c.sp == 2 && !c.started {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.started = true; c.cp_exists = false; c.sp = 0; c.last_command = 13; continue
+        }
+        if b == 14 && c.started && c.last_command != 268 {
+            if c.subrno < 0 { c.ncommand += 1 }
+            c.done = true; c.last_command = 14; return
+        }
+        if (b == 1 || b == 3) && c.sp == 2 && c.started && c.last_command != 268 {
+            let is_v = b == 3
+            if (is_v && !c.vstem3) || (!is_v && !c.hstem3) {
+                let y = c.stack[0]; let dy = c.stack[1]
+                if dy < 0.0 { y = y + dy; dy = -dy }
+                if dy >= 0.5 {
+                    if c.subrno < 0 { c.ncommand += 1 }
+                    let y2 = y + dy
+                    let overlap = false
+                    if is_v {
+                        c.vstem = true
+                        let hi: u64 = 0
+                        while hi + 1 < c.nh_vstem {
+                            if (c.h_vstem[hi] >= y && c.h_vstem[hi + 1] <= y) || (c.h_vstem[hi] >= y2 && c.h_vstem[hi + 1] <= y2) {
+                                overlap = true; break
+                            }
+                            hi += 2
+                        }
+                        if !overlap {
+                            if c.nh_vstem + 2 <= 192 { c.h_vstem[c.nh_vstem] = y; c.h_vstem[c.nh_vstem + 1] = y2; c.nh_vstem += 2 }
+                            c.sp = 0; c.last_command = 3; continue
+                        }
+                        if c.subrno < 0 { c.ncommand -= 1 }
+                    } else {
+                        c.hstem = true
+                        let hi: u64 = 0
+                        while hi + 1 < c.nh_hstem {
+                            if (c.h_hstem[hi] >= y && c.h_hstem[hi + 1] <= y) || (c.h_hstem[hi] >= y2 && c.h_hstem[hi + 1] <= y2) {
+                                overlap = true; break
+                            }
+                            hi += 2
+                        }
+                        if !overlap {
+                            if c.nh_hstem + 2 <= 192 { c.h_hstem[c.nh_hstem] = y; c.h_hstem[c.nh_hstem + 1] = y2; c.nh_hstem += 2 }
+                            c.sp = 0; c.last_command = 1; continue
+                        }
+                        if c.subrno < 0 { c.ncommand -= 1 }
+                    }
+                }
+            }
+        }
+        if b == 10 && c.sp >= 1 && c.subr_depth < MAX_SUBR_DEPTH {
+            if c.subrno < 0 { c.ncommand += 1 }
+            let old_subrno = c.subrno
+            c.subrno = if c.sp > 1 { c.stack[c.sp - 1].to_i32() } else { -300 }
+            c.sp -= 1
+            let which = c.stack[c.sp].to_i64()
+            if which >= 0 && which.to_u64() < subr_len.len {
+                let sl = subr_len[which.to_u64()]
+                if sl >= 0 {
+                    let so = subr_off[which.to_u64()].to_u64()
+                    c.subr_depth += 1
+                    c.process_arena(subr_arena, subr_off, subr_len, subr_arena[so..so + sl.to_u64()])
+                    c.subr_depth -= 1
+                    c.subrno = old_subrno
+                    if c.done { return }
+                    continue
+                }
+            }
+            c.subrno = old_subrno
+            let _ = c.fail_err(-8, which.to_i32())
+            return
+        }
+        let cmd = b.to_i32()
+        if b == 12 {
+            if i >= cs.len { let _ = c.fail_err(-2, 0); return }
+            cmd = 32 + cs[i].to_i32(); i += 1
+        }
+        if !c.exec_cmd_arena(subr_arena, subr_off, subr_len, cmd) { return }
+    }
+}
+
+fn build_subr_arena(font: T1Font) -> (Vec<u8>, Vec<u32>, Vec<i32>) {
+    let ns = font.subrs.len()
+    let arena: Vec<u8> = Vec.with_capacity(ns * 32)
+    let offs: Vec<u32> = Vec.filled(ns, 0)
+    let lens: Vec<i32> = Vec.filled(ns, -1)
+    let i: u64 = 0
+    while i < ns {
+        if font.subrs[i] is .Some(sub) {
+            offs[i] = arena.len().to_u32()
+            lens[i] = sub.cs.len().to_i32()
+            arena.push_bytes(sub.cs)
+        }
+        i += 1
+    }
+    (arena, offs, lens)
+}
+
+fn CsChecker.reset(mut c: CsChecker) {
+    c.sp = 0
+    c.psp = 0
+    c.cp = pt(0.0, 0.0)
+    c.subr_depth = 0
+    c.done = false
+    c.ncommand = 0
+    c.subrno = -1
+    c.started = false
+    c.flex = false
+    c.cp_exists = false
+    c.hstem = false
+    c.hstem3 = false
+    c.vstem = false
+    c.vstem3 = false
+    c.just_flexed = false
+    c.counter_controlled = false
+    c.last_command = -1
+    c.nh_hstem = 0
+    c.nh_vstem = 0
+    c.has_hstem3 = false
+    c.has_vstem3 = false
+    c.msgs.clear()
+}
+
+pub fn t1_lint_glyph(font: T1Font, cs: [u8], weight_vec: [f64]) -> Vec<LintMsg> {
+    let (sa, so, sl) = build_subr_arena(font)
+    let c = CsChecker.new(weight_vec)
+    c.process_arena(sa, so, sl, cs)
+    c.msgs
+}
+
+pub fn t1_lint_all_glyphs(font: T1Font, weight_vec: [f64]) -> Vec<(str, Vec<LintMsg>)> {
+    let (sa, so, sl) = build_subr_arena(font)
+    let c = CsChecker.new(weight_vec)
+    let out: Vec<(str, Vec<LintMsg>)> = []
+    let gi: u64 = 0
+    while gi < font.glyphs.len() {
+        c.reset()
+        c.process_arena(sa, so, sl, font.glyphs[gi].cs)
+        if c.msgs.len() > 0 {
+            out.push((font.glyphs[gi].name.clone(), c.msgs.clone()))
+        }
+        gi += 1
+    }
+    if font.raw_cs_end > font.raw_cs_start {
+        let blob: [u8] = font.raw_cs_blob[font.raw_cs_start..font.raw_cs_end]
+        let cdb: [u8] = font.cs_definer
+        let dlen = cdb.len
+        let n = blob.len
+        let liv_in: u64 = if font.len_iv > 0 { font.len_iv.to_u64() } else { 0 }
+        let dec_buf: [u8; 4096] = [0; 4096]
+        let dec_big: Vec<u8> = []
+        let dp: u64 = 0
+        while dp < n {
+            while dp < n && (blob[dp] == ' ' || blob[dp] == '\n' || blob[dp] == '\r') { dp += 1 }
+            if dp >= n || blob[dp] != '/' { break }
+            dp += 1
+            let gns = dp
+            while dp < n && blob[dp] != ' ' && blob[dp] != '\n' && blob[dp] != '\r' { dp += 1 }
+            let gne = dp
+            if dp + 1 >= n || blob[dp] != ' ' { break }
+            dp += 1
+            let clen: u64 = 0
+            while dp < n && blob[dp] >= '0' && blob[dp] <= '9' {
+                clen = clen * 10 + (blob[dp] - '0').to_u64()
+                dp += 1
+            }
+            let c_s = dp + dlen
+            let c_e = c_s + clen
+            if c_e > n { break }
+            let nl = std.bytes.find_byte(blob, c_e, n, '\n')
+            let cr = std.bytes.find_byte(blob, c_e, nl, '\r')
+            let stop = if cr < nl { cr } else { nl }
+            dp = if stop < n {
+                if blob[stop] == '\r' && stop + 1 < n && blob[stop + 1] == '\n' { stop + 2 } else { stop + 1 }
+            } else { n }
+
+            c.reset()
+            if font.len_iv < 0 {
+                c.process_arena(sa, so, sl, blob[c_s..c_e])
+            } else if liv_in < clen {
+                let dsz = clen - liv_in
+                let dr: u16 = 4330
+                let k: u64 = 0
+                while k < liv_in { let _ = dec_byte(blob[c_s + k], mut dr); k += 1 }
+                if dsz <= 4096 {
+                    let j: u64 = 0
+                    while j < dsz { dec_buf[j] = dec_byte(blob[c_s + liv_in + j], mut dr); j += 1 }
+                    c.process_arena(sa, so, sl, dec_buf[..dsz])
+                } else {
+                    dec_big.clear()
+                    let j = c_s + liv_in
+                    while j < c_e { dec_big.push(dec_byte(blob[j], mut dr)); j += 1 }
+                    c.process_arena(sa, so, sl, dec_big)
+                }
+            }
+            if c.msgs.len() > 0 {
+                out.push((std.text.from_utf8_lossy(blob[gns..gne]), c.msgs.clone()))
+            }
+        }
+    }
+    out
+}
+
+pub fn t1_lint_subr(cs: [u8]) -> Vec<LintMsg> {
+    let msgs: Vec<LintMsg> = []
+    let returned = false
+    let i: u64 = 0
+    while i < cs.len {
+        let b = cs[i]; i += 1
+        if b >= 32 && b <= 246 {
+            // number byte
+        }
+        else if b >= 247 && b <= 254 {
+            if i >= cs.len { msgs.push(LintMsg { is_error: true, text: "commands past end" }); break }
+            i += 1
+        } else if b == 255 {
+            if i + 4 > cs.len { msgs.push(LintMsg { is_error: true, text: "commands past end" }); break }
+            i += 4
+        } else {
+            let cmd = b.to_i32()
+            if b == 12 {
+                if i >= cs.len { msgs.push(LintMsg { is_error: true, text: "commands past end" }); break }
+                cmd = 32 + cs[i].to_i32(); i += 1
+            }
+            if cmd == CS_RETURN { returned = true; break }
+        }
+    }
+    if !returned {
+        msgs.push(LintMsg { is_error: true, text: "subroutine does not return" })
+    }
+    msgs
+}

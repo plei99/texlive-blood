@@ -1,0 +1,842 @@
+/// chkdvifont: inspect DVI, TFM/JFM/OFM, VF/OVF, GF, PK/PKD, PXL/JXL4, GTH/FAR files and check AMS fonts.
+namespace dvitools
+
+pub struct ChkFontEntry {
+    pub name: str
+    pub oldd: u32
+    pub neww: u32
+}
+
+pub struct ChkDviFontOpts {
+    pub f_v: i64 = -1        // -1 default (info only), 0 silent (-s), 1 check (-c)
+    pub f_vv: bool = false   // -v more verbose for TFM/OFM
+    pub ignore_default: bool = false // -F
+    pub forced_type: i64 = 0 // 0 auto, -1 dvi, 1 tfm, 2 font
+    pub user_fonts: Vec<ChkFontEntry> = []
+}
+
+pub struct ChkResult {
+    pub out: Vec<u8> = []
+    pub err: Vec<u8> = []
+    pub status: u8 = 0
+}
+
+@derive(Copy, Eq) enum ChkStop { Exit(u8) }
+
+fn push_i64_pad(mut out: Vec<u8>, v: i64, width: u64) {
+    let buf: [u8; 24] = [0; 24]
+    let pos: u64 = 24
+    let neg = v < 0
+    let u: u64 = if neg { (0u64).wrapping_sub(v.to_u64()) } else { v.to_u64() }
+    if u == 0 {
+        pos -= 1
+        buf[pos] = '0'
+    } else {
+        while u > 0 {
+            pos -= 1
+            buf[pos] = (48u64 + (u % 10)).to_u8()
+            u /= 10
+        }
+    }
+    if neg { pos -= 1; buf[pos] = '-' }
+    let dlen = 24 - pos
+    let pad = if dlen < width { width - dlen } else { 0 }
+    let i: u64 = 0
+    while i < pad { out.push(' '); i += 1 }
+    out.push_bytes(buf[pos..24])
+}
+
+fn push_hex8_upper(mut out: Vec<u8>, v: u32) {
+    let hex: [u8] = "0123456789ABCDEF"
+    let sh: u32 = 28
+    loop {
+        out.push(hex[((v >> sh) & 15).to_u64()])
+        if sh == 0 { break }
+        sh -= 4
+    }
+}
+
+fn push_f64_w9p6(mut out: Vec<u8>, v: f64) {
+    let s = std.text.fmt_f64_fixed_ties_even(v, 6)
+    let pad = if s.len() < 9 { 9 - s.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad { out.push(' '); i += 1 }
+    out.push_str(s)
+}
+
+fn check_mag_step(scale: i64) -> i64 {
+    let mags: [i64; 19] = [1095, 1200, 1315, 1440, 1577, 1728, 1893, 2074, 2272, 2488, 2726, 2986, 3271, 3583, 3925, 4300, 4710, 5160, 32000]
+    let i: u64 = 0
+    while i < 18 && scale > mags[i] + 1 { i += 1 }
+    if scale + 1 > mags[i] { i.to_i64() + 1 } else { -1 }
+}
+
+struct ChkCtx {
+    data: Vec<u8>
+    pos: u64 = 0
+    out: Vec<u8> = []
+    err: Vec<u8> = []
+    opts: ChkDviFontOpts
+    orig_filename: str
+    file_name: str
+    f_t: i64 = 0       // 0 DVI, 1 TFM, 2 PXL, 3 PK, 4 VF, 5 VF_MAP
+    f_type: u8 = 0
+    pmag: i64 = 0
+    hppp: i64 = 0
+    vppp: i64 = 0
+    f_end: u64 = 0
+    // current font
+    fk: i64 = 0
+    fc: u32 = 0
+    fs: i64 = 0
+    fd: i64 = 0
+    fa: i64 = 0
+    fl: i64 = 0
+    fn_bytes: Vec<u8> = []
+    // current vf mapped font
+    vfk: i64 = 0
+    vfc: u32 = 0
+    vfs: f64 = 0.0
+    vfd: i64 = 0
+    vfn_bytes: Vec<u8> = []
+}
+
+fn ChkCtx.getc_i(mut c: ChkCtx) -> i64 {
+    if c.pos >= c.data.len() { return -1 }
+    let v = c.data[c.pos].to_i64()
+    c.pos += 1
+    v
+}
+
+fn ChkCtx.read_u8(mut c: ChkCtx) -> u8 {
+    if c.pos >= c.data.len() { return 0xFF }
+    let v = c.data[c.pos]
+    c.pos += 1
+    v
+}
+
+fn ChkCtx.read_u16(mut c: ChkCtx) -> i64 {
+    let a = c.read_u8().to_i64()
+    let b = c.read_u8().to_i64()
+    (a << 8) | b
+}
+
+fn ChkCtx.read_i32(mut c: ChkCtx) -> i64 {
+    let a = c.read_u8().to_i64()
+    if a > 127 { a -= 256 }
+    let b = c.read_u8().to_i64()
+    let d = c.read_u8().to_i64()
+    let e = c.read_u8().to_i64()
+    ((a * 256 + b) * 256 + d) * 256 + e
+}
+
+fn ChkCtx.read_n(mut c: ChkCtx, n: u64) -> u64 {
+    let d: u64 = c.read_u8().to_u64()
+    let i: u64 = 1
+    while i < n {
+        d = (d << 8) | c.read_u8().to_u64()
+        i += 1
+    }
+    d
+}
+
+fn ChkCtx.read_str(mut c: ChkCtx, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push(c.read_u8())
+        i += 1
+    }
+    out
+}
+
+fn ChkCtx.read_fn_bytes(mut c: ChkCtx, len: u64) {
+    c.fn_bytes.clear()
+    if c.pos + len <= c.data.len() {
+        c.fn_bytes.push_bytes(c.data[c.pos..c.pos + len])
+        c.pos += len
+    } else {
+        let i: u64 = 0
+        while i < len { c.fn_bytes.push(c.read_u8()); i += 1 }
+    }
+}
+
+fn ChkCtx.type_msg(mut c: ChkCtx, s: str) {
+    if c.opts.f_v != 0 {
+        c.out.push_str(" (")
+        c.out.push_str(s)
+        c.out.push_str(") ")
+    }
+}
+
+fn ChkCtx.check_font(mut c: ChkCtx) {
+    if c.opts.f_v != 0 {
+        if c.f_t != 5 {
+            if c.f_t == 0 {
+                c.out.push_str("\n\nFont ")
+                c.out.push_i64(c.fk)
+                c.out.push('\n')
+            }
+            c.out.push_str("\tchecksum\t\t= ")
+            push_hex8_upper(mut c.out, c.fc)
+            c.out.push('\n')
+            if c.f_t != 0 {
+                c.out.push_str("\tdesign size\t\t= ")
+                c.out.push_i64(c.fd)
+                c.out.push_str(" 2^{-20} points = ")
+                c.out.push_i64(c.fd >> 20)
+                c.out.push_str(" points")
+            } else {
+                c.out.push_str("\tdesign size\t\t=")
+                push_i64_pad(mut c.out, c.fd, 9)
+                c.out.push_str(" scaled points =")
+                push_i64_pad(mut c.out, c.fd >> 16, 3)
+                c.out.push_str(" points")
+            }
+        }
+        if c.f_t == 5 {
+            c.out.push_str("\n\n\tMapped Font ")
+            c.out.push_i64(c.vfk)
+            c.out.push_str("\n\t\tfont dsize\t= ")
+            c.out.push_i64(c.vfd)
+            c.out.push_str(" 2^{-20} points = ")
+            c.out.push_i64(c.vfd / 1048576)
+            c.out.push_str(" points\n\t\tfont at\t\t= ")
+            push_f64_w9p6(mut c.out, c.vfs / 1048576.0)
+            c.out.push_str("\n\t\tfont name\t= ")
+            c.out.push_bytes(c.vfn_bytes)
+        } else if c.f_t == 3 {
+            let hdpi = ((((c.hppp >> 4) * 7227) >> 12) + 49) / 100
+            let vdpi = ((((c.vppp >> 4) * 7227) >> 12) + 49) / 100
+            c.out.push_str("\n\thorizontal\t\t= ${c.hppp} 2^{-16} dots/point = $hdpi dpi")
+            c.out.push_str("\n\tvertical\t\t= ${c.vppp} 2^{-16} dots/point = $vdpi dpi\n\t\t\t\t")
+        } else if c.f_t == 2 {
+            c.out.push_str("\n\tmagnification\t\t= ${c.pmag} (${(c.pmag + 2) / 5} dpi)\n\t\t\t\t")
+        } else if c.f_t == 1 {
+            c.out.push_str("\n\t\t\t\t")
+        } else if c.f_t == 0 {
+            c.out.push_str("\n\tspace size\t\t=")
+            push_i64_pad(mut c.out, c.fs, 9)
+            c.out.push_str(" scaled points =")
+            push_i64_pad(mut c.out, c.fs >> 16, 3)
+            c.out.push_str(" points")
+            let ratio: i64 = 1000
+            let cmag: i64 = 0
+            if c.fd > c.fs && c.fs / 10 != 0 {
+                ratio = (c.fd * 100 + (c.fs / 20)) / (c.fs / 10)
+            } else if c.fs > c.fd && c.fd / 10 != 0 {
+                ratio = (c.fs * 100 + (c.fd / 20)) / (c.fd / 10)
+            }
+            if ratio != 1000 { cmag = check_mag_step(ratio) }
+            if cmag > 0 {
+                c.out.push_str("\n\tmagnification\t\t= ")
+                c.out.push(if c.fd > c.fs { '-' } else { '+' })
+                c.out.push_str("magstep")
+                c.out.push_i64(cmag / 2)
+                if (cmag & 1) != 0 { c.out.push_str(".5") }
+            } else if cmag < 0 {
+                let mval = if c.fd > c.fs { (1000000 + ratio) / ratio } else { ratio }
+                c.out.push_str("\n\tmagnification\t\t= ")
+                c.out.push_i64(mval)
+            }
+            c.out.push_str("\n\tfont name\t\t= ")
+            c.out.push_bytes(c.fn_bytes)
+        }
+    }
+
+    if c.opts.f_v == -1 { return }
+
+    if !c.opts.user_fonts.is_empty() {
+        for uf in c.opts.user_fonts {
+            let ufb: [u8] = uf.name
+            if std.bytes.eq(c.fn_bytes, ufb) {
+                if uf.oldd == 0 || uf.oldd == c.fc {
+                    c.type_msg("Old font")
+                    c.f_type = c.f_type | 16
+                    return
+                }
+                if uf.neww == 0 || uf.neww == c.fc {
+                    c.type_msg("New font")
+                    c.f_type = c.f_type | 1
+                    return
+                }
+            }
+        }
+    }
+    if c.opts.ignore_default { return }
+
+    // Split trailing digits from font name (up to fa + fl)
+    let limit = (c.fa + c.fl).to_u64()
+    let end_pos = if limit <= c.fn_bytes.len() { limit } else { c.fn_bytes.len() }
+    let pt = end_pos
+    while pt > 0 && c.fn_bytes[pt - 1] >= '0' && c.fn_bytes[pt - 1] <= '9' {
+        pt -= 1
+    }
+    if pt < 4 || pt > 6 { return }
+    let point: u8 = 0
+    if pt < c.fn_bytes.len() {
+        let pv: i64 = 0
+        let pi = pt
+        while pi < c.fn_bytes.len() && c.fn_bytes[pi] >= '0' && c.fn_bytes[pi] <= '9' {
+            pv = pv * 10 + (c.fn_bytes[pi] - '0').to_i64()
+            pi += 1
+        }
+        point = (pv & 0xFF).to_u8()
+    }
+    let base = c.fn_bytes[..pt]
+
+    if std.bytes.eq(base, "eufm") {
+        let pts: [u8; 11] = [5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10]
+        let olds: [u32; 11] = [0x0891FD38, 0x0891FD38, 0x2F8EDF02, 0x2F8EDF02, 0x37CDA321, 0x37CDA321, 0x37CCA321, 0x37CCA321, 0x3F977CF3, 0x3F977CF3, 0xBF989013]
+        let news: [u32; 11] = [0x246A686B, 0xB8C9AFD4, 0x9793B1E1, 0x65167BC4, 0x05184980, 0x58ED2602, 0x2564B2F5, 0x5C978225, 0x1F6C4283, 0xF833F3AF, 0x8F256EB2]
+        let f_point = false
+        let j: u64 = 0
+        while j < 11 {
+            if pts[j] == point {
+                f_point = true
+                if olds[j] == c.fc {
+                    c.f_type = c.f_type | 32
+                    c.type_msg("Old AMSTeX")
+                    return
+                } else if news[j] == c.fc {
+                    c.f_type = c.f_type | 4
+                    c.type_msg("AMSTeX 2.0 or newer")
+                    return
+                }
+            }
+            j += 1
+        }
+        c.f_type = c.f_type | 8
+        if c.opts.f_v != 0 {
+            c.type_msg(if f_point { "unknown checksum" } else { "unknown point size" })
+        }
+        return
+    }
+    if std.bytes.eq(base, "msxm") || std.bytes.eq(base, "msym") || std.bytes.eq(base, "amcsc") || std.bytes.eq(base, "mcyr") || std.bytes.eq(base, "mcyb") {
+        c.f_type = c.f_type | 16
+        c.type_msg("Old AMS Font")
+        return
+    }
+    if std.bytes.eq(base, "euex") || std.bytes.eq(base, "eufb") || std.bytes.eq(base, "eurb") || std.bytes.eq(base, "eurm") || std.bytes.eq(base, "eusb") || std.bytes.eq(base, "eusm") ||
+       std.bytes.eq(base, "msam") || std.bytes.eq(base, "msbm") || std.bytes.eq(base, "wncyb") || std.bytes.eq(base, "wncyi") || std.bytes.eq(base, "wncyr") || std.bytes.eq(base, "wncysc") || std.bytes.eq(base, "wncyss") {
+        c.f_type = c.f_type | 1
+        c.type_msg("New AMS Font")
+        return
+    }
+    if (std.bytes.eq(base, "cmbsy") && point >= 5 && point <= 9) ||
+       (std.bytes.eq(base, "cmcsc") && point >= 8 && point <= 9) ||
+       (std.bytes.eq(base, "cmex") && point >= 7 && point <= 9) ||
+       (std.bytes.eq(base, "cmmib") && point >= 5 && point <= 9) {
+        c.f_type = c.f_type | 2
+        c.type_msg("New AMS Font")
+    }
+}
+
+fn ChkCtx.tfm_define(mut c: ChkCtx) fails { ChkStop } {
+    // Strip last 4 chars of file_name, find basename and split point
+    let nb: [u8] = c.file_name
+    let trim_len = if nb.len >= 4 { nb.len - 4 } else { 0 }
+    let s = trim_len
+    while s > 0 && nb[s - 1] >= '0' && nb[s - 1] <= '9' { s -= 1 }
+    let t = s
+    while s > 0 && nb[s - 1] != ':' && nb[s - 1] != '\\' && nb[s - 1] != '/' { s -= 1 }
+    c.fn_bytes = []
+    c.fn_bytes.push_bytes(nb[s..trim_len])
+    c.fa = (t - s).to_i64()
+    c.fl = 0
+
+    let ch: u8 = 't'
+    let u = ""
+    let nt: i64 = 0
+    let tfmver: i64 = 0
+    let headerlength: i64 = 6
+    let topchar: i64 = 255
+    let fontdir: i64 = 0
+    let nki: i64 = 0; let nwi: i64 = 0; let nkf: i64 = 0; let nwf: i64 = 0
+    let nkm: i64 = 0; let nwm: i64 = 0; let nkr: i64 = 0; let nwr: i64 = 0
+    let nkg: i64 = 0; let nwg: i64 = 0; let nkp: i64 = 0; let nwp: i64 = 0
+
+    let first = c.read_u16()
+    let lf: i64 = 0
+    let lh: i64 = 0
+    if first == 0 {
+        ch = 'o'
+        tfmver = c.read_u16()
+        headerlength = if tfmver == 0 { 14 } else { 29 }
+        topchar = 1114111
+        lf = c.read_i32()
+        lh = c.read_i32()
+    } else if first == 11 || first == 9 {
+        ch = 'j'
+        if first == 9 { u = "(tate)" }
+        headerlength = 7
+        nt = c.read_u16()
+        lf = c.read_u16()
+        lh = c.read_u16()
+    } else {
+        lf = first
+        lh = c.read_u16()
+    }
+
+    let bc: i64 = 0; let ec: i64 = 0; let nw: i64 = 0; let nh: i64 = 0; let nd: i64 = 0
+    let ni: i64 = 0; let nl: i64 = 0; let nk: i64 = 0; let ne: i64 = 0; let np: i64 = 0
+    let ncw: i64 = 0; let nlw: i64 = 0; let neew: i64 = 0
+
+    if ch == 'o' {
+        bc = c.read_i32(); ec = c.read_i32(); nw = c.read_i32(); nh = c.read_i32()
+        nd = c.read_i32(); ni = c.read_i32(); nl = c.read_i32(); nk = c.read_i32()
+        ne = c.read_i32(); np = c.read_i32(); fontdir = c.read_i32()
+        nlw = 2 * nl
+        neew = 2 * ne
+        if tfmver == 0 {
+            ncw = 2 * (ec - bc + 1)
+        } else {
+            let _ = c.read_i32()
+            ncw = c.read_i32()
+            let _ = c.read_i32()
+            nki = c.read_i32(); nwi = c.read_i32(); nkf = c.read_i32(); nwf = c.read_i32()
+            nkm = c.read_i32(); nwm = c.read_i32(); nkr = c.read_i32(); nwr = c.read_i32()
+            nkg = c.read_i32(); nwg = c.read_i32(); nkp = c.read_i32(); nwp = c.read_i32()
+        }
+    } else {
+        bc = c.read_u16(); ec = c.read_u16(); nw = c.read_u16(); nh = c.read_u16()
+        nd = c.read_u16(); ni = c.read_u16(); nl = c.read_u16(); nk = c.read_u16()
+        ne = c.read_u16(); np = c.read_u16()
+        ncw = ec - bc + 1
+        nlw = nl
+        neew = ne
+    }
+
+    let expected = headerlength + nt + lh + ncw + nw + nh + nd + ni + nlw + nk + neew + np + nki + nwi + nkf + nwf + nkm + nwm + nkr + nwr + nkg + nwg + nkp + nwp
+    let ch_s: Vec<u8> = [ch]
+    let ch_str = std.text.from_utf8_lossy(ch_s)
+    if lf != expected {
+        c.out.push_str("\n\"${c.orig_filename}\" is not a ${ch_str}fm file\n")
+        fail ChkStop.Exit(254)
+    }
+    if ch == 'j' {
+        if bc != 0 || ec < 0 || ec > topchar {
+            c.out.push_str("\nThe ${ch_str}fm file \"${c.orig_filename}\" has illegal character code range: $bc -> $ec\n")
+            fail ChkStop.Exit(254)
+        }
+    } else {
+        if bc < 0 || bc > ec + 1 || ec > topchar {
+            c.out.push_str("\nThe ${ch_str}fm file \"${c.orig_filename}\" has illegal character code range: $bc -> $ec\n")
+            fail ChkStop.Exit(254)
+        }
+    }
+
+    c.fc = c.read_n(4).to_u32()
+    c.fd = c.read_i32()
+    if ch == 'j' {
+        let i: i64 = 2
+        while i < lh { let _ = c.read_i32(); i += 1 }
+        i = 0
+        while i < nt {
+            let _ = c.read_n(2)
+            let x = c.read_u8()
+            let _ = c.read_u8()
+            if x > 0 { tfmver = tfmver | 1 }
+            i += 1
+        }
+        i = 0
+        while i < ec - bc + 1 { let _ = c.read_i32(); i += 1 }
+        i = 0
+        while i < nw + nh + nd + ni { let _ = c.read_i32(); i += 1 }
+        i = 0
+        while i < nl {
+            let x = c.read_u8()
+            let _ = c.read_n(3)
+            if x > 0 && x < 128 { tfmver = tfmver | 2 }
+            if x > 128 { tfmver = tfmver | 4 }
+            i += 1
+        }
+        if nk > 256 { tfmver = tfmver | 8 }
+        if ne > 256 { tfmver = tfmver | 16 }
+    }
+
+    if c.opts.f_v != 0 {
+        c.out.push_str("\t\"")
+        c.out.push_bytes(c.fn_bytes)
+        if ch == 'o' {
+            c.out.push_str("\" is a ${ch_str}fm level $tfmver file :")
+        } else {
+            c.out.push_str("\" is a ${ch_str}fm$u file :")
+        }
+        push_i64_pad(mut c.out, bc, 3)
+        c.out.push_str("  -> ")
+        push_i64_pad(mut c.out, ec, 3)
+        c.out.push('\n')
+        if ch == 'j' && tfmver > 0 {
+            c.out.push_str("\t\tNew features in Community pTeX / JFM 2.0:\n")
+            if (tfmver & 1) != 0 { c.out.push_str("\t\t+ 3-byte kanji code\n") }
+            if (tfmver & 2) != 0 { c.out.push_str("\t\t+ SKIP command in glue_kern\n") }
+            if (tfmver & 4) != 0 { c.out.push_str("\t\t+ rearrangement in glue_kern\n") }
+            if (tfmver & 8) != 0 { c.out.push_str("\t\t+ more than 256 different kern\n") }
+            if (tfmver & 16) != 0 { c.out.push_str("\t\t+ more than 256 different glue\n") }
+        }
+        if c.opts.f_vv {
+            c.out.push_str("\t\tPARAMETERS:\n")
+            if ch == 'j' { c.out.push_str("\t\t  nt: "); push_i64_pad(mut c.out, nt, 5); c.out.push('\n') }
+            c.out.push_str("\t\t  lh: "); push_i64_pad(mut c.out, lh, 5); c.out.push('\n')
+            c.out.push_str("\t\t  bc: "); push_i64_pad(mut c.out, bc, 5); c.out.push('\n')
+            c.out.push_str("\t\t  ec: "); push_i64_pad(mut c.out, ec, 5); c.out.push('\n')
+            c.out.push_str("\t\t  nw: "); push_i64_pad(mut c.out, nw, 5); c.out.push('\n')
+            c.out.push_str("\t\t  nh: "); push_i64_pad(mut c.out, nh, 5); c.out.push('\n')
+            c.out.push_str("\t\t  nd: "); push_i64_pad(mut c.out, nd, 5); c.out.push('\n')
+            c.out.push_str("\t\t  ni: "); push_i64_pad(mut c.out, ni, 5); c.out.push('\n')
+            c.out.push_str("\t\t  nl: "); push_i64_pad(mut c.out, nl, 5); c.out.push('\n')
+            c.out.push_str("\t\t  nk: "); push_i64_pad(mut c.out, nk, 5); c.out.push('\n')
+            if ch == 'j' { c.out.push_str("\t\t  ng: ") } else { c.out.push_str("\t\t  ne: ") }
+            push_i64_pad(mut c.out, ne, 5); c.out.push('\n')
+            c.out.push_str("\t\t  np: "); push_i64_pad(mut c.out, np, 5); c.out.push('\n')
+            if ch == 'o' {
+                c.out.push_str("\t\t+ FONTDIR: ")
+                let dstr = match fontdir {
+                    0 => "TL (default)"
+                    1 => "LT"
+                    2 => "TR"
+                    3 => "LB"
+                    4 => "BL"
+                    5 => "RT"
+                    6 => "BR"
+                    7 => "RB"
+                    _ => "unknown"
+                }
+                c.out.push_str("$dstr\n")
+            }
+        }
+    }
+    c.check_font()
+}
+
+fn to_le_u32(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1].to_u64() << 8) | (b[off + 2].to_u64() << 16) | (b[off + 3].to_u64() << 24)
+}
+
+fn ChkCtx.pxl_define(mut c: ChkCtx, raw_name: str) fails { ChkStop } {
+    // Lowercase raw_name, strip dot extension for font name but keep full name for display
+    let low: Vec<u8> = []
+    let rb: [u8] = raw_name
+    for ch in rb {
+        low.push(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch })
+    }
+    let dot_pos = low.len()
+    let sp = low.len()
+    while sp > 0 {
+        let ch = low[sp - 1]
+        if ch == '.' { dot_pos = sp - 1; break }
+        if ch == ':' || ch == '\\' || ch == '/' { break }
+        sp -= 1
+    }
+    let stem_end = dot_pos
+    let digit_start = stem_end
+    while digit_start > 0 && low[digit_start - 1] >= '0' && low[digit_start - 1] <= '9' {
+        digit_start -= 1
+    }
+    let base_start = digit_start
+    while base_start > 0 && low[base_start - 1] != ':' && low[base_start - 1] != '\\' && low[base_start - 1] != '/' {
+        base_start -= 1
+    }
+    let display_name: Vec<u8> = []
+    display_name.push_bytes(low[base_start..])
+    c.fn_bytes = []
+    c.fn_bytes.push_bytes(low[base_start..stem_end])
+    c.fa = (digit_start - base_start).to_i64()
+    c.fl = 0
+
+    let tmp = c.read_u16()
+    let fmt_type = ""
+    if tmp == 0 {
+        let sub = c.read_u16()
+        if sub == 1001 { fmt_type = "PXL1001" }
+        else if sub == 1002 { fmt_type = "PXL1002" }
+        else if sub == 1003 { fmt_type = "PXL1003" }
+        else {
+            c.out.push_str("\nUnknown id:0000")
+            push_hex2_upper(mut c.out, ((sub >> 8) & 0xFF).to_u8())
+            push_hex2_upper(mut c.out, (sub & 0xFF).to_u8())
+            c.out.push('\n')
+            fail ChkStop.Exit(254)
+        }
+        let end_off = if c.f_end == 0 { c.data.len() } else { c.f_end }
+        c.pos = if end_off >= 20 { end_off - 20 } else { 0 }
+        c.fc = c.read_n(4).to_u32()
+        c.pmag = c.read_i32()
+        c.fd = c.read_i32()
+    } else if tmp == 0x0001 {
+        if c.read_i32() == 0x8B25 {
+            fmt_type = "JXL4"
+            c.pos = if c.data.len() >= 28 { c.data.len() - 28 } else { 0 }
+            c.fc = c.read_n(4).to_u32()
+            c.pmag = c.read_i32()
+            c.fd = c.read_i32()
+        } else {
+            c.out.push_str("\nUnknown id:0001\n")
+            fail ChkStop.Exit(254)
+        }
+    } else if tmp == (247 * 256 + 202) {
+        fmt_type = "VF"
+        c.f_t = 4
+        let clen = c.read_u8().to_u64()
+        c.pos += clen
+        c.fc = c.read_n(4).to_u32()
+        c.fd = c.read_i32()
+    } else if tmp == (247 * 256 + 131) {
+        fmt_type = "GF"
+        let endofs: i64 = -3
+        let code: u8 = 223
+        loop {
+            let p = c.data.len().to_i64() + endofs
+            if p < 0 { code = 0xFF; break }
+            c.pos = p.to_u64()
+            code = c.read_u8()
+            if code != 223 { break }
+            endofs -= 1
+        }
+        if code != 131 {
+            c.err.push_str("This is not correct GF file\n")
+            fail ChkStop.Exit(252)
+        }
+        c.pos = (c.data.len().to_i64() + endofs - 4).to_u64()
+        let post_p = c.read_i32()
+        c.pos = (post_p + 5).to_u64()
+        c.f_t = 3
+        c.fd = c.read_i32()
+        c.fc = c.read_n(4).to_u32()
+        c.hppp = c.read_i32()
+        c.vppp = c.read_i32()
+    } else if tmp == (247 * 256 + 89) || tmp == (247 * 256 + 319) {
+        fmt_type = if tmp == (247 * 256 + 89) { "PK" } else { "PKD" }
+        let clen = c.read_u8().to_u64()
+        c.pos += clen
+        c.f_t = 3
+        c.fd = c.read_i32()
+        c.fc = c.read_n(4).to_u32()
+        c.hppp = c.read_i32()
+        c.vppp = c.read_i32()
+    } else {
+        c.out.push_str("\nUnknown id:")
+        push_hex2_upper(mut c.out, ((tmp >> 8) & 0xFF).to_u8())
+        push_hex2_upper(mut c.out, (tmp & 0xFF).to_u8())
+        c.out.push('\n')
+        fail ChkStop.Exit(254)
+    }
+
+    if c.opts.f_v != 0 {
+        c.out.push_str("\t\"")
+        c.out.push_bytes(display_name)
+        c.out.push_str("\" is in $fmt_type format\n")
+    }
+    c.check_font()
+}
+
+pub fn run_chkdvifont(move data: Vec<u8>, orig_filename: str, file_name: str, f_t: i64, move opts: ChkDviFontOpts) -> ChkResult {
+    let c = ChkCtx { data, opts, orig_filename: orig_filename.clone(), file_name: file_name.clone(), f_t }
+    let status: u8 = 0
+    try {
+        if c.f_t != 0 {
+            if c.f_t == 1 {
+                c.tfm_define()?
+            } else {
+                // Check GTH/FAR archive header
+                if c.data.len() < 27 {
+                    c.err.push_str("Cannot read data\n")
+                    fail ChkStop.Exit(250)
+                }
+                let is_gth = c.data[8] == 'g' && c.data[9] == 'a' && c.data[10] == 't' && c.data[11] == 'h' && c.data[12] == 'e' && c.data[13] == 'r' && c.data[14] == 0
+                if is_gth {
+                    if c.opts.f_v != 0 { c.out.push_str("\t\"${c.orig_filename}\" is a GTH file which contains...\n") }
+                    let start = to_le_u32(c.data, 0)
+                    let fnum = c.data[4].to_u64() | (c.data[5].to_u64() << 8)
+                    let fi: u64 = 0
+                    while fi < fnum {
+                        if c.opts.f_v != 0 { c.out.push('\n') }
+                        if start + 27 > c.data.len() { c.err.push_str("Cannot read data\n"); fail ChkStop.Exit(250) }
+                        let nend = std.bytes.find_byte(c.data, start + 9, start + 23, 0)
+                        let ename = std.text.from_utf8_lossy(c.data[start + 9..nend])
+                        let fpos = to_le_u32(c.data, start + 23)
+                        let fsize = to_le_u32(c.data, start + 5)
+                        start += 27
+                        c.out.push_str("$ename:$fpos($fsize)\n")
+                        c.f_end = fpos + fsize
+                        c.pos = fpos
+                        c.pxl_define(ename)?
+                        if c.opts.f_v != 0 { c.out.push('\n') }
+                        fi += 1
+                    }
+                } else {
+                    c.pos = c.data.len() - 8
+                    let fnum = c.read_u16()
+                    let start = c.read_i32().to_u64()
+                    let magic = c.read_u16()
+                    // 'f'+'o'+'n'+'t'+'a'+'r'+'c'+'h'+'i'+'v'+'e' = 1170
+                    if magic == 1170 {
+                        if c.opts.f_v != 0 { c.out.push_str("\t\"${c.orig_filename}\" is a FAR file which contains...\n") }
+                        let fi: i64 = 0
+                        while fi < fnum {
+                            if c.opts.f_v != 0 { c.out.push('\n') }
+                            if start + 22 > c.data.len() { c.err.push_str("Cannot read data\n"); fail ChkStop.Exit(250) }
+                            let nend = std.bytes.find_byte(c.data, start, start + 10, 0)
+                            let ename = std.text.from_utf8_lossy(c.data[start..nend])
+                            let fsize = to_le_u32(c.data, start + 14)
+                            let fpos = to_le_u32(c.data, start + 18)
+                            start += 22
+                            c.f_end = fpos + fsize
+                            c.pos = fpos
+                            c.pxl_define(ename)?
+                            if c.opts.f_v != 0 { c.out.push('\n') }
+                            fi += 1
+                        }
+                    } else {
+                        c.pos = 0
+                        c.pxl_define(c.file_name.clone())?
+                        if c.f_t == 4 {
+                            c.f_t = 5
+                            loop {
+                                let code = c.read_u8()
+                                if code < 243 || code > 246 { break }
+                                c.vfk = c.read_n((code - 242).to_u64()).to_i64()
+                                c.vfc = c.read_n(4).to_u32()
+                                c.vfs = c.read_i32().to_f64()
+                                c.vfd = c.read_i32()
+                                let a = c.getc_i()
+                                let l = c.getc_i()
+                                if a < 0 || l < 0 { c.err.push_str("Bad VF file\n"); fail ChkStop.Exit(252) }
+                                c.vfn_bytes = c.read_str((a + l).to_u64())
+                                c.check_font()
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // DVI mode
+            if c.data.len() < 15 || c.read_u8() != 247 || c.read_u8() != 2 {
+                c.err.push_str("${c.file_name} is not correct DVI file\n")
+                fail ChkStop.Exit(254)
+            }
+            let endofs: i64 = -3
+            let id_code: u8 = 0
+            loop {
+                let p = c.data.len().to_i64() + endofs
+                if p < 0 {
+                    c.err.push_str("${c.file_name} is not correct DVI file\n")
+                    fail ChkStop.Exit(254)
+                }
+                c.pos = p.to_u64()
+                id_code = c.read_u8()
+                if id_code == 2 { break }
+                if id_code == 3 {
+                    c.out.push_str("This is extended DVI file [ID = 3] for pTeX.\n")
+                    break
+                }
+                if id_code != 223 {
+                    c.err.push_str("${c.file_name} is not correct DVI file\n")
+                    fail ChkStop.Exit(254)
+                }
+                endofs -= 1
+            }
+            let pp_off = c.data.len().to_i64() + endofs - 4
+            if pp_off < 0 { c.err.push_str("${c.file_name} is not correct DVI file\n"); fail ChkStop.Exit(254) }
+            c.pos = pp_off.to_u64()
+            let post = c.read_i32()
+            if post <= 0 || post.to_u64() >= c.data.len() {
+                c.err.push_str("${c.file_name} is not correct DVI file\n")
+                fail ChkStop.Exit(254)
+            }
+            c.pos = post.to_u64()
+            if c.read_u8() != 248 { c.err.push_str("${c.file_name} is not correct DVI file\n"); fail ChkStop.Exit(254) }
+            let last_bop = c.read_i32()
+            if last_bop <= 0 { c.err.push_str("${c.file_name} is not correct DVI file\n"); fail ChkStop.Exit(254) }
+            let num = c.read_i32()
+            let den = c.read_i32()
+            let dmag = c.read_i32()
+            let dl = c.read_i32()
+            let du = c.read_i32()
+            let stack_depth = c.read_u16()
+            let total_page = c.read_u16()
+            if num <= 0 || den <= 0 || dmag <= 0 || stack_depth < 0 || total_page <= 0 {
+                c.err.push_str("${c.file_name} is not correct DVI file\n")
+                fail ChkStop.Exit(254)
+            }
+
+            if c.opts.f_v != 0 {
+                c.out.push_str("dvi file name\t\t\t= ${c.file_name}\n")
+                c.pos = 14
+                let clen = c.read_u8().to_u64()
+                let cmt = c.read_str(clen)
+                c.out.push_str("comment\t\t\t\t=")
+                c.out.push_bytes(cmt)
+                c.out.push_str("\nfactor converting to 10^{-5}m\t= $num/$den\n")
+                c.out.push_str("magnification\t\t\t= $dmag\n")
+                c.out.push_str("maximum width\t\t\t= $du scaled points = ${(du + 256) >> 16} points\n")
+                c.out.push_str("maximum height+depth\t\t= $dl scaled points = ${(dl + 256) >> 16} points\n")
+                c.out.push_str("maximum stack depth\t\t= $stack_depth\n")
+                c.out.push_str("number of pages\t\t\t= $total_page\n")
+                let sw = ((du >> 6) * 2540) / 7227
+                let sh = ((dl >> 6) * 2540) / 7227
+                let x = (sw + 512) / 1024
+                let y = (sh + 512) / 1024
+                c.out.push_str("page size\t\t\t= ")
+                push_i64_pad(mut c.out, x / 10, 2); c.out.push('.'); c.out.push_i64(x % 10)
+                c.out.push_str(" cm x ")
+                push_i64_pad(mut c.out, y / 10, 2); c.out.push('.'); c.out.push_i64(y % 10)
+                c.out.push_str(" cm\n")
+                sw = (sw * dmag) / 1000
+                sh = (sh * dmag) / 1000
+                x = (sw + 512) / 1024
+                y = (sh + 512) / 1024
+                c.out.push_str("page size magnificated\t\t= ")
+                push_i64_pad(mut c.out, x / 10, 2); c.out.push('.'); c.out.push_i64(x % 10)
+                c.out.push_str(" cm x ")
+                push_i64_pad(mut c.out, y / 10, 2); c.out.push('.'); c.out.push_i64(y % 10)
+                c.out.push_str(" cm")
+            }
+
+            if c.opts.f_v != 0 {
+                let tail = c.data.len() - post.to_u64()
+                c.out.reserve(tail * 10 + 1024)
+            }
+            c.pos = (post + 29).to_u64()
+            loop {
+                let code = c.getc_i()
+                if code == 249 { break }
+                if code >= 243 && code <= 246 {
+                    c.fk = c.read_n((code - 242).to_u64()).to_i64()
+                    c.fc = c.read_n(4).to_u32()
+                    c.fs = c.read_i32()
+                    c.fd = c.read_i32()
+                    let a = c.getc_i()
+                    let l = c.getc_i()
+                    if a < 0 || l < 0 { c.err.push_str("Bad DVI file\n"); fail ChkStop.Exit(252) }
+                    c.fa = a; c.fl = l
+                    c.read_fn_bytes((a + l).to_u64())
+                    c.check_font()
+                } else if code != 138 {
+                    c.err.push_str("Command error code:$code\n")
+                    fail ChkStop.Exit(253)
+                }
+            }
+            if c.opts.f_v != -1 && (c.f_type & (32 | 4)) == (32 | 4) {
+                c.err.push_str("old and new eufm fonts\n")
+                fail ChkStop.Exit(251)
+            }
+        }
+
+        if c.opts.f_v != -1 {
+            if c.opts.f_v != 0 { c.out.push_str("\n\n") }
+            c.out.push_str("EXIT Code (errorlevel)\t\t= ${c.f_type.to_u64()}\n")
+            if (c.f_type & 32) != 0 { c.out.push_str("Old eufm ") }
+            if (c.f_type & 4) != 0 { c.out.push_str("New eufm ") }
+            if (c.f_type & 16) != 0 { c.out.push_str("Old font ") }
+            if (c.f_type & (1 | 2)) != 0 { c.out.push_str("New font") }
+            if c.f_type == 0 { c.out.push_str("No AMS Font") }
+        }
+        c.out.push('\n')
+        status = c.f_type
+    } catch {
+        ChkStop.Exit(code) => { status = code }
+    }
+    ChkResult { out: c.out, err: c.err, status }
+}

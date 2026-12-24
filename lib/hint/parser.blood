@@ -1,0 +1,2157 @@
+/// Fast zero-allocation lexer and recursive-descent parser for long ASCII `.hint` files (`hishrink`).
+namespace hint
+
+@derive(Copy, Eq)
+enum TokKind {
+    Eof, Start, End, Unsigned, Signed, Reference, NoReference,
+    Str, Charcode, Fpnum, Running, Explicit,
+    Glyph, Dimen, Pt, Mm, Inch, Xdimen, H, V, Fil, Fill, Filll,
+    Penalty, Integer, Language, Rule, Kern, Glue, Plus, Minus,
+    Hbox, Vbox, Shifted, Hpack, Hset, Vpack, Vset, Add, To, Depth,
+    Leaders, Align, Center, Expand, Baseline, Ligature, Disc, Par, Math,
+    On, Off, Adjust, Table, Item, Image, Width, Height, Label, Bot, Mid,
+    Link, Outline, Color, Unknown, Stream, StreamDef, First, Last, Top,
+    Page, Range, Directory, Section, Definitions, Max, Param, Font, Content,
+    TxtStart, TxtEnd, TxtIgnore, TxtFontGlue, TxtFontHyphen,
+    TxtFont, TxtLocal, TxtGlobal, TxtCc
+}
+
+@derive(Copy)
+struct Tok {
+    kind: TokKind = .Eof
+    u: u32 = 0
+    i: i32 = 0
+    f: f64 = 0.0
+    k: u8 = 0
+}
+
+pub struct ShrinkResult {
+    pub bytes: Vec<u8>
+    pub logs: Vec<str>
+}
+
+/// Parses a long ASCII `.hint` byte slice and compiles it into a binary `.hnt` file.
+pub fn shrink(src: [u8], opts: FinalizeOpts) -> ShrinkResult needs { std.sys.Fs } fails { HintError } {
+    let owned: Vec<u8> = []
+    owned.push_bytes(src)
+    shrink_owned(move owned, opts)?
+}
+
+/// Parses an owned long ASCII `.hint` buffer without copying and compiles it into a binary `.hnt` file.
+pub fn shrink_owned(move src: Vec<u8>, opts: FinalizeOpts) -> ShrinkResult needs { std.sys.Fs } fails { HintError } {
+    let p = Parser.new(move src)?
+    let out = p.parse_all(opts) catch { e => fail HintError { msg: e.msg, logs: if e.logs.is_empty() { p.w.logs.clone() } else { e.logs } } }
+    ShrinkResult { bytes: move out, logs: move p.w.logs }
+}
+
+struct Parser {
+    src: Vec<u8>
+    at: u64 = 0
+    lineno: u32 = 1
+    in_txt: bool = false
+    mode_stack: Vec<bool> = []
+    scan_level: i32 = 0
+    cur: Tok = Tok {}
+    str_val: str = ""
+    has_peek2: bool = false
+    peek2_tok: Tok = Tok {}
+    outline_no: i32 = -1
+    w: Writer
+}
+
+fn Parser.new(move src: Vec<u8>) -> Parser fails { HintError } {
+    let w = Writer.new(3)?
+    let b_end: u64 = 0
+    while b_end < MAX_BANNER && b_end < src.len() {
+        let c = src[b_end]
+        b_end += 1
+        if c == '\n' { break }
+    }
+    if !check_banner(src[0..b_end], "HINT", mut w.logs) {
+        fail HintError { msg: "Invalid banner", logs: w.logs.clone() }
+    }
+    let p = Parser {
+        src: move src
+        at: b_end
+        lineno: 2
+        w: move w
+    }
+    p.cur = p.lex_one()?
+    p
+}
+
+fn Parser.fail_err(p: Parser, msg: str) fails { HintError } {
+    fail HintError { msg: msg.clone(), logs: p.w.logs.clone() }
+}
+
+fn Parser.syntax_err(p: Parser, detail: str) fails { HintError } {
+    p.fail_err(" in line ${p.lineno} syntax error, $detail")?
+}
+
+fn Parser.advance(mut p: Parser) fails { HintError } {
+    if p.has_peek2 {
+        p.cur = p.peek2_tok
+        p.has_peek2 = false
+    } else {
+        p.cur = p.lex_one()?
+    }
+}
+
+fn Parser.peek2_kind(mut p: Parser) -> TokKind fails { HintError } {
+    if !p.has_peek2 {
+        p.peek2_tok = p.lex_one()?
+        p.has_peek2 = true
+    }
+    p.peek2_tok.kind
+}
+
+// --- Lexer ---
+
+@inline(always) fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0B || c == 0x0C }
+@inline(always) fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline(always) fn is_upper_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') }
+@inline(always) fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+fn eq_bytes(b: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end - start != lit.len { return false }
+    for i in 0..lit.len {
+        if b[start + i] != lit[i] { return false }
+    }
+    true
+}
+
+fn Parser.decode_utf8_at(p: Parser, pos: u64) -> (u32, u64) {
+    let b = p.src
+    if pos >= b.len() { return (0, 0) }
+    let a = b[pos]
+    if a < 0x80 { return (a.to_u32(), 1) }
+    if a >= 0xC0 && a <= 0xDF && pos + 1 < b.len() && (b[pos + 1] & 0xC0) == 0x80 {
+        let cp = (((a & 0x1F).to_u32()) << 6) | (b[pos + 1] & 0x3F).to_u32()
+        return (cp, 2)
+    }
+    if a >= 0xE0 && a <= 0xEF && pos + 2 < b.len() && (b[pos + 1] & 0xC0) == 0x80 && (b[pos + 2] & 0xC0) == 0x80 {
+        let cp = (((a & 0x0F).to_u32()) << 12) | (((b[pos + 1] & 0x3F).to_u32()) << 6) | (b[pos + 2] & 0x3F).to_u32()
+        return (cp, 3)
+    }
+    if a >= 0xF0 && a <= 0xF7 && pos + 3 < b.len()
+        && (b[pos + 1] & 0xC0) == 0x80 && (b[pos + 2] & 0xC0) == 0x80 && (b[pos + 3] & 0xC0) == 0x80 {
+        let cp = (((a & 0x07).to_u32()) << 18) | (((b[pos + 1] & 0x3F).to_u32()) << 12)
+            | (((b[pos + 2] & 0x3F).to_u32()) << 6) | (b[pos + 3] & 0x3F).to_u32()
+        return (cp, 4)
+    }
+    (0, 0)
+}
+
+fn Parser.lex_one(mut p: Parser) -> Tok fails { HintError } {
+    if p.in_txt { return p.lex_txt()? }
+    p.lex_initial()?
+}
+
+fn Parser.lex_txt(mut p: Parser) -> Tok fails { HintError } {
+    let slen = p.src.len()
+    loop {
+        if p.at >= slen { return Tok { kind: .Eof } }
+        let c = p.src[p.at]
+        if c == '"' {
+            p.at += 1
+            p.in_txt = false
+            return Tok { kind: .TxtEnd }
+        }
+        if c == '<' {
+            p.at += 1
+            p.mode_stack.push(p.in_txt)
+            p.in_txt = false
+            p.scan_level += 1
+            return Tok { kind: .Start }
+        }
+        if c == '>' {
+            p.fail_err("> not allowed in text mode")?
+        }
+        if c == '\\' && p.at + 1 < slen {
+            let n = p.src[p.at + 1]
+            if n == '\\' { p.at += 2; return Tok { kind: .TxtCc, u: 0x5C } }
+            if n == '"' { p.at += 2; return Tok { kind: .TxtCc, u: 0x22 } }
+            if n == '<' { p.at += 2; return Tok { kind: .TxtCc, u: 0x3C } }
+            if n == '>' { p.at += 2; return Tok { kind: .TxtCc, u: 0x3E } }
+            if n == ' ' || n == '\t' || n == '\r' || n == '\n' {
+                let j = p.at + 1
+                while j < slen && (p.src[j] == ' ' || p.src[j] == '\t' || p.src[j] == '\r') { j += 1 }
+                if j < slen && p.src[j] == '\n' {
+                    p.lineno += 1
+                    j += 1
+                    while j < slen && (p.src[j] == ' ' || p.src[j] == '\t' || p.src[j] == '\r') { j += 1 }
+                    p.at = j
+                    continue
+                }
+                if n == ' ' { p.at += 2; return Tok { kind: .TxtCc, u: 0x20 } }
+            }
+            if n == '-' { p.at += 2; return Tok { kind: .TxtCc, u: 0x2D } }
+            if n == '@' { p.at += 2; return Tok { kind: .TxtIgnore } }
+            if n >= '0' && n <= '7' { p.at += 2; return Tok { kind: .TxtFont, k: n - '0' } }
+            if n >= 'a' && n <= 'l' { p.at += 2; return Tok { kind: .TxtLocal, k: n - 'a' } }
+            if n == 'F' || n == 'P' || n == 'K' || n == 'L' || n == 'D' || n == 'G' || n == 'S' || n == 'R' || n == 'I' || n == 'C' {
+                let j = p.at + 2
+                let dstart = j
+                let val: u32 = 0
+                while j < slen && is_digit(p.src[j]) {
+                    val = val.wrapping_mul(10).wrapping_add((p.src[j] - '0').to_u32())
+                    j += 1
+                }
+                if j > dstart && j < slen && p.src[j] == '\\' {
+                    p.at = j + 1
+                    if n == 'C' { return Tok { kind: .TxtCc, u: val } }
+                    let kind: u8 = if n == 'F' { KIND_FONT }
+                        else if n == 'P' { KIND_PENALTY }
+                        else if n == 'K' { KIND_KERN }
+                        else if n == 'L' { KIND_LIGATURE }
+                        else if n == 'D' { KIND_DISC }
+                        else if n == 'G' { KIND_GLUE }
+                        else if n == 'S' { KIND_LANGUAGE }
+                        else if n == 'R' { KIND_RULE }
+                        else { KIND_IMAGE }
+                    return Tok { kind: .TxtGlobal, u: val, k: kind }
+                }
+            }
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            let j = p.at
+            let saw_nl = false
+            let nl_count: u32 = 0
+            while j < slen && (p.src[j] == ' ' || p.src[j] == '\t' || p.src[j] == '\r' || p.src[j] == '\n') {
+                if p.src[j] == '\n' { saw_nl = true; nl_count += 1 }
+                j += 1
+            }
+            if saw_nl {
+                p.lineno += nl_count
+                p.at = j
+                return Tok { kind: .TxtFontGlue }
+            }
+            if c == ' ' {
+                p.at += 1
+                return Tok { kind: .TxtFontGlue }
+            }
+        }
+        if c == '-' {
+            p.at += 1
+            return Tok { kind: .TxtFontHyphen }
+        }
+        if c < 0x80 {
+            p.at += 1
+            return Tok { kind: .TxtCc, u: c.to_u32() }
+        }
+        let (cp, sz) = p.decode_utf8_at(p.at)
+        if sz > 0 {
+            p.at += sz
+            return Tok { kind: .TxtCc, u: cp }
+        }
+        p.unexpected_char(c)?
+    }
+    Tok { kind: .Eof }
+}
+
+fn Parser.unexpected_char(p: Parser, c: u8) fails { HintError } {
+    let ch = if c > ' ' {
+        let v: Vec<u8> = [c]
+        std.text.from_utf8_lossy(v)
+    } else {
+        " "
+    }
+    let hx: Vec<u8> = []
+    push_hex_upper(mut hx, c.to_u64(), 2)
+    let hs = std.text.from_utf8_lossy(hx)
+    p.fail_err("Unexpected character '$ch' (0x$hs) in line ${p.lineno}")?
+}
+
+fn Parser.lex_initial(mut p: Parser) -> Tok fails { HintError } {
+    let slen = p.src.len()
+    loop {
+        if p.at >= slen { return Tok { kind: .Eof } }
+        let c = p.src[p.at]
+        if c <= ' ' {
+            if c == '\n' { p.lineno += 1; p.at += 1; continue }
+            if c == ' ' || c == '\t' || c == '\r' || c == 0x0B || c == 0x0C { p.at += 1; continue }
+            p.unexpected_char(c)?
+        }
+        if c == '<' {
+            p.at += 1
+            p.mode_stack.push(p.in_txt)
+            p.in_txt = false
+            p.scan_level += 1
+            return Tok { kind: .Start }
+        }
+        if c == '>' {
+            p.at += 1
+            if p.scan_level == 0 { p.fail_err("Too many '>' in line ${p.lineno}")? }
+            p.scan_level -= 1
+            p.in_txt = p.mode_stack.pop() catch { _ => false }
+            return Tok { kind: .End }
+        }
+        if is_lower(c) {
+            return p.lex_keyword()?
+        }
+        if c == '*' {
+            if p.at + 1 < slen && is_digit(p.src[p.at + 1]) {
+                p.at += 1
+                let val = p.scan_u32_dec()
+                return Tok { kind: .Reference, u: val }
+            }
+            p.at += 1
+            return Tok { kind: .NoReference }
+        }
+        if is_digit(c) || c == '+' || c == '-' {
+            return p.lex_number()?
+        }
+        if c == '\'' {
+            return p.lex_quote()?
+        }
+        if c == '"' {
+            p.at += 1
+            p.in_txt = true
+            return Tok { kind: .TxtStart }
+        }
+        if c == '(' {
+            let j = p.at + 1
+            while j < slen && p.src[j] != '(' && p.src[j] != ')' && p.src[j] != '\n' {
+                j += 1
+            }
+            if j < slen && (p.src[j] == ')' || p.src[j] == '\n') {
+                if p.src[j] == '\n' { p.lineno += 1 }
+                p.at = j + 1
+                continue
+            }
+            p.unexpected_char(c)?
+        }
+        if c == '|' || c == '_' {
+            p.at += 1
+            return Tok { kind: .Running }
+        }
+        if c == '!' {
+            p.at += 1
+            return Tok { kind: .Explicit }
+        }
+        p.unexpected_char(c)?
+    }
+    Tok { kind: .Eof }
+}
+
+fn Parser.lex_quote(mut p: Parser) -> Tok fails { HintError } {
+    let slen = p.src.len()
+    let pos = p.at
+    // Fast path for normal single ASCII char `'x'` (most common in `<glyph 'x' *N>`!)
+    if pos + 2 < slen && p.src[pos + 1] != '\'' && p.src[pos + 1] < 0x80 && p.src[pos + 2] == '\'' {
+        if !(p.src[pos + 1] >= 0x20 && p.src[pos + 1] <= 0x7E && pos + 3 < slen && p.src[pos + 3] == '\'') {
+            let cp = p.src[pos + 1].to_u32()
+            p.at = pos + 3
+            return Tok { kind: .Charcode, u: cp }
+        }
+    }
+    if pos + 3 < slen && p.src[pos + 1] == '\'' && p.src[pos + 2] == '\'' && p.src[pos + 3] == '\'' {
+        if pos + 4 >= slen || p.src[pos + 4] != '\'' {
+            p.at = pos + 4
+            return Tok { kind: .Charcode, u: 0x27 }
+        }
+        p.at = pos + 5
+        return p.lex_string_tail(['\'', '\''])?
+    }
+    if pos + 2 < slen && p.src[pos + 1] == '\'' && p.src[pos + 2] == '\'' {
+        p.at = pos + 3
+        return p.lex_string_tail(['\''])?
+    }
+    if pos + 1 < slen && p.src[pos + 1] == '\'' {
+        p.at = pos + 2
+        p.str_val = ""
+        return Tok { kind: .Str }
+    }
+    let (cp, sz) = p.decode_utf8_at(pos + 1)
+    if sz > 0 && pos + 1 + sz < slen && p.src[pos + 1 + sz] == '\'' {
+        if sz == 1 && p.src[pos + 1] >= 0x20 && p.src[pos + 1] <= 0x7E
+            && pos + 3 < slen && p.src[pos + 3] == '\'' {
+            let c1 = p.src[pos + 1]
+            p.at = pos + 4
+            return p.lex_string_tail([c1, '\''])?
+        }
+        p.at = pos + 2 + sz
+        return Tok { kind: .Charcode, u: cp }
+    }
+    p.at = pos + 1
+    p.lex_string_tail([])?
+}
+
+fn Parser.lex_string_tail(mut p: Parser, init: Vec<u8>) -> Tok fails { HintError } {
+    let buf = init.clone()
+    let slen = p.src.len()
+    loop {
+        if p.at >= slen {
+            p.fail_err("Unterminated String in line ${p.lineno}")?
+        }
+        let c = p.src[p.at]
+        if c == '\'' {
+            if p.at + 1 < slen && p.src[p.at + 1] == '\'' {
+                p.at += 2
+                buf.push('\'')
+                if buf.len() > 1023 { check_range("String length", buf.len().to_i64(), 0, 1023)? }
+            } else {
+                p.at += 1
+                p.str_val = std.text.from_utf8_lossy(buf)
+                return Tok { kind: .Str }
+            }
+        } else if c == '\n' {
+            p.lineno += 1
+            p.fail_err("Unterminated String in line ${p.lineno}")?
+        } else if c >= 0x20 && c <= 0x7E {
+            p.at += 1
+            buf.push(c)
+            if buf.len() > 1023 { check_range("String length", buf.len().to_i64(), 0, 1023)? }
+        } else {
+            check_range("String character", c.to_i8().to_i64(), 0x20, 0x7E)?
+            p.at += 1
+        }
+    }
+    Tok { kind: .Eof }
+}
+
+@inline(always) @overflow(wrap)
+fn Parser.scan_u32_dec(mut p: Parser) -> u32 {
+    if p.src[p.at] == '0' {
+        p.at += 1
+        return 0
+    }
+    let val: u64 = 0
+    let slen = p.src.len()
+    while p.at < slen && is_digit(p.src[p.at]) {
+        val = val * 10 + (p.src[p.at] - '0').to_u64()
+        p.at += 1
+    }
+    val.to_u32()
+}
+
+@overflow(wrap)
+fn Parser.lex_number(mut p: Parser) -> Tok fails { HintError } {
+    let slen = p.src.len()
+    let start = p.at
+    let c0 = p.src[start]
+    let has_sign = c0 == '+' || c0 == '-'
+    let i = if has_sign { start + 1 } else { start }
+
+    if i + 2 < slen && p.src[i] == '0' && p.src[i + 1] == 'x' && is_upper_hex(p.src[i + 2]) {
+        let j = i + 2
+        while j < slen && is_upper_hex(p.src[j]) { j += 1 }
+        if j + 1 < slen && p.src[j] == '.' && is_upper_hex(p.src[j + 1]) {
+            j += 1
+            while j < slen && is_upper_hex(p.src[j]) { j += 1 }
+            if j < slen && p.src[j] == 'x' {
+                let k = j + 1
+                if k < slen && (p.src[k] == '+' || p.src[k] == '-') { k += 1 }
+                let es = k
+                while k < slen && is_upper_hex(p.src[k]) { k += 1 }
+                if k > es { j = k }
+            }
+            let f = xtof(p.src[start..j])?
+            p.at = j
+            return Tok { kind: .Fpnum, f }
+        }
+        if !has_sign {
+            let val: u64 = 0
+            for k in (i + 2)..j { val = (val << 4) | hex_val(p.src[k]).to_u64() }
+            p.at = j
+            return Tok { kind: .Unsigned, u: val.to_u32() }
+        }
+    }
+
+    if i < slen && is_digit(p.src[i]) {
+        let j = i
+        while j < slen && is_digit(p.src[j]) { j += 1 }
+        if j + 1 < slen && p.src[j] == '.' && is_digit(p.src[j + 1]) {
+            let dot = j
+            j += 1
+            while j < slen && is_digit(p.src[j]) { j += 1 }
+            let has_exp = false
+            if j < slen && p.src[j] == 'e' {
+                let k = j + 1
+                if k < slen && (p.src[k] == '+' || p.src[k] == '-') { k += 1 }
+                if k < slen && is_digit(p.src[k]) { j = k + 1; has_exp = true }
+            }
+            let f: f64 = 0.0
+            let ndigits = (dot - i) + (j - dot - 1)
+            if !has_exp && ndigits <= 15 && (j - dot - 1) <= 9 {
+                let mant: u64 = 0
+                for k in i..dot { mant = mant * 10 + (p.src[k] - '0').to_u64() }
+                let scale: f64 = 1.0
+                for k in (dot + 1)..j {
+                    mant = mant * 10 + (p.src[k] - '0').to_u64()
+                    scale *= 10.0
+                }
+                f = mant.to_f64() / scale
+                if c0 == '-' { f = -f }
+            } else {
+                f = std.num.parse_f64_bytes(p.src[start..j]) ?? 0.0
+            }
+            p.at = j
+            return Tok { kind: .Fpnum, f }
+        }
+        if has_sign {
+            let end = if p.src[i] == '0' { i + 1 } else { j }
+            let val: i64 = 0
+            for k in i..end { val = val * 10 + (p.src[k] - '0').to_i64() }
+            if c0 == '-' { val = -val }
+            p.at = end
+            return Tok { kind: .Signed, i: val.to_i32() }
+        } else {
+            let end = if p.src[i] == '0' { i + 1 } else { j }
+            let val: u64 = 0
+            for k in i..end { val = val * 10 + (p.src[k] - '0').to_u64() }
+            p.at = end
+            return Tok { kind: .Unsigned, u: val.to_u32() }
+        }
+    }
+    p.unexpected_char(c0)?
+    Tok { kind: .Eof }
+}
+
+/// Zero-allocation keyword lookup directly over `p.src[start..end]`.
+fn Parser.lex_keyword(mut p: Parser) -> Tok fails { HintError } {
+    let start = p.at
+    let slen = p.src.len()
+    let end = start + 1
+    while end < slen && is_lower(p.src[end]) { end += 1 }
+    p.at = end
+    let len = end - start
+    let b = p.src
+    let c0 = b[start]
+    if len == 2 {
+        if c0 == 'p' && b[start + 1] == 't' { return Tok { kind: .Pt } }
+        if c0 == 't' && b[start + 1] == 'o' { return Tok { kind: .To } }
+        if c0 == 'o' && b[start + 1] == 'n' { return Tok { kind: .On } }
+        if c0 == 'm' && b[start + 1] == 'm' { return Tok { kind: .Mm } }
+        if c0 == 'i' && b[start + 1] == 'n' { return Tok { kind: .Inch } }
+    } else if len == 4 {
+        if eq_bytes(b, start, end, "kern") { return Tok { kind: .Kern } }
+        if eq_bytes(b, start, end, "glue") { return Tok { kind: .Glue } }
+        if eq_bytes(b, start, end, "hbox") { return Tok { kind: .Hbox } }
+        if eq_bytes(b, start, end, "vbox") { return Tok { kind: .Vbox } }
+        if eq_bytes(b, start, end, "rule") { return Tok { kind: .Rule } }
+        if eq_bytes(b, start, end, "disc") { return Tok { kind: .Disc } }
+        if eq_bytes(b, start, end, "math") { return Tok { kind: .Math } }
+        if eq_bytes(b, start, end, "plus") { return Tok { kind: .Plus } }
+        if eq_bytes(b, start, end, "item") { return Tok { kind: .Item } }
+        if eq_bytes(b, start, end, "link") { return Tok { kind: .Link } }
+        if eq_bytes(b, start, end, "font") { return Tok { kind: .Font } }
+        if eq_bytes(b, start, end, "page") { return Tok { kind: .Page } }
+        if eq_bytes(b, start, end, "hset") { return Tok { kind: .Hset } }
+        if eq_bytes(b, start, end, "vset") { return Tok { kind: .Vset } }
+        if eq_bytes(b, start, end, "fill") { return Tok { kind: .Fill } }
+        if eq_bytes(b, start, end, "last") { return Tok { kind: .Last } }
+    } else if len == 5 {
+        if eq_bytes(b, start, end, "glyph") { return Tok { kind: .Glyph } }
+        if eq_bytes(b, start, end, "minus") { return Tok { kind: .Minus } }
+        if eq_bytes(b, start, end, "dimen") { return Tok { kind: .Dimen } }
+        if eq_bytes(b, start, end, "param") { return Tok { kind: .Param } }
+        if eq_bytes(b, start, end, "label") { return Tok { kind: .Label } }
+        if eq_bytes(b, start, end, "color") { return Tok { kind: .Color } }
+        if eq_bytes(b, start, end, "table") { return Tok { kind: .Table } }
+        if eq_bytes(b, start, end, "image") { return Tok { kind: .Image } }
+        if eq_bytes(b, start, end, "width") { return Tok { kind: .Width } }
+        if eq_bytes(b, start, end, "range") { return Tok { kind: .Range } }
+        if eq_bytes(b, start, end, "hpack") { return Tok { kind: .Hpack } }
+        if eq_bytes(b, start, end, "vpack") { return Tok { kind: .Vpack } }
+        if eq_bytes(b, start, end, "depth") { return Tok { kind: .Depth } }
+        if eq_bytes(b, start, end, "align") { return Tok { kind: .Align } }
+        if eq_bytes(b, start, end, "first") { return Tok { kind: .First } }
+        if eq_bytes(b, start, end, "filll") { return Tok { kind: .Filll } }
+    } else if len == 3 {
+        if eq_bytes(b, start, end, "par") { return Tok { kind: .Par } }
+        if eq_bytes(b, start, end, "int") { return Tok { kind: .Integer } }
+        if eq_bytes(b, start, end, "off") { return Tok { kind: .Off } }
+        if eq_bytes(b, start, end, "fil") { return Tok { kind: .Fil } }
+        if eq_bytes(b, start, end, "add") { return Tok { kind: .Add } }
+        if eq_bytes(b, start, end, "max") { return Tok { kind: .Max } }
+        if eq_bytes(b, start, end, "top") { return Tok { kind: .Top } }
+        if eq_bytes(b, start, end, "bot") { return Tok { kind: .Bot } }
+        if eq_bytes(b, start, end, "mid") { return Tok { kind: .Mid } }
+        if eq_bytes(b, start, end, "row") { return Tok { kind: .Item } }
+    } else if len == 1 {
+        if c0 == 'h' { return Tok { kind: .H } }
+        if c0 == 'v' { return Tok { kind: .V } }
+    } else if len == 7 {
+        if eq_bytes(b, start, end, "penalty") { return Tok { kind: .Penalty } }
+        if eq_bytes(b, start, end, "shifted") { return Tok { kind: .Shifted } }
+        if eq_bytes(b, start, end, "leaders") { return Tok { kind: .Leaders } }
+        if eq_bytes(b, start, end, "outline") { return Tok { kind: .Outline } }
+        if eq_bytes(b, start, end, "unknown") { return Tok { kind: .Unknown } }
+        if eq_bytes(b, start, end, "section") { return Tok { kind: .Section } }
+        if eq_bytes(b, start, end, "content") { return Tok { kind: .Content } }
+    } else if len == 6 {
+        if eq_bytes(b, start, end, "xdimen") { return Tok { kind: .Xdimen } }
+        if eq_bytes(b, start, end, "stream") { return Tok { kind: if p.w.section_no == 1 { .StreamDef } else { .Stream } } }
+        if eq_bytes(b, start, end, "adjust") { return Tok { kind: .Adjust } }
+        if eq_bytes(b, start, end, "height") { return Tok { kind: .Height } }
+        if eq_bytes(b, start, end, "center") { return Tok { kind: .Center } }
+        if eq_bytes(b, start, end, "expand") { return Tok { kind: .Expand } }
+        if eq_bytes(b, start, end, "column") { return Tok { kind: .Item } }
+    } else if len == 8 {
+        if eq_bytes(b, start, end, "baseline") { return Tok { kind: .Baseline } }
+        if eq_bytes(b, start, end, "ligature") { return Tok { kind: .Ligature } }
+        if eq_bytes(b, start, end, "language") { return Tok { kind: .Language } }
+    } else if len == 9 {
+        if eq_bytes(b, start, end, "directory") { return Tok { kind: .Directory } }
+    } else if len == 11 {
+        if eq_bytes(b, start, end, "definitions") { return Tok { kind: .Definitions } }
+    }
+    let kw = std.text.from_utf8_lossy(b[start..end])
+    p.fail_err("Unexpected keyword '$kw' in line ${p.lineno}")?
+    Tok { kind: .Eof }
+}
+
+// --- Grammar helpers ---
+
+fn Parser.expect_start(mut p: Parser) -> u32 fails { HintError } {
+    if p.cur.kind != .Start { p.syntax_err("expected '<'")? }
+    p.advance()?
+    p.w.start_node()
+}
+
+fn Parser.expect_start_raw(mut p: Parser) fails { HintError } {
+    if p.cur.kind != .Start { p.syntax_err("expected '<'")? }
+    p.advance()?
+}
+
+fn Parser.expect_end(mut p: Parser) fails { HintError } {
+    if p.cur.kind != .End { p.syntax_err("expected '>'")? }
+    p.advance()?
+}
+
+fn Parser.expect_unsigned(mut p: Parser) -> u32 fails { HintError } {
+    if p.cur.kind != .Unsigned { p.syntax_err("expected UNSIGNED")? }
+    let v = p.cur.u
+    p.advance()?
+    v
+}
+
+fn Parser.expect_reference(mut p: Parser) -> u32 fails { HintError } {
+    if p.cur.kind != .Reference { p.syntax_err("expected REFERENCE")? }
+    let v = p.cur.u
+    p.advance()?
+    v
+}
+
+fn Parser.parse_ref(mut p: Parser) -> u32 fails { HintError } {
+    let n = p.expect_reference()?
+    p.w.put_u8(n.to_u8())
+    n
+}
+
+fn Parser.parse_integer(mut p: Parser) -> i32 fails { HintError } {
+    if p.cur.kind == .Signed {
+        let v = p.cur.i
+        p.advance()?
+        return v
+    }
+    if p.cur.kind == .Unsigned {
+        let v = p.cur.u
+        p.advance()?
+        check_range("number", v.to_i64(), 0, 0x7FFF_FFFF)?
+        return v.to_i32()
+    }
+    p.syntax_err("expected integer")?
+    0
+}
+
+fn Parser.parse_string(mut p: Parser) -> str fails { HintError } {
+    if p.cur.kind == .Str {
+        let out = p.str_val.clone()
+        p.advance()?
+        return out
+    }
+    if p.cur.kind == .Charcode {
+        let c = p.cur.u
+        p.advance()?
+        check_range("String element", c.to_i64(), 0x20, 0x7E)?
+        let v: Vec<u8> = [c.to_u8()]
+        return std.text.from_utf8_lossy(v)
+    }
+    p.syntax_err("expected string")?
+    ""
+}
+
+@inline(always)
+fn Parser.is_number(p: Parser) -> bool {
+    let k = p.cur.kind
+    k == .Unsigned || k == .Signed || k == .Fpnum
+}
+
+fn Parser.parse_number(mut p: Parser) -> f64 fails { HintError } {
+    let k = p.cur.kind
+    if k == .Unsigned { let v = p.cur.u.to_f64(); p.advance()?; return v }
+    if k == .Signed { let v = p.cur.i.to_f64(); p.advance()?; return v }
+    if k == .Fpnum { let v = p.cur.f; p.advance()?; return v }
+    p.syntax_err("expected number")?
+    0.0
+}
+
+fn Parser.parse_dimension(mut p: Parser) -> i32 fails { HintError } {
+    let num = p.parse_number()?
+    let k = p.cur.kind
+    let d: i32 = if k == .Pt {
+        p.advance()?; round_scaled(num * ONE.to_f64())
+    } else if k == .Inch {
+        p.advance()?; round_scaled(num * ONE.to_f64() * 72.27)
+    } else if k == .Mm {
+        p.advance()?; round_scaled(num * ONE.to_f64() * (72.27 / 25.4))
+    } else {
+        p.syntax_err("expected unit (pt/mm/in)")?; 0
+    }
+    check_range("Dimension", d.to_i64(), -MAX_DIMEN.to_i64(), MAX_DIMEN.to_i64())?
+    d
+}
+
+fn Parser.parse_xdimen(mut p: Parser) -> Xdimen fails { HintError } {
+    let w = p.parse_dimension()?
+    let h: f32 = 0.0
+    let v: f32 = 0.0
+    if p.is_number() {
+        let n1 = p.parse_number()?
+        if p.cur.kind == .H {
+            p.advance()?
+            h = n1.to_f32()
+            if p.is_number() {
+                let n2 = p.parse_number()?
+                if p.cur.kind != .V { p.syntax_err("expected 'v'")? }
+                p.advance()?
+                v = n2.to_f32()
+            }
+        } else if p.cur.kind == .V {
+            p.advance()?
+            v = n1.to_f32()
+        } else {
+            p.syntax_err("expected 'h' or 'v'")?
+        }
+    }
+    Xdimen { w, h, v }
+}
+
+fn Parser.parse_xdimen_node(mut p: Parser) fails { HintError } {
+    let pos = p.expect_start()?
+    if p.cur.kind != .Xdimen { p.syntax_err("expected 'xdimen'")? }
+    p.advance()?
+    let xd = p.parse_xdimen()?
+    p.expect_end()?
+    let t = p.w.put_xdimen(xd)
+    p.w.put_tags(pos, t)
+}
+
+fn Parser.parse_order(mut p: Parser) -> u8 fails { HintError } {
+    let k = p.cur.kind
+    if k == .Pt { p.advance()?; 0 }
+    else if k == .Fil { p.advance()?; 1 }
+    else if k == .Fill { p.advance()?; 2 }
+    else if k == .Filll { p.advance()?; 3 }
+    else { p.syntax_err("expected order (pt/fil/fill/filll)")?; 0 }
+}
+
+fn Parser.parse_stretch(mut p: Parser) -> Stretch fails { HintError } {
+    let f = p.parse_number()?
+    let o = p.parse_order()?
+    Stretch { f, o }
+}
+
+fn Parser.parse_plus(mut p: Parser) -> Stretch fails { HintError } {
+    if p.cur.kind == .Plus { p.advance()?; p.parse_stretch()? } else { Stretch {} }
+}
+
+fn Parser.parse_minus(mut p: Parser) -> Stretch fails { HintError } {
+    if p.cur.kind == .Minus { p.advance()?; p.parse_stretch()? } else { Stretch {} }
+}
+
+fn Parser.parse_glue(mut p: Parser) -> Glue fails { HintError } {
+    let w = p.parse_xdimen()?
+    let pl = p.parse_plus()?
+    let mn = p.parse_minus()?
+    Glue { w, p: pl, m: mn }
+}
+
+fn Parser.parse_glue_node(mut p: Parser) -> bool fails { HintError } {
+    let pos = p.expect_start()?
+    if p.cur.kind != .Glue { p.syntax_err("expected 'glue'")? }
+    p.advance()?
+    if p.cur.kind == .Reference {
+        let rf = p.parse_ref()?
+        p.expect_end()?
+        p.w.check_ref(KIND_GLUE, rf)?
+        if rf == ZERO_SKIP_NO.to_u32() {
+            p.w.rewind(pos)
+            return false
+        }
+        p.w.put_tags(pos, tag(KIND_GLUE, 0))
+        return true
+    }
+    let g = p.parse_glue()?
+    p.expect_end()?
+    if g.is_zero() {
+        p.w.rewind(pos)
+        return false
+    }
+    let t = p.w.put_glue(g)?
+    p.w.put_tags(pos, t)
+    true
+}
+
+fn Parser.parse_rule_dim(mut p: Parser) -> i32 fails { HintError } {
+    if p.cur.kind == .Running { p.advance()?; RUNNING_DIMEN } else { p.parse_dimension()? }
+}
+
+fn Parser.parse_rule(mut p: Parser) -> Rule fails { HintError } {
+    let h = p.parse_rule_dim()?
+    let d = p.parse_rule_dim()?
+    let w = p.parse_rule_dim()?
+    if w == RUNNING_DIMEN && (h == RUNNING_DIMEN || d == RUNNING_DIMEN) {
+        p.fail_err("Incompatible running dimensions 0x${hex_str(h.to_u32().to_u64())} 0x${hex_str(d.to_u32().to_u64())} 0x${hex_str(w.to_u32().to_u64())}")?
+    }
+    Rule { h, d, w }
+}
+
+fn Parser.parse_rule_node(mut p: Parser) fails { HintError } {
+    let pos = p.expect_start()?
+    if p.cur.kind != .Rule { p.syntax_err("expected 'rule'")? }
+    p.advance()?
+    let rl = p.parse_rule()?
+    p.expect_end()?
+    let t = p.w.put_rule(rl)
+    p.w.put_tags(pos, t)
+}
+
+fn Parser.parse_penalty(mut p: Parser) -> i32 fails { HintError } {
+    let v = p.parse_integer()?
+    check_range("Penalty", v.to_i64(), -20000, 20000)?
+    v
+}
+
+fn Parser.parse_kern(mut p: Parser) -> Kern fails { HintError } {
+    let explicit = if p.cur.kind == .Explicit { p.advance()?; true } else { false }
+    let d = p.parse_xdimen()?
+    Kern { explicit, d }
+}
+
+fn Parser.parse_on_off(mut p: Parser) -> bool fails { HintError } {
+    if p.cur.kind == .On { p.advance()?; true }
+    else if p.cur.kind == .Off { p.advance()?; false }
+    else { p.syntax_err("expected 'on' or 'off'")?; false }
+}
+
+fn Parser.parse_xdimen_ref(mut p: Parser) fails { HintError } {
+    let n = p.parse_ref()?
+    p.w.check_ref(KIND_XDIMEN, n)?
+}
+
+fn Parser.parse_param_ref(mut p: Parser) fails { HintError } {
+    let n = p.parse_ref()?
+    p.w.check_ref(KIND_PARAM, n)?
+}
+
+fn Parser.parse_estimate(mut p: Parser) fails { HintError } {
+    if p.cur.kind == .Unsigned {
+        let n = p.cur.u
+        p.advance()?
+        p.w.reserve((size_bytes(n) + 1).to_u64())
+    } else {
+        p.w.reserve(2)
+    }
+}
+
+// --- Lists & Text ---
+
+/// Fast inner loop draining plain ASCII runs (and single spaces / hyphens) directly into
+/// the active section buffer without constructing `Tok` values or calling `lex_one`.
+fn Parser.drain_txt_ascii(mut p: Parser) {
+    if !p.in_txt || p.has_peek2 { return }
+    let slen = p.src.len()
+    let at = p.at
+    let sec = p.w.section_no.to_u64()
+    while at < slen {
+        let c = p.src[at]
+        if c >= 0x21 && c <= 0x7E {
+            if c == '"' || c == '<' || c == '>' || c == '\\' { break }
+            if c == '-' {
+                p.w.dir[sec].data.push(TXT_HYPHEN)
+            } else {
+                p.w.dir[sec].data.push(c)
+            }
+            at += 1
+        } else if c == ' ' && at + 1 < slen && p.src[at + 1] > ' ' {
+            p.w.dir[sec].data.push(TXT_GLUE)
+            at += 1
+        } else {
+            break
+        }
+    }
+    p.at = at
+}
+
+fn Parser.parse_list(mut p: Parser) -> ListSpan needs { std.sys.Fs } fails { HintError } {
+    if p.cur.kind == .TxtStart {
+        let start_pos = p.w.pos()
+        p.w.reserve(4)
+        let body_start = p.w.pos()
+        // Drain plain ASCII runs directly from `p.src` into the active section buffer before lexing.
+        p.drain_txt_ascii()
+        p.advance()?
+        while p.cur.kind != .TxtEnd {
+            let k = p.cur.kind
+            if k == .TxtCc {
+                let c = p.cur.u
+                p.w.put_txt_cc(c)?
+                p.drain_txt_ascii()
+                p.advance()?
+            } else if k == .TxtFontGlue {
+                p.w.put_u8(TXT_GLUE)
+                p.drain_txt_ascii()
+                p.advance()?
+            } else if k == .TxtFontHyphen {
+                p.w.put_u8(TXT_HYPHEN)
+                p.drain_txt_ascii()
+                p.advance()?
+            } else if k == .TxtFont {
+                let f = p.cur.k
+                p.w.check_ref(KIND_FONT, f.to_u32())?
+                p.w.put_txt_font(f)?
+                p.drain_txt_ascii()
+                p.advance()?
+            } else if k == .TxtGlobal {
+                let rf = Ref { k: p.cur.k, n: p.cur.u }
+                p.w.check_ref(rf.k, rf.n)?
+                p.w.put_txt_global(rf)?
+                p.drain_txt_ascii()
+                p.advance()?
+            } else if k == .TxtLocal {
+                let n = p.cur.k
+                check_range("Font parameter", n.to_i64(), 0, 11)?
+                p.w.put_txt_local(n)
+                p.drain_txt_ascii()
+                p.advance()?
+            } else if k == .TxtIgnore {
+                p.w.put_u8(TXT_IGNORE)
+                p.drain_txt_ascii()
+                p.advance()?
+            } else if k == .Start {
+                p.w.put_u8(TXT_NODE)
+                p.parse_content_node()?
+                if p.in_txt {
+                    // `expect_end` inside `parse_content_node` already lexed the first token back in text mode.
+                }
+            } else {
+                p.syntax_err("unexpected token in text")?
+            }
+        }
+        p.advance()? // consume TxtEnd
+        let l = ListSpan { tag: tag(KIND_LIST, 6), pos: body_start, size: p.w.pos() - body_start }
+        let t = p.w.put_list(start_pos + 1, mut l)
+        p.w.put_tags(start_pos, t)
+        return l
+    }
+    let pos = p.expect_start()?
+    p.parse_estimate()?
+    let body_start = p.w.pos()
+    while p.cur.kind == .Start {
+        p.parse_content_node()?
+    }
+    p.expect_end()?
+    let l = ListSpan { tag: tag(KIND_LIST, 2), pos: body_start, size: p.w.pos() - body_start }
+    let t = p.w.put_list(pos + 1, mut l)
+    p.w.put_tags(pos, t)
+    l
+}
+
+fn Parser.parse_parameters(mut p: Parser) -> ListSpan needs { std.sys.Fs } fails { HintError } {
+    p.parse_estimate()?
+    let body_start = p.w.pos()
+    while p.cur.kind == .Start {
+        let rf = p.parse_def_node()?
+        p.w.check_param_def(rf)?
+    }
+    ListSpan { tag: tag(KIND_PARAM, 1), pos: body_start, size: p.w.pos() - body_start }
+}
+
+fn Parser.parse_named_param_list(mut p: Parser) needs { std.sys.Fs } fails { HintError } {
+    let pos = p.expect_start()?
+    if p.cur.kind != .Param { p.syntax_err("expected 'param'")? }
+    p.advance()?
+    let l = p.parse_parameters()?
+    p.expect_end()?
+    let t = p.w.put_list(pos + 1, mut l)
+    p.w.put_tags(pos, t)
+}
+
+fn Parser.parse_param_list(mut p: Parser) needs { std.sys.Fs } fails { HintError } {
+    let pos = p.expect_start()?
+    if p.cur.kind == .Param { p.advance()? }
+    let l = p.parse_parameters()?
+    p.expect_end()?
+    let t = p.w.put_list(pos + 1, mut l)
+    p.w.put_tags(pos, t)
+}
+
+// --- Boxes, Leaders, Baseline, Ligature, Disc, Image ---
+
+fn Parser.parse_box_dimen(mut p: Parser) -> u8 fails { HintError } {
+    let h = p.parse_dimension()?
+    let d = p.parse_dimension()?
+    let w = p.parse_dimension()?
+    p.w.put_box_dimen(h, d, w)
+}
+
+fn Parser.parse_box_shift(mut p: Parser) -> u8 fails { HintError } {
+    if p.cur.kind == .Shifted {
+        p.advance()?
+        let s = p.parse_dimension()?
+        p.w.put_box_shift(s)
+    } else { 0 }
+}
+
+fn Parser.parse_box_glue_set(mut p: Parser) -> u8 fails { HintError } {
+    if p.cur.kind == .Plus {
+        p.advance()?
+        let st = p.parse_stretch()?
+        p.w.put_box_glue_set(1, st.f.to_f32(), st.o)
+    } else if p.cur.kind == .Minus {
+        p.advance()?
+        let st = p.parse_stretch()?
+        p.w.put_box_glue_set(-1, st.f.to_f32(), st.o)
+    } else { 0 }
+}
+
+fn Parser.parse_box(mut p: Parser) -> u8 needs { std.sys.Fs } fails { HintError } {
+    let i1 = p.parse_box_dimen()?
+    let i2 = p.parse_box_shift()?
+    let i3 = p.parse_box_glue_set()?
+    let _ = p.parse_list()?
+    i1 | i2 | i3
+}
+
+fn Parser.parse_hbox_node(mut p: Parser) needs { std.sys.Fs } fails { HintError } {
+    let pos = p.expect_start()?
+    if p.cur.kind != .Hbox { p.syntax_err("expected 'hbox'")? }
+    p.advance()?
+    let inf = p.parse_box()?
+    p.expect_end()?
+    p.w.put_tags(pos, tag(KIND_HBOX, inf))
+}
+
+fn Parser.parse_vbox_node(mut p: Parser) needs { std.sys.Fs } fails { HintError } {
+    let pos = p.expect_start()?
+    if p.cur.kind != .Vbox { p.syntax_err("expected 'vbox'")? }
+    p.advance()?
+    let inf = p.parse_box()?
+    p.expect_end()?
+    p.w.put_tags(pos, tag(KIND_VBOX, inf))
+}
+
+fn Parser.parse_box_options(mut p: Parser) -> u8 needs { std.sys.Fs } fails { HintError } {
+    let sh = p.parse_box_shift()?
+    let pl = p.parse_plus()?
+    let mn = p.parse_minus()?
+    p.w.put_stretch(pl)?
+    p.w.put_stretch(mn)?
+    let xbit: u8 = if p.cur.kind == .Reference {
+        p.parse_xdimen_ref()?
+        0
+    } else {
+        p.parse_xdimen_node()?
+        4
+    }
+    let _ = p.parse_list()?
+    sh | xbit
+}
+
+fn Parser.parse_box_goal(mut p: Parser) -> u8 fails { HintError } {
+    let add_bit: u8 = if p.cur.kind == .To { p.advance()?; 0 }
+        else if p.cur.kind == .Add { p.advance()?; 1 }
+        else { p.syntax_err("expected 'to' or 'add'")?; 0 }
+    let xbit: u8 = if p.cur.kind == .Reference {
+        p.parse_xdimen_ref()?
+        0
+    } else {
+        p.parse_xdimen_node()?
+        4
+    }
+    add_bit | xbit
+}
+
+fn Parser.parse_max_depth(mut p: Parser) -> i32 fails { HintError } {
+    if p.cur.kind == .Max {
+        p.advance()?
+        if p.cur.kind != .Depth { p.syntax_err("expected 'depth'")? }
+        p.advance()?
+        p.parse_dimension()?
+    } else {
+        MAX_DIMEN
+    }
+}
+
+fn Parser.parse_leaders(mut p: Parser) -> u8 needs { std.sys.Fs } fails { HintError } {
+    let has_glue = p.parse_glue_node()?
+    let lt: u8 = if p.cur.kind == .Align { p.advance()?; 1 }
+        else if p.cur.kind == .Center { p.advance()?; 2 }
+        else if p.cur.kind == .Expand { p.advance()?; 3 }
+        else { 1 }
+    let p2 = p.peek2_kind()?
+    if p2 == .Rule { p.parse_rule_node()? }
+    else if p2 == .Hbox { p.parse_hbox_node()? }
+    else if p2 == .Vbox { p.parse_vbox_node()? }
+    else { p.syntax_err("expected rule/hbox/vbox in leaders")? }
+    if has_glue { lt | 4 } else { lt }
+}
+
+fn Parser.parse_baseline(mut p: Parser) -> u8 fails { HintError } {
+    let lsl = p.parse_dimension()?
+    if lsl != 0 { p.w.put_i32(lsl) }
+    let g1 = p.parse_glue_node()?
+    let g2 = p.parse_glue_node()?
+    let inf: u8 = 0
+    if lsl != 0 { inf = inf | 1 }
+    if g1 { inf = inf | 4 }
+    if g2 { inf = inf | 2 }
+    inf
+}
+
+fn Parser.parse_ligature_after_ref(mut p: Parser, fref: u32) -> Lig fails { HintError } {
+    p.w.check_ref(KIND_FONT, fref)?
+    let lstart = p.w.pos()
+    let c0: u32 = if p.cur.kind == .Unsigned {
+        let v = p.cur.u
+        p.advance()?
+        check_range("UTF-8 code", v.to_i64(), 0, 0x1FFFFF)?
+        v
+    } else if p.cur.kind == .Charcode {
+        let v = p.cur.u
+        p.advance()?
+        v
+    } else {
+        p.syntax_err("expected charcode in ligature")?
+        0
+    }
+    p.w.put_utf8(c0)?
+    if p.cur.kind != .TxtStart { p.syntax_err("expected '\"' in ligature")? }
+    p.advance()?
+    while p.cur.kind != .TxtEnd {
+        if p.cur.kind != .TxtCc { p.syntax_err("expected text char in ligature")? }
+        let ch = p.cur.u
+        p.advance()?
+        p.w.put_utf8(ch)?
+    }
+    p.advance()? // consume TxtEnd
+    let lsize = p.w.pos() - lstart
+    check_range("Ligature size", lsize.to_i64(), 0, 255)?
+    Lig { f: fref.to_u8(), l: ListSpan { tag: 0, pos: lstart, size: lsize } }
+}
+
+fn Parser.parse_disc(mut p: Parser) -> Disc needs { std.sys.Fs } fails { HintError } {
+    let explicit = if p.cur.kind == .Explicit { p.advance()?; true } else { false }
+    let r: u8 = if p.cur.kind == .Unsigned {
+        let u = p.expect_unsigned()?
+        check_range("Replace count", u.to_i64(), 0, 31)?
+        let rv = u.to_u8() | (if explicit { 0x80 } else { 0 })
+        if rv != 0 { p.w.put_u8(rv) }
+        rv
+    } else if explicit {
+        p.w.put_u8(0x80)
+        0x80
+    } else {
+        0
+    }
+    let lp = ListSpan {}
+    let lq = ListSpan {}
+    if p.cur.kind == .Start || p.cur.kind == .TxtStart {
+        lp = p.parse_list()?
+        if p.cur.kind == .Start || p.cur.kind == .TxtStart {
+            lq = p.parse_list()?
+            if lq.size == 0 {
+                p.w.rewind(p.w.pos() - 3)
+                if lp.size == 0 { p.w.rewind(p.w.pos() - 3) }
+            }
+        } else {
+            if lp.size == 0 { p.w.rewind(p.w.pos() - 3) }
+        }
+    }
+    Disc { x: explicit, p: lp, q: lq, r }
+}
+
+fn Parser.parse_image(mut p: Parser) -> u8 needs { std.sys.Fs } fails { HintError } {
+    let sec = p.expect_unsigned()?
+    let aspect: f32 = if p.is_number() { p.parse_number()?.to_f32() } else { 0.0 }
+    let wr: u32 = 0
+    let has_w = true
+    let wxd = Xdimen {}
+    if p.cur.kind == .Width {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            wr = p.expect_reference()?
+            has_w = false
+        } else {
+            wxd = p.parse_xdimen()?
+        }
+    }
+    let hr: u32 = 0
+    let has_h = true
+    let hxd = Xdimen {}
+    if p.cur.kind == .Height {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            hr = p.expect_reference()?
+            has_h = false
+        } else {
+            hxd = p.parse_xdimen()?
+        }
+    }
+    let inf = p.w.put_image_spec(sec, aspect, wr, has_w, wxd, hr, has_h, hxd)?
+    let _ = p.parse_list()?
+    inf
+}
+
+// --- Stream & Page ---
+
+fn Parser.parse_stream_link(mut p: Parser) fails { HintError } {
+    if p.cur.kind == .NoReference {
+        p.advance()?
+        p.w.put_u8(255)
+    } else {
+        let n = p.parse_ref()?
+        p.w.check_ref_range(KIND_STREAM, n.to_i64())?
+    }
+}
+
+fn Parser.parse_stream_def_after_ref(mut p: Parser, pos: u32, sref: u32) -> Ref needs { std.sys.Fs } fails { HintError } {
+    let stype: u8 = if p.cur.kind == .First { p.advance()?; 1 }
+        else if p.cur.kind == .Last { p.advance()?; 2 }
+        else if p.cur.kind == .Top { p.advance()?; 3 }
+        else {
+            p.parse_xdimen_node()?
+            let mag = p.expect_unsigned()?
+            check_range("magnification factor", mag.to_i64(), 0, 1000)?
+            p.w.put_u16(mag)
+            p.parse_stream_link()?
+            p.parse_stream_link()?
+            let ratio = p.expect_unsigned()?
+            check_range("split ratio", ratio.to_i64(), 0, 1000)?
+            p.w.put_u16(ratio)
+            0
+        }
+    let _ = p.parse_list()?
+    p.parse_xdimen_node()?
+    let _ = p.parse_glue_node()?
+    let _ = p.parse_list()?
+    let _ = p.parse_glue_node()?
+    p.expect_end()?
+    let rf = p.w.define(KIND_STREAM, sref)?
+    p.w.put_tags(pos, tag(KIND_STREAM, stype | 4))
+    rf
+}
+
+// --- Content Node ---
+
+fn Parser.parse_content_node(mut p: Parser) needs { std.sys.Fs } fails { HintError } {
+    p.expect_start_raw()?
+    let k = p.cur.kind
+    if k == .Label {
+        p.advance()?
+        let n = p.expect_reference()?
+        let pl: u8 = if p.cur.kind == .Top { p.advance()?; LABEL_TOP }
+            else if p.cur.kind == .Bot { p.advance()?; LABEL_BOT }
+            else if p.cur.kind == .Mid { p.advance()?; LABEL_MID }
+            else { LABEL_MID }
+        p.expect_end()?
+        p.w.set_label(n, pl)?
+        return
+    }
+    if k == .Range {
+        p.advance()?
+        let n = p.expect_reference()?
+        let on = p.parse_on_off()?
+        p.expect_end()?
+        p.w.check_ref(KIND_PAGE, n)?
+        p.w.put_range(n.to_u8(), on)?
+        return
+    }
+
+    let pos = p.w.start_node()
+    if k == .Glyph {
+        p.advance()?
+        let c: u32 = if p.cur.kind == .Unsigned || p.cur.kind == .Charcode {
+            let v = p.cur.u; p.advance()?; v
+        } else { p.syntax_err("expected glyph charcode")?; 0 }
+        let f = p.expect_reference()?
+        p.w.check_ref(KIND_FONT, f)?
+        p.expect_end()?
+        let t = p.w.put_glyph(Glyph { c, f: f.to_u8() })
+        p.w.put_tags(pos, t)
+        return
+    }
+    if k == .Kern {
+        p.advance()?
+        let explicit = if p.cur.kind == .Explicit { p.advance()?; true } else { false }
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_DIMEN, n)?
+            p.w.put_tags(pos, tag(KIND_KERN, if explicit { 4 } else { 0 }))
+        } else if p.cur.kind == .Xdimen {
+            p.advance()?
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_XDIMEN, n)?
+            p.w.put_tags(pos, tag(KIND_KERN, if explicit { 5 } else { 1 }))
+        } else {
+            let d = p.parse_xdimen()?
+            p.expect_end()?
+            let t = p.w.put_kern(Kern { explicit, d })
+            p.w.put_tags(pos, t)
+        }
+        return
+    }
+    if k == .Glue {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_GLUE, n)?
+            p.w.put_tags(pos, tag(KIND_GLUE, 0))
+        } else {
+            let g = p.parse_glue()?
+            p.expect_end()?
+            if g.is_zero() {
+                p.w.put_u8(ZERO_SKIP_NO)
+                p.w.put_tags(pos, tag(KIND_GLUE, 0))
+            } else {
+                let t = p.w.put_glue(g)?
+                p.w.put_tags(pos, t)
+            }
+        }
+        return
+    }
+    if k == .Hbox {
+        p.advance()?
+        let inf = p.parse_box()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_HBOX, inf))
+        return
+    }
+    if k == .Vbox {
+        p.advance()?
+        let inf = p.parse_box()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_VBOX, inf))
+        return
+    }
+    if k == .Penalty {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_PENALTY, n)?
+            p.w.put_tags(pos, tag(KIND_PENALTY, 0))
+        } else {
+            let v = p.parse_penalty()?
+            p.expect_end()?
+            let t = p.w.put_int(v)
+            p.w.put_tags(pos, t)
+        }
+        return
+    }
+    if k == .Par {
+        p.advance()?
+        let inf: u8 = if p.cur.kind == .Reference {
+            p.parse_xdimen_ref()?
+            if p.cur.kind == .Reference {
+                p.parse_param_ref()?
+                let _ = p.parse_list()?
+                0
+            } else {
+                p.parse_param_list()?
+                let _ = p.parse_list()?
+                2
+            }
+        } else {
+            let xd = p.parse_xdimen()?
+            if p.cur.kind == .Reference {
+                p.parse_param_ref()?
+                p.w.put_xdimen_node(xd)
+                let _ = p.parse_list()?
+                4
+            } else {
+                p.w.put_xdimen_node(xd)
+                p.parse_param_list()?
+                let _ = p.parse_list()?
+                6
+            }
+        }
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_PAR, inf))
+        return
+    }
+    if k == .Math {
+        p.advance()?
+        let inf: u8 = if p.cur.kind == .On || p.cur.kind == .Off {
+            let on = p.parse_on_off()?
+            if on { 7 } else { 3 }
+        } else {
+            let pbit: u8 = if p.cur.kind == .Reference {
+                p.parse_param_ref()?
+                0
+            } else {
+                p.parse_param_list()?
+                4
+            }
+            if p.cur.kind == .Start && p.peek2_kind()? == .Hbox {
+                p.parse_hbox_node()?
+                let _ = p.parse_list()?
+                pbit | 2
+            } else {
+                let _ = p.parse_list()?
+                if p.cur.kind == .Start {
+                    p.parse_hbox_node()?
+                    pbit | 1
+                } else {
+                    pbit
+                }
+            }
+        }
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_MATH, inf))
+        return
+    }
+    if k == .Rule {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_RULE, n)?
+            p.w.put_tags(pos, tag(KIND_RULE, 0))
+        } else {
+            let rl = p.parse_rule()?
+            p.expect_end()?
+            let t = p.w.put_rule(rl)
+            p.w.put_tags(pos, t)
+        }
+        return
+    }
+    if k == .Ligature {
+        p.advance()?
+        let n = p.parse_ref()?
+        if p.cur.kind == .End {
+            p.advance()?
+            p.w.check_ref(KIND_LIGATURE, n)?
+            p.w.put_tags(pos, tag(KIND_LIGATURE, 0))
+        } else {
+            let lg = p.parse_ligature_after_ref(n)?
+            p.expect_end()?
+            let t = p.w.put_ligature(mut lg)
+            p.w.put_tags(pos, t)
+        }
+        return
+    }
+    if k == .Disc {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_DISC, n)?
+            p.w.put_tags(pos, tag(KIND_DISC, 0))
+        } else {
+            let dc = p.parse_disc()?
+            p.expect_end()?
+            let t = p.w.put_disc(dc)
+            p.w.put_tags(pos, t)
+        }
+        return
+    }
+    if k == .Baseline {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_BASELINE, n)?
+            p.w.put_tags(pos, tag(KIND_BASELINE, 0))
+        } else {
+            let inf = p.parse_baseline()?
+            p.expect_end()?
+            if inf == 0 { p.w.put_u8(0) }
+            p.w.put_tags(pos, tag(KIND_BASELINE, inf))
+        }
+        return
+    }
+    if k == .Language {
+        p.advance()?
+        let n = p.expect_reference()?
+        p.expect_end()?
+        p.w.check_ref(KIND_LANGUAGE, n)?
+        let t = p.w.put_language(n.to_u8())
+        p.w.put_tags(pos, t)
+        return
+    }
+    if k == .Link {
+        p.advance()?
+        let n = p.expect_reference()?
+        let on = p.parse_on_off()?
+        let col: u32 = if p.cur.kind == .Reference { p.expect_reference()? } else if on { 1 } else { 0xFF }
+        p.expect_end()?
+        let t = p.w.put_link(n, col, on)?
+        p.w.put_tags(pos, t)
+        return
+    }
+    if k == .Color {
+        p.advance()?
+        if p.cur.kind == .Off {
+            p.advance()?
+            p.expect_end()?
+            p.w.put_u8(0xFF)
+            p.w.put_tags(pos, tag(KIND_COLOR, 0))
+        } else {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref_range(KIND_COLOR, n.to_i64())?
+            p.w.put_tags(pos, tag(KIND_COLOR, 0))
+        }
+        return
+    }
+    if k == .Hset {
+        p.advance()?
+        let d = p.parse_box_dimen()?
+        let o = p.parse_box_options()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_HSET, d | o))
+        return
+    }
+    if k == .Vset {
+        p.advance()?
+        let d: u8 = if p.cur.kind == .Top {
+            p.advance()?
+            let h = p.parse_dimension()?
+            let dp = p.parse_dimension()?
+            let wd = p.parse_dimension()?
+            p.w.put_box_dimen(h, (dp.to_u32() ^ 0x4000_0000).to_i32(), wd)
+        } else {
+            p.parse_box_dimen()?
+        }
+        let o = p.parse_box_options()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_VSET, d | o))
+        return
+    }
+    if k == .Hpack {
+        p.advance()?
+        let sh = p.parse_box_shift()?
+        let g = p.parse_box_goal()?
+        let _ = p.parse_list()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_HPACK, g | sh))
+        return
+    }
+    if k == .Vpack {
+        p.advance()?
+        if p.cur.kind == .Top {
+            p.advance()?
+            let md = p.parse_max_depth()?
+            p.w.put_i32((md.to_u32() ^ 0x4000_0000).to_i32())
+        } else {
+            let md = p.parse_max_depth()?
+            p.w.put_i32(md)
+        }
+        let sh = p.parse_box_shift()?
+        let g = p.parse_box_goal()?
+        let _ = p.parse_list()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_VPACK, sh | g))
+        return
+    }
+    if k == .Leaders {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_LEADERS, n)?
+            p.w.put_tags(pos, tag(KIND_LEADERS, 0))
+        } else {
+            let inf = p.parse_leaders()?
+            p.expect_end()?
+            p.w.put_tags(pos, tag(KIND_LEADERS, inf))
+        }
+        return
+    }
+    if k == .Adjust {
+        p.advance()?
+        let _ = p.parse_list()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_ADJUST, 1))
+        return
+    }
+    if k == .Item {
+        p.advance()?
+        let inf: u8 = if p.cur.kind == .Unsigned {
+            let u = p.expect_unsigned()?
+            let sc = p.w.put_span_count(u)?
+            p.parse_content_node()?
+            sc
+        } else if p.cur.kind == .TxtStart {
+            let _ = p.parse_list()?
+            0
+        } else if p.cur.kind == .Start {
+            let nxt = p.peek2_kind()?
+            if nxt == .End || nxt == .Unsigned || nxt == .Start {
+                let _ = p.parse_list()?
+                0
+            } else {
+                p.parse_content_node()?
+                1
+            }
+        } else {
+            p.syntax_err("expected item body")?
+            0
+        }
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_ITEM, inf))
+        return
+    }
+    if k == .Table {
+        p.advance()?
+        let vbit: u8 = if p.cur.kind == .H { p.advance()?; 0 }
+            else if p.cur.kind == .V { p.advance()?; 2 }
+            else { p.syntax_err("expected 'h' or 'v' in table")?; 0 }
+        let g = p.parse_box_goal()?
+        let _ = p.parse_list()?
+        let _ = p.parse_list()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_TABLE, g | vbit))
+        return
+    }
+    if k == .Image {
+        p.advance()?
+        if p.cur.kind == .Reference {
+            let n = p.parse_ref()?
+            p.expect_end()?
+            p.w.check_ref(KIND_IMAGE, n)?
+            p.w.put_tags(pos, tag(KIND_IMAGE, 0))
+        } else {
+            let inf = p.parse_image()?
+            p.expect_end()?
+            p.w.put_tags(pos, tag(KIND_IMAGE, inf))
+        }
+        return
+    }
+    if k == .Unknown {
+        p.advance()?
+        let utag = p.expect_unsigned()?
+        let nb: u32 = 0
+        while p.cur.kind == .Unsigned {
+            let bv = p.expect_unsigned()?
+            check_range("byte", bv.to_i64(), 0, 0xFF)?
+            p.w.put_u8(bv.to_u8())
+            nb += 1
+        }
+        let nn: u32 = 0
+        while p.cur.kind == .Start || p.cur.kind == .TxtStart {
+            check_range("unknown subnodes", nn.to_i64(), 0, 3)?
+            if p.cur.kind == .TxtStart {
+                let _ = p.parse_list()?
+            } else {
+                let nxt = p.peek2_kind()?
+                if nxt == .Xdimen { p.parse_xdimen_node()? }
+                else if nxt == .Param { p.parse_named_param_list()? }
+                else if nxt == .End || nxt == .Unsigned || nxt == .Start { let _ = p.parse_list()? }
+                else { p.parse_content_node()? }
+            }
+            nn += 1
+        }
+        p.expect_end()?
+        let t = p.w.put_unknown(utag, nb, nn)?
+        p.w.put_tags(pos, t)
+        return
+    }
+    if k == .Stream {
+        p.advance()?
+        let n = p.parse_ref()?
+        p.w.check_ref_range(KIND_STREAM, n.to_i64())?
+        let inf: u8 = if p.cur.kind == .Reference {
+            p.parse_param_ref()?
+            let _ = p.parse_list()?
+            0
+        } else {
+            p.parse_param_list()?
+            let _ = p.parse_list()?
+            2
+        }
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_STREAM, inf))
+        return
+    }
+    if k == .StreamDef {
+        p.advance()?
+        let n = p.parse_ref()?
+        if p.cur.kind == .End {
+            p.advance()?
+            check_range("Stream insertion", n.to_i64(), 0, p.w.max_ref[KIND_STREAM.to_u64()].to_i64())?
+            p.w.put_tags(pos, tag(KIND_STREAM, 4))
+        } else {
+            let _ = p.parse_stream_def_after_ref(pos, n)?
+        }
+        return
+    }
+    p.syntax_err("unexpected content node")?
+}
+
+// --- Color Definitions ---
+
+fn Parser.parse_color(mut p: Parser) fails { HintError } {
+    if p.cur.kind == .Unsigned {
+        let v = p.expect_unsigned()?
+        p.w.colors_n[p.w.colors_i] = v
+        p.w.colors_i += 1
+        return
+    }
+    p.expect_start_raw()?
+    let r = p.expect_unsigned()?
+    let g = p.expect_unsigned()?
+    let b = p.expect_unsigned()?
+    check_range("red", r.to_i64(), 0, 0xFF)?
+    check_range("green", g.to_i64(), 0, 0xFF)?
+    check_range("blue", b.to_i64(), 0, 0xFF)?
+    let a: u32 = if p.cur.kind == .Unsigned {
+        let av = p.expect_unsigned()?
+        check_range("alpha", av.to_i64(), 0, 0xFF)?
+        av
+    } else { 0xFF }
+    p.expect_end()?
+    p.w.colors_n[p.w.colors_i] = (r << 24) | (g << 16) | (b << 8) | a
+    p.w.colors_i += 1
+}
+
+fn Parser.parse_color_pair(mut p: Parser) fails { HintError } {
+    p.expect_start_raw()?
+    p.parse_color()?
+    if p.cur.kind == .End {
+        p.w.colors_n[p.w.colors_i] = 0
+        p.w.colors_i += 1
+    } else {
+        p.parse_color()?
+    }
+    p.expect_end()?
+}
+
+fn Parser.parse_color_tripple(mut p: Parser) fails { HintError } {
+    p.expect_start_raw()?
+    p.parse_color_pair()?
+    if p.cur.kind == .Start {
+        p.parse_color_pair()?
+        if p.cur.kind == .Start {
+            p.parse_color_pair()?
+        } else {
+            p.w.colors_i += 2
+        }
+    } else {
+        p.w.colors_i += 4
+    }
+    p.expect_end()?
+}
+
+// --- Definition Node ---
+
+fn Parser.parse_def_node(mut p: Parser) -> Ref needs { std.sys.Fs } fails { HintError } {
+    p.expect_start_raw()?
+    let k = p.cur.kind
+    if k == .Outline {
+        p.advance()?
+        let lbl = p.expect_reference()?
+        let depth = p.parse_integer()?
+        let title_pos = p.w.pos()
+        let l = p.parse_list()?
+        p.expect_end()?
+        if l.size == 0 { p.fail_err("Outline with empty title in line ${p.lineno}")? }
+        p.outline_no += 1
+        p.w.set_outline(p.outline_no, lbl, depth, title_pos)?
+        return Ref { k: KIND_OUTLINE, n: lbl }
+    }
+
+    let pos = p.w.start_node()
+    if k == .Unknown {
+        p.advance()?
+        let ut = p.expect_unsigned()?
+        let ub = p.expect_unsigned()?
+        let un = if p.cur.kind == .Unsigned { p.expect_unsigned()? } else { 0 }
+        p.expect_end()?
+        let t = p.w.put_unknown_def(ut, ub, un)?
+        p.w.put_tags(pos, t)
+        return Ref { k: KIND_UNKNOWN, n: 0 }
+    }
+    if k == .Color {
+        p.advance()?
+        let n = p.parse_ref()?
+        p.w.put_u8(6)
+        p.w.color_init()
+        p.parse_color_tripple()?
+        if p.cur.kind == .Start { p.parse_color_tripple()? } else { p.w.colors_i += 6 }
+        p.expect_end()?
+        let rf = p.w.define(KIND_COLOR, n)?
+        p.w.put_color_def(pos, n)?
+        return rf
+    }
+    if k == .Font {
+        p.advance()?
+        let f = p.parse_ref()?
+        let fname = p.parse_string()?
+        let fsz = p.parse_dimension()?
+        let u1 = p.expect_unsigned()?
+        let metrics: i32 = -1
+        let glyphs: u16 = u1.to_u16()
+        if p.cur.kind == .Unsigned {
+            metrics = u1.to_i32()
+            glyphs = p.expect_unsigned()?.to_u16()
+        }
+        p.w.set_dbit(f, KIND_FONT)
+        if f.to_u64() < p.w.font_names.len() { p.w.font_names[f.to_u64()] = fname.clone() }
+        let ftag = p.w.put_font_head(f.to_u8(), fname, fsz, metrics, glyphs)
+        let _ = p.parse_glue_node()?
+        let dpos = p.expect_start()?
+        if p.cur.kind != .Disc { p.syntax_err("expected 'disc' in font")? }
+        p.advance()?
+        let dc = p.parse_disc()?
+        p.expect_end()?
+        let dt = p.w.put_disc(dc)
+        p.w.put_tags(dpos, dt)
+        while p.cur.kind == .Start {
+            p.parse_font_param()?
+        }
+        p.expect_end()?
+        let rf = p.w.define(KIND_FONT, f)?
+        p.w.put_tags(pos, ftag)
+        return rf
+    }
+    if k == .Integer {
+        p.advance()?
+        let n = p.parse_ref()?
+        if p.cur.kind == .Reference {
+            let m = p.parse_ref()?
+            p.expect_end()?
+            let rf = p.w.define_ref(KIND_INT, n, m)?
+            p.w.put_tags(pos, tag(KIND_INT, 0))
+            return rf
+        }
+        let v = p.parse_integer()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_INT, n)?
+        let t = p.w.put_int(v)
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Dimen {
+        p.advance()?
+        let n = p.parse_ref()?
+        if p.cur.kind == .Reference {
+            let m = p.parse_ref()?
+            p.expect_end()?
+            let rf = p.w.define_ref(KIND_DIMEN, n, m)?
+            p.w.put_tags(pos, tag(KIND_DIMEN, 0))
+            return rf
+        }
+        let d = p.parse_dimension()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_DIMEN, n)?
+        let t = p.w.put_dimen(d)
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Language {
+        p.advance()?
+        let n = p.parse_ref()?
+        let s = p.parse_string()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_LANGUAGE, n)?
+        p.w.put_string(s)
+        p.w.put_tags(pos, tag(KIND_LANGUAGE, 0))
+        return rf
+    }
+    if k == .Glue {
+        p.advance()?
+        let n = p.parse_ref()?
+        if p.cur.kind == .Reference {
+            let m = p.parse_ref()?
+            p.expect_end()?
+            let rf = p.w.define_ref(KIND_GLUE, n, m)?
+            p.w.put_tags(pos, tag(KIND_GLUE, 0))
+            return rf
+        }
+        let g = p.parse_glue()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_GLUE, n)?
+        let t = p.w.put_glue(g)?
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Xdimen {
+        p.advance()?
+        let n = p.parse_ref()?
+        let xd = p.parse_xdimen()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_XDIMEN, n)?
+        let t = p.w.put_xdimen(xd)
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Rule {
+        p.advance()?
+        let n = p.parse_ref()?
+        let rl = p.parse_rule()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_RULE, n)?
+        let t = p.w.put_rule(rl)
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Leaders {
+        p.advance()?
+        let n = p.parse_ref()?
+        let inf = p.parse_leaders()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_LEADERS, n)?
+        p.w.put_tags(pos, tag(KIND_LEADERS, inf))
+        return rf
+    }
+    if k == .Baseline {
+        p.advance()?
+        let n = p.parse_ref()?
+        let inf = p.parse_baseline()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_BASELINE, n)?
+        p.w.put_tags(pos, tag(KIND_BASELINE, inf))
+        return rf
+    }
+    if k == .Ligature {
+        p.advance()?
+        let n = p.parse_ref()?
+        let f = p.parse_ref()?
+        let lg = p.parse_ligature_after_ref(f)?
+        p.expect_end()?
+        let rf = p.w.define(KIND_LIGATURE, n)?
+        let t = p.w.put_ligature(mut lg)
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Disc {
+        p.advance()?
+        let n = p.parse_ref()?
+        let dc = p.parse_disc()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_DISC, n)?
+        let t = p.w.put_disc(dc)
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Image {
+        p.advance()?
+        let n = p.parse_ref()?
+        let inf = p.parse_image()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_IMAGE, n)?
+        p.w.put_tags(pos, tag(KIND_IMAGE, inf))
+        return rf
+    }
+    if k == .Param {
+        p.advance()?
+        let n = p.parse_ref()?
+        let l = p.parse_parameters()?
+        p.expect_end()?
+        let rf = p.w.define(KIND_PARAM, n)?
+        let t = p.w.put_list(pos + 2, mut l)
+        p.w.put_tags(pos, t)
+        return rf
+    }
+    if k == .Page {
+        p.advance()?
+        let n = p.parse_ref()?
+        let pname = p.parse_string()?
+        p.w.put_string(pname)
+        if p.cur.kind == .Unsigned {
+            let pr = p.expect_unsigned()?
+            check_range("page priority", pr.to_i64(), 0, 255)?
+            p.w.put_u8(pr.to_u8())
+        } else {
+            p.w.put_u8(1)
+        }
+        let _ = p.parse_glue_node()?
+        let d = p.parse_dimension()?
+        p.w.put_i32(d)
+        p.parse_xdimen_node()?
+        p.parse_xdimen_node()?
+        let _ = p.parse_list()?
+        while p.cur.kind == .Start {
+            let spos = p.expect_start()?
+            if p.cur.kind != .StreamDef { p.syntax_err("expected 'stream' in page")? }
+            p.advance()?
+            let sr = p.parse_ref()?
+            let _ = p.parse_stream_def_after_ref(spos, sr)?
+        }
+        p.expect_end()?
+        let rf = p.w.define(KIND_PAGE, n)?
+        p.w.put_tags(pos, tag(KIND_PAGE, 0))
+        return rf
+    }
+    p.syntax_err("unexpected definition node")?
+    Ref {}
+}
+
+fn Parser.parse_font_param(mut p: Parser) needs { std.sys.Fs } fails { HintError } {
+    let pos = p.expect_start()?
+    let k = p.cur.kind
+    if k == .Penalty {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let v = p.parse_penalty()?
+        p.expect_end()?
+        let t = p.w.put_int(v)
+        p.w.put_tags(pos, t)
+    } else if k == .Kern {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let kr = p.parse_kern()?
+        p.expect_end()?
+        let t = p.w.put_kern(kr)
+        p.w.put_tags(pos, t)
+    } else if k == .Ligature {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let f = p.parse_ref()?
+        let lg = p.parse_ligature_after_ref(f)?
+        p.expect_end()?
+        let t = p.w.put_ligature(mut lg)
+        p.w.put_tags(pos, t)
+    } else if k == .Disc {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let dc = p.parse_disc()?
+        p.expect_end()?
+        let t = p.w.put_disc(dc)
+        p.w.put_tags(pos, t)
+    } else if k == .Glue {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let g = p.parse_glue()?
+        p.expect_end()?
+        let t = p.w.put_glue(g)?
+        p.w.put_tags(pos, t)
+    } else if k == .Language {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let s = p.parse_string()?
+        p.expect_end()?
+        p.w.put_string(s)
+        p.w.put_tags(pos, tag(KIND_LANGUAGE, 0))
+    } else if k == .Rule {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let rl = p.parse_rule()?
+        p.expect_end()?
+        let t = p.w.put_rule(rl)
+        p.w.put_tags(pos, t)
+    } else if k == .Image {
+        p.advance()?
+        let n = p.parse_ref()?
+        check_range("Font parameter", n.to_i64(), 0, MAX_FONT_PARAMS.to_i64())?
+        let inf = p.parse_image()?
+        p.expect_end()?
+        p.w.put_tags(pos, tag(KIND_IMAGE, inf))
+    } else {
+        p.syntax_err("unexpected font parameter")?
+    }
+}
+
+// --- Top-level Sections ---
+
+fn Parser.parse_all(mut p: Parser, opts: FinalizeOpts) -> Vec<u8> needs { std.sys.Fs } fails { HintError } {
+    // 1. Directory section
+    p.expect_start_raw()?
+    if p.cur.kind != .Directory { p.syntax_err("expected 'directory'")? }
+    p.advance()?
+    let max_sec = p.expect_unsigned()?
+    let saved_logs = p.w.logs.clone()
+    p.w = Writer.new(max_sec + 1) catch { e => fail HintError { msg: e.msg, logs: saved_logs } }
+    p.w.logs = move saved_logs
+    while p.cur.kind == .Start {
+        p.expect_start_raw()?
+        if p.cur.kind != .Section { p.syntax_err("expected 'section'")? }
+        p.advance()?
+        let sec = p.expect_unsigned()?
+        let sname = p.parse_string()?
+        p.expect_end()?
+        p.w.set_entry(sec.to_u16(), 0, 0, sname)?
+    }
+    p.expect_end()?
+
+    // 2. Definition section
+    p.expect_start_raw()?
+    if p.cur.kind != .Definitions { p.syntax_err("expected 'definitions'")? }
+    p.w.definitions_start()
+    p.advance()?
+    p.expect_start_raw()?
+    if p.cur.kind != .Max { p.syntax_err("expected 'max'")? }
+    p.advance()?
+    while p.cur.kind == .Start {
+        p.expect_start_raw()?
+        let mk = p.cur.kind
+        let is_outline = mk == .Outline
+        let kind_opt: Option<u8> = if mk == .Font { .Some(KIND_FONT) }
+            else if mk == .Integer { .Some(KIND_INT) }
+            else if mk == .Dimen { .Some(KIND_DIMEN) }
+            else if mk == .Ligature { .Some(KIND_LIGATURE) }
+            else if mk == .Disc { .Some(KIND_DISC) }
+            else if mk == .Glue { .Some(KIND_GLUE) }
+            else if mk == .Language { .Some(KIND_LANGUAGE) }
+            else if mk == .Rule { .Some(KIND_RULE) }
+            else if mk == .Image { .Some(KIND_IMAGE) }
+            else if mk == .Leaders { .Some(KIND_LEADERS) }
+            else if mk == .Baseline { .Some(KIND_BASELINE) }
+            else if mk == .Xdimen { .Some(KIND_XDIMEN) }
+            else if mk == .Param { .Some(KIND_PARAM) }
+            else if mk == .StreamDef { .Some(KIND_STREAM) }
+            else if mk == .Page { .Some(KIND_PAGE) }
+            else if mk == .Range { .Some(KIND_RANGE) }
+            else if mk == .Label { .Some(KIND_LABEL) }
+            else if mk == .Color { .Some(KIND_COLOR) }
+            else if mk == .Outline { .None }
+            else { p.syntax_err("unexpected max entry")?; .None }
+        p.advance()?
+        let val = p.expect_unsigned()?
+        p.expect_end()?
+        if is_outline {
+            p.w.set_max_outline(val.to_i32())?
+        } else if kind_opt is .Some(k) {
+            p.w.set_max(k, val.to_i32())?
+        }
+    }
+    p.expect_end()?
+    p.w.finish_max_definitions()
+    while p.cur.kind == .Start {
+        let _ = p.parse_def_node()?
+    }
+    p.expect_end()?
+    p.w.definitions_end()
+
+    // 3. Content section
+    p.expect_start_raw()?
+    if p.cur.kind != .Content { p.syntax_err("expected 'content'")? }
+    p.w.content_start()
+    p.advance()?
+    while p.cur.kind == .Start {
+        p.w.pos0 = p.w.pos()
+        p.parse_content_node()?
+    }
+    p.expect_end()?
+    p.w.content_end()
+    p.w.put_range_defs()
+    p.w.put_label_defs()?
+    if p.cur.kind != .Eof { p.syntax_err("expected end of file")? }
+
+    p.w.finish("created by shrink", opts) catch { e => fail HintError { msg: e.msg, logs: p.w.logs.clone() } }
+}
