@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Runs a program from the official TeX Live and its Blood replacement on the same inputs, each in its
+own directory, and compares exit status, terminal output and every file written.
+
+usage: run.py PROGRAM [-k SUBSTRING] [-v]
+
+tools/parity/PROGRAM.py lists the cases: `cases()` yields (name, {file: contents}, arguments, environment).
+"""
+import argparse, difflib, importlib, os, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+BINS = [os.path.join(ROOT, 'texlive-release/bin', d) for d in ('universal-darwin', 'new')]
+sys.path.insert(0, HERE)
+
+
+def run(bin_dir, program, files, args, env):
+    with tempfile.TemporaryDirectory() as top:
+        d = os.path.join(top, 'w')
+        os.mkdir(d)
+        for name, data in files.items():
+            p = os.path.join(d, name)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            if data is None:
+                os.makedirs(p)
+            else:
+                with open(p, 'wb') as f:
+                    f.write(data.encode() if isinstance(data, str) else data)
+        e = {k: v for k, v in os.environ.items() if not k.startswith(('TEX', 'BIB', 'BST'))}
+        e.update(env, PATH=bin_dir + ':/usr/bin:/bin')
+        try:
+            r = subprocess.run([program] + args, cwd=d, env=e, stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=60, executable=os.path.join(bin_dir, program))
+            got = {'status': str(r.returncode).encode(), 'stdout': r.stdout, 'stderr': r.stderr}
+        except subprocess.TimeoutExpired:
+            got = {'status': b'timeout', 'stdout': b'', 'stderr': b''}
+        for base, _, names in os.walk(d):
+            for n in names:
+                p = os.path.join(base, n)
+                rel = os.path.relpath(p, d)
+                with open(p, 'rb') as f:
+                    data = f.read()
+                if files.get(rel) is None or data != (files[rel].encode() if isinstance(files[rel], str) else files[rel]):
+                    got[rel] = data
+        return {k: v.replace(os.path.realpath(d).encode(), b'WORK').replace(d.encode(), b'WORK').replace(bin_dir.encode(), b'BIN')
+                for k, v in got.items()}
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument('program')
+    ap.add_argument('-k', default='')
+    ap.add_argument('-v', action='store_true', help='show whole differences')
+    o = ap.parse_args()
+    cases = [c for c in importlib.import_module(o.program).cases() if o.k in c[0]]
+
+    def both(c):
+        return [run(b, o.program, *c[1:]) for b in BINS]
+    bad = 0
+    with ThreadPoolExecutor(8) as pool:
+        for c, (a, b) in zip(cases, pool.map(both, cases)):
+            wrong = [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+            if not wrong:
+                continue
+            bad += 1
+            print('DIFFERS %s: %s' % (c[0], ', '.join(wrong)))
+            for k in wrong:
+                x, y = (r.get(k, b'(no file)').decode('latin-1').split('\n') for r in (a, b))
+                lines = list(difflib.unified_diff(x, y, 'release ' + k, 'blood ' + k, n=1, lineterm=''))
+                print('\n'.join('    ' + s[:200] for s in (lines if o.v else lines[:14])))
+    print('%d cases, %d differ' % (len(cases), bad))
+    return bad > 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
