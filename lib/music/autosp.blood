@@ -1,0 +1,1787 @@
+/// MusiXTeX automatic note-spacing preprocessor (`autosp`).
+namespace music
+
+const AUTOSP_VERSION: str = "2025-10-26"
+const AUTOSP_LINE_LEN: u64 = 1024
+const AUTOSP_MAX_STAFFS: u64 = 9
+const AUTOSP_SMALL_NOTE: i32 = 512
+const AUTOSP_MAX_SPACING: i32 = 1024 // 2 * SP(1)
+const AUTOSP_APPOGG_SPACING: i32 = 10 // SP(64) + SP(256) = 8 + 2
+
+pub struct AutospResult {
+    pub out: Vec<u8>
+    pub log: Vec<u8>
+    pub stdout_extra: Vec<u8>
+    pub stderr: Vec<u8>
+    pub renamed_ltx: str
+    pub ok: bool
+}
+
+fn sp(note: i32) -> i32 { AUTOSP_SMALL_NOTE / note }
+
+fn fmt_ps(spacing_in: i32) -> str {
+    if spacing_in == AUTOSP_MAX_SPACING { return "MAX_SPACING" }
+    if spacing_in == 0 { return "0" }
+    let s = spacing_in
+    let out = ""
+    let n: i32 = 1
+    while n <= AUTOSP_SMALL_NOTE {
+        let v = AUTOSP_SMALL_NOTE / n
+        if s >= v {
+            out = "${out}SP($n)"
+            s -= v
+            if s > 0 { out = "$out+" } else { break }
+        }
+        n *= 2
+    }
+    out
+}
+
+fn fmt_f3(v: f64) -> str {
+    // Format like C %5.3f (e.g. "0.667", "1.500")
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 1000.0 + 0.5).to_i64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let fbuf: Vec<u8> = Vec.filled(3, '0')
+    fbuf[0] = '0' + ((frac / 100) % 10).to_u8()
+    fbuf[1] = '0' + ((frac / 10) % 10).to_u8()
+    fbuf[2] = '0' + (frac % 10).to_u8()
+    let s = "${if neg { "-" } else { "" }}$whole.${std.text.from_utf8_lossy(fbuf)}"
+    let pad = ""
+    let k = s.len()
+    while k < 5 { pad = "$pad "; k += 1 }
+    "$pad$s"
+}
+
+fn global_skip_text(g: i32) -> str {
+    match g {
+        0 => "",
+        1 => "\\qqsk",
+        2 => "\\hqsk",
+        3 => "\\tqsk",
+        4 => "\\qsk",
+        5 => "\\qsk\\qqsk",
+        6 => "\\qsk\\hqsk",
+        _ => "",
+    }
+}
+
+struct AutospState {
+    debug: bool
+    dottedbeamnotes: bool
+    infilename: str
+    outfilename: str
+    renamed_ltx: str
+
+    lines: MsxLines
+    line: Vec<u8>
+    lineno: i32
+
+    staffs: Vec<i32>
+    active: Vec<bool>
+    bar_rest: Vec<bool>
+    staff_instr: Vec<i32>
+    instrument_size: Vec<str>
+    instr_numsize: Vec<f64>
+
+    ninstr: i32
+    nstaffs: i32
+    nastaffs: i32
+    spacing: i32
+    old_spacing: i32
+    spacing_staff: i32
+    oldspacing_staff: i32
+    restbars: i32
+    changeclefs: bool
+    transform_notes2: str
+    transform_notes_defined: bool
+    deferred_bar: str
+
+    terminator: Vec<u8>
+    notes: Vec<u64>
+    current: Vec<u64>
+    spacings: Vec<i32>
+    vspacing: Vec<i32>
+    vspacing_active: Vec<bool>
+    nonvirtual_notes: bool
+    cspacing: Vec<i32>
+    collective: Vec<Vec<u8>>
+    first_collective: Vec<bool>
+    beaming: Vec<i32>
+    new_beaming: i32
+    semiauto_beam_notes: Vec<i32>
+    xtuplet: Vec<i32>
+    appoggiatura: bool
+    outstrings: Vec<Vec<u8>>
+    global_skip: i32
+
+    // Saved state for process_xtuplet
+    beamingi: i32
+    currenti: u64
+    cspacingi: i32
+    vspacingi: i32
+    collectivei: Vec<u8>
+    first_collectivei: bool
+
+    out: Vec<u8>
+    log: Vec<u8>
+    stdout_extra: Vec<u8>
+    stderr: Vec<u8>
+    failed: bool
+    early_exit: bool
+}
+
+fn AutospState.fail(mut st: AutospState, msg: str) {
+    if st.lineno > 0 {
+        st.stderr.push_str("Error on line ${st.lineno}: $msg\n")
+    } else {
+        st.stderr.push_str("Error: $msg\n")
+    }
+    st.failed = true
+}
+
+fn AutospState.warn(mut st: AutospState, msg: str) {
+    st.stderr.push_str("Warning: $msg\n")
+}
+
+fn AutospState.note_seg_log(mut st: AutospState, start: u64) {
+    let t = find_any_byte(st.line, start, "|&$") ?? st.line.len()
+    st.log.push_bytes(st.line[start..t])
+    st.log.push('\n')
+}
+
+fn AutospState.note_seg_bytes_log(mut st: AutospState, buf: [u8]) {
+    let t = find_any_byte(buf, 0, "|&$") ?? buf.len
+    st.log.push_bytes(buf[..t])
+    st.log.push('\n')
+}
+
+fn AutospState.status(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    if st.active[iu] {
+        st.log.push_str("notes[$i]="); st.note_seg_log(st.notes[iu])
+        st.log.push_str("current[$i]="); st.note_seg_log(st.current[iu])
+        st.log.push_str("spacings[$i]=${fmt_ps(st.spacings[iu])}\n")
+        st.log.push_str("vspacing[$i]=${fmt_ps(st.vspacing[iu])}\n")
+        st.log.push_str("outstrings[$i]=")
+        st.log.push_bytes(st.outstrings[iu])
+        st.log.push('\n')
+        if st.xtuplet[iu] > 1 {
+            st.log.push_str("xtuplet[$i]=${st.xtuplet[iu]}\n")
+        }
+    }
+}
+
+fn AutospState.status_spacing(mut st: AutospState) {
+    st.log.push_str("spacing=${fmt_ps(st.spacing)}\n")
+    st.log.push_str("old_spacing=${fmt_ps(st.old_spacing)}\n")
+    st.log.push_str("spacing_staff=${st.spacing_staff}\n")
+    st.log.push_str("oldspacing_staff=${st.oldspacing_staff}\n")
+}
+
+fn AutospState.status_all(mut st: AutospState) {
+    let i: i32 = 1
+    while i <= st.nstaffs {
+        if st.active[i.to_u64()] { st.status(i) }
+        i += 1
+    }
+    st.status_spacing()
+    st.log.push_str("nastaffs=${st.nastaffs}\n")
+    if st.dottedbeamnotes { st.log.push_str("dottedbeamnotes == true\n") }
+}
+
+fn AutospState.status_collective(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    if st.active[iu] {
+        st.log.push_str("cspacing[$i]=${fmt_ps(st.cspacing[iu])}\n")
+        st.log.push_str("collective[$i]=")
+        st.log.push_bytes(st.collective[iu])
+        st.log.push('\n')
+        st.log.push_str("first_collective[$i]=${if st.first_collective[iu] { "1" } else { "0" }}\n")
+    }
+}
+
+fn AutospState.status_beam(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    if st.active[iu] {
+        st.log.push_str("beaming[$i]=${fmt_ps(st.beaming[iu])}\n")
+    }
+}
+
+fn AutospState.update_global_skip(mut st: AutospState, n_in: i32) {
+    let n = n_in
+    if n > 6 { st.warn("Too many commas."); n = 6 }
+    if st.global_skip < n { st.global_skip = n }
+}
+
+fn AutospState.skip_balanced(mut st: AutospState, start: u64) -> u64 {
+    let s = start
+    loop {
+        let .Some(t) = find_any_byte(st.line, s, "{}") else {
+            st.fail("Expected '}'")
+            return st.line.len()
+        }
+        if st.line[t] == '{' {
+            s = st.skip_balanced(t + 1)
+            if st.failed { return st.line.len() }
+            if s < st.line.len() && st.line[s] == '}' { return s + 1 }
+        } else {
+            return t + 1
+        }
+    }
+}
+
+fn AutospState.skip_arg(mut st: AutospState, start: u64) -> u64 {
+    let s = start
+    while s < st.line.len() && st.line[s] == ' ' { s += 1 }
+    if s < st.line.len() && st.line[s] == '{' {
+        s += 1
+        let _ = st.skip_balanced(s)
+    } else if s < st.line.len() {
+        s += 1
+    }
+    s
+}
+
+fn AutospState.beam_initiation(mut st: AutospState, s: u64, i: i32) {
+    let iu = i.to_u64()
+    if has_prefix_at(st.line, s, "\\ibbbbbb") || has_prefix_at(st.line, s, "\\Ibbbbbb") || has_prefix_at(st.line, s, "\\nbbbbbb") {
+        st.beaming[iu] = sp(256)
+    } else if has_prefix_at(st.line, s, "\\ibbbbb") || has_prefix_at(st.line, s, "\\Ibbbbb") || has_prefix_at(st.line, s, "\\nbbbbb") {
+        st.beaming[iu] = sp(128)
+    } else if has_prefix_at(st.line, s, "\\ibbbb") || has_prefix_at(st.line, s, "\\Ibbbb") || has_prefix_at(st.line, s, "\\nbbbb") {
+        st.beaming[iu] = sp(64)
+    } else if has_prefix_at(st.line, s, "\\ibbb") || has_prefix_at(st.line, s, "\\Ibbb") || has_prefix_at(st.line, s, "\\nbbb") {
+        st.beaming[iu] = sp(32)
+    } else if has_prefix_at(st.line, s, "\\ibb") || has_prefix_at(st.line, s, "\\uibb") || has_prefix_at(st.line, s, "\\Ibb") || has_prefix_at(st.line, s, "\\nbb") || has_prefix_at(st.line, s, "\\unbb") {
+        st.beaming[iu] = sp(16)
+    } else if has_prefix_at(st.line, s, "\\ib") || has_prefix_at(st.line, s, "\\uib") || has_prefix_at(st.line, s, "\\Ib") {
+        st.beaming[iu] = sp(8)
+    }
+    if st.debug {
+        st.log.push_str("\nAfter beam_initiation:\n")
+        st.status(i)
+        st.status_beam(i)
+    }
+}
+
+fn AutospState.beam_termination(mut st: AutospState, s: u64, i: i32) {
+    let iu = i.to_u64()
+    if st.debug {
+        st.log.push_str("\nEntering beam_termination:\n")
+        st.status(i)
+        st.status_beam(i)
+    }
+    if has_prefix_at(st.line, s, "\\tbbbbbb") {
+        st.new_beaming = sp(128)
+        if st.beaming[iu] > sp(256) { st.beaming[iu] = sp(256) }
+    } else if has_prefix_at(st.line, s, "\\tbbbbb") {
+        st.new_beaming = sp(64)
+        if st.beaming[iu] > sp(128) { st.beaming[iu] = sp(128) }
+    } else if has_prefix_at(st.line, s, "\\tbbbb") {
+        st.new_beaming = sp(32)
+        if st.beaming[iu] > sp(64) { st.beaming[iu] = sp(64) }
+    } else if has_prefix_at(st.line, s, "\\tbbb") {
+        st.new_beaming = sp(16)
+        if st.beaming[iu] > sp(32) { st.beaming[iu] = sp(32) }
+    } else if has_prefix_at(st.line, s, "\\tbb") || has_prefix_at(st.line, s, "\\utbb") {
+        st.new_beaming = sp(8)
+        if st.beaming[iu] > sp(16) { st.beaming[iu] = sp(16) }
+    } else if has_prefix_at(st.line, s, "\\tb") || has_prefix_at(st.line, s, "\\utb") {
+        st.new_beaming = 0
+    }
+    if st.debug {
+        st.log.push_str("\nAfter beam_termination:\n")
+        st.status(i)
+        st.status_beam(i)
+    }
+}
+
+fn AutospState.collective_note(mut st: AutospState, i: i32) -> i32 {
+    let iu = i.to_u64()
+    let s = st.current[iu]
+    let spacing = st.cspacing[iu]
+    if st.debug {
+        st.log.push_str("\nEntering collective_note:\n")
+        st.status(i)
+        st.status_beam(i)
+        st.status_collective(i)
+    }
+    if st.beaming[iu] > 0 && spacing != st.beaming[iu] {
+        st.cspacing[iu] = st.beaming[iu]
+    }
+    while s < st.line.len() {
+        let n: i32 = 0
+        while s < st.line.len() && st.line[s] == ',' { n += 1; s += 1 }
+        st.update_global_skip(n)
+        if s >= st.line.len() { break }
+        let ch = st.line[s]
+        if ch == '.' && st.new_beaming == 0 && !st.dottedbeamnotes {
+            spacing = (spacing.to_f64() * 1.50).to_i32()
+        } else if (ch == '^' || ch == '_' || ch == '=' || ch == '>') && !st.vspacing_active[iu] {
+            st.update_global_skip(3)
+            if st.debug {
+                st.log.push_str("\nLeave space for accidental\n")
+                st.status(i); st.status_beam(i); st.status_collective(i)
+            }
+        } else if ch == '<' && !st.vspacing_active[iu] {
+            st.update_global_skip(5)
+            if st.debug {
+                st.log.push_str("\nLeave space for double-flat\n")
+                st.status(i); st.status_beam(i); st.status_collective(i)
+            }
+        } else if ch >= '0' && ch <= '9' {
+            s += 1
+            while s < st.line.len() && st.line[s] >= '0' && st.line[s] <= '9' { s += 1 }
+            st.current[iu] = s
+            if st.debug {
+                st.log.push_str("\nAfter collective_note:\n")
+                st.status(i); st.status_collective(i)
+            }
+            st.vspacing_active[iu] = false
+            return spacing
+        } else if is_ascii_alpha(ch) || ch == '*' {
+            s += 1
+            while s < st.line.len() && (st.line[s] == '\'' || st.line[s] == '`' || st.line[s] == '!') { s += 1 }
+            st.current[iu] = s
+            if st.debug {
+                st.log.push_str("\nAfter collective_note:\n")
+                st.status(i); st.status_collective(i)
+            }
+            st.vspacing_active[iu] = false
+            return spacing
+        }
+        s += 1
+    }
+    spacing
+}
+
+fn AutospState.spacing_note(mut st: AutospState, i: i32) -> i32 {
+    let iu = i.to_u64()
+    let spacing = AUTOSP_MAX_SPACING
+    let tinynotesize = false
+    let doubledotted = false
+    let dotted = false
+    st.new_beaming = 0
+    if !st.active[iu] { return spacing }
+    if st.vspacing[iu] > 0 { return st.vspacing[iu] }
+    if !st.collective[iu].is_empty() {
+        st.nonvirtual_notes = true
+        return st.collective_note(i)
+    }
+    if st.semiauto_beam_notes[iu] > 0 {
+        if st.debug { st.log.push_str("\nsemiauto_beam_notes reduced\n") }
+        st.semiauto_beam_notes[iu] -= 1
+        st.current[iu] += 1
+        if st.debug { st.status(i) }
+        st.nonvirtual_notes = true
+        return st.beaming[iu]
+    }
+    let .Some(s_init) = find_bs_amp_pipe_dol(st.line, st.current[iu]) else { return spacing }
+    let s = s_init
+    if st.line[s] != '\\' { return spacing }
+    if st.debug {
+        st.log.push_str("\nIn spacing_note:\n")
+        st.status(i)
+    }
+
+    loop {
+        if st.line[s] == '\\' && s + 1 < st.line.len() {
+            let c1 = st.line[s + 1]
+            if (c1 == 'w' || c1 == 'b' || c1 == 'p') && (has_prefix_at(st.line, s, "\\wh") || has_prefix_at(st.line, s, "\\breve") || has_prefix_at(st.line, s, "\\pause") || has_prefix_at(st.line, s, "\\wq")) {
+                spacing = sp(1); break
+            }
+            if c1 == 'h' && (has_prefix_at(st.line, s, "\\ha") || (has_prefix_at(st.line, s, "\\hl") && !has_prefix_at(st.line, s, "\\hloff")) || has_prefix_at(st.line, s, "\\hu") || has_prefix_at(st.line, s, "\\hp") || has_prefix_at(st.line, s, "\\hpause")) {
+                spacing = sp(2); break
+            }
+            if (c1 == 'q' || c1 == 'u') && (has_prefix_at(st.line, s, "\\qa") || has_prefix_at(st.line, s, "\\uq") || has_prefix_at(st.line, s, "\\qu") || has_prefix_at(st.line, s, "\\qp") || has_prefix_at(st.line, s, "\\ql")) {
+                spacing = sp(4); break
+            }
+            if (c1 == 'c' || c1 == 'u') && (has_prefix_at(st.line, s, "\\ca") || has_prefix_at(st.line, s, "\\uc") || has_prefix_at(st.line, s, "\\cu") || has_prefix_at(st.line, s, "\\cl")) && !has_prefix_at(st.line, s, "\\caesura") {
+                spacing = sp(8); break
+            }
+            if c1 == 'd' && has_prefix_at(st.line, s, "\\ds") && !has_prefix_at(st.line, s, "\\dsh") {
+                spacing = sp(8); break
+            }
+            if c1 == 'c' || c1 == 'u' {
+                if has_prefix_at(st.line, s, "\\cccc") { spacing = sp(64); break }
+                if has_prefix_at(st.line, s, "\\ccc") { spacing = sp(32); break }
+                if (has_prefix_at(st.line, s, "\\cc") || has_prefix_at(st.line, s, "\\ucc")) && !has_prefix_at(st.line, s, "\\ccn") && !has_prefix_at(st.line, s, "\\cchar") {
+                    spacing = sp(16); break
+                }
+            }
+            if c1 == 'q' && has_prefix_at(st.line, s, "\\qs") && !has_prefix_at(st.line, s, "\\qsk") && !has_prefix_at(st.line, s, "\\qspace") {
+                spacing = sp(16); break
+            }
+            if c1 == 'h' && has_prefix_at(st.line, s, "\\hs") && !has_prefix_at(st.line, s, "\\hsk") && !has_prefix_at(st.line, s, "\\hsp") {
+                spacing = sp(32); break
+            }
+            if c1 == 'q' && has_prefix_at(st.line, s, "\\qqs") && !has_prefix_at(st.line, s, "\\qqsk") {
+                spacing = sp(64); break
+            }
+            if (c1 == 'u' || c1 == 'q') && (has_prefix_at(st.line, s, "\\ub") || has_prefix_at(st.line, s, "\\qb")) {
+                spacing = st.beaming[iu]
+                if st.new_beaming != 0 {
+                    st.beaming[iu] = st.new_beaming
+                    st.new_beaming = 0
+                }
+                if st.debug { st.log.push_str("\nBeam note:\n"); st.status(i); st.status_beam(i) }
+                break
+            }
+            if c1 == 'C' && (has_prefix_at(st.line, s, "\\Cpause") || has_prefix_at(st.line, s, "\\Cp")) {
+                st.bar_rest[iu] = true
+                spacing = AUTOSP_MAX_SPACING
+                break
+            }
+        }
+        let c1: u8 = if s + 1 < st.line.len() && st.line[s] == '\\' { st.line[s + 1] } else { 0 }
+        if c1 == 't' && has_prefix_at(st.line, s, "\\tqqq") {
+            if st.beaming[iu] > sp(32) { st.beaming[iu] = sp(32) }
+            spacing = st.beaming[iu]; st.beaming[iu] = 0; st.new_beaming = 0
+            if st.debug { st.log.push_str("\nAfter beam completion:\n"); st.status(i); st.status_beam(i) }
+            break
+        }
+        if c1 == 'n' && has_prefix_at(st.line, s, "\\nqqq") {
+            if st.beaming[iu] > sp(32) { st.beaming[iu] = sp(32) }
+            spacing = st.beaming[iu]; st.beaming[iu] = sp(16); st.new_beaming = 0
+            if st.debug { st.log.push_str("\nAfter beam completion:\n"); st.status(i); st.status_beam(i) }
+            break
+        }
+        if c1 == 't' && has_prefix_at(st.line, s, "\\tqq") {
+            if st.beaming[iu] > sp(16) { st.beaming[iu] = sp(16) }
+            spacing = st.beaming[iu]; st.beaming[iu] = 0; st.new_beaming = 0
+            if st.debug { st.log.push_str("\nAfter beam completion:\n"); st.status(i); st.status_beam(i) }
+            break
+        }
+        if c1 == 'n' && has_prefix_at(st.line, s, "\\nqq") {
+            if st.beaming[iu] > sp(16) { st.beaming[iu] = sp(16) }
+            spacing = st.beaming[iu]; st.beaming[iu] = sp(8); st.new_beaming = 0
+            if st.debug { st.log.push_str("\nAfter beam completion:\n"); st.status(i); st.status_beam(i) }
+            break
+        }
+        if (c1 == 't' && has_prefix_at(st.line, s, "\\tq") && !has_prefix_at(st.line, s, "\\tqsk")) || (c1 == 'u' && has_prefix_at(st.line, s, "\\utq")) {
+            spacing = st.beaming[iu]; st.beaming[iu] = 0; st.new_beaming = 0
+            if st.debug { st.log.push_str("\nAfter beam completion:\n"); st.status(i); st.status_beam(i) }
+            break
+        }
+
+        // Non-spacing commands
+        if (c1 == 'i' || c1 == 'I' || c1 == 'u' || c1 == 'n') && (has_prefix_at(st.line, s, "\\ib") || has_prefix_at(st.line, s, "\\uib") || has_prefix_at(st.line, s, "\\Ib") || has_prefix_at(st.line, s, "\\nb") || has_prefix_at(st.line, s, "\\unb")) {
+            st.beam_initiation(s, i)
+        } else if (c1 == 't' || c1 == 'u') && (has_prefix_at(st.line, s, "\\tb") || has_prefix_at(st.line, s, "\\utb")) {
+            st.beam_termination(s, i)
+        } else if c1 == 'z' && has_prefix_at(st.line, s, "\\ztq") {
+            st.new_beaming = 0
+        } else if (c1 == 'x' || c1 == 'X') && (has_prefix_at(st.line, s, "\\xtuplet") || has_prefix_at(st.line, s, "\\xxtuplet") || has_prefix_at(st.line, s, "\\Xtuplet")) {
+            let t = s + 1
+            while t < st.line.len() && !(st.line[t] >= '0' && st.line[t] <= '9') { t += 1 }
+            st.xtuplet[iu] = parse_pos_int_at(st.line, t)
+        } else if (c1 == 't' || c1 == 'T' || c1 == 'u' || c1 == 'd') && (has_prefix_at(st.line, s, "\\triolet") || has_prefix_at(st.line, s, "\\Triolet") || has_prefix_at(st.line, s, "\\uptrio") || has_prefix_at(st.line, s, "\\downtrio") || has_prefix_at(st.line, s, "\\uptuplet") || has_prefix_at(st.line, s, "\\downtuplet")) {
+            st.xtuplet[iu] = 3
+        } else if (c1 == 'z' || c1 == 'l' || c1 == 'c') && (has_prefix_at(st.line, s, "\\zchar") || has_prefix_at(st.line, s, "\\lchar") || has_prefix_at(st.line, s, "\\cchar") || has_prefix_at(st.line, s, "\\zcn") || has_prefix_at(st.line, s, "\\lcn") || has_prefix_at(st.line, s, "\\ccn")) {
+            let .Some(t0) = find_any_byte(st.line, s + 1, " {") else {
+                st.fail("Argument expected"); return spacing
+            }
+            let t1 = st.skip_arg(t0)
+            if st.failed { return spacing }
+            let _ = st.skip_arg(t1)
+            if st.failed { return spacing }
+        } else if c1 == 't' && has_prefix_at(st.line, s, "\\tinynotesize") {
+            tinynotesize = true
+            st.appoggiatura = true
+        } else if c1 == 'p' && (has_prefix_at(st.line, s, "\\ppt") || has_prefix_at(st.line, s, "\\pppt")) {
+            doubledotted = true
+        } else if c1 == 'p' && has_prefix_at(st.line, s, "\\pt") && !has_prefix_at(st.line, s, "\\ptr") {
+            dotted = true
+        } else if c1 == 'D' && has_prefix_at(st.line, s, "\\Dqbb") {
+            st.semiauto_beam_notes[iu] = 1; st.beaming[iu] = sp(16); st.current[iu] += 8; st.nonvirtual_notes = true
+            return st.beaming[iu]
+        } else if c1 == 'D' && has_prefix_at(st.line, s, "\\Dqb") {
+            if st.debug { st.log.push_str("\nFound \\Dqb\n") }
+            st.semiauto_beam_notes[iu] = 1; st.beaming[iu] = sp(8); st.current[iu] += 7; st.nonvirtual_notes = true
+            if st.debug { st.status(i) }
+            return st.beaming[iu]
+        } else if c1 == 'T' && has_prefix_at(st.line, s, "\\Tqbb") {
+            st.semiauto_beam_notes[iu] = 2; st.beaming[iu] = sp(16); st.current[iu] += 8; st.nonvirtual_notes = true
+            return st.beaming[iu]
+        } else if c1 == 'T' && has_prefix_at(st.line, s, "\\Tqb") {
+            st.semiauto_beam_notes[iu] = 2; st.beaming[iu] = sp(8); st.current[iu] += 7; st.nonvirtual_notes = true
+            return st.beaming[iu]
+        } else if c1 == 'Q' && has_prefix_at(st.line, s, "\\Qqbb") {
+            st.semiauto_beam_notes[iu] = 3; st.beaming[iu] = sp(16); st.current[iu] += 8; st.nonvirtual_notes = true
+            return st.beaming[iu]
+        } else if c1 == 'Q' && has_prefix_at(st.line, s, "\\Qqb") {
+            st.semiauto_beam_notes[iu] = 3; st.beaming[iu] = sp(8); st.current[iu] += 7; st.nonvirtual_notes = true
+            return st.beaming[iu]
+        } else if c1 == 'r' && has_prefix_at(st.line, s, "\\rlap") {
+            let .Some(t0) = find_any_byte(st.line, s + 1, " {\\") else {
+                st.fail("Argument expected"); return spacing
+            }
+            if st.line[t0] == '\\' { s = t0 + 1 } else { s = st.skip_arg(t0) }
+            if st.failed { return spacing }
+        } else if c1 == 'H' && has_prefix_at(st.line, s, "\\Hsk") { st.update_global_skip(5) }
+        else if c1 == 'Q' && has_prefix_at(st.line, s, "\\Qsk") { st.update_global_skip(4) }
+        else if c1 == 'T' && has_prefix_at(st.line, s, "\\TQsk") { st.update_global_skip(3) }
+        else if c1 == 'H' && has_prefix_at(st.line, s, "\\HQsk") { st.update_global_skip(2) }
+        else if c1 == 'Q' && has_prefix_at(st.line, s, "\\QQsk") { st.update_global_skip(1) }
+
+        let .Some(s_next) = find_bs_amp_pipe_dol(st.line, s + 1) else {
+            st.current[iu] = st.line.len()
+            return spacing
+        }
+        s = s_next
+        if st.line[s] != '\\' {
+            st.current[iu] = s
+            if st.debug { st.log.push_str("\nAfter spacing_note:\n"); st.status(i) }
+            return spacing
+        }
+    }
+
+    if spacing < AUTOSP_MAX_SPACING { st.nonvirtual_notes = true }
+    let may_dot = doubledotted || dotted
+    if !may_dot && s + 3 < st.line.len() {
+        let dc1 = st.line[s + 1]
+        if dc1 == 'w' || dc1 == 'h' || dc1 == 'q' || dc1 == 'c' || dc1 == 'd' {
+            let lim = if s + 9 < st.line.len() { s + 9 } else { st.line.len() }
+            let k = s + 3
+            while k < lim {
+                if st.line[k] == 'p' { may_dot = true; break }
+                k += 1
+            }
+        }
+    }
+    if may_dot {
+        if doubledotted ||
+           has_prefix_at(st.line, s, "\\whpp") || has_prefix_at(st.line, s, "\\hupp") || has_prefix_at(st.line, s, "\\hlpp") ||
+           has_prefix_at(st.line, s, "\\happ") || has_prefix_at(st.line, s, "\\hspp") || has_prefix_at(st.line, s, "\\hppp") ||
+           has_prefix_at(st.line, s, "\\hpausepp") || has_prefix_at(st.line, s, "\\qupp") || has_prefix_at(st.line, s, "\\qlpp") ||
+           has_prefix_at(st.line, s, "\\qapp") || has_prefix_at(st.line, s, "\\qspp") || has_prefix_at(st.line, s, "\\qppp") ||
+           has_prefix_at(st.line, s, "\\qqspp") || has_prefix_at(st.line, s, "\\cupp") || has_prefix_at(st.line, s, "\\clpp") ||
+           has_prefix_at(st.line, s, "\\ccupp") || has_prefix_at(st.line, s, "\\cclpp") || has_prefix_at(st.line, s, "\\cccupp") ||
+           has_prefix_at(st.line, s, "\\ccclpp") || has_prefix_at(st.line, s, "\\qbpp") || has_prefix_at(st.line, s, "\\dspp") {
+            spacing = (spacing.to_f64() * 1.75).to_i32()
+        } else if dotted ||
+                  has_prefix_at(st.line, s, "\\whp") || has_prefix_at(st.line, s, "\\hup") || has_prefix_at(st.line, s, "\\hlp") ||
+                  has_prefix_at(st.line, s, "\\hap") || has_prefix_at(st.line, s, "\\hsp") || has_prefix_at(st.line, s, "\\hpp") ||
+                  has_prefix_at(st.line, s, "\\hpausep") || has_prefix_at(st.line, s, "\\qup") || has_prefix_at(st.line, s, "\\qlp") ||
+                  has_prefix_at(st.line, s, "\\qap") || has_prefix_at(st.line, s, "\\qsp") || has_prefix_at(st.line, s, "\\qqsp") ||
+                  has_prefix_at(st.line, s, "\\qpp") || has_prefix_at(st.line, s, "\\cup") || has_prefix_at(st.line, s, "\\clp") ||
+                  has_prefix_at(st.line, s, "\\ccup") || has_prefix_at(st.line, s, "\\cclp") || has_prefix_at(st.line, s, "\\cccup") ||
+                  has_prefix_at(st.line, s, "\\ccclp") || has_prefix_at(st.line, s, "\\qbp") || has_prefix_at(st.line, s, "\\dsp") {
+            spacing = (spacing.to_f64() * 1.5).to_i32()
+        }
+    }
+
+    if find_brace_bs_amp_pipe_dol(st.line, s + 1) is .Some(t) {
+        if st.line[t] == '{' {
+            st.collective[iu].clear()
+            st.collective[iu].push_bytes(st.line[s..t + 1])
+            st.current[iu] = t + 1
+            if tinynotesize { spacing = AUTOSP_APPOGG_SPACING }
+            st.cspacing[iu] = spacing
+            st.first_collective[iu] = true
+            return st.collective_note(i)
+        }
+    }
+    if tinynotesize { spacing = AUTOSP_APPOGG_SPACING }
+    st.current[iu] = find_bs_amp_pipe_dol(st.line, s + 1) ?? st.line.len()
+    if st.debug { st.log.push_str("\nAfter spacing_note:\n"); st.status(i) }
+    st.vspacing_active[iu] = false
+    spacing
+}
+
+fn AutospState.filter_output(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    let s = st.notes[iu]
+    let cur = st.current[iu]
+    while s < cur {
+        let t = match find_bs_amp_pipe_dol(st.line, s + 1) {
+            .Some(idx) => if idx > cur { cur } else { idx },
+            .None => cur,
+        }
+        let skip = false
+        if st.line[s] == '\\' && s + 1 < st.line.len() {
+            let fc = st.line[s + 1]
+            if fc == 's' { skip = has_prefix_at(st.line, s, "\\sk") }
+            else if fc == 'b' { skip = has_prefix_at(st.line, s, "\\bsk") }
+            else if fc == 'C' { skip = has_prefix_at(st.line, s, "\\Cpause") || has_prefix_at(st.line, s, "\\Cp") }
+            else if fc == 'Q' { skip = has_prefix_at(st.line, s, "\\Qsk") || has_prefix_at(st.line, s, "\\QQsk") }
+            else if fc == 'H' { skip = has_prefix_at(st.line, s, "\\HQsk") }
+            else if fc == 'T' { skip = has_prefix_at(st.line, s, "\\TQsk") || has_prefix_at(st.line, s, "\\Triolet") }
+            else if fc == 'X' { skip = has_prefix_at(st.line, s, "\\Xtuplet") }
+        }
+        if !skip {
+            let comma = std.bytes.find_byte(st.line, s, t, ',')
+            if comma >= t {
+                st.outstrings[iu].push_bytes(st.line[s..t])
+            } else {
+                let p = s
+                while p < t {
+                    while p < t && st.line[p] == ',' { p += 1 }
+                    let run_start = p
+                    while p < t && st.line[p] != ',' { p += 1 }
+                    if p > run_start { st.outstrings[iu].push_bytes(st.line[run_start..p]) }
+                }
+            }
+        }
+        s = t
+    }
+    st.notes[iu] = s
+}
+
+fn AutospState.output_notes(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    if st.debug {
+        st.log.push_str("\nEntering output_notes:\n")
+        st.status(i)
+        st.log.push_str("\nAppending ${global_skip_text(st.global_skip)} for global_skip=${st.global_skip}\n")
+    }
+    st.outstrings[iu].push_str(global_skip_text(st.global_skip))
+    if st.vspacing[iu] > 0 {
+        if st.nonvirtual_notes { st.outstrings[iu].push_str("\\sk") }
+        st.vspacing[iu] -= st.spacing
+    } else if !st.collective[iu].is_empty() {
+        if st.debug {
+            st.log.push_str("\nBefore outputting collective note:\n")
+            st.status(i); st.status_collective(i)
+        }
+        if !st.first_collective[iu] { st.outstrings[iu].push_bytes(st.collective[iu]) }
+        st.first_collective[iu] = false
+        st.filter_output(i)
+        st.outstrings[iu].push('}')
+        if st.notes[iu] < st.line.len() && st.line[st.notes[iu]] == '}' {
+            st.collective[iu].clear()
+            st.cspacing[iu] = 0
+            st.notes[iu] += 1
+        }
+        if st.notes[iu] < st.line.len() && st.line[st.notes[iu]] == '}' {
+            st.outstrings[iu].push('}')
+            st.notes[iu] += 1
+        }
+        if st.debug {
+            st.log.push_str("\nAfter outputting collective note:\n")
+            st.status(i); st.status_collective(i)
+        }
+    } else {
+        st.filter_output(i)
+    }
+    if st.debug {
+        st.log.push_str("\nAfter output_notes:\n")
+        st.status(i); st.status_spacing()
+    }
+}
+
+fn AutospState.output_rests(mut st: AutospState) {
+    st.out.push_str("\\NOTes\\sk\\en%\n\\def\\atnextbar{\\znotes")
+    if st.restbars == 1 {
+        st.out.push_str("\\centerpause")
+    } else {
+        st.out.push_str("\\centerHpause{${st.restbars}}")
+    }
+    st.out.push_str("\\en}%\n")
+    if st.changeclefs {
+        st.out.push_str("\\Changeclefs%\n")
+        st.changeclefs = false
+    }
+    if st.restbars > 1 {
+        st.out.push_str("\\advance\\barno${st.restbars - 1}%\n")
+    }
+    st.restbars = 0
+    let i: i32 = 1
+    while i <= st.nstaffs { st.bar_rest[i.to_u64()] = false; i += 1 }
+    st.out.push_str("${st.deferred_bar}%\n")
+    st.deferred_bar = ""
+}
+
+fn AutospState.initialize_notes(mut st: AutospState) {
+    if st.debug {
+        st.log.push_str("\nEntering initialize_notes\n")
+        st.status_all()
+    }
+    if st.nastaffs == 1 && st.spacing != AUTOSP_MAX_SPACING && st.restbars > 0 {
+        st.output_rests()
+    }
+    st.oldspacing_staff = st.spacing_staff
+
+    let cmd = if st.spacing == AUTOSP_MAX_SPACING { "\\znotes" }
+        else if st.spacing == sp(1) + sp(2) || st.spacing == sp(1) + sp(2) + sp(4) { "\\vnotes9.52\\elemskip" }
+        else if st.spacing == sp(1) { "\\NOTEs" }
+        else if st.spacing == sp(2) + sp(4) + sp(8) { "\\vnotes6.95\\elemskip" }
+        else if st.spacing == sp(2) + sp(4) { "\\NOTesp" }
+        else if st.spacing == sp(2) { "\\NOTes" }
+        else if st.spacing == sp(4) + sp(8) { "\\NOtesp" }
+        else if st.spacing == sp(4) + sp(8) + sp(16) { "\\vnotes4.95\\elemskip" }
+        else if st.spacing == sp(4) { "\\NOtes" }
+        else if st.spacing == sp(8) + sp(16) { "\\Notesp" }
+        else if st.spacing == sp(8) + sp(16) + sp(32) { "\\vnotes3.95\\elemskip" }
+        else if st.spacing == sp(8) { "\\Notes" }
+        else if st.spacing == sp(16) + sp(32) + sp(64) { "\\vnotes2.95\\elemskip" }
+        else if st.spacing == sp(16) + sp(32) { "\\notesp" }
+        else if st.spacing == sp(16) || st.spacing == sp(32) + sp(64) || st.spacing == sp(32) + sp(64) + sp(128) { "\\notes" }
+        else if st.spacing == sp(32) || st.spacing == sp(64) + sp(128) || st.spacing == sp(64) + sp(128) + sp(256) { "\\nnotes" }
+        else if st.spacing == sp(64) { "\\nnnotes" }
+        else if st.spacing == AUTOSP_APPOGG_SPACING { "\\vnotes1.45\\elemskip" }
+        else { "" }
+    if cmd.is_empty() {
+        st.stdout_extra.push_str("Error on line ${st.lineno}: spacing ${fmt_ps(st.spacing)} not recognized.\n")
+        st.failed = true
+        return
+    }
+    st.out.push_str(cmd)
+    if st.debug {
+        st.log.push_str("\noutputting \\Notes command for spacing=${fmt_ps(st.spacing)}.\n")
+        st.status_all()
+    }
+    let i: i32 = 1
+    while i <= st.nstaffs {
+        if st.active[i.to_u64()] { st.outstrings[i.to_u64()].clear() }
+        i += 1
+    }
+}
+
+fn AutospState.emit_transform_outstrings(mut st: AutospState, with_filter_and_hqsk: bool) {
+    if !st.transform_notes_defined {
+        let idx: i32 = 1
+        let i: i32 = 1
+        while i <= st.ninstr {
+            let ns = st.staffs[i.to_u64()]
+            let j: i32 = 1
+            while j <= ns {
+                if with_filter_and_hqsk && st.spacing == AUTOSP_MAX_SPACING {
+                    st.filter_output(idx)
+                }
+                st.out.push_bytes(st.outstrings[idx.to_u64()])
+                if st.debug {
+                    st.log.push_str("\noutputting ")
+                    st.log.push_bytes(st.outstrings[idx.to_u64()])
+                    st.log.push_str(" from outstrings[$idx].\n")
+                }
+                st.outstrings[idx.to_u64()].clear()
+                if with_filter_and_hqsk && st.spacing < AUTOSP_MAX_SPACING && st.spacing > 2 * st.old_spacing {
+                    st.out.push_str("\\hqsk")
+                    if st.debug { st.log.push_str("\nExtra half-notehead space before longer notes.\n") }
+                }
+                if j < ns {
+                    st.out.push('|')
+                } else if i < st.ninstr {
+                    st.out.push('&')
+                }
+                idx += 1
+                j += 1
+            }
+            i += 1
+        }
+        return
+    }
+    let tb: [u8] = st.transform_notes2
+    let t: u64 = 0
+    while t < tb.len {
+        let s = std.bytes.find_byte(tb, t, tb.len, '#')
+        if s >= tb.len { break }
+        st.out.push_bytes(tb[t..s])
+        t = s + 1
+        let idx = parse_pos_int_at(tb, t) - 1
+        t += 1
+        if with_filter_and_hqsk && st.spacing == AUTOSP_MAX_SPACING {
+            st.filter_output(idx)
+        }
+        st.out.push_bytes(st.outstrings[idx.to_u64()])
+        if st.debug {
+            st.log.push_str("\noutputting ")
+            st.log.push_bytes(st.outstrings[idx.to_u64()])
+            st.log.push_str(" from outstrings[$idx].\n")
+        }
+        st.outstrings[idx.to_u64()].clear()
+        if with_filter_and_hqsk && st.spacing < AUTOSP_MAX_SPACING && st.spacing > 2 * st.old_spacing {
+            st.out.push_str("\\hqsk")
+            if st.debug { st.log.push_str("\nExtra half-notehead space before longer notes.\n") }
+        }
+        if t < tb.len {
+            st.out.push(tb[t])
+            t += 1
+        }
+    }
+}
+
+fn AutospState.terminate_notes(mut st: AutospState) {
+    if st.debug {
+        st.log.push_str("\nEntering terminate_notes:\n")
+        st.status_all()
+    }
+    st.emit_transform_outstrings(true)
+    if st.spacing == AUTOSP_MAX_SPACING && st.old_spacing < sp(8) {
+        st.out.push_str("\\hqsk")
+        if st.debug { st.log.push_str("\nExtra half-notehead space before \\en.\n") }
+    }
+    st.out.push_str("\\en")
+    if st.debug {
+        st.log.push_str("\noutputting \\en\n\nAfter terminate_notes:\n")
+        st.status_all()
+    }
+}
+
+fn AutospState.save_state(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    st.beamingi = st.beaming[iu]
+    st.currenti = st.current[iu]
+    st.cspacingi = st.cspacing[iu]
+    st.vspacingi = st.vspacing[iu]
+    st.first_collectivei = st.first_collective[iu]
+    st.collectivei = st.collective[iu].clone()
+}
+
+fn AutospState.restore_state(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    st.beaming[iu] = st.beamingi
+    st.current[iu] = st.currenti
+    st.cspacing[iu] = st.cspacingi
+    st.vspacing[iu] = st.vspacingi
+    st.first_collective[iu] = st.first_collectivei
+    st.collective[iu] = st.collectivei.clone()
+}
+
+fn AutospState.pseudo_output_notes(mut st: AutospState, i: i32) {
+    let iu = i.to_u64()
+    if st.vspacing[iu] > 0 {
+        st.vspacing[iu] -= st.spacing
+    } else if !st.collective[iu].is_empty() {
+        st.first_collective[iu] = false
+        if st.current[iu] < st.line.len() && st.line[st.current[iu]] == '}' {
+            st.collective[iu].clear()
+            st.current[iu] += 1
+        }
+    }
+}
+
+fn AutospState.process_xtuplet(mut st: AutospState) {
+    if st.debug {
+        st.log.push_str("\nEntering process_xtuplet:\n")
+        let i: i32 = 1
+        while i <= st.nstaffs { st.log.push_str("i=$i xtuplet[i]=${st.xtuplet[i.to_u64()]}\n"); i += 1 }
+    }
+    if st.old_spacing < AUTOSP_MAX_SPACING {
+        if st.debug { st.log.push_str("Terminate current notes command:\n") }
+        st.emit_transform_outstrings(false)
+        st.out.push_str("\\en")
+        if st.debug {
+            st.log.push_str("\\en\nAfter termination of notes command:\n")
+            st.status_all()
+        }
+    }
+    if st.debug { st.log.push_str("\nDetermine xtuplet duration:\n") }
+    let xi: i32 = 0
+    let xspacing = AUTOSP_MAX_SPACING
+    let i: i32 = 1
+    while i <= st.nstaffs {
+        if st.xtuplet[i.to_u64()] > 1 {
+            xi = i
+            st.save_state(xi)
+            st.pseudo_output_notes(xi)
+            xspacing = st.spacings[xi.to_u64()]
+            while xspacing % st.xtuplet[xi.to_u64()] != 0 {
+                xspacing += st.spacing_note(xi)
+                if st.failed { return }
+                st.pseudo_output_notes(xi)
+                if xspacing >= AUTOSP_MAX_SPACING {
+                    st.fail("Can't determine xtuplet duration.")
+                    return
+                }
+            }
+            st.restore_state(xi)
+            break
+        }
+        i += 1
+    }
+    if st.debug {
+        st.log.push_str("\nxspacing=${fmt_ps(xspacing)}\n")
+        st.log.push_str("xi=$xi  xtuplet[xi]=${st.xtuplet[xi.to_u64()]}\n")
+    }
+    let xval = st.xtuplet[xi.to_u64()]
+    let normalized_xspacing = (xspacing / xval) * (xval - 1)
+    if st.debug { st.log.push_str("normalized_xspacing=${fmt_ps(normalized_xspacing)}\n") }
+    st.spacing = xspacing / xval
+    if st.debug { st.log.push_str("\nDetermine minimal spacing over all active staffs:\n") }
+    i = 1
+    while i <= st.nstaffs {
+        let iu = i.to_u64()
+        if st.active[iu] && st.xtuplet[iu] == 1 {
+            st.save_state(i)
+            st.pseudo_output_notes(i)
+            let xsp = st.spacings[iu]
+            if st.spacings[iu] < st.spacing { st.spacing = st.spacings[iu] }
+            while xsp < normalized_xspacing {
+                let spi = st.spacing_note(i)
+                if st.failed { return }
+                st.pseudo_output_notes(i)
+                xsp += spi
+                if spi < st.spacing {
+                    st.spacing = spi
+                    if st.debug { st.log.push_str("for i=$i  spi=${fmt_ps(spi)}\n") }
+                }
+            }
+            st.restore_state(i)
+        }
+        i += 1
+    }
+    if st.debug {
+        st.log.push_str("\nxspacing=${fmt_ps(st.spacing)}\n\nCreate a new notes command for the xtuplet:\n")
+    }
+    st.initialize_notes()
+    if st.failed { return }
+
+    if st.debug { st.log.push_str("\nProcess non-xtuplet staffs:\n") }
+    i = 1
+    while i <= st.nstaffs { st.vspacing[i.to_u64()] = 0; i += 1 }
+    let xsp: i32 = 0
+    loop {
+        i = 1
+        while i <= st.nstaffs {
+            let iu = i.to_u64()
+            if st.active[iu] && st.xtuplet[iu] == 1 { st.output_notes(i) }
+            i += 1
+        }
+        xsp += st.spacing
+        i = 1
+        while i <= st.nstaffs {
+            let iu = i.to_u64()
+            if st.active[iu] && st.xtuplet[iu] == 1 && st.spacings[iu] != 0 && st.spacings[iu] != st.spacing && st.vspacing[iu] == 0 {
+                st.vspacing[iu] = st.spacings[iu] - st.spacing
+            }
+            i += 1
+        }
+        if xsp >= normalized_xspacing { break }
+        st.global_skip = 0
+        i = 1
+        while i <= st.nstaffs {
+            let iu = i.to_u64()
+            if st.active[iu] && st.xtuplet[iu] == 1 {
+                st.spacings[iu] = st.spacing_note(i)
+                if st.failed { return }
+            }
+            i += 1
+        }
+    }
+    if st.debug {
+        st.log.push_str("\nAfter processing non-xtuplet staffs:\n")
+        st.status_all()
+        st.log.push_str("Generate \\multnoteskip factors.\nxi=$xi xtuplet[xi]=$xval\n")
+    }
+    let m1 = fmt_f3((xval - 1).to_f64() / xval.to_f64())
+    i = 1
+    while i <= st.nstaffs {
+        let iu = i.to_u64()
+        if st.xtuplet[iu] > 1 {
+            st.outstrings[iu].push_str("\\multnoteskip{$m1}")
+            if st.debug {
+                st.log.push_str("\noutstrings[$i]=")
+                st.note_seg_bytes_log(st.outstrings[iu])
+            }
+        }
+        i += 1
+    }
+    if st.debug { st.log.push_str("\nRe-process xtuplet staffs:\n") }
+    i = 1
+    while i <= st.nstaffs {
+        let iu = i.to_u64()
+        if st.xtuplet[iu] > 1 {
+            let xsp2: i32 = 0
+            loop {
+                st.output_notes(i)
+                xsp2 += st.spacing
+                if st.spacings[iu] != st.spacing && st.vspacing[iu] == 0 {
+                    st.vspacing[iu] = st.spacings[iu] - st.spacing
+                }
+                if xsp2 >= xspacing { break }
+                st.global_skip = 0
+                st.spacings[iu] = st.spacing_note(i)
+                if st.failed { return }
+            }
+        }
+        i += 1
+    }
+    if st.debug {
+        st.log.push_str("Restore \\multnoteskip factors.\nxi=$xi xtuplet[xi]=$xval\n")
+    }
+    let m2 = fmt_f3(xval.to_f64() / (xval - 1).to_f64())
+    i = 1
+    while i <= st.nstaffs {
+        let iu = i.to_u64()
+        if st.xtuplet[iu] > 1 {
+            st.outstrings[iu].push_str("\\multnoteskip{$m2}")
+            st.xtuplet[iu] = 1
+        }
+        i += 1
+    }
+    st.nonvirtual_notes = true
+    if st.debug {
+        st.log.push_str("\nAfter process_xtuplet:\n")
+        st.status_all()
+    }
+}
+
+fn AutospState.process_appogg(mut st: AutospState) {
+    if st.debug {
+        st.log.push_str("\nEntering process_appogg:\n")
+        st.status_all()
+    }
+    if st.old_spacing < AUTOSP_MAX_SPACING {
+        if st.debug { st.log.push_str("Terminate current notes command:\n") }
+        st.emit_transform_outstrings(false)
+        st.out.push_str("\\en")
+        if st.debug {
+            st.log.push_str("\\en\nAfter termination of notes command:\n")
+            st.status_all()
+        }
+    }
+    if st.debug { st.log.push_str("\nCreate a new notes command for the appoggiatura:\n") }
+    st.spacing = AUTOSP_APPOGG_SPACING
+    st.initialize_notes()
+    if st.failed { return }
+    st.spacing = AUTOSP_MAX_SPACING
+    let i: i32 = 1
+    while i <= st.nstaffs {
+        let iu = i.to_u64()
+        if st.active[iu] {
+            if st.spacings[iu] == AUTOSP_APPOGG_SPACING {
+                st.output_notes(i)
+                st.spacings[iu] = st.spacing_note(i)
+                if st.failed { return }
+            }
+            if st.spacings[iu] < st.spacing { st.spacing = st.spacings[iu] }
+        }
+        i += 1
+    }
+    st.appoggiatura = false
+    st.nonvirtual_notes = true
+    st.old_spacing = AUTOSP_APPOGG_SPACING
+    if st.debug {
+        st.log.push_str("\nAfter process_appogg:\n")
+        st.status_all()
+    }
+}
+
+fn AutospState.generate_notes(mut st: AutospState) {
+    loop {
+        st.old_spacing = st.spacing
+        st.spacing = AUTOSP_MAX_SPACING
+        st.spacing_staff = 0
+        st.global_skip = 0
+        st.nonvirtual_notes = false
+        if st.debug {
+            st.log.push_str("\nIn generate_notes:\n")
+            st.status_all()
+        }
+        let i: i32 = 1
+        while i <= st.nstaffs {
+            let iu = i.to_u64()
+            if st.active[iu] {
+                st.spacings[iu] = st.spacing_note(i)
+                if st.failed { return }
+                if st.spacings[iu] < st.spacing {
+                    st.spacing = st.spacings[iu]
+                    st.spacing_staff = i
+                } else if st.spacings[iu] == st.spacing &&
+                          (st.vspacing[st.spacing_staff.to_u64()] > 0 ||
+                           st.instr_numsize[st.staff_instr[iu].to_u64()] > st.instr_numsize[st.staff_instr[st.spacing_staff.to_u64()].to_u64()]) {
+                    st.spacing_staff = i
+                }
+            }
+            i += 1
+        }
+        if st.appoggiatura {
+            st.process_appogg()
+            if st.failed { return }
+        }
+        let xtuplet_flag = false
+        i = 1
+        while i <= st.nstaffs {
+            if st.xtuplet[i.to_u64()] > 1 { xtuplet_flag = true }
+            i += 1
+        }
+        if xtuplet_flag {
+            st.process_xtuplet()
+            if st.failed { return }
+            continue
+        }
+        if st.spacing != st.old_spacing || st.spacing == AUTOSP_MAX_SPACING || st.spacing_staff != st.oldspacing_staff {
+            if st.old_spacing < AUTOSP_MAX_SPACING { st.terminate_notes() }
+            if st.spacing == AUTOSP_MAX_SPACING || !st.nonvirtual_notes {
+                if st.debug {
+                    st.log.push_str("\nAfter generate_notes:\n")
+                    st.status_all()
+                }
+                return
+            }
+            if st.old_spacing < AUTOSP_MAX_SPACING { st.out.push('\n') }
+            st.initialize_notes()
+            if st.failed { return }
+        }
+        i = 1
+        while i <= st.nstaffs {
+            if st.active[i.to_u64()] { st.output_notes(i) }
+            i += 1
+        }
+        i = 1
+        while i <= st.nstaffs {
+            let iu = i.to_u64()
+            if st.active[iu] && st.spacings[iu] != AUTOSP_MAX_SPACING && st.spacings[iu] != st.spacing && st.vspacing[iu] == 0 {
+                st.vspacing[iu] = st.spacings[iu] - st.spacing
+                st.vspacing_active[iu] = true
+                if st.debug {
+                    st.log.push_str("\nAfter vspacing initialization:\n")
+                    st.status(i)
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fn AutospState.analyze_notes(mut st: AutospState, ln_in: u64) -> u64 {
+    let instr: i32 = 1
+    let newlines: i32 = 0
+    let s = ln_in + 1
+    while s < st.line.len() && is_ascii_alpha(st.line[s]) { s += 1 }
+    let t: u64 = 0
+    loop {
+        if find_en(st.line, s) is .Some(found) {
+            t = found
+            break
+        }
+        let .Some(new_line) = st.lines.next_line() else {
+            st.fail("Unexpected EOF.")
+            return st.line.len()
+        }
+        if new_line.len() >= AUTOSP_LINE_LEN - 1 {
+            st.fail("Line too long.")
+            return st.line.len()
+        }
+        let nl_start: u64 = 0
+        while nl_start < new_line.len() && new_line[nl_start] == ' ' { nl_start += 1 }
+        let .Some(cut) = find_any_byte(st.line, s, "\n%") else {
+            st.fail("Missing EOL.")
+            return st.line.len()
+        }
+        let end_keep = cut
+        if st.line[cut] == '\n' {
+            st.line[cut] = ' '
+            end_keep = cut + 1
+        }
+        while st.line.len() > end_keep { let _ = st.line.pop() ?? 0 }
+        if st.line.len() + (new_line.len() - nl_start) >= AUTOSP_LINE_LEN {
+            st.fail("Line too long.")
+            return st.line.len()
+        }
+        st.line.push_bytes(new_line[nl_start..])
+        newlines += 1
+    }
+    let next_ln = if has_prefix_at(st.line, t, "\\enotes") { t + 7 } else { t + 3 }
+    st.line[t] = '$'
+    let i: i32 = 1
+    while i <= st.nstaffs {
+        let iu = i.to_u64()
+        while s < st.line.len() && st.line[s] == ' ' { s += 1 }
+        if st.active[iu] {
+            st.notes[iu] = s
+            st.current[iu] = s
+        }
+        let .Some(tt) = find_any_byte(st.line, s, "|&$") else {
+            st.fail("can't parse note-spacing command.")
+            return st.line.len()
+        }
+        s = tt
+        st.terminator[iu] = st.line[s]
+        st.staff_instr[iu] = instr
+        if st.terminator[iu] == '&' { instr += 1 }
+        if st.line[s] != '$' { s += 1 }
+        i += 1
+    }
+    st.lineno += newlines
+
+    st.spacing = AUTOSP_MAX_SPACING
+    st.old_spacing = AUTOSP_MAX_SPACING
+    st.appoggiatura = false
+    st.global_skip = 0
+    i = 1
+    while i <= st.nstaffs {
+        let iu = i.to_u64()
+        if st.active[iu] {
+            st.outstrings[iu].clear()
+            st.vspacing[iu] = 0
+            st.vspacing_active[iu] = false
+            st.collective[iu].clear()
+            st.cspacing[iu] = AUTOSP_MAX_SPACING
+            st.first_collective[iu] = false
+            st.xtuplet[iu] = 1
+        }
+        i += 1
+    }
+    if st.debug {
+        st.log.push_str("\nAfter analyze_notes:\n")
+        st.status_all()
+    }
+    next_ln
+}
+
+fn AutospState.checkc(mut st: AutospState, at: u64, expected: u8) -> bool {
+    let found: u8 = if at < st.line.len() { st.line[at] } else { 0 }
+    if found != expected {
+        let es = ""
+        std.text.push_scalar(mut es, expected.to_u32())
+        st.stdout_extra.push_str("Error on line ${st.lineno}: Expected $es but found ${found.to_i32()}:\n")
+        st.stdout_extra.push_bytes(st.line)
+        st.stdout_extra.push('\n')
+        st.failed = true
+        return false
+    }
+    true
+}
+
+fn AutospState.checkn(mut st: AutospState, at: u64) -> bool {
+    let found: u8 = if at < st.line.len() { st.line[at] } else { 0 }
+    if !(found >= '0' && found <= '9') {
+        let fs = ""
+        std.text.push_scalar(mut fs, found.to_u32())
+        st.stdout_extra.push_str("Error on line ${st.lineno}: Expected digit but found $fs:\n")
+        st.stdout_extra.push_bytes(st.line)
+        st.stdout_extra.push('\n')
+        st.failed = true
+        return false
+    }
+    true
+}
+
+fn AutospState.make_default_transform(mut st: AutospState) {
+    if !st.transform_notes_defined {
+        st.nstaffs = 1
+        let tn = "#2"
+        let j: i32 = 2
+        while j <= st.staffs[1] {
+            st.nstaffs += 1
+            tn = "$tn|#${st.nstaffs + 1}"
+            st.active[st.nstaffs.to_u64()] = true
+            j += 1
+        }
+        let i: i32 = 2
+        while i <= st.ninstr {
+            st.nstaffs += 1
+            tn = "$tn&#${st.nstaffs + 1}"
+            let j2: i32 = 2
+            while j2 <= st.staffs[i.to_u64()] {
+                st.nstaffs += 1
+                tn = "$tn|#${st.nstaffs + 1}"
+                st.active[st.nstaffs.to_u64()] = true
+                j2 += 1
+            }
+            i += 1
+        }
+        st.transform_notes2 = tn
+        st.nastaffs = st.nstaffs
+        if st.debug { st.log.push_str("default TransformNotes2=${st.transform_notes2}\n") }
+    }
+}
+
+fn AutospState.emit_transformed_notes(mut st: AutospState) {
+    let tb: [u8] = st.transform_notes2
+    let t: u64 = 0
+    while t < tb.len {
+        let s = std.bytes.find_byte(tb, t, tb.len, '#')
+        if s >= tb.len { break }
+        st.out.push_bytes(tb[t..s])
+        t = s + 1
+        let nstaff = parse_pos_int_at(tb, t) - 1
+        t += 1
+        let p = st.notes[nstaff.to_u64()]
+        while p < st.line.len() && st.line[p] != '&' && st.line[p] != '|' && st.line[p] != '$' {
+            st.out.push(st.line[p])
+            p += 1
+        }
+        if t < tb.len {
+            st.out.push(tb[t])
+            t += 1
+        }
+    }
+}
+
+fn AutospState.process_command(mut st: AutospState, ln_in: u64) -> u64 {
+    let ln = ln_in
+    if st.debug {
+        st.log.push_str("\nProcessing command:")
+        st.log.push_bytes(st.line[ln..])
+        st.log.push('\n')
+    }
+    let c1: u8 = if ln + 1 < st.line.len() && st.line[ln] == '\\' { st.line[ln + 1] } else { 0 }
+    if c1 == 'a' && has_prefix_at(st.line, ln, "\\an") {
+        if st.debug {
+            st.log.push_str("\nProcessing ")
+            st.log.push_bytes(st.line[ln..])
+            st.log.push_str("lineno=${st.lineno}\n")
+        }
+        let ln2 = st.analyze_notes(ln)
+        if st.failed { return st.line.len() }
+        if st.debug {
+            st.log.push_str("\nBefore generate_notes *ln=")
+            st.log.push_bytes(st.line[ln2..])
+            st.log.push('\n')
+        }
+        st.generate_notes()
+        if st.failed { return st.line.len() }
+        if st.debug {
+            st.log.push_str("\nAfter generate_notes *ln=")
+            st.log.push_bytes(st.line[ln2..])
+            st.log.push('\n')
+        }
+        let t = find_pct_bs_nl(st.line, ln2) ?? st.line.len()
+        if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+        return t
+    }
+    if c1 == 'i' && has_prefix_at(st.line, ln, "\\instrumentnumber") {
+        let .Some(s) = find_any_byte(st.line, ln, "123456789") else {
+            st.fail("\\instrumentnumber command unreadable."); return st.line.len()
+        }
+        st.ninstr = parse_pos_int_at(st.line, s)
+        st.out.push_bytes(st.line[ln..s + 1])
+        ln = s + 1
+        c1 = if ln + 1 < st.line.len() && st.line[ln] == '\\' { st.line[ln + 1] } else { 0 }
+    }
+
+    if (c1 == 'b' && has_prefix_at(st.line, ln, "\\bar") && !has_prefix_at(st.line, ln, "\\barno")) || (c1 == 'd' && has_prefix_at(st.line, ln, "\\doublebar")) {
+        if st.debug { st.log.push_str("Processing \\bar") }
+        let atnextbar = false
+        let i: i32 = 1
+        while i <= st.nstaffs {
+            if st.active[i.to_u64()] && st.bar_rest[i.to_u64()] { atnextbar = true; break }
+            i += 1
+        }
+        let next_ln: u64 = 0
+        if st.nastaffs == 1 && atnextbar {
+            st.restbars += 1
+            st.deferred_bar = "\\bar"
+            if st.debug { st.log.push_str("\nrestbars increased to ${st.restbars}\n") }
+            i = 1
+            while i <= st.nstaffs { st.bar_rest[i.to_u64()] = false; i += 1 }
+            let t = find_bs_nl(st.line, ln + 4) ?? st.line.len()
+            if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+            next_ln = t
+        } else {
+            if atnextbar {
+                if st.debug { st.log.push_str("Processing atnextbar") }
+                st.out.push_str("\\def\\atnextbar{\\znotes")
+                let tb: [u8] = st.transform_notes2
+                let t: u64 = 0
+                while t < tb.len {
+                    let s = std.bytes.find_byte(tb, t, tb.len, '#')
+                    if s >= tb.len { break }
+                    st.out.push_bytes(tb[t..s])
+                    t = s + 1
+                    let idx = parse_pos_int_at(tb, t) - 1
+                    t += 1
+                    if st.active[idx.to_u64()] {
+                        if st.bar_rest[idx.to_u64()] { st.out.push_str("\\centerpause") }
+                        st.bar_rest[idx.to_u64()] = false
+                    }
+                    if t < tb.len { st.out.push(tb[t]); t += 1 }
+                }
+                st.out.push_str("\\en}%\n")
+            }
+            if st.changeclefs {
+                st.out.push_str("\\Changeclefs%\n")
+                st.changeclefs = false
+            }
+            let t = find_pct_bs_nl(st.line, ln + 1) ?? st.line.len()
+            st.out.push_bytes(st.line[ln..t])
+            if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+            next_ln = t
+        }
+        if st.debug {
+            st.log.push_str("\nAfter \\bar processing, *ln=")
+            st.log.push_bytes(st.line[next_ln..])
+            st.log.push('\n')
+        }
+        return next_ln
+    }
+
+    if c1 == 'd' && has_prefix_at(st.line, ln, "\\def\\nbinstrument") {
+        let .Some(s) = find_any_byte(st.line, ln, "123456789") else {
+            st.fail("\\def\\nbinstrument command unreadable."); return st.line.len()
+        }
+        st.ninstr = parse_pos_int_at(st.line, s)
+        st.out.push_bytes(st.line[ln..s + 1])
+        return s + 1
+    } else if has_prefix_at(st.line, ln, "\\setstaffs") {
+        let .Some(s1) = find_any_byte(st.line, ln, "123456789") else {
+            st.fail("\\setstaffs command unreadable."); return st.line.len()
+        }
+        let n = (st.line[s1] - '0').to_i32()
+        let .Some(s2) = find_any_byte(st.line, s1 + 1, "123456789") else {
+            st.fail("\\setstaffs command unreadable."); return st.line.len()
+        }
+        let p = (st.line[s2] - '0').to_i32()
+        st.staffs[n.to_u64()] = p
+        st.out.push_bytes(st.line[ln..s2 + 1])
+        return s2 + 1
+    } else if has_prefix_at(st.line, ln, "\\setsize") {
+        let .Some(s0) = find_any_byte(st.line, ln, "123456789") else {
+            st.fail("\\setsize command unreadable."); return st.line.len()
+        }
+        let n = (st.line[s0] - '0').to_i32()
+        let s = s0 + 1
+        if s < st.line.len() && st.line[s] == '}' { s += 1 }
+        if s < st.line.len() && st.line[s] == '{' { s += 1 }
+        let .Some(t) = find_any_byte(st.line, s, " }\n") else {
+            st.fail("\\setsize command unreadable."); return st.line.len()
+        }
+        let sz = std.text.from_utf8_lossy(st.line[s..t])
+        st.instrument_size[n.to_u64()] = sz.clone()
+        if st.debug { st.log.push_str("instrument_size[$n] = $sz\n") }
+        if sz.starts_with("\\normalvalue") { st.instr_numsize[n.to_u64()] = 1.0 }
+        else if sz.starts_with("\\smallvalue") { st.instr_numsize[n.to_u64()] = 0.8 }
+        else if sz.starts_with("\\tinyvalue") { st.instr_numsize[n.to_u64()] = 0.64 }
+        else if sz.starts_with("\\largevalue") { st.instr_numsize[n.to_u64()] = 1.2 }
+        else if sz.starts_with("\\Largevalue") { st.instr_numsize[n.to_u64()] = 1.44 }
+        let end_out = if t < st.line.len() { t + 1 } else { st.line.len() }
+        st.out.push_bytes(st.line[ln..end_out])
+        return end_out
+    } else if has_prefix_at(st.line, ln, "\\startpiece") {
+        st.make_default_transform()
+        if st.nstaffs == 1 { st.out.push_str("\\nostartrule\n") }
+        if st.debug {
+            st.log.push_str("ninstr=${st.ninstr} nstaffs=${st.nstaffs} nastaffs=${st.nastaffs}\n")
+            let j: i32 = 1
+            while j <= st.nstaffs { st.log.push_str("active[$j]=${if st.active[j.to_u64()] { "1" } else { "0" }}\n"); j += 1 }
+        }
+        st.out.push_str("\\startpiece")
+        return find_any_byte(st.line, ln + 1, "\\%\n") ?? st.line.len()
+    } else if has_prefix_at(st.line, ln, "\\startextract") {
+        st.make_default_transform()
+        if st.nstaffs == 1 { st.out.push_str("\\nostartrule\n") }
+        st.out.push_str("\\startextract")
+        return find_any_byte(st.line, ln + 1, "\\%\n") ?? st.line.len()
+    } else if has_prefix_at(st.line, ln, "\\TransformNotes") {
+        let s = ln + 16
+        st.ninstr = 0
+        st.nstaffs = 0
+        loop {
+            st.ninstr += 1
+            st.nstaffs += 1
+            st.staffs[st.ninstr.to_u64()] = 1
+            if !st.checkc(s, '#') { return st.line.len() }; s += 1
+            if !st.checkn(s) { return st.line.len() }; s += 1
+            while s < st.line.len() && st.line[s] == '|' {
+                st.staffs[st.ninstr.to_u64()] += 1
+                st.nstaffs += 1
+                s += 1
+                if !st.checkc(s, '#') { return st.line.len() }; s += 1
+                if !st.checkn(s) { return st.line.len() }; s += 1
+            }
+            if s >= st.line.len() || st.line[s] != '&' { break }
+            s += 1
+        }
+        if !st.checkc(s, '}') { return st.line.len() }; s += 1
+        let lb = std.bytes.find_byte(st.line, s, st.line.len(), '{')
+        if lb >= st.line.len() { st.fail("Can't parse \\TransformNotes"); return st.line.len() }
+        let s_start = lb + 1
+        let rb = std.bytes.find_byte(st.line, s_start, st.line.len(), '}')
+        if rb >= st.line.len() { st.fail("Can't parse \\TransformNotes"); return st.line.len() }
+        st.transform_notes2 = std.text.from_utf8_lossy(st.line[s_start..rb])
+        st.transform_notes_defined = true
+        if st.debug { st.log.push_str("defined TransformNotes2=${st.transform_notes2}\n") }
+
+        let i: i32 = 1
+        while i <= st.nstaffs { st.active[i.to_u64()] = false; i += 1 }
+        st.nastaffs = 0
+        let tb: [u8] = st.transform_notes2
+        let tp = find_any_byte(tb, 0, "#}")
+        let .Some(t0) = tp else {
+            st.fail("Can't parse second argument of \\TransformNotes"); return st.line.len()
+        }
+        let ti = t0
+        while ti < tb.len && tb[ti] == '#' {
+            let num = parse_pos_int_at(tb, ti + 1)
+            if num <= 0 { st.fail("sscanf for argument number fails"); return st.line.len() }
+            st.active[(num - 1).to_u64()] = true
+            st.nastaffs += 1
+            match find_any_byte(tb, ti + 1, "#}") {
+                .Some(nxt) => { ti = nxt },
+                .None => break,
+            }
+        }
+        if st.debug {
+            st.log.push_str("ninstr=${st.ninstr} nstaffs=${st.nstaffs} nastaffs=${st.nastaffs}\n")
+            let j: i32 = 1
+            while j <= st.nstaffs { st.log.push_str("active[$j]=${if st.active[j.to_u64()] { "1" } else { "0" }}\n"); j += 1 }
+        }
+        st.out.push('%')
+        st.out.push_bytes(st.line[ln..rb + 1])
+        return rb + 1
+    } else if has_prefix_at(st.line, ln, "\\def\\atnextbar{\\znotes") {
+        let ln2 = st.analyze_notes(ln + 15)
+        if st.failed { return st.line.len() }
+        let centerpause = false
+        let i: i32 = 1
+        while i <= st.nstaffs {
+            let iu = i.to_u64()
+            if st.active[iu] {
+                let t_end = find_any_byte(st.line, st.notes[iu], "&|$") ?? st.line.len()
+                if find_substr(st.line, st.notes[iu], "\\centerpause") is .Some(cp) {
+                    if cp < t_end && st.nastaffs == 1 {
+                        st.bar_rest[iu] = true
+                        centerpause = true
+                    }
+                }
+                break
+            }
+            i += 1
+        }
+        if !centerpause {
+            st.out.push_str("\\def\\atnextbar{\\znotes")
+            st.emit_transformed_notes()
+            st.out.push_str("\\en}%\n")
+        }
+        let rb = std.bytes.find_byte(st.line, ln2, st.line.len(), '}')
+        if rb >= st.line.len() { st.fail("Can't find }."); return st.line.len() }
+        return find_any_byte(st.line, rb + 1, "%\\") ?? st.line.len()
+    } else if c1 == 'd' && has_prefix_at(st.line, ln, "\\def") {
+        st.out.push_bytes(st.line[ln..])
+        return st.line.len()
+    } else if (c1 == 'n' || c1 == 'N' || c1 == 'z') && (
+              has_prefix_at(st.line, ln, "\\nnnotes") ||
+              has_prefix_at(st.line, ln, "\\nnotes") ||
+              has_prefix_at(st.line, ln, "\\notes") ||
+              has_prefix_at(st.line, ln, "\\Notes") ||
+              has_prefix_at(st.line, ln, "\\NOtes") ||
+              has_prefix_at(st.line, ln, "\\NOTes") ||
+              has_prefix_at(st.line, ln, "\\NOTEs") ||
+              has_prefix_at(st.line, ln, "\\znotes")) {
+        if st.debug {
+            st.log.push_str("\nProcessing ")
+            st.log.push_bytes(st.line[ln..])
+            st.log.push_str("lineno=${st.lineno}\n")
+        }
+        if st.nastaffs == 1 && st.restbars > 0 { st.output_rests() }
+        let t_cmd = ln + 1
+        while t_cmd < st.line.len() && is_ascii_alpha(st.line[t_cmd]) { t_cmd += 1 }
+        st.out.push_bytes(st.line[ln..t_cmd])
+        let ln2 = st.analyze_notes(ln)
+        if st.failed { return st.line.len() }
+        st.emit_transformed_notes()
+        st.out.push_str("\\en\n")
+        let t = find_pct_bs_nl(st.line, ln2) ?? st.line.len()
+        if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+        return t
+    } else if c1 == 'v' && has_prefix_at(st.line, ln, "\\vnotes") {
+        if st.debug {
+            st.log.push_str("\nProcessing ")
+            st.log.push_bytes(st.line[ln..])
+            st.log.push_str("lineno=${st.lineno}\n")
+        }
+        let bs = std.bytes.find_byte(st.line, ln + 1, st.line.len(), '\\')
+        let t_end = if bs + 9 <= st.line.len() { bs + 9 } else { st.line.len() }
+        st.out.push_bytes(st.line[ln..t_end])
+        let ln2 = st.analyze_notes(bs)
+        if st.failed { return st.line.len() }
+        st.emit_transformed_notes()
+        st.out.push_str("\\en\n")
+        let t = find_pct_bs_nl(st.line, ln2) ?? st.line.len()
+        if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+        return t
+    } else if has_prefix_at(st.line, ln, "\\endpiece") ||
+              has_prefix_at(st.line, ln, "\\Endpiece") ||
+              has_prefix_at(st.line, ln, "\\endextract") ||
+              has_prefix_at(st.line, ln, "\\stoppiece") ||
+              has_prefix_at(st.line, ln, "\\raggedstoppiece") ||
+              has_prefix_at(st.line, ln, "\\rightrepeat") ||
+              has_prefix_at(st.line, ln, "\\leftrepeat") ||
+              has_prefix_at(st.line, ln, "\\alaligne") ||
+              has_prefix_at(st.line, ln, "\\alapage") ||
+              has_prefix_at(st.line, ln, "\\changecontext") ||
+              has_prefix_at(st.line, ln, "\\Changecontext") ||
+              has_prefix_at(st.line, ln, "\\zchangecontext") ||
+              has_prefix_at(st.line, ln, "\\zalaligne") ||
+              has_prefix_at(st.line, ln, "\\zalapage") {
+        let atnextbar = false
+        let i: i32 = 1
+        while i <= st.nstaffs {
+            if st.active[i.to_u64()] && st.bar_rest[i.to_u64()] { atnextbar = true; break }
+            i += 1
+        }
+        let next_ln: u64 = 0
+        if st.nastaffs == 1 && atnextbar {
+            st.restbars += 1
+            st.deferred_bar = std.text.from_utf8_lossy(st.line[ln..])
+            st.output_rests()
+            let t = find_any_byte(st.line, ln + 1, "%\\\n") ?? st.line.len()
+            if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+            next_ln = t
+        } else if atnextbar {
+            st.out.push_str("\\def\\atnextbar{\\znotes")
+            i = 1
+            while i <= st.nstaffs {
+                let iu = i.to_u64()
+                if st.active[iu] {
+                    if st.bar_rest[iu] { st.out.push_str("\\centerpause") }
+                    st.bar_rest[iu] = false
+                }
+                if st.terminator[iu] != '$' { st.out.push(st.terminator[iu]) }
+                i += 1
+            }
+            st.out.push_str("\\en}%\n")
+            if st.changeclefs {
+                st.out.push_str("\\Changeclefs%\n")
+                st.changeclefs = false
+            }
+            let t = find_any_byte(st.line, ln + 1, "%\\\n") ?? st.line.len()
+            st.out.push_bytes(st.line[ln..t])
+            if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+            next_ln = t
+        } else {
+            if st.nastaffs == 1 && st.restbars > 0 { st.output_rests() }
+            let t = find_any_byte(st.line, ln + 1, "%\\\n") ?? st.line.len()
+            st.out.push_bytes(st.line[ln..t])
+            if t < st.line.len() && st.line[t] == '\n' { st.out.push('%') }
+            next_ln = t
+        }
+        if st.debug {
+            st.log.push_str("\nAfter \\bar processing, *ln=")
+            st.log.push_bytes(st.line[next_ln..])
+            st.log.push('\n')
+        }
+        return next_ln
+    } else if has_prefix_at(st.line, ln, "\\Changeclefs") {
+        st.changeclefs = true
+        return st.line.len()
+    } else if has_prefix_at(st.line, ln, "\\documentclass") {
+        if st.outfilename.ends_with(".tex") {
+            let base = if st.infilename.len() >= 4 { st.infilename[..st.infilename.len() - 4].clone() } else { st.infilename.clone() }
+            let newout = "${base}ltx"
+            st.renamed_ltx = newout.clone()
+            st.stdout_extra.push_str("\\documentclass detected; now writing to $newout.\n\n")
+        }
+        st.out.push_bytes(st.line[ln..])
+        return st.line.len()
+    } else if has_prefix_at(st.line, ln, "\\end ") || has_prefix_at(st.line, ln, "\\end%") || has_prefix_at(st.line, ln, "\\end\n") || has_prefix_at(st.line, ln, "\\end{document}") {
+        st.out.push_bytes(st.line[ln..])
+        st.early_exit = true
+        return st.line.len()
+    } else if has_prefix_at(st.line, ln, "\\startmuflex") {
+        st.out.push_str("\\startmuflex")
+        return ln + 12
+    } else {
+        st.out.push_bytes(st.line[ln..])
+        return st.line.len()
+    }
+}
+
+pub fn autosp_process(move data: Vec<u8>, infilename: str, outfilename: str, debug: bool, dottedbeamnotes: bool) -> AutospResult {
+    let staffs: Vec<i32> = Vec.filled(AUTOSP_MAX_STAFFS, 1)
+    let active: Vec<bool> = Vec.filled(AUTOSP_MAX_STAFFS, true)
+    let bar_rest: Vec<bool> = Vec.filled(AUTOSP_MAX_STAFFS, false)
+    let staff_instr: Vec<i32> = Vec.filled(AUTOSP_MAX_STAFFS, 0)
+    let instrument_size: Vec<str> = []
+    let collective: Vec<Vec<u8>> = []
+    let outstrings: Vec<Vec<u8>> = []
+    let k: u64 = 0
+    while k < AUTOSP_MAX_STAFFS {
+        instrument_size.push("\\normalvalue")
+        collective.push([])
+        outstrings.push([])
+        k += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 2 + 128)
+    out.push_str("%  Generated by autosp ($AUTOSP_VERSION).\n")
+
+    let instr_numsize: Vec<f64> = Vec.filled(AUTOSP_MAX_STAFFS, 1.0)
+    instr_numsize[0] = 0.0
+    let st = AutospState {
+        debug,
+        dottedbeamnotes,
+        infilename: infilename.clone(),
+        outfilename: outfilename.clone(),
+        renamed_ltx: "",
+        lines: MsxLines { data, pos: 0 },
+        line: [],
+        lineno: 0,
+        staffs,
+        active,
+        bar_rest,
+        staff_instr,
+        instrument_size,
+        instr_numsize,
+        ninstr: 1,
+        nstaffs: 1,
+        nastaffs: 1,
+        spacing: AUTOSP_MAX_SPACING,
+        old_spacing: AUTOSP_MAX_SPACING,
+        spacing_staff: 0,
+        oldspacing_staff: 0,
+        restbars: 0,
+        changeclefs: false,
+        transform_notes2: "",
+        transform_notes_defined: false,
+        deferred_bar: "",
+        terminator: Vec.zeroed_u8(AUTOSP_MAX_STAFFS),
+        notes: Vec.filled(AUTOSP_MAX_STAFFS, 0),
+        current: Vec.filled(AUTOSP_MAX_STAFFS, 0),
+        spacings: Vec.filled(AUTOSP_MAX_STAFFS, 0),
+        vspacing: Vec.filled(AUTOSP_MAX_STAFFS, 0),
+        vspacing_active: Vec.filled(AUTOSP_MAX_STAFFS, false),
+        nonvirtual_notes: false,
+        cspacing: Vec.filled(AUTOSP_MAX_STAFFS, 0),
+        collective,
+        first_collective: Vec.filled(AUTOSP_MAX_STAFFS, false),
+        beaming: Vec.filled(AUTOSP_MAX_STAFFS, 0),
+        new_beaming: 0,
+        semiauto_beam_notes: Vec.filled(AUTOSP_MAX_STAFFS, 0),
+        xtuplet: Vec.filled(AUTOSP_MAX_STAFFS, 1),
+        appoggiatura: false,
+        outstrings,
+        global_skip: 0,
+        beamingi: 0,
+        currenti: 0,
+        cspacingi: 0,
+        vspacingi: 0,
+        collectivei: [],
+        first_collectivei: false,
+        out,
+        log: [],
+        stdout_extra: [],
+        stderr: [],
+        failed: false,
+        early_exit: false,
+    }
+
+    st.line = Vec.with_capacity(256)
+    while st.lines.next_line_into(mut st.line) {
+        if st.line.len() >= AUTOSP_LINE_LEN - 1 {
+            st.fail("Line too long.")
+            break
+        }
+        st.lineno += 1
+        let ln: u64 = 0
+        while ln < st.line.len() {
+            while ln < st.line.len() && st.line[ln] == ' ' {
+                st.out.push(' ')
+                ln += 1
+            }
+            if ln >= st.line.len() { break }
+            if st.line[ln] == '%' {
+                st.out.push_bytes(st.line[ln..])
+                break
+            }
+            ln = st.process_command(ln)
+            if st.failed || st.early_exit { break }
+        }
+        if st.failed || st.early_exit { break }
+    }
+
+    AutospResult {
+        out: st.out,
+        log: st.log,
+        stdout_extra: st.stdout_extra,
+        stderr: st.stderr,
+        renamed_ltx: st.renamed_ltx,
+        ok: !st.failed,
+    }
+}

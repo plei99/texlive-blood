@@ -1,0 +1,2315 @@
+/// Music scanner, lyrics, uptext, preamble, analyzer, and top-level runner for `prepmx` (M-Tx 0.63d).
+namespace music
+
+// =========================================================================
+// MTX music scanning & rests (`mtx.pas`)
+// =========================================================================
+
+fn m_log2(d_in: i32) -> i32 {
+    let d = d_in
+    let l: i32 = 0
+    while d > 1 { l += 1; d /= 2 }
+    l
+}
+
+fn m_dotted(n_in: i32) -> bool {
+    let n = n_in
+    if n == 0 || n != 3 * (n / 3) { return false }
+    n /= 3
+    while n % 2 == 0 { n /= 2 }
+    n == 1
+}
+
+fn m_rests(len: i32, meterdenom: i32, blind: bool) -> str {
+    let bl = if blind { "b" } else { "" }
+    if len == 0 { return "" }
+    if len == 128 * meterdenom { return "r9$bl " }
+    if m_dotted(len) {
+        let r = m_rests(len - len / 3, meterdenom, false)
+        let r2 = m_set_byte_at(r, 3, 'd')
+        return "$r2$bl "
+    }
+    if len >= 64 / meterdenom {
+        let pref = m_rests(len - 64 / meterdenom, meterdenom, blind)
+        let idx = (1 + m_log2(meterdenom)).to_u64()
+        let dc = if idx < 8 { MTX_DURATIONS[idx] } else { '4' }
+        return "${pref}r${m_ch_str(dc)}$bl "
+    }
+    m_rests(len, meterdenom * 2, blind)
+}
+
+fn MtxState.check_sticky(mut s: MtxState, voice: i32, is_rest: bool, mut note: str) {
+    if note.is_empty() { return }
+    let base = voice.to_u64() * 26
+    let nb: [u8] = note
+    let l = nb.len.to_i32()
+    let i: i32 = 2
+    while i <= l {
+        let c = m_byte_at(note, i)
+        if c >= 'a' && c <= 'z' {
+            let ai = base + (c - 'a').to_u64()
+            if i < l && m_byte_at(note, i + 1) == ':' {
+                note = m_delete1(note, i + 1)
+                l -= 1
+                if is_rest { s.rest_attrib[ai] = !s.rest_attrib[ai] }
+                else { s.note_attrib[ai] = !s.note_attrib[ai] }
+            } else {
+                if is_rest { s.rest_attrib[ai] = false } else { s.note_attrib[ai] = false }
+            }
+        }
+        i += 1
+    }
+    // Collect present attribs
+    let a: Vec<u8> = []
+    let k: i32 = 2
+    while k <= l {
+        let ch = m_byte_at(note, k)
+        if ch == 'x' { break }
+        if ch >= 'a' && ch <= 'z' { a.push(ch) }
+        k += 1
+    }
+    let astr = a.to_str() ?? ""
+    let ci: i32 = 25
+    while ci >= 0 {
+        let ch = (97 + ci).to_u8()
+        let on = if is_rest { s.rest_attrib[base + ci.to_u64()] } else { s.note_attrib[base + ci.to_u64()] }
+        if on && m_pos1(ch, astr) == 0 {
+            note = m_insert_ch(ch, note, 3)
+        }
+        ci -= 1
+    }
+}
+
+fn MtxState.check_octave(mut s: MtxState, voice: i32, mut note: str) {
+    let vu = voice.to_u64()
+    let code = s.octave_code(note)
+    if code == '=' {
+        s.status[vu].octave = s.init_octave_for(s.info[vu].voice_stave)
+        s.remove_octave_code(code, mut note)
+    }
+    if s.status[vu].octave == ' ' { return }
+    code = s.octave_code(note)
+    if code >= '0' && code <= '9' {
+        s.status[vu].octave = ' '
+        return
+    }
+    while code == '+' || code == '-' {
+        if code == '+' { s.status[vu].octave += 1 } else { s.status[vu].octave -= 1 }
+        s.remove_octave_code(code, mut note)
+        code = s.octave_code(note)
+    }
+    if code != ' ' { s.error3(voice, "You may have only one absolute octave assignment") }
+    s.insert_octave_code(s.status[vu].octave, mut note)
+    s.check_range(voice, note)
+    s.status[vu].octave = ' '
+}
+
+fn MtxState.mark_debeamed(mut s: MtxState, voice: i32, mut note: str) {
+    let vu = voice.to_u64()
+    let after_s = s.status[vu].after_slur
+    if after_s > 0 && s.status[vu].slur_level < 1 {
+        s.error3(voice, "M-Tx system error: afterSlur and slur_level incompatible)")
+    }
+    if s.info[vu].vocal && after_s == 0 && s.feat_active[FT_UNBEAM_VOCAL]
+        && m_pos1_arr(s.status[vu].duration, "8136") > 0
+    {
+        note = m_insert_ch('a', note, 2)
+    }
+}
+
+fn MtxState.is_multi_bar_rest(mut s: MtxState, rest_w: str) -> bool {
+    let rb: [u8] = rest_w
+    if rb.len < 3 || rb[1] != 'm' { return false }
+    if !s.multi_bar_rest.is_empty() { s.error("Only one multibar rest allowed per line", true) }
+    s.multi_bar_rest = rest_w.clone()
+    true
+}
+
+fn MtxState.append_note(mut s: MtxState, voice: i32, nscan: i32) {
+    let vu = voice.to_u64()
+    s.info[vu].here += 1
+    if s.info[vu].here.to_u64() > MTX_MAX_WORDS {
+        s.error3(voice, "Words per line limit exceeded")
+        return
+    }
+    s.info[vu].scan[s.info[vu].here.to_u64()] = nscan
+}
+
+fn MtxState.append_to_line(mut s: MtxState, voice: i32, note: str) {
+    if note.is_empty() { return }
+    let vu = voice.to_u64()
+    let mus = s.info[vu].mus.to_u64()
+    let here = s.info[vu].here.to_u64()
+    s.scan_buf.push_str(note)
+    s.scan_buf.push(' ')
+    s.info[vu].word_bound[here] = s.scan_buf.len().to_i32()
+    s.info[vu].orig_word_bound[here] = m_next_word_bound(s.orig_para[mus], m_first_byte(note), s.info[vu].orig_word_bound[here - 1])
+}
+
+fn MtxState.bar_forward(mut s: MtxState, voice: i32, nb: i32) {
+    let vu = voice.to_u64()
+    if s.info[vu].nbar + nb < 0 { s.error3(voice, "Next voice before bar is full"); return }
+    if (s.info[vu].nbar + nb).to_u64() > MTX_MAX_BARS { s.error3(voice, "Bars per line limit exceeded"); return }
+    s.info[vu].nbar += nb
+    if nb > 0 { s.info[vu].bar_bound[s.info[vu].nbar.to_u64()] = s.info[vu].here }
+}
+
+fn MtxState.regroup(mut s: MtxState, voice: i32) {
+    let vu = voice.to_u64()
+    let nb = s.info[vu].nbar
+    let here = s.info[vu].here
+    if s.feat_active[FT_DEBUG_MODE] {
+        s.say("Voice $voice has $nb bars at ")
+        let i: i32 = 1
+        while i <= nb + 1 { s.say("${s.info[vu].bar_bound[i.to_u64()]} "); i += 1 }
+    }
+    let i: i32 = 1
+    while i <= nb {
+        let j = s.info[vu].bar_bound[i.to_u64()] + 1
+        while j <= here && (MTX_BIND_LEFT[s.info[vu].scan[j.to_u64()].to_u64()] || s.info[vu].scan[j.to_u64()] == MW_BARWORD) {
+            s.info[vu].bar_bound[i.to_u64()] += 1
+            j += 1
+        }
+        i += 1
+    }
+    if s.info[vu].extra > 0 { s.info[vu].bar_bound[(nb + 1).to_u64()] = here }
+    if s.feat_active[FT_DEBUG_MODE] {
+        s.say(" regrouped to ")
+        let k: i32 = 1
+        while k <= nb + 1 { s.say("${s.info[vu].bar_bound[k.to_u64()]} "); k += 1 }
+        s.sayln("")
+    }
+    s.info[vu].nword = here
+}
+
+fn MtxState.scan_music(mut s: MtxState, voice: i32) -> i32 {
+    let vu = voice.to_u64()
+    let mus = s.info[vu].mus.to_u64()
+    let buf = s.para[mus].clone()
+    s.scan_buf.clear()
+    s.scan_buf_mus = mus
+    s.para[mus] = ""
+    s.info[vu].bar_bound[0] = 0
+    s.info[vu].word_bound[0] = 0
+    s.info[vu].orig_word_bound[0] = 0
+    s.info[vu].nbar = 0
+    s.info[vu].here = 0
+
+    let has_next = false
+    let left_over: i32 = 0
+    let store_macro = false
+    let bar = if s.meternum == 0 { 32000 } else { s.full_bar }
+    let bar_length: i32 = 0
+    let old_length: i32 = 0
+    let ngrace: i32 = 0
+    let nmulti: i32 = 0
+    let macro_id: i32 = 0
+    let macro_type: u8 = 0
+    let dur1 = s.status[vu].duration
+    let lastdur = dur1
+
+    loop {
+        if s.halted {
+            s.para[mus] = s.scan_buf.to_str() ?? ""
+            s.scan_buf_mus = 0
+            return left_over
+        }
+        let (note_raw, nscan) = s.get_next_mus_word(mut buf)
+        let note = note_raw
+        if note.is_empty() { break }
+        let count: i32 = 0
+        let doublex = m_pos1('D', note) > 0 || m_pos1('F', note) > 0
+
+        if nscan == MW_MWORD {
+            if bar_length > 0 {
+                s.error3(voice, "Meter change only allowed at start of bar")
+            } else {
+                let (mn, md, _, _) = s.get_meter(note)
+                if md != 0 { bar = mn * (64 / md) }
+            }
+        } else if nscan == MW_RWORD {
+            if !(m_is_pause(note) || s.is_multi_bar_rest(note) || (ngrace + nmulti > 0)) {
+                let (_, ld, cnt) = s.process_note(mut note, dur1)
+                lastdur = ld
+                count = cnt
+                s.check_sticky(voice, true, mut note)
+            }
+        }
+        if !note.is_empty() { s.append_note(voice, nscan) }
+        let enote = note.clone()
+
+        if (nscan == MW_MACRO || nscan == MW_ENDMACRO) && s.feat_active[FT_COUNT_MACRO] {
+            if s.feat_active[FT_DEBUG_MODE] { s.say("$note: ") }
+            let nb: [u8] = note
+            if nb.len == 1 {
+                let mlen = bar_length - old_length
+                if macro_id < 1 || macro_id > 20 { s.error3(voice, "Invalid macro ID") }
+                else { s.macro_length[macro_id.to_u64()] = mlen }
+                if s.feat_active[FT_DEBUG_MODE] {
+                    s.sayln("Ending macro $macro_id of type ${m_ch_str(macro_type)}, length=$mlen")
+                }
+                if macro_type == 'S' { bar_length = old_length }
+                store_macro = false
+            } else {
+                let pid = m_get_num(m_predelete(note, 2))
+                if pid < 1 || pid > 20 { s.error3(voice, "Invalid macro ID") }
+                else if nb[1] == 'P' {
+                    if s.feat_active[FT_DEBUG_MODE] {
+                        s.sayln("Playing macro $pid of length ${s.macro_length[pid.to_u64()]}")
+                    }
+                    bar_length += s.macro_length[pid.to_u64()]
+                } else if nb[1] == 'S' || nb[1] == 'R' {
+                    old_length = bar_length
+                    macro_type = nb[1]
+                    macro_id = pid
+                    store_macro = true
+                    if s.feat_active[FT_DEBUG_MODE] { s.sayln("Defining macro $macro_id of type ${m_ch_str(nb[1])}") }
+                }
+            }
+        }
+
+        if nscan == MW_ABCDEFG && s.multi_bar_rest.is_empty() && (ngrace + nmulti == 0) {
+            let (xnote, ld, cnt) = s.process_note(mut enote, dur1)
+            lastdur = ld
+            count = cnt
+            if !xnote.is_empty() {
+                s.check_sticky(voice, false, mut enote)
+                s.append_to_line(voice, enote)
+                s.append_note(voice, nscan)
+                enote = xnote
+            }
+            s.check_sticky(voice, false, mut enote)
+        }
+        s.append_to_line(voice, enote)
+
+        if note == "|" {
+            if s.meternum == 0 {
+                s.error3(voice, "You may not use bar lines in barless music")
+            } else if bar_length == 0 {
+                if s.info[vu].nbar == 0 { s.error3(voice, "Empty bar") }
+                else { s.info[vu].bar_bound[s.info[vu].nbar.to_u64()] = s.info[vu].here }
+            } else if s.info[vu].nbar == 0 && bar_length < bar {
+                if has_next { has_next = false }
+                else if left_over > 0 { s.error3(voice, "Bar is too short") }
+                left_over = bar_length
+                bar_length = 0
+            }
+        }
+
+        if nscan == MW_NEXTVOICE {
+            if bar_length > 0 { s.error3(voice, "Next voice before bar is full") }
+            else { s.bar_forward(voice, -1) }
+            has_next = true
+        } else if m_is_pause(note) {
+            bar_length += bar
+        } else if !s.multi_bar_rest.is_empty() {
+            // do nothing
+        } else if m_is_note_or_rest(note) {
+            if ngrace > 0 {
+                ngrace -= 1
+            } else if nmulti > 0 {
+                nmulti -= if doublex { 2 } else { 1 }
+            } else {
+                let d_idx = vu * 26 + 3 // 'd' - 'a' = 3
+                let is_r = m_first_byte(note) == 'r'
+                if count % 3 != 0 && ((!is_r && s.note_attrib[d_idx]) || (is_r && s.rest_attrib[d_idx])) {
+                    count += count / 2
+                }
+                bar_length += count
+                if bar_length > bar && s.meternum > 0 { s.error3(voice, "Bar end occurs in mid-note") }
+                let lx = m_pos1('x', note)
+                if lx > 0 {
+                    nmulti = m_get_num(m_predelete(note, lx))
+                    nmulti -= if doublex { 2 } else { 1 }
+                }
+            }
+        } else if m_first_byte(note) == 'G' {
+            let nb: [u8] = note
+            ngrace = if nb.len == 1 { 1 } else { m_pos1_arr(nb[1], "123456789") }
+            if ngrace > 0 { ngrace -= 1 }
+        }
+
+        dur1 = lastdur
+        if bar_length >= bar && (ngrace + nmulti == 0) && !store_macro {
+            if s.feat_active[FT_DEBUG_MODE] { s.sayln("$voice $bar_length") }
+            s.bar_forward(voice, bar_length / bar)
+            bar_length = bar_length % bar
+        }
+    }
+
+    s.para[mus] = s.scan_buf.to_str() ?? ""
+    s.scan_buf_mus = 0
+    s.info[vu].extra = bar_length
+    s.info[vu].scan[(s.info[vu].here + 1).to_u64()] = MW_OTHER
+    s.reset_duration(voice, dur1)
+    s.regroup(voice)
+    left_over
+}
+
+// =========================================================================
+// Lyrics (`lyrics.pas`)
+// =========================================================================
+
+fn MtxState.is_numbered_lyr(s: MtxState, tag: str) -> bool {
+    for np in s.numbered_para { if np == tag { return true } }
+    false
+}
+
+fn MtxState.any_tag_numbered(s: MtxState, tags_in: str) -> bool {
+    let tags = tags_in.clone()
+    if m_curtail(mut tags, '}') > 0 { tags = m_delete1(tags, 1) }
+    loop {
+        let w = m_get_next_word(mut tags, ',', 0)
+        if w.is_empty() { return false }
+        if s.is_numbered_lyr(w) { return true }
+    }
+}
+
+fn MtxState.mark_numbered(mut s: MtxState, tag_in: str) {
+    if s.numbered_para.len() >= MTX_MAX_LYR_NUMS {
+        s.error("Too many numbered lines in the lyrics", false)
+        return
+    }
+    let t = tag_in.clone()
+    if m_curtail(mut t, '}') > 0 { t = m_delete1(t, 1) }
+    s.numbered_para.push(t)
+}
+
+fn m_lyr_translate(p_in: str) -> (str, bool) {
+    let w = m_next_word(p_in, ' ', 0)
+    let numbered = if w.ends_with(".") { m_get_num(w) != 0 } else { false }
+    let pb: [u8] = p_in
+    if pb.len == 0 { return ("", numbered) }
+    let q: Vec<u8> = Vec.with_capacity(pb.len + 16)
+    let k: u64 = 0
+    while k + 1 < pb.len {
+        if pb[k] != '_' || pb[k + 1] == '_' || pb[k + 1] == ' ' || (pb[k + 1] >= '1' && pb[k + 1] <= '9') {
+            q.push(pb[k])
+        } else if k > 0 && pb[k - 1] == '\\' {
+            q.push_str("mtxLowLyrlink ")
+        } else {
+            q.push_str("\\mtxLyrlink ")
+        }
+        k += 1
+    }
+    q.push(pb[pb.len - 1])
+    (q.to_str() ?? p_in.clone(), numbered)
+}
+
+fn MtxState.lyrics_paragraph(mut s: MtxState) {
+    if !s.feat_active[FT_DO_LYRICS] { return }
+    if s.para_len < 2 { s.fatal_error("empty lyrics paragraph"); return }
+    let w = m_next_word(s.para[1], ' ', 0)
+    s.line_no = s.orig_line_no[1]
+    if !w.ends_with("}") { w = "$w}" }
+    let first = m_get_next_word(mut w, 0, '}')
+    let others: Vec<str> = []
+    while !w.is_empty() {
+        if m_first_byte(w) == '=' { w = m_predelete(w, 1) }
+        if m_first_byte(w) != '{' { w = "{$w" }
+        others.push(m_get_next_word(mut w, 0, '}'))
+    }
+    if s.feat_active[FT_BE_VERBOSE] {
+        s.say("---- Paragraph ${s.paragraph_no} starting at line ${s.line_no} has lyrics headed $first")
+        for o in others { s.say("=$o") }
+        s.sayln("")
+    }
+    s.tex_type2("% Paragraph ${s.paragraph_no} line ${s.line_no} bar ${s.bar_no}")
+    s.tex_type2("\\mtxSetLyrics$first{%")
+    let line: i32 = 2
+    while line <= s.para_len {
+        let lu = line.to_u64()
+        let (tr, num) = m_lyr_translate(s.para[lu])
+        s.para[lu] = tr
+        if num {
+            if line > 2 {
+                s.warning("Verse number not in first line of paragraph treated as lyrics", true)
+            } else {
+                s.mark_numbered(first.clone())
+                for o in others { s.mark_numbered(o.clone()) }
+            }
+        }
+        s.line_no = s.orig_line_no[lu]
+        if s.para[lu].len().to_i32() > MTX_MAX_LYR_LINELEN && s.pmx_preamble_done {
+            s.error("Lyrics line too long", true)
+        }
+        if s.pmx_preamble_done {
+            if line == 2 { s.put("\\\\\\:${s.para[lu]}", true) }
+            else { s.put("\\\\\\ ${s.para[lu]}", true) }
+        } else {
+            s.put(s.para[lu].clone(), true)
+        }
+        if line < s.para_len {
+            if s.pmx_preamble_done { s.put_line(" %\\") } else { s.put_line(" %") }
+        } else {
+            if s.pmx_preamble_done { s.put_line("}\\") } else { s.put_line("}") }
+        }
+        line += 1
+    }
+    for o in others { s.tex_type2("\\mtxCopyLyrics$first$o") }
+}
+
+fn MtxState.songraise(s: MtxState, voice: i32) -> str {
+    let vu = voice.to_u64()
+    if !s.ltag[vu].initialized && s.linfo[vu].lyr_adjust == 0 { return "" }
+    let aux = if s.ltag[vu].auxiliary { "Aux" } else { "" }
+    "\\mtx${aux}LyricsAdjust{${s.pmx_instr(s.info[vu].voice_stave)}}{${s.linfo[vu].lyr_adjust}}"
+}
+
+fn MtxState.lyrics_report(s: MtxState, voice: i32) -> str {
+    let vu = voice.to_u64()
+    let lt = s.ltag[vu]
+    if !lt.has_lyrics || (lt.lyrsource == 0 && lt.tags.is_empty()) {
+        return " but has no own lyrics"
+    }
+    let l = " with "
+    if lt.auxiliary { l = "${l}auxiliary " }
+    l = "${l}lyrics "
+    if lt.lyrsource == 2 { l = "${l}locally defined as \"" } else { l = "${l}labelled \"" }
+    l = "$l${lt.tags}\""
+    if s.any_tag_numbered(lt.tags) { l = "$l with verse numbers" }
+    l
+}
+
+fn MtxState.register_lyrics(mut s: MtxState, voice: i32, w: str) {
+    let vu = voice.to_u64()
+    s.oldltag[vu].tags = s.ltag[vu].tags.clone()
+    s.oldltag[vu].lyrsource = s.ltag[vu].lyrsource
+    s.ltag[vu].lyrsource = 1
+    let wb: [u8] = w
+    if wb.len == 0 { s.ltag[vu].tags = "" }
+    else if wb.len == 1 { s.fatal_error("M-Tx system error in registerLyrics") }
+    else { s.ltag[vu].tags = w.clone() }
+}
+
+fn MtxState.maybe_lyrics(mut s: MtxState, voice: i32, parline: i32, w_in: str) {
+    if !s.feat_active[FT_DO_LYRICS] { return }
+    let wb: [u8] = w_in
+    if wb.len == 1 && voice == 0 {
+        s.warning("Lyrics line above top voice should be labelled", true)
+    }
+    let (k, is_aux) = if wb.len == 1 {
+        (if voice == 0 { 1 } else { voice }, false)
+    } else {
+        let fv = s.find_voice(m_predelete(w_in, 1))
+        if fv == 0 { s.error("Lyrics line belongs to unknown voice", true); return }
+        (fv, true)
+    }
+    let ku = k.to_u64()
+    let pu = parline.to_u64()
+    let first_w = m_next_word(s.para[pu], ' ', 0)
+    if first_w.is_empty() {
+        s.ltag[ku].tags = ""
+        return
+    }
+    s.ltag[ku].has_lyrics = true
+    s.ltag[ku].auxiliary = is_aux
+    if m_first_byte(first_w) == '{' {
+        s.register_lyrics(k, first_w)
+    } else {
+        s.ltag[ku].lyrsource = 2
+        s.ltag[ku].linecount += 1
+        let thistag = "${10 * k + s.ltag[ku].linecount}"
+        let btag = "{$thistag}"
+        if s.ltag[ku].tags.is_empty() { s.ltag[ku].tags = btag.clone() }
+        else {
+            let cur = s.ltag[ku].tags.clone()
+            let cur2 = m_set_byte_at(cur, cur.len().to_i32(), ',')
+            s.ltag[ku].tags = "$cur2$thistag}"
+        }
+        let lyn = m_trim_left(s.para[pu])
+        let (tr, num) = m_lyr_translate(lyn)
+        lyn = tr
+        if num { s.mark_numbered(thistag) }
+        if lyn.len().to_i32() + btag.len().to_i32() > MTX_PMX_LINELEN - 15 {
+            s.para[pu] = "%%\\\\\\mtxSetLyrics$btag{\\\n\\\\\\:$lyn}\\"
+        } else {
+            s.para[pu] = "%%\\\\\\mtxSetLyrics$btag{$lyn}\\"
+        }
+    }
+}
+
+fn MtxState.revise_lyrics(mut s: MtxState) {
+    let v: i32 = 1
+    while v <= s.nvoices {
+        let vu = v.to_u64()
+        if s.oldltag[vu].lyrsource == 1 && s.ltag[vu].lyrsource == 0 {
+            s.ltag[vu].tags = s.oldltag[vu].tags.clone()
+            s.ltag[vu].lyrsource = 1
+        }
+        s.ltag[vu].new_assign = s.ltag[vu].has_lyrics && (s.ltag[vu].tags != s.oldltag[vu].tags)
+        if s.ltag[vu].tags.is_empty() { s.ltag[vu].has_lyrics = false }
+        s.oldltag[vu].tags = s.ltag[vu].tags.clone()
+        s.oldltag[vu].lyrsource = s.ltag[vu].lyrsource
+        v += 1
+    }
+    let st: i32 = 1
+    while st <= s.nstaves {
+        let su = st.to_u64()
+        let v1 = s.first_on_stave[su].to_u64()
+        s.lyrmodealter[su] = !s.alone_on_stave(st) && s.ltag[v1].has_lyrics && !s.ltag[v1].auxiliary
+        st += 1
+    }
+}
+
+fn MtxState.assign_lyrics(mut s: MtxState, st: i32) -> str {
+    let su = st.to_u64()
+    let lyrassign = ""
+    let instr_s = "${s.pmx_instr(st)}"
+    let v1 = s.first_on_stave[su]
+    let v2 = v1 + s.number_on_stave[su] - 1
+    if v1 < v2 {
+        let u1 = v1.to_u64()
+        let u2 = v2.to_u64()
+        if s.ltag[u1].auxiliary == s.ltag[u2].auxiliary && s.ltag[u1].has_lyrics != s.ltag[u2].has_lyrics {
+            let v = v1
+            while v <= v2 {
+                let vu = v.to_u64()
+                if s.ltag[vu].new_assign { s.ltag[vu].new_assign = s.ltag[vu].has_lyrics }
+                v += 1
+            }
+        }
+    }
+    let v = v1
+    while v <= v2 { s.linfo[v.to_u64()].numbered = false; v += 1 }
+    v = v1
+    while v <= v2 {
+        let vu = v.to_u64()
+        if s.ltag[vu].new_assign {
+            let atag = if s.ltag[vu].tags.is_empty() { "{}" } else { s.ltag[vu].tags.clone() }
+            let l = "\\mtxAssignLyrics{$instr_s}$atag"
+            if s.ltag[vu].auxiliary { l = "\\mtxAuxLyr{$l}" }
+            lyrassign = "$lyrassign$l"
+            if s.ltag[vu].tags.is_empty() { s.ltag[vu].has_lyrics = false }
+            if s.ltag[vu].has_lyrics && !s.ltag[vu].initialized {
+                s.linfo[vu].lyr_adjust = if s.ltag[vu].auxiliary && s.upper_voice(v) { 24 } else { 0 }
+                lyrassign = "$lyrassign${s.songraise(v)}"
+                s.ltag[vu].initialized = true
+            }
+            if s.any_tag_numbered(atag) { s.linfo[vu].numbered = true }
+        }
+        v += 1
+    }
+    if s.lyrmodealter[su] != s.oldlyrmodealter[su] {
+        if s.lyrmodealter[su] { lyrassign = "${lyrassign}\\mtxLyrModeAlter{$instr_s}" }
+        else { lyrassign = "${lyrassign}\\mtxLyrModeNormal{$instr_s}" }
+        s.oldlyrmodealter[su] = s.lyrmodealter[su]
+    }
+    lyrassign
+}
+
+fn MtxState.lyrics_adjust(mut s: MtxState, voice: i32, mut note: str) {
+    let vu = voice.to_u64()
+    note = m_predelete(note, 1)
+    let force = m_first_byte(note) == '='
+    if force { note = m_predelete(note, 1) }
+    let put_above = m_first_byte(note) == '^'
+    if put_above { note = m_predelete(note, 1) }
+    let put_below = m_first_byte(note) == 'v'
+    if put_below { note = m_predelete(note, 1) }
+    let adj = if !note.is_empty() { m_get_num(note) } else { 0 }
+    if !s.ltag[vu].has_lyrics { note = ""; return }
+    if put_above { s.linfo[vu].lyr_adjust = 24 } else if put_below { s.linfo[vu].lyr_adjust = 0 }
+    if force { s.linfo[vu].lyr_adjust = adj } else { s.linfo[vu].lyr_adjust += adj }
+    let sr = s.songraise(voice)
+    note = if !sr.is_empty() { "\\\\$sr\\" } else { "" }
+}
+
+fn m_open_melisma(s: str) -> bool { m_pos1('(', s) > 0 || m_pos1('[', s) > 0 }
+
+fn m_remove_last(mut s: str, t: [u8]) -> u8 {
+    let sb: [u8] = s
+    let i = sb.len
+    while i > 0 {
+        i -= 1
+        if m_pos1_arr(sb[i], t) > 0 {
+            let ch = sb[i]
+            s = m_delete1(s, (i + 1).to_i32())
+            return ch
+        }
+    }
+    0
+}
+
+fn MtxState.get_syllable(mut s: MtxState, voice: i32, mut pretex: str) {
+    let vu = voice.to_u64()
+    if !s.ltag[vu].has_lyrics { return }
+    let t_slur = s.linfo[vu].slur_level
+    s.linfo[vu].slur_level = s.status[vu].slur_level
+    s.linfo[vu].slur_change = s.linfo[vu].slur_level - t_slur
+    let t_beam = s.linfo[vu].beam_level
+    s.linfo[vu].beam_level = s.status[vu].beam_level
+    s.linfo[vu].beam_change = s.linfo[vu].beam_level - t_beam
+
+    let bm = false
+    // startSlurMelisma
+    let slurs: Vec<u8> = []
+    let k: i32 = 1
+    while k <= s.linfo[vu].slur_change {
+        let hist = 1 - k
+        let nomel = s.status[vu].no_slur_melisma[(s.status[vu].slur_level + hist).to_u64()]
+        let ch: u8 = if nomel { '{' } else { '(' }
+        let nxt: Vec<u8> = [ch]
+        nxt.push_bytes(slurs)
+        slurs = nxt
+        k += 1
+    }
+    for ch in slurs {
+        let ob = m_open_melisma(s.linfo[vu].melisma)
+        s.linfo[vu].melisma = "${s.linfo[vu].melisma}${m_ch_str(ch)}"
+        let on = m_open_melisma(s.linfo[vu].melisma)
+        if on && !ob { bm = true }
+    }
+    // startBeamMelisma
+    let bk: i32 = 1
+    while bk <= s.linfo[vu].beam_change {
+        let ch: u8 = if s.status[vu].no_beam_melisma { '<' } else { '[' }
+        let ob = m_open_melisma(s.linfo[vu].melisma)
+        s.linfo[vu].melisma = "${s.linfo[vu].melisma}${m_ch_str(ch)}"
+        let on = m_open_melisma(s.linfo[vu].melisma)
+        if on && !ob { bm = true }
+        bk += 1
+    }
+    if bm {
+        pretex = if s.ltag[vu].auxiliary { "${pretex}\\mtxAuxBM" } else { "${pretex}\\mtxBM" }
+    }
+
+    // endMelisma
+    let em = false
+    let bi: i32 = 1
+    while bi <= -s.linfo[vu].beam_change {
+        let mel = s.linfo[vu].melisma.clone()
+        let found = m_remove_last(mut mel, "[<")
+        s.linfo[vu].melisma = mel
+        if found == 0 { s.error3(voice, "Ending a melisma that was never started") }
+        if !m_open_melisma(s.linfo[vu].melisma) && (found == '(' || found == '[') { em = true }
+        bi += 1
+    }
+    let si: i32 = 1
+    while si <= -s.linfo[vu].slur_change {
+        let mel = s.linfo[vu].melisma.clone()
+        let found = m_remove_last(mut mel, "({")
+        s.linfo[vu].melisma = mel
+        if found == 0 { s.error3(voice, "Ending a melisma that was never started") }
+        if !m_open_melisma(s.linfo[vu].melisma) && (found == '(' || found == '[') { em = true }
+        si += 1
+    }
+    if em {
+        pretex = if s.ltag[vu].auxiliary { "${pretex}\\mtxAuxEM" } else { "${pretex}\\mtxEM" }
+    }
+}
+
+// =========================================================================
+// Uptext (`uptext.pas`)
+// =========================================================================
+
+fn m_text_translate(mut up: str, mut font: str) {
+    if up.is_empty() { return }
+    loop {
+        let k = m_pos1('%', up)
+        if k == 0 { break }
+        up = "${m_substr(up, 1, k - 1)}{\\mtxFlat}${m_substr(up, k + 1, up.len().to_i32() - k)}"
+    }
+    loop {
+        let k = m_pos1('#', up)
+        if k == 0 { break }
+        up = "${m_substr(up, 1, k - 1)}{\\mtxSharp}${m_substr(up, k + 1, up.len().to_i32() - k)}"
+    }
+    let c0 = m_first_byte(up)
+    if c0 == '<' {
+        if up == "<" { up = "\\mtxIcresc" }
+        else if up == "<." { up = "\\mtxTcresc" }
+        else { up = "\\mtxCresc{${m_predelete(up, 1)}}" }
+    } else if c0 == '>' {
+        if up == ">" { up = "\\mtxIdecresc" }
+        else if up == ">." { up = "\\mtxTdecresc" }
+        else { up = "\\mtxDecresc{${m_predelete(up, 1)}}" }
+    } else {
+        let ub: [u8] = up
+        for c in ub { if m_pos1_arr(c, "mpfzrs~") == 0 { return } }
+    }
+    font = "\\mtxPF"
+}
+
+fn MtxState.add_uptext(mut s: MtxState, voice: i32, mut no_uptext: bool, mut pretex: str) {
+    let vu = voice.to_u64()
+    if s.uptext[vu].uptext == 0 { no_uptext = true }
+    if no_uptext { return }
+    let w = ""
+    loop {
+        let uline = s.uptext[vu].uptext.to_u64()
+        let pl = s.para[uline].clone()
+        w = m_get_next_word(mut pl, ' ', 0)
+        s.para[uline] = pl
+        if w == "|" || w.is_empty() { no_uptext = true }
+        if w == "~" || no_uptext { return }
+        if m_first_byte(w) == '!' { s.uptext[vu].uptext_font = m_set_byte_at(w, 1, '\\') }
+        if m_first_byte(w) == '@' {
+            w = m_delete1(w, 1)
+            let force = false
+            while !w.is_empty() {
+                let letter = m_first_byte(w)
+                w = m_delete1(w, 1)
+                if letter == '<' { if s.uptext[vu].uptext_lcz > 1 { s.uptext[vu].uptext_lcz -= 1 } }
+                else if letter == '>' { if s.uptext[vu].uptext_lcz < 3 { s.uptext[vu].uptext_lcz += 1 } }
+                else if letter == '^' { s.uptext[vu].uptext_adjust = 0 }
+                else if letter == 'v' { s.uptext[vu].uptext_adjust = -14 }
+                else if letter == '=' { force = true }
+                else if letter == '+' || letter == '-' {
+                    let adj = if !w.is_empty() { m_get_num(w) } else { 0 }
+                    if letter == '-' { adj = -adj }
+                    if force { s.uptext[vu].uptext_adjust = adj } else { s.uptext[vu].uptext_adjust += adj }
+                    w = ""
+                } else {
+                    s.error3(voice, "Unknown uptext adjustment")
+                }
+            }
+            w = "!"
+        }
+        if m_first_byte(w) != '!' { break }
+    }
+    let font = s.uptext[vu].uptext_font.clone()
+    m_text_translate(mut w, mut font)
+    if !font.is_empty() { w = "$font{$w}" }
+    let h = 10 + s.uptext[vu].uptext_adjust
+    let lcz = s.uptext[vu].uptext_lcz
+    let cmd = if lcz == 1 { "L" } else if lcz == 2 { "C" } else { "Z" }
+    pretex = "${pretex}\\mtx${cmd}char{$h}{$w}"
+}
+
+// =========================================================================
+// Preamble (`preamble.pas`)
+// =========================================================================
+
+fn m_voice_count(s_in: str) -> i32 {
+    let b: [u8] = s_in
+    let v: Vec<u8> = Vec.with_capacity(b.len)
+    for c in b { v.push(if c == ',' { ' ' } else { c }) }
+    m_word_count(v.to_str() ?? "")
+}
+
+fn MtxState.find_style(s: MtxState, name: str) -> i32 {
+    let pat = "$name:"
+    let i: i32 = 1
+    while i <= s.known_styles {
+        if m_starts_ci(s.known_style[i.to_u64()], pat) { return i }
+        i += 1
+    }
+    0
+}
+
+fn MtxState.add_style(mut s: MtxState, def: str) {
+    let sn = s.find_style(m_next_word(def, ':', 0))
+    if sn > 0 { s.known_style[sn.to_u64()] = def.clone() }
+    else if s.known_styles.to_u64() < MTX_MAX_STYLES {
+        s.known_styles += 1
+        s.known_style[s.known_styles.to_u64()] = def.clone()
+    } else {
+        s.error("Can't add another style - table full", true)
+    }
+}
+
+fn MtxState.apply_style(mut s: MtxState, def_in: str, stylename: str, first_inst: i32, first_stave: i32) {
+    let def = def_in.clone()
+    let last_inst = first_inst - 1
+    let last_stave = first_stave - 1
+    let toosoon = false
+    let continuo = false
+    let vocal = false
+    let clef_str = ""
+    let _ = m_get_next_word(mut def, ' ', ':')
+    while !def.is_empty() {
+        let sub = m_get_next_word(mut def, ';', 0)
+        let _ = m_curtail(mut sub, ';')
+        let subcmd = m_get_next_word(mut sub, ' ', 0)
+        if m_eq_ci(subcmd, "VOICES") {
+            s.voices_str = "${s.voices_str} $sub"
+            last_stave = first_stave + m_word_count(sub) - 1
+            last_inst = first_inst + m_voice_count(sub) - 1
+        } else if m_eq_ci(subcmd, "CLEFS") {
+            clef_str = sub.clone()
+            s.clefs_str = "${s.clefs_str} $clef_str"
+        } else if m_eq_ci(subcmd, "VOCAL") {
+            if last_inst < first_inst { toosoon = true }
+            else {
+                s.some_vocal = true; vocal = true
+                let i = first_inst
+                while i <= last_inst { s.info[i.to_u64()].vocal = true; i += 1 }
+            }
+        } else if m_eq_ci(subcmd, "CHORAL") || m_eq_ci(subcmd, "GROUP") {
+            if last_inst < first_inst { toosoon = true }
+            else {
+                if m_eq_ci(subcmd, "CHORAL") {
+                    s.some_vocal = true; vocal = true
+                    let i = first_inst
+                    while i <= last_inst { s.info[i.to_u64()].vocal = true; i += 1 }
+                }
+                if s.ngroups.to_u64() == MTX_MAX_GROUPS { s.error("Too many groups", true) }
+                else {
+                    s.ngroups += 1
+                    s.group_start[s.ngroups.to_u64()] = first_stave
+                    s.group_stop[s.ngroups.to_u64()] = last_stave
+                }
+            }
+        } else if m_eq_ci(subcmd, "CONTINUO") {
+            continuo = true
+        } else {
+            s.error("Subcommand $subcmd in STYLE unknown", true)
+        }
+        if toosoon { s.error("You must first give VOICES before specifying $subcmd", true) }
+    }
+    if vocal && continuo { s.error("A continuo instrument may not be vocal", true) }
+    if m_word_count(clef_str) != last_stave - first_stave + 1 {
+        s.error("Number of clefs does not match number of voices", true)
+    }
+    if first_stave == last_stave || continuo {
+        s.instr_name[first_stave.to_u64()] = stylename.clone()
+    } else {
+        let i = first_stave
+        while i <= last_stave { s.instr_name[i.to_u64()] = ""; i += 1 }
+    }
+    if continuo {
+        s.ninstr += 1
+        s.stave[s.ninstr.to_u64()] = first_stave
+        let i = first_stave
+        while i <= last_stave { s.instr[i.to_u64()] = s.ninstr; i += 1 }
+    } else {
+        let i = first_stave
+        while i <= last_stave {
+            s.ninstr += 1
+            s.stave[s.ninstr.to_u64()] = i
+            s.instr[i.to_u64()] = s.ninstr
+            i += 1
+        }
+    }
+}
+
+fn MtxState.find_command(mut s: MtxState, mut cmd: str) -> u64 {
+    let _ = m_curtail(mut cmd, ':')
+    if m_eq_ci(cmd, "STYLE") { s.style_supplied = true }
+    let j: u64 = 1
+    while j < CMD_COUNT {
+        if m_eq_ci(cmd, MTX_CMD_NAMES[j]) { return j }
+        j += 1
+    }
+    CMD_NONE
+}
+
+fn MtxState.do_command(mut s: MtxState, line_in: str) -> i32 {
+    // 0=unknown, 1=colon, 2=command, 3=comment, 4=plain
+    if m_first_byte(line_in) == '%' { return 3 }
+    let starts_note = s.maybe_music_line(line_in)
+    let line = line_in.clone()
+    let cmd = m_get_next_word(mut line, ' ', ':')
+    if cmd.ends_with(":") {
+        let lc = s.find_command(mut cmd)
+        if lc == CMD_ENABLE || lc == CMD_DISABLE {
+            let val = lc == CMD_ENABLE
+            let tmp = line.clone()
+            loop {
+                let w = m_get_next_word(mut tmp, ' ', 0)
+                if w.is_empty() { break }
+                if !s.set_feature(w.clone(), val) { s.error("No such feature: $w", false) }
+            }
+        } else if lc == CMD_RANGE {
+            s.orig_range_line = s.line_no
+        }
+        if lc != CMD_NONE {
+            if lc == CMD_TEX && s.redefined[lc] {
+                if s.cline[lc].len() + line.len() > 254 {
+                    s.error("Total length of preamble command ${MTX_CMD_NAMES[lc]} must not exceed 255", false)
+                }
+                s.cline[lc] = "${s.cline[lc]}\n$line"
+            } else {
+                s.cline[lc] = line.clone()
+            }
+            if lc == CMD_START { s.start_line = line.clone() }
+            s.redefined[lc] = true
+            return 2
+        } else {
+            s.add_style("$cmd: $line")
+            s.orig_style_line[s.known_styles.to_u64()] = s.line_no
+            return 1
+        }
+    }
+    if starts_note { 4 } else { 0 }
+}
+
+fn MtxState.set_only(mut s: MtxState, line_in: str) {
+    if line_in.is_empty() { return }
+    let line = line_in.clone()
+    if m_starts_ci(line, "only") { let _ = m_get_next_word(mut line, ':', 0) }
+    let l: u64 = 1
+    while l <= MTX_LINES_IN_PARA { s.omit_line[l] = true; l += 1 }
+    loop {
+        let tok = m_get_next_word(mut line, ' ', ',')
+        if tok.is_empty() { return }
+        let _ = m_curtail(mut tok, ',')
+        if m_pos1('-', tok) == 0 {
+            let num = m_get_num(tok)
+            if num > 0 && num.to_u64() <= MTX_LINES_IN_PARA { s.omit_line[num.to_u64()] = false }
+            else { s.warning("Invalid line number in Only: is skipped", true) }
+        } else {
+            let (n1, n2) = m_get_two_nums(tok)
+            if n1 > 0 && n2.to_u64() <= MTX_LINES_IN_PARA {
+                let k = n1
+                while k <= n2 { s.omit_line[k.to_u64()] = false; k += 1 }
+            } else {
+                s.warning("Invalid line range in Only: is skipped", true)
+            }
+        }
+    }
+}
+
+fn MtxState.process_option(mut s: MtxState, j: u8) {
+    if j == 'b' { let _ = s.set_feature("unbeamVocal", false) }
+    else if j == 'c' { let _ = s.set_feature("doChords", false) }
+    else if j == 'f' { let _ = s.set_feature("solfaNoteNames", true) }
+    else if j == 'h' {
+        s.sayln("Usage: prepmx [-bcfnhimtuvwDH0123456789] MTXFILE [TEXDIR] [STYLEFILE]\n")
+        s.sayln("MTXFILE: name of .mtx file without its extension")
+        s.sayln("TEXDIR: directory where the TeX file made by PMX goes, default is ./")
+        s.sayln("STYLEFILE: name of a file containing style definitions.  Default is")
+        s.sayln("  mtxstyle.txt.  This feature is now deprecated; use Include: STYLEFILE")
+        s.sayln("  in the preamble of the .mtx file instead.")
+        s.sayln("Options:  (can also be entered separately: -b -c ...)")
+        s.sayln("  -b: disable unbeamVocal")
+        s.sayln("  -c: disable doChords")
+        s.sayln("  -f: enable solfaNoteNames")
+        s.sayln("  -h: display this message and quit")
+        s.sayln("  -i: enable ignoreErrors")
+        s.sayln("  -m: disable doLyrics")
+        s.sayln("  -n: enable instrumentNames")
+        s.sayln("  -t: disable doUptext")
+        s.sayln("  -u: disable uptextOnRests")
+        s.sayln("  -v: enable beVerbose")
+        s.sayln("  -w: enable pedanticWarnings")
+        s.sayln("  -D: enable debugMode")
+        s.sayln("  -0123456789: select Case")
+        s.sayln("  -H: print enabled status of all options")
+        s.sayln("All the above, and some other, options can be enabled or disabled")
+        s.sayln("  in the preamble.  What you do there overrides what you do here.")
+        s.halted = true
+        s.exit_code = 255
+    } else if j == 'i' { let _ = s.set_feature("ignoreErrors", true) }
+    else if j == 'm' { let _ = s.set_feature("doLyrics", false) }
+    else if j == 'n' { let _ = s.set_feature("instrumentNames", true) }
+    else if j == 't' { let _ = s.set_feature("doUptext", false) }
+    else if j == 'u' { let _ = s.set_feature("uptextOnRests", false) }
+    else if j == 'v' { let _ = s.set_feature("beVerbose", true) }
+    else if j == 'w' { let _ = s.set_feature("pedanticWarnings", true) }
+    else if j == 'D' { let _ = s.set_feature("debugMode", true) }
+    else if j >= '0' && j <= '9' { s.choice = j }
+    else if j == 'H' { s.print_features(true) }
+    else { s.say(m_ch_str(j)); s.error(": invalid option", false) }
+}
+
+fn MtxState.set_dimension(mut s: MtxState, line: str, cmd: u64) {
+    if line.is_empty() { return }
+    let lb: [u8] = line
+    let l = lb.len
+    let n: u64 = 0
+    let dots: u64 = 0
+    while n < l && (lb[n] == '.' || (lb[n] >= '0' && lb[n] <= '9')) {
+        if lb[n] == '.' { dots += 1 }
+        n += 1
+    }
+    let ok = n + 1 != dots && dots <= 1 && n < l && (lb[n] == 'i' || lb[n] == 'm' || lb[n] == 'p')
+    if !ok { s.error("Dimension must be a number followed by in, mm or pt", true); return }
+    s.cline[cmd] = "w${line[..n + 1]}"
+}
+
+fn MtxState.interpret_commands(mut s: MtxState) {
+    s.title_line = s.cline[CMD_TITLE].clone()
+    s.part_line = s.cline[CMD_PART].clone()
+    if !s.cline[CMD_POET].is_empty() || !s.cline[CMD_COMPOSER].is_empty() {
+        s.composer_line = "\\mtxComposerLine{${s.cline[CMD_POET]}}{${s.cline[CMD_COMPOSER]}}"
+    } else { s.composer_line = "" }
+    s.pmx_line = s.cline[CMD_PMX].clone()
+    let ol = s.cline[CMD_OPTIONS].clone()
+    s.options_line = m_get_next_word(mut ol, ' ', 0)
+    let i: u64 = 1
+    while i <= s.known_styles.to_u64() { s.style_used[i] = false; i += 1 }
+
+    // applyStyles
+    s.voices_str = ""; s.clefs_str = ""; s.ninstr = 0
+    let st_line = s.cline[CMD_STYLE].clone()
+    while !st_line.is_empty() {
+        let n1 = m_voice_count(s.voices_str) + 1
+        let n2 = m_word_count(s.voices_str) + 1
+        let tok = m_get_next_word(mut st_line, ' ', ',')
+        let _ = m_curtail(mut tok, ',')
+        let sn = s.find_style(tok)
+        if sn == 0 { s.error("Style $tok unknown", true); if s.halted { return } }
+        else {
+            s.line_no = s.orig_style_line[sn.to_u64()]
+            s.apply_style(s.known_style[sn.to_u64()].clone(), tok, n1, n2)
+            s.style_used[sn.to_u64()] = true
+        }
+    }
+    s.cline[CMD_STYLE] = ""
+
+    // setVoices
+    s.nvoices = 0; s.nstaves = 0
+    let vline = s.voices_str.clone()
+    while !vline.is_empty() {
+        let tok = m_get_next_word(mut vline, ' ', 0)
+        if !tok.is_empty() {
+            s.nstaves += 1
+            let su = s.nstaves.to_u64()
+            s.first_on_stave[su] = s.nvoices + 1
+            let k: i32 = 0
+            loop {
+                let w = m_get_next_word(mut tok, ' ', ',')
+                let _ = m_curtail(mut w, ',')
+                if w.is_empty() { break }
+                k += 1
+                if k <= 2 {
+                    s.nvoices += 1
+                    // checkLabel
+                    let dup = false
+                    let j: i32 = 1
+                    while j < s.nvoices {
+                        if w == s.voice_label[j.to_u64()] { s.warning("Voice label $w not unique", true); dup = true; break }
+                        j += 1
+                    }
+                    if !dup {
+                        let wb: [u8] = w
+                        if wb.len <= 2 {
+                            let resv = if m_pos1_arr(wb[0], "CLU") > 0 {
+                                wb.len == 1 || m_pos1_arr(wb[1], "123456789") > 0
+                            } else {
+                                m_pos1_arr(wb[0], "123456789") > 0
+                            }
+                            if resv { s.error("Voice label $w conflicts with reserved label", true) }
+                        }
+                    }
+                    s.voice_label[s.nvoices.to_u64()] = w.clone()
+                    if s.instr_name[su].is_empty() { s.instr_name[su] = w }
+                    s.info[s.nvoices.to_u64()].voice_stave = s.nstaves
+                    s.info[s.nvoices.to_u64()].voice_pos = k
+                }
+            }
+            if k > 2 { s.error("More than two voices per stave: $tok", true) }
+            if k == 2 {
+                s.instr_name[su] = "\\mtxTwoInstruments{${s.voice_label[(s.nvoices - 1).to_u64()]}}{${s.voice_label[s.nvoices.to_u64()]}}"
+            }
+            s.number_on_stave[su] = k
+        }
+    }
+    let si: i32 = 1
+    while si <= s.nvoices { s.selected[si.to_u64()] = true; si += 1 }
+
+    // Unused style warnings
+    let ui = s.old_known_styles + 1
+    while ui <= s.known_styles {
+        if !s.style_used[ui.to_u64()] {
+            s.warning("The following style was supplied but not used", false)
+            s.sayln(s.known_style[ui.to_u64()].clone())
+        }
+        ui += 1
+    }
+
+    // setClefs
+    s.nclefs = 0
+    let cl = s.clefs_str.clone()
+    while !cl.is_empty() {
+        let tok = m_get_next_word(mut cl, ' ', 0)
+        if !tok.is_empty() {
+            s.nclefs += 1
+            let tb: [u8] = tok
+            s.clef[s.nclefs.to_u64()] = if tb.len == 1 { tb[0] } else { tb[1] }
+        }
+    }
+
+    if !s.redefined[CMD_METER] {
+        s.warning("You have not defined Meter, assuming \"${s.cline[CMD_METER]}\" ", false)
+    }
+    let (mn, md, pmn, pmd) = s.get_meter(s.cline[CMD_METER].clone())
+    s.meternum = mn; s.meterdenom = md; s.pmnum = pmn; s.pmdenom = pmd
+    s.set_default_duration(md)
+
+    if s.meternum == 0 && !(s.redefined[CMD_PAGES] || s.redefined[CMD_SYSTEMS] || s.redefined[CMD_BARS]) {
+        s.cline[CMD_BARS] = "1"; s.redefined[CMD_BARS] = true
+    }
+    if s.redefined[CMD_PAGES] || s.redefined[CMD_SYSTEMS] {
+        if s.redefined[CMD_BARS] { s.warning("BARS/LINE ignored since you specified PAGES or SYSTEMS", true) }
+        if s.redefined[CMD_SYSTEMS] { s.n_systems = m_get_num(s.cline[CMD_SYSTEMS]) }
+        else { s.warning("PAGES specified but not SYSTEMS", false) }
+        if s.redefined[CMD_PAGES] { s.n_pages = m_get_num(s.cline[CMD_PAGES]) }
+        else { s.warning("SYSTEMS specified but not PAGES", false) }
+    } else if s.redefined[CMD_BARS] {
+        let nb = m_get_num(s.cline[CMD_BARS])
+        if nb > 0 { s.n_pages = 0; s.n_systems = nb }
+    }
+    s.n_sharps = m_get_num(s.cline[CMD_SHARPS])
+    s.set_space(s.cline[CMD_SPACE].clone())
+
+    // setSize
+    let szl = s.cline[CMD_MSIZE].clone()
+    let szi: i32 = 0
+    while szi < s.ninstr {
+        let w = m_get_next_word(mut szl, ' ', 0)
+        if w.is_empty() { break }
+        szi += 1
+        s.musicsize = m_get_num(w)
+        s.stave_size[szi.to_u64()] = s.musicsize
+    }
+    if s.musicsize != 16 && s.musicsize != 20 {
+        let k: i32 = 1
+        while k <= s.ninstr {
+            if s.stave_size[k.to_u64()] == MTX_UNSPEC { s.stave_size[k.to_u64()] = s.musicsize }
+            k += 1
+        }
+    }
+    if s.musicsize < 16 { s.musicsize = 16 } else if s.musicsize > 20 { s.musicsize = 20 }
+
+    let (snum, sden) = m_get_two_nums(s.cline[CMD_SHORTNOTE])
+    let sd = if sden == 0 { 1 } else { sden }
+    s.short_note = (snum * 64) / sd
+    if !s.cline[CMD_FLATS].is_empty() { s.n_sharps = -m_get_num(s.cline[CMD_FLATS]) }
+
+    if s.redefined[CMD_NAME] {
+        let _ = s.set_feature("instrumentNames", true)
+        let nl = s.cline[CMD_NAME].clone()
+        let k: i32 = 1
+        while k <= s.ninstr { s.instr_name[k.to_u64()] = m_get_next_word(mut nl, ' ', 0); k += 1 }
+    }
+    if s.redefined[CMD_INDENT] { s.fracindent = s.cline[CMD_INDENT].clone() }
+    if s.redefined[CMD_OCTAVE] {
+        let oc: Vec<u8> = []
+        let ob: [u8] = s.cline[CMD_OCTAVE]
+        for c in ob { if c != ' ' { oc.push(c) } }
+        s.init_oct = oc.to_str() ?? ""
+    }
+    s.set_only(s.cline[CMD_ONLY].clone())
+
+    // setRange
+    s.line_no = s.orig_range_line
+    let rline = s.cline[CMD_RANGE].clone()
+    let rv: i32 = 1
+    while rv <= s.nvoices {
+        let vl = s.voice_label[rv.to_u64()].clone()
+        let p = m_pos_sub("$vl=", rline)
+        if p > 0 {
+            if rline.len().to_i32() < p + 6 {
+                s.error("At least five characters must follow \"$vl=\"", true)
+            } else {
+                s.define_range(rv, m_substr(rline, p + 1 + vl.len().to_i32(), 5))
+            }
+        } else {
+            s.warning("No range defined for voice $vl", true)
+            s.define_range(rv, "")
+        }
+        rv += 1
+    }
+
+    s.set_dimension(s.cline[CMD_WIDTH].clone(), CMD_WIDTH)
+    s.set_dimension(s.cline[CMD_HEIGHT].clone(), CMD_HEIGHT)
+    if !s.options_line.is_empty() {
+        s.warning("\"Options\" is cryptic and obsolescent.", false)
+        s.sayln("  Use \"Enable\" and \"Disable\" instead.")
+    }
+    let olb: [u8] = s.options_line
+    for c in olb { s.process_option(c) }
+}
+
+fn MtxState.respace(mut s: MtxState) {
+    let i = s.ninstr
+    while i >= 2 {
+        let j = s.ninstr - i + 1
+        if s.nspace[j.to_u64()] != MTX_UNSPEC {
+            s.tex_type2("\\mtxInterInstrument{${i - 1}}{${s.nspace[j.to_u64()]}}")
+        }
+        i -= 1
+    }
+    if s.ninstr > 0 && s.nspace[s.ninstr.to_u64()] != MTX_UNSPEC {
+        s.tex_type2("\\mtxStaffBottom{${s.nspace[s.ninstr.to_u64()]}}")
+    }
+    s.must_respace = false
+}
+
+fn MtxState.beats_per_line(mut s: MtxState) -> i32 {
+    let res: i32 = 0
+    let v: i32 = 1
+    while v <= s.nvoices {
+        let vu = v.to_u64()
+        if s.info[vu].nbar > 0 || s.info[vu].extra > 0 {
+            if s.info[vu].extra % s.one_beat > 0 {
+                s.error3(v, "Line length not an integer number of beats")
+            }
+            res = s.info[vu].nbar * s.meternum + s.info[vu].extra / s.one_beat
+        }
+        v += 1
+    }
+    res
+}
+
+fn MtxState.do_pmx_preamble(mut s: MtxState) {
+    if !s.composer_line.is_empty() { s.put_line(s.composer_line.clone()) }
+    if !s.title_line.is_empty() { s.put_line("\\mtxTitleLine{${s.title_line}}") }
+    s.put_line("---")
+    if s.feat_active[FT_INSTRUMENT_NAMES] && !s.redefined[CMD_INDENT] { s.fracindent = "0.12" }
+
+    let pmx_num = if s.meternum == 0 {
+        let num = s.beats_per_line()
+        s.old_meter_word = s.meter_change(num, s.meterdenom, true)
+        num
+    } else { s.meternum }
+    let pmx_meter = "$pmx_num ${m_pmx_meter_denom(s.meterdenom)} ${s.pmnum} ${s.pmdenom}"
+
+    s.outfile_buf.push_str("${s.nstaves} ${-s.ninstr}")
+    s.stave[(s.ninstr + 1).to_u64()] = s.nstaves + 1
+    let j = s.ninstr
+    while j >= 1 {
+        let cnt = s.stave[(j + 1).to_u64()] - s.stave[j.to_u64()]
+        s.outfile_buf.push_str(" $cnt")
+        j -= 1
+    }
+    s.outfile_buf.push_str(" $pmx_meter ${m_fmt_f85(s.xmtrnum0)} ${s.n_sharps} ${s.n_pages} ${s.n_systems} ${s.musicsize} ${s.fracindent}\n")
+
+    let i: i32 = 1
+    while i <= s.ninstr {
+        if !s.feat_active[FT_INSTRUMENT_NAMES] { s.put_line("") }
+        else { s.put_line("\\mtxInstrName{${s.instr_name[(s.ninstr + 1 - i).to_u64()]}}") }
+        i += 1
+    }
+    let clefs_v: Vec<u8> = []
+    let ci = s.nclefs
+    while ci >= 1 {
+        let cl = s.clef[ci.to_u64()]
+        let cn: u8 = match cl {
+            'G' | '0' | 't' | '8' => '0',
+            's' | '1' => '1',
+            'm' | '2' => '2',
+            'a' | '3' | 'C' => '3',
+            'n' | '4' => '4',
+            'r' | '5' => '5',
+            'F' | 'b' | '6' => '6',
+            _ => { s.warning("Unknown clef code \"${m_ch_str(cl)}\" - replaced by treble", true); '0' }
+        }
+        clefs_v.push(cn)
+        ci -= 1
+    }
+    s.put_line(clefs_v.to_str() ?? "")
+    if s.texdir.is_empty() { s.texdir = "./" }
+    s.put_line(s.texdir.clone())
+
+    s.pmx_preamble_done = true
+    if s.redefined[CMD_TEX] { s.tex_type2(s.cline[CMD_TEX].clone()) }
+    s.respace()
+
+    let g: i32 = 1
+    while g <= s.ngroups {
+        let gu = g.to_u64()
+        s.outfile_buf.push_str("\\\\mtxGroup{$g}{${s.ninstr + 1 - s.group_start[gu]}}{${s.ninstr + 1 - s.group_stop[gu]}}\\\n")
+        g += 1
+    }
+    let k: i32 = 1
+    while k <= s.ninstr {
+        let sz = s.stave_size[k.to_u64()]
+        if sz != MTX_UNSPEC {
+            let sc = match sz {
+                13 => if s.musicsize == 20 { "\\mtxTinySize" } else { "\\mtxSmallSize" },
+                16 => if s.musicsize == 20 { "\\mtxSmallSize" } else { "\\mtxNormalSize" },
+                20 => if s.musicsize == 16 { "\\mtxLargeSize" } else { "\\mtxNormalSize" },
+                24 => if s.musicsize == 20 { "\\mtxLargeSize" } else { "\\mtxHugeSize" },
+                29 => "\\mtxHugeSize",
+                _ => { s.error("Valid sizes are 13, 16, 20, 24, 29", true); "\\mtxNormalSize" }
+            }
+            s.put_line("\\\\mtxSetSize{${s.ninstr + 1 - k}}{$sc}\\")
+        }
+        k += 1
+    }
+    if !s.part_line.is_empty() { s.put_line("Ti"); s.put_line(s.part_line.clone()) }
+    if !s.composer_line.is_empty() { s.put_line("Tc"); s.put_line("\\mtxPoetComposer") }
+    if !s.title_line.is_empty() {
+        s.outfile_buf.push_str("Tt")
+        if s.nspace[0] != MTX_UNSPEC { s.outfile_buf.push_str("${s.nspace[0]}") }
+        s.outfile_buf.push('\n')
+        s.put_line("\\mtxTitle")
+    }
+    if !s.pmx_line.is_empty() { s.put_line(s.pmx_line.clone()) }
+    // doTenorClefs
+    let ti: i32 = 1
+    while ti <= s.nclefs {
+        let c = s.clef[ti.to_u64()]
+        if c == '8' || c == 't' { s.put_line("\\\\mtxTenorClef{${s.pmx_instr(ti)}}\\") }
+        ti += 1
+    }
+    if !s.cline[CMD_WIDTH].is_empty() { s.put_line(s.cline[CMD_WIDTH].clone()) }
+    let ci2: u64 = 1
+    while ci2 < CMD_COUNT { s.cline[ci2] = ""; ci2 += 1 }
+}
+
+// =========================================================================
+// Analyze & prepmx driver (`analyze.pas` + `prepmx.pas`)
+// =========================================================================
+
+fn m_describe_dur(nbar: i32, extra: i32) -> str {
+    let pl = if nbar == 1 { "" } else { "s" }
+    "$nbar bar$pl + $extra/64 notes"
+}
+
+fn MtxState.test_paragraph(mut s: MtxState) {
+    s.nbars = 0; s.pickup = 0; s.nleft = 0
+    if s.top > s.bottom { return }
+    let nv: i32 = 0
+    let leader: i32 = 0
+    s.multi_bar_rest = ""
+    let v = s.top
+    while v <= s.bottom {
+        let vu = v.to_u64()
+        let mus = s.info[vu].mus
+        if mus > 0 {
+            nv += 1
+            s.line_no = s.orig_line_no[mus.to_u64()]
+            let l = s.scan_music(v)
+            if s.halted { return }
+            if !s.multi_bar_rest.is_empty() && nv > 1 { s.error("Multi-bar rest allows only one voice", true) }
+            if !s.pmx_preamble_done {
+                if v == s.top { s.pickup = l }
+                else if s.pickup != l { s.error3(v, "The same pickup must appear in all voices") }
+            }
+            let nbar = s.info[vu].nbar
+            let extra = s.info[vu].extra
+            if !s.multi_bar_rest.is_empty() && (nbar > 0 || extra > 0) {
+                s.error3(v, "Multi-bar rest allows no other rests or notes")
+            }
+            if nbar > s.nbars || (nbar == s.nbars && extra > s.nleft) {
+                s.nbars = nbar; s.nleft = extra; leader = v
+            }
+            if !s.final_paragraph && s.meternum > 0 && extra > 0 {
+                s.sayln("Line has ${m_describe_dur(nbar, extra)}")
+                s.error("   Line does not end at complete bar", true)
+            }
+            if s.pmx_preamble_done && l > 0 && s.meternum > 0 {
+                s.sayln("l=$l meternum=${s.meternum}")
+                s.error3(v, "Short bar with no meter change")
+            }
+        }
+        v += 1
+    }
+    if !s.pmx_preamble_done {
+        s.xmtrnum0 = s.pickup.to_f64() / s.one_beat.to_f64()
+        if s.feat_active[FT_BE_VERBOSE] { s.sayln("Pickup = ${s.pickup}/64") }
+    }
+    if leader > 0 {
+        let lu = leader.to_u64()
+        let v2 = s.top
+        while v2 <= s.bottom {
+            let vu = v2.to_u64()
+            if s.info[vu].mus > 0 && v2 != leader {
+                s.line_no = s.orig_line_no[s.info[vu].mus.to_u64()]
+                if s.info[vu].nbar != s.info[lu].nbar || s.info[vu].extra != s.info[lu].extra {
+                    s.sayln("Following line has ${m_describe_dur(s.info[vu].nbar, s.info[vu].extra)}")
+                    s.sayln(s.para[s.info[vu].mus.to_u64()].clone())
+                    s.sayln("Longest line has ${m_describe_dur(s.info[lu].nbar, s.info[lu].extra)}")
+                    s.sayln(s.para[s.info[lu].mus.to_u64()].clone())
+                    s.error("Line duration anomaly", true)
+                }
+            }
+            v2 += 1
+        }
+    }
+}
+
+fn MtxState.paragraph_setup(mut s: MtxState) -> i32 {
+    // obliterate
+    let new_only = ""
+    let oi: i32 = 1
+    while oi <= s.para_len {
+        if m_starts_ci(s.para[oi.to_u64()], "only:") {
+            new_only = s.para[oi.to_u64()].clone()
+            s.para[oi.to_u64()] = "%"
+        }
+        oi += 1
+    }
+    if !new_only.is_empty() { s.set_only(new_only) }
+    else {
+        let k: i32 = 1
+        while k <= s.para_len {
+            if s.omit_line[k.to_u64()] { s.para[k.to_u64()] = "%" }
+            k += 1
+        }
+    }
+
+    // analyzeParagraph
+    let voice: i32 = 0
+    s.bottom = 0; s.top = s.nvoices + 1
+    let v: i32 = 1
+    while v <= s.nvoices {
+        let vu = v.to_u64()
+        s.info[vu].chord = 0; s.info[vu].mus = 0
+        s.oldltag[vu] = s.ltag[vu].clone()
+        s.ltag[vu].lyrsource = 0; s.ltag[vu].tags = ""; s.ltag[vu].linecount = 0
+        s.uptext[vu].uptext = 0
+        v += 1
+    }
+
+    let i: i32 = 1
+    while i <= s.para_len {
+        let iu = i.to_u64()
+        if !s.para[iu].is_empty() && m_first_byte(s.para[iu]) != '%' {
+            let w = m_next_word(s.para[iu], ' ', ':')
+            s.line_no = s.orig_line_no[iu]
+            let l = w.len().to_i32()
+            let is_labelled = l >= 2 && m_byte_at(w, l) == ':' && m_byte_at(w, l - 1) != '|'
+            if is_labelled {
+                let p_keep = s.para[iu].clone()
+                s.para[iu] = m_predelete(s.para[iu], l)
+                w = m_shorten(w, l - 1)
+                let k = s.find_voice(w)
+                if k > 0 {
+                    voice = k
+                    s.info[k.to_u64()].mus = i
+                } else if m_first_byte(w) == 'L' {
+                    s.maybe_lyrics(voice, i, w)
+                } else if m_first_byte(w) == 'C' {
+                    if s.feat_active[FT_DO_CHORDS] {
+                        if w.len() == 1 && voice == 0 && s.feat_active[FT_PEDANTIC_WARNINGS] {
+                            s.warning("Chord line above top voice should be labelled", true)
+                        }
+                        if w.len() == 1 {
+                            let ck = if voice == 0 { 1 } else { voice }
+                            s.info[ck.to_u64()].chord = i
+                        } else {
+                            let ck = s.find_voice(m_predelete(w, 1))
+                            if ck == 0 { s.error("Chord line belongs to unknown voice", true) }
+                            else { s.info[ck.to_u64()].chord = i }
+                        }
+                    }
+                } else if m_first_byte(w) == 'U' {
+                    if s.feat_active[FT_DO_UPTEXT] {
+                        if w.len() == 1 && voice == s.nvoices {
+                            s.warning("Uptext line below bottom voice should be labelled", true)
+                        }
+                        if w.len() == 1 {
+                            let uk = if voice + 1 > s.nvoices { s.nvoices } else { voice + 1 }
+                            s.uptext[uk.to_u64()].uptext = i
+                        } else {
+                            let uk = s.find_voice(m_predelete(w, 1))
+                            if uk == 0 { s.error("Uptext line belongs to unknown voice", true) }
+                            else { s.uptext[uk.to_u64()].uptext = i }
+                        }
+                    }
+                } else if m_starts_ci(w, "SPACE") {
+                    s.set_space(s.para[iu].clone())
+                    s.must_respace = true
+                } else if m_starts_ci(w, "VOICES") {
+                    let vl = s.para[iu].clone()
+                    let vk: i32 = 1
+                    while vk <= s.nvoices { s.selected[vk.to_u64()] = false; vk += 1 }
+                    s.say("Voice change to: $vl = ")
+                    let cnt: i32 = 0
+                    while cnt < s.nvoices {
+                        let tw = m_get_next_word(mut vl, ' ', 0)
+                        if tw.is_empty() { break }
+                        cnt += 1
+                        s.say("$tw ")
+                        let fv = s.find_voice(tw)
+                        if fv == 0 { s.error("This voice is not in the style", true) }
+                        else { s.selected[fv.to_u64()] = true }
+                    }
+                    s.sayln("")
+                    s.must_restyle = true
+                } else {
+                    s.para[iu] = p_keep
+                    is_labelled = false
+                    if !m_is_note_or_rest(w) { s.error("Unknown line label", true) }
+                }
+            }
+            if !is_labelled {
+                voice += 1
+                if voice <= s.nvoices { s.info[voice.to_u64()].mus = i }
+            }
+            if voice > s.bottom { s.bottom = voice }
+            if voice > 0 && voice < s.top { s.top = voice }
+        }
+        i += 1
+    }
+    s.revise_lyrics()
+    voice
+}
+
+fn MtxState.write_repeat(mut s: MtxState, mut bar: str) {
+    if bar.is_empty() { return }
+    let rep = if bar == "||" { "Rd" }
+        else if bar == "|]" { "RD" }
+        else if bar == "|:" { "Rl" }
+        else if bar == ":|:" { "Rlr" }
+        else if bar == ":|" { "Rr" }
+        else if s.last_bar && bar == "|" { "Rb" }
+        else { "" }
+    if !rep.is_empty() { s.put_line(" $rep") }
+    bar = ""
+}
+
+fn MtxState.process_line(mut s: MtxState, voice: i32, bar_no_in: i32) {
+    let vu = voice.to_u64()
+    let pretex = ""
+    let no_chords = false
+    let no_uptext = false
+    let nmulti: i32 = 0
+    let ngrace: i32 = 0
+    let in_group = false
+    s.line_no = s.orig_line_no[s.info[vu].mus.to_u64()]
+
+    loop {
+        if s.halted { return }
+        let note = s.get_music_word(voice)
+        if note.is_empty() { return }
+        let cur_scan = s.info[vu].scan[(s.info[vu].here - 1).to_u64()]
+
+        if cur_scan == MW_RWORD {
+            if !s.multi_bar_rest.is_empty() {
+                if s.feat_active[FT_UPTEXT_ON_RESTS] { s.add_uptext(voice, mut no_uptext, mut pretex) }
+            } else {
+                let lx = m_pos1('x', note)
+                if lx > 0 { nmulti = m_scan1(note, lx + 1) }
+                if nmulti > 0 { in_group = true; nmulti -= 1 }
+                if s.feat_active[FT_UPTEXT_ON_RESTS] { s.add_uptext(voice, mut no_uptext, mut pretex) }
+                if !(m_is_pause(note) || in_group) { s.reset_duration(voice, m_duration_code(note)) }
+            }
+        } else if cur_scan == MW_ABCDEFG {
+            if s.linfo[vu].numbered {
+                s.linfo[vu].numbered = false
+                pretex = "${pretex}\\mtxVerse"
+            }
+            let lx = m_pos1('x', note)
+            if lx > 0 { nmulti = m_scan1(note, lx + 1) }
+            // activateBeamsAndSlurs
+            if s.status[vu].beamnext { s.status[vu].beamed = true; s.status[vu].beamnext = false }
+            if s.status[vu].slurnext { s.status[vu].slurred = true; s.status[vu].slurnext = false }
+            if s.status[vu].slurred { s.status[vu].after_slur += 1 }
+            in_group = false
+            if ngrace > 0 { in_group = true; ngrace -= 1 }
+            else if nmulti > 0 { in_group = true; nmulti -= 1 }
+            s.check_octave(voice, mut note)
+            s.renew_pitch(voice, mut note)
+            if !in_group {
+                s.reset_duration(voice, m_duration_code(note))
+                s.mark_debeamed(voice, mut note)
+            }
+            // lookahead
+            while MTX_BIND_LEFT[s.info[vu].scan[s.info[vu].here.to_u64()].to_u64()] {
+                let lw = s.get_music_word(voice)
+                let ls = s.info[vu].scan[(s.info[vu].here - 1).to_u64()]
+                let po = s.process_other_word(voice, ls, lw, mut ngrace, mut pretex)
+                note = "$note $po"
+            }
+            s.get_syllable(voice, mut pretex)
+            s.add_uptext(voice, mut no_uptext, mut pretex)
+            // addChords
+            s.status[vu].chord_pitch = s.status[vu].pitch
+            s.status[vu].chord_lastnote = s.status[vu].lastnote
+            let pitches = s.status[vu].chord_tie_pitch
+            let labels = s.status[vu].chord_tie_label.clone()
+            s.status[vu].chord_tie_label = ""
+            let cl = s.info[vu].chord
+            if cl == 0 { no_chords = true }
+            if !no_chords {
+                let clu = cl.to_u64()
+                let pl = s.para[clu].clone()
+                let w = m_get_next_word(mut pl, ' ', 0)
+                s.para[clu] = pl
+                if w == "|" || w.is_empty() { no_chords = true }
+                if w != "~" && !no_chords {
+                    let mus_line = s.line_no
+                    s.line_no = s.orig_line_no[clu]
+                    let chords = ""
+                    let arp = m_first_byte(w) == '?'
+                    if arp { chords = " ?"; w = m_predelete(w, 1) }
+                    let wb: [u8] = w
+                    let nt = ""
+                    let j: u64 = 0
+                    while j < wb.len {
+                        let ch = wb[j]
+                        if ch == '{' || (nt != "{" && ch >= 'a' && ch <= 'g') {
+                            s.out_chord(voice, mut nt, mut chords, pitches, mut labels)
+                        }
+                        let ch2 = if ch == 't' { 'f' } else if ch == 'l' { 'e' } else { ch }
+                        nt = "$nt${m_ch_str(ch2)}"
+                        j += 1
+                    }
+                    if !nt.is_empty() { s.out_chord(voice, mut nt, mut chords, pitches, mut labels) }
+                    if arp { chords = "$chords ?" }
+                    note = "$note$chords"
+                    let lb: [u8] = labels
+                    for c in lb { if c != ' ' { s.error("Tie on chord note started but not finished", true) } }
+                    s.line_no = mus_line
+                }
+            }
+        } else if cur_scan == MW_BARWORD {
+            if voice == s.nvoices {
+                if s.info[vu].here > s.info[vu].bar_bound[bar_no_in.to_u64()] {
+                    s.repeat_sign = note.clone()
+                } else {
+                    s.write_repeat(mut note)
+                }
+            }
+            if note != "|" { note = "" }
+            no_chords = false
+        } else if cur_scan == MW_FIRSTONLY {
+            if voice != s.nvoices { note = "" }
+            else { note = s.process_other_word(voice, cur_scan, note, mut ngrace, mut pretex) }
+        } else {
+            note = s.process_other_word(voice, cur_scan, note, mut ngrace, mut pretex)
+        }
+
+        // output(note)
+        if !note.is_empty() {
+            if note.ends_with("\\") && m_byte_at(note, 2) != '\\' {
+                let _ = m_curtail(mut note, '\\')
+                pretex = "$pretex$note"
+            } else {
+                if !pretex.is_empty() && m_is_note_or_rest(note) {
+                    note = "$pretex\\ $note"
+                    pretex = ""
+                }
+                s.put_spaced(note)
+            }
+        }
+        let last_sc = s.info[vu].scan[(s.info[vu].here - 1).to_u64()]
+        if last_sc == MW_NEXTVOICE { s.put_line("") }
+        if s.info[vu].here > s.info[vu].bar_bound[bar_no_in.to_u64()] { break }
+    }
+
+    if !no_chords {
+        let cl = s.info[vu].chord.to_u64()
+        if cl > 0 && s.para[cl] == "|" { s.para[cl] = m_predelete(s.para[cl], 1) }
+    }
+}
+
+fn MtxState.out_chord(mut s: MtxState, voice: i32, mut nt: str, mut chords: str, pitches: [i32; 6], mut labels: str) {
+    if nt.is_empty() { return }
+    let tieme = m_first_byte(nt) == '{'
+    if tieme { nt = m_predelete(nt, 1) }
+    let c0 = m_first_byte(nt)
+    if nt.is_empty() || c0 < 'a' || c0 > 'g' {
+        s.error("Must have a note name at the start of \"$nt\", not \"${m_ch_str(c0)}\"", true)
+        nt = ""; return
+    }
+    s.renew_chord_pitch(voice, nt)
+    chords = "$chords z$nt"
+    nt = ""
+    let vu = voice.to_u64()
+    let cp = s.status[vu].chord_pitch
+    let labels_snap = labels.clone()
+    let lb: [u8] = labels_snap
+    let k: u64 = 0
+    while k < lb.len {
+        if cp == pitches[k + 1] {
+            chords = "$chords s${m_ch_str(lb[k])}t"
+            labels = m_set_byte_at(labels, (k + 1).to_i32(), ' ')
+        }
+        k += 1
+    }
+    if tieme {
+        let cur = s.status[vu].chord_tie_label.clone()
+        let n = cur.len()
+        if n == 5 { s.error3(voice, "Only five slur ties allowed per voice") }
+        let lab: u8 = if n == 0 { 'U' } else { m_byte_at(cur, n.to_i32()) + 1 }
+        s.status[vu].chord_tie_label = "$cur${m_ch_str(lab)}"
+        if n + 1 <= 5 { s.status[vu].chord_tie_pitch[n + 1] = cp }
+        chords = "$chords s${m_ch_str(lab)}t"
+    }
+}
+
+fn MtxState.process_other_word(mut s: MtxState, voice: i32, sc: i32, note_in: str, mut ngrace: i32, mut pretex: str) -> str {
+    let note = note_in.clone()
+    let vu = voice.to_u64()
+    if sc == MW_OTHER {
+        if m_first_byte(note) == 'G' {
+            let nb: [u8] = note
+            ngrace = if nb.len == 1 { 1 } else { m_pos1_arr(nb[1], "123456789") }
+            if ngrace > 0 { ngrace -= 1 }
+        }
+    } else if sc == MW_ZWORD {
+        let cut = m_insert_ch('4', m_predelete(note, 1), 2)
+        s.check_octave(voice, mut cut)
+        s.renew_pitch(voice, mut cut)
+    } else if sc == MW_LYRTAG {
+        if !s.ltag[vu].has_lyrics {
+            s.error3(voice, "Inline lyrics change on no-lyrics line")
+        } else {
+            s.register_lyrics(voice, note.clone())
+            let m = "\\mtxAssignLyrics{${s.pmx_instr(s.info[vu].voice_stave)}}$note"
+            note = if s.ltag[vu].auxiliary { "\\mtxAuxLyr{$m}\\" } else { "$m\\" }
+        }
+    } else if sc == MW_RBRAC {
+        s.end_beam(voice)
+    } else if sc == MW_RPAREN || sc == MW_RLPAREN {
+        s.end_slur(voice, mut note)
+    } else if sc == MW_LBRAC {
+        s.begin_beam(voice, mut note)
+    } else if sc == MW_LPAREN {
+        if note.len() >= 2 && m_byte_at(note, 2) == '"' {
+            note = m_set_byte_at(note, 2, m_first_byte(note))
+            pretex = "${pretex}\\mtxDotted"
+        }
+        s.begin_slur(voice, mut note)
+    } else if sc == MW_MWORD {
+        s.error3(voice, "Meter change must be the first word of its bar")
+    } else if sc == MW_ATWORD {
+        s.lyrics_adjust(voice, mut note)
+    }
+    note
+}
+
+fn MtxState.music_paragraph(mut s: MtxState) {
+    let nvoice = s.paragraph_setup()
+    if s.halted { return }
+    if nvoice == 0 {
+        let i: i32 = 1
+        while i <= s.para_len { let _ = s.do_command(s.para[i.to_u64()].clone()); i += 1 }
+        s.set_only(s.cline[CMD_ONLY].clone())
+        let c: u64 = 1
+        while c < CMD_COUNT { s.cline[c] = ""; c += 1 }
+        return
+    }
+    if nvoice > s.nvoices {
+        s.error("Paragraph has $nvoice voices but Style allows only ${s.nvoices}", false)
+        return
+    }
+    if s.first_paragraph {
+        let v: i32 = 1
+        while v <= s.nvoices {
+            let mus = s.info[v.to_u64()].mus.to_u64()
+            if mus > 0 {
+                let st_s = s.start_line.clone()
+                let w = ""
+                let j: i32 = 1
+                while j <= v { w = m_get_next_word(mut st_s, 0, ';'); j += 1 }
+                let _ = m_curtail(mut w, ';')
+                if !w.is_empty() { s.para[mus] = "$w ${s.para[mus]}" }
+            }
+            v += 1
+        }
+    }
+    if s.pmx_preamble_done && (!s.final_paragraph || nvoice > 0) {
+        s.put_line("% Paragraph ${s.paragraph_no} line ${s.orig_line_no[1]} bar ${s.bar_no}")
+    }
+    s.test_paragraph()
+    if s.halted { return }
+    let v_rem: i32 = 1
+    while v_rem <= s.nvoices { s.lastdur[v_rem.to_u64()] = s.status[v_rem.to_u64()].duration; v_rem += 1 }
+    if s.feat_active[FT_BE_VERBOSE] {
+        s.sayln("---- Paragraph ${s.paragraph_no} starting at line ${s.orig_line_no[1]} bar ${s.bar_no}")
+        let dv = s.top
+        while dv <= s.bottom {
+            let dvu = dv.to_u64()
+            s.say("Voice `${s.voice_label[dvu]}' is on line ${s.info[dvu].mus}")
+            if s.info[dvu].vocal {
+                s.sayln(", is vocal${s.lyrics_report(dv)}")
+            } else {
+                if s.info[dvu].chord > 0 { s.say(" and has chords on line ${s.info[dvu].chord}") }
+                s.sayln("")
+            }
+            if s.feat_active[FT_DEBUG_MODE] {
+                s.say("Line has ${s.info[dvu].nbar} bars")
+                if s.info[dvu].extra > 0 { s.sayln(" + ${s.info[dvu].extra}/64 notes") } else { s.sayln("") }
+                s.say("Bars:")
+                let b: i32 = 1
+                while b <= s.info[dvu].nbar {
+                    let b0 = s.info[dvu].word_bound[s.info[dvu].bar_bound[(b - 1).to_u64()].to_u64()]
+                    let b1 = s.info[dvu].word_bound[s.info[dvu].bar_bound[b.to_u64()].to_u64()]
+                    let gb = m_substr(s.para[s.info[dvu].mus.to_u64()], b0 + 1, b1 - b0)
+                    s.say(" $gb ")
+                    b += 1
+                }
+                s.sayln("")
+                s.say("Word types:")
+                let wi: i32 = 1
+                while wi <= s.info[dvu].nword {
+                    s.say(" ${MTX_MW_NAMES[s.info[dvu].scan[wi.to_u64()].to_u64()]}")
+                    wi += 1
+                }
+                s.sayln("")
+            }
+            dv += 1
+        }
+    }
+
+    if !s.pmx_preamble_done {
+        s.do_pmx_preamble()
+        s.put("% Paragraph ${s.paragraph_no} line ${s.orig_line_no[1]} bar ", true)
+        s.put_line(if s.pickup > 0 { "0" } else { "1" })
+    }
+    // putPMXlines
+    let pi: i32 = 1
+    while pi <= s.para_len {
+        let pu = pi.to_u64()
+        if s.para[pu].starts_with("%%") {
+            s.put_line(m_predelete(s.para[pu], 2))
+            s.para[pu] = "%"
+        }
+        pi += 1
+    }
+    if s.must_restyle { s.must_restyle = false }
+    if s.some_vocal && (nvoice > 0 || !s.final_paragraph) {
+        let ji: i32 = 1
+        while ji <= s.ninstr {
+            let la = s.assign_lyrics(ji)
+            if !la.is_empty() { s.put_line("\\\\$la\\") }
+            ji += 1
+        }
+    }
+    if s.must_respace { s.respace() }
+    if s.meternum == 0 {
+        let mw = s.meter_change(s.beats_per_line(), s.meterdenom, true)
+        if mw != s.old_meter_word { s.put_line(mw.clone()) }
+        s.old_meter_word = mw
+    }
+    if s.nleft > 0 { s.nbars += 1 }
+    if s.nbars == 0 && !s.multi_bar_rest.is_empty() {
+        let bor = m_get_num(m_predelete(s.multi_bar_rest, 2))
+        s.bar_no += bor
+        let si: i32 = 1
+        while si <= s.nstaves {
+            if s.pickup > 0 { s.put(m_rests(s.pickup, s.meterdenom, false), false) }
+            s.put_line("rm$bor /")
+            si += 1
+        }
+        s.put_line("")
+    } else {
+        s.bar_of_line = 1
+        while s.bar_of_line <= s.nbars {
+            if s.halted { return }
+            if s.bar_of_line > 1 { s.put_line("%Bar ${s.bar_no}") }
+            s.last_bar = s.bar_of_line == s.nbars && s.final_paragraph
+            if s.last_bar && s.repeat_sign == "|" { s.repeat_sign = "" }
+            let rs = s.repeat_sign.clone()
+            s.write_repeat(mut rs)
+            s.repeat_sign = rs
+            let new_meter = ""
+            let vv = s.nvoices
+            while vv >= 1 {
+                let vvu = vv.to_u64()
+                if s.info[vvu].mus > 0 {
+                    s.info[vvu].here = s.info[vvu].bar_bound[(s.bar_of_line - 1).to_u64()] + 1
+                    if s.info[vvu].scan[s.info[vvu].here.to_u64()] == MW_MWORD {
+                        let w = s.get_music_word(vv)
+                        let (mn, md, pn1, pn2) = s.get_meter(w)
+                        s.meternum = mn; s.meterdenom = md
+                        if md != 0 { s.full_bar = mn * (64 / md) }
+                        let nc = m_meter_word(mn, m_pmx_meter_denom(md), pn1, pn2)
+                        if !new_meter.is_empty() && new_meter != nc {
+                            s.error3(vv, "The same meter change must appear in all voices")
+                        }
+                        new_meter = nc
+                    }
+                }
+                vv -= 1
+            }
+            if s.last_bar && new_meter.is_empty() && s.nleft > s.pickup && s.meternum > 0 {
+                new_meter = s.meter_change(s.nleft, 64, true)
+            }
+            if !new_meter.is_empty() { s.put_line(new_meter) }
+            let wrote_repeat = false
+            let vv2 = s.nvoices
+            while vv2 >= 1 {
+                let vvu = vv2.to_u64()
+                let ignore_v = !s.selected[vvu]
+                let cv = s.companion(vv2)
+                let m = s.info[vvu].mus
+                let cm = s.info[cv.to_u64()].mus
+                let alone = vv2 == cv || (m > 0 && cm == 0) || (m == 0 && cm == 0 && vv2 < cv) || !s.selected[cv.to_u64()]
+                if s.selected[vvu] {
+                    if m > 0 {
+                        s.process_line(vv2, s.bar_of_line)
+                    } else if alone {
+                        if s.bar_of_line == 1 && s.feat_active[FT_PEDANTIC_WARNINGS] {
+                            s.say("Bar ${s.bar_no} Voice $vv2")
+                            s.warning(" Filling missing voice with rests", false)
+                        }
+                        if s.pickup > 0 { s.put(m_rests(s.pickup, s.meterdenom, false), false) }
+                        s.put("rp ", true)
+                    } else {
+                        ignore_v = true
+                    }
+                    if s.last_bar && !s.repeat_sign.is_empty() && !wrote_repeat {
+                        let rs2 = s.repeat_sign.clone()
+                        s.write_repeat(mut rs2)
+                        s.repeat_sign = rs2
+                        wrote_repeat = true
+                    }
+                    if !ignore_v {
+                        if alone || s.info[vvu].voice_pos == 1 { s.put_line(" /") } else { s.put_line(" //") }
+                    }
+                }
+                vv2 -= 1
+            }
+            s.bar_no += 1; s.pickup = 0; s.put_line("")
+            s.bar_of_line += 1
+        }
+    }
+    let v_res: i32 = 1
+    while v_res <= s.nvoices { s.reset_duration(v_res, s.lastdur[v_res.to_u64()]); v_res += 1 }
+}
+
+fn MtxState.read_paragraph(mut s: MtxState) needs { std.sys.Fs } {
+    s.para_len = 0
+    let buf = s.read_data()
+    s.line_no = s.last_valid_lineno
+    if m_is_empty(buf) { return }
+    if s.feat_active[FT_DEBUG_MODE] { s.sayln(">>>> $buf") }
+    s.paragraph_no += 1
+    loop {
+        let another = false
+        if m_starts_ci(buf, "SUSPEND") {
+            s.ignore_input = true; another = true
+            if s.feat_active[FT_BE_VERBOSE] { s.sayln("-->> Suspending input file ${s.cur_filename()} at line ${s.line_no}") }
+        }
+        if m_starts_ci(buf, "RESUME") {
+            s.ignore_input = false; another = true
+            if s.feat_active[FT_BE_VERBOSE] { s.sayln("-->> Resuming input file ${s.cur_filename()} at line ${s.line_no}") }
+        }
+        if m_starts_ci(buf, "INCLUDE:") {
+            let fn_s = m_next_word(m_predelete(buf, 8), ' ', ' ')
+            s.push_file(fn_s)
+            another = true
+        }
+        if another { buf = s.read_line(); s.line_no = s.last_valid_lineno } else { break }
+    }
+    loop {
+        if s.para_len.to_u64() < MTX_LINES_IN_PARA {
+            s.para_len += 1
+            let pu = s.para_len.to_u64()
+            s.para[pu] = buf.clone()
+            s.orig_line_no[pu] = s.line_no
+        } else {
+            s.warning("Paragraph too long: skipping line", false)
+        }
+        buf = s.read_line()
+        s.line_no = s.last_valid_lineno
+        if s.feat_active[FT_DEBUG_MODE] { s.sayln("${s.line_no} >> $buf") }
+        if m_is_empty(buf) { break }
+    }
+    s.skip_blanks()
+}
+
+fn MtxState.this_case(mut s: MtxState) -> bool {
+    if !m_starts_ci(s.para[1], "case:") { return true }
+    let ok = s.choice != ' ' && m_pos1(s.choice, s.para[1]) > 0
+    s.para[1] = "%"
+    ok
+}
+
+fn MtxState.is_control_paragraph(mut s: MtxState) -> bool {
+    let cmds: i32 = 0
+    let labels: i32 = 0
+    let voices: i32 = 0
+    let guff: i32 = 0
+    let i: i32 = 1
+    while i <= s.para_len {
+        let pl = s.para[i.to_u64()]
+        if !pl.starts_with("%") {
+            let w = m_next_word(pl, ' ', ':')
+            if !w.ends_with(":") { guff += 1 }
+            else if w.len() < 3 || s.find_voice(w) > 0 { voices += 1 }
+            else {
+                let wc = w.clone()
+                if s.find_command(mut wc) != CMD_NONE { cmds += 1 } else { labels += 1 }
+            }
+        }
+        i += 1
+    }
+    let _ = labels
+    voices + guff <= cmds
+}
+
+fn MtxState.augment_preamble(mut s: MtxState, control_para: bool) {
+    if !s.this_case() { return }
+    let counts: [i32; 5] = [0; 5]
+    let i: i32 = 1
+    while i <= s.para_len {
+        let iu = i.to_u64()
+        s.line_no = s.orig_line_no[iu]
+        let lt = s.do_command(s.para[iu].clone())
+        counts[lt.to_u64()] += 1
+        if lt == 3 && m_byte_at(s.para[iu], 2) == '%' {
+            s.para[iu] = m_predelete(s.para[iu], 2)
+            s.put_line(s.para[iu].clone())
+        }
+        if !control_para && lt == 0 { s.error("Unidentifiable line", true) }
+        i += 1
+    }
+    if !control_para && counts[2] > 0 && counts[4] > 0 {
+        s.error("Mixture of preamble commands and music", false)
+    }
+}
+
+pub fn run_prepmx(args: Vec<str>) -> MtxResult needs { std.sys.Fs } {
+    let vl: Vec<str> = []
+    let info: Vec<MtxLineInfo> = []
+    let status: Vec<MtxLineStatus> = []
+    let vr: Vec<str> = []
+    let rl: Vec<str> = []
+    let rh: Vec<str> = []
+    let lt: Vec<MtxLyrTag> = []
+    let olt: Vec<MtxLyrTag> = []
+    let li: Vec<MtxLyrInfo> = []
+    let ut: Vec<MtxUptextInfo> = []
+    let iname: Vec<str> = []
+    let i: u64 = 0
+    while i <= 15 {
+        vl.push("")
+        info.push(MtxLineInfo { bar_bound: [0; 17], word_bound: [0; 129], orig_word_bound: [0; 129], scan: [0; 130] })
+        status.push(MtxLineStatus { no_slur_melisma: [false; 13], chord_tie_pitch: [0; 6] })
+        vr.push(""); rl.push(""); rh.push("")
+        lt.push(MtxLyrTag {}); olt.push(MtxLyrTag {}); li.push(MtxLyrInfo {})
+        ut.push(MtxUptextInfo {}); iname.push("")
+        i += 1
+    }
+    let para: Vec<str> = []
+    let opara: Vec<str> = []
+    let pi: u64 = 0
+    while pi <= MTX_LINES_IN_PARA { para.push(""); opara.push(""); pi += 1 }
+    let mtxt: Vec<str> = []
+    let mi: u64 = 0
+    while mi <= 99 { mtxt.push(""); mi += 1 }
+    let ks: Vec<str> = [
+        "",
+        "SATB:    Voices S,A T,B; Choral; Clefs G F",
+        "SATB4:   Voices S A T B; Choral; Clefs G G G8 F",
+        "SINGER:  Voices Voice; Vocal; Clefs G",
+        "PIANO:   Voices RH LH; Continuo; Clefs G F",
+        "ORGAN:   Voices RH LH Ped; Continuo; Clefs G F F",
+        "SOLO:    Voices V; Clefs G",
+        "DUET:    Voices V1 Vc; Clefs G F",
+        "TRIO:    Voices V1 Va Vc; Clefs G C F",
+        "QUARTET: Voices V1 V2 Va Vc; Clefs G G C F",
+        "QUINTET: Voices V1 V2 Va Vc1 Vc2; Clefs G G C F F",
+        "SEXTET:  Voices V1 V2 Va1 Va2 Vc1 Vc2; Clefs G G C C F F",
+        "SEPTET:  Voices V1 V2 Va1 Va2 Vc1 Vc2 Cb; Clefs G G C C F F F",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+    ]
+    let cline: Vec<str> = [
+        "", "", "", "", "", "", "", "", "1/4",
+        "", "0", "", "C", "", "1", "1",
+        "190mm", "260mm", "", "", "", "", "", "", "", "", "", "",
+    ]
+
+    let s = MtxState {
+        stdout: [],
+        outfile_buf: [],
+        feat_active: MTX_FEAT_DEFAULTS,
+        feat_changed: [false; 20],
+        fstack: [],
+        style_lines: [],
+        voice_label: vl,
+        clef: [0; 16],
+        instr: [0; 16],
+        stave: [0; 17],
+        first_on_stave: [0; 16],
+        number_on_stave: [0; 16],
+        stave_size: [MTX_UNSPEC; 16],
+        nspace: [MTX_UNSPEC; 16],
+        para,
+        orig_para: opara,
+        orig_line_no: [0; 101],
+        selected: [false; 16],
+        info,
+        macro_text: mtxt,
+        macro_length: [0; 21],
+        status,
+        lastdur: ['4'; 16],
+        voice_range: vr,
+        range_low: rl,
+        range_high: rh,
+        note_attrib: [false; 416],
+        rest_attrib: [false; 416],
+        lyrmodealter: [false; 16],
+        oldlyrmodealter: [false; 16],
+        ltag: lt,
+        oldltag: olt,
+        linfo: li,
+        numbered_para: [],
+        uptext: ut,
+        known_style: ks,
+        style_used: [false; 25],
+        orig_style_line: [0; 25],
+        omit_line: [false; 101],
+        cline,
+        redefined: [false; 28],
+        group_start: [0; 4],
+        group_stop: [0; 4],
+        instr_name: iname,
+    }
+
+    s.sayln("==> This is M-Tx $MTX_VERSION (Music from TeXt) $MTX_VERSION_DATE")
+
+    // OpenFiles
+    let basename = ""
+    let has_file = false
+    for a in args {
+        if s.halted { break }
+        let ab: [u8] = a
+        if ab.len > 0 && ab[0] == '-' {
+            let j: u64 = 1
+            while j < ab.len && !s.halted { s.process_option(ab[j]); j += 1 }
+        } else if !has_file {
+            basename = a.clone(); has_file = true
+        } else if s.texdir.is_empty() {
+            s.texdir = a.clone()
+        } else {
+            s.style_filename = a.clone()
+        }
+    }
+    if s.halted {
+        return MtxResult { exit_code: s.exit_code, stdout: s.stdout, out_file: .None }
+    }
+    if !has_file {
+        s.sayln("Usage: prepmx [-bcfnhimtuvwDH0123456789] MTXFILE [TEXDIR] [STYLEFILE]")
+        s.sayln("Try \"prepmx -h\" for more information.")
+        return MtxResult { exit_code: 255, stdout: s.stdout, out_file: .None }
+    }
+    let bl = basename.len().to_i32()
+    if bl > 4 && m_byte_at(basename, bl - 3) == '.' {
+        if m_eq_ci(m_substr(basename, bl - 2, 3), "MTX") {
+            s.warning(".mtx extension deleted from basename", false)
+            basename = m_shorten(basename, bl - 4)
+        }
+    }
+    if m_pos1('.', basename) > 0 {
+        let ex: Option<bool> = try { let _ = std.sys.Fs.read(basename)?; .Some(true) } catch { _ => .None }
+        if ex is .Some(_) {
+            s.sayln("There exists a file named $basename.  I am treating this")
+            s.error("  as a fatal error unless you specify -i", false)
+            if s.halted { return MtxResult { exit_code: s.exit_code, stdout: s.stdout, out_file: .None } }
+        }
+    }
+
+    let infilename = "$basename.mtx"
+    s.outfile_name = "$basename.pmx"
+    s.push_file(infilename.clone())
+    let sty_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(s.style_filename)?) } catch { _ => .None }
+    if sty_opt is .Some(sr) {
+        s.style_found = true
+        s.style_lines = m_split_lines(sr)
+    } else if s.style_filename != "mtxstyle.txt" {
+        s.sayln("Can't read ${s.style_filename}")
+    }
+    if s.input_error {
+        s.fatal_error("Input file $infilename not found")
+        return MtxResult { exit_code: s.exit_code, stdout: s.stdout, out_file: .Some((s.outfile_name, Vec.new())) }
+    }
+    s.outfile_open = true
+    s.sayln("Writing to ${s.outfile_name}")
+
+    // preambleDefaults: readStyles
+    if s.style_found {
+        let l: i32 = 0
+        for sl in s.style_lines {
+            if !sl.is_empty() {
+                s.add_style(sl)
+                l += 1
+                s.orig_style_line[s.known_styles.to_u64()] = l
+            }
+        }
+    }
+    s.old_known_styles = s.known_styles
+
+    // topOfPMXfile
+    s.put_line("---")
+    s.put_line("\\def\\mtxversion{$MTX_VERSION}")
+    s.put_line("\\def\\mtxdate{$MTX_VERSION_DATE}")
+    s.put_line("\\input mtx")
+
+    // Control paragraphs
+    let no_report = false
+    loop {
+        if s.halted { break }
+        s.read_paragraph()
+        if s.is_control_paragraph() {
+            s.augment_preamble(no_report)
+            no_report = true
+            if s.para_len == 0 { s.error("No music paragraphs!", false); break }
+        } else {
+            break
+        }
+    }
+    if s.halted {
+        return MtxResult { exit_code: s.exit_code, stdout: s.stdout, out_file: .Some((s.outfile_name, Vec.new())) }
+    }
+
+    // doPreamble
+    if !s.style_supplied {
+        s.warning("No STYLE supplied", false)
+        let mv: i32 = 0
+        let i: i32 = 1
+        while i <= s.para_len {
+            if s.maybe_music_line(s.para[i.to_u64()].clone()) { mv += 1 }
+            i += 1
+        }
+        if mv > 0 {
+            let st_guess = match mv {
+                1 => "Solo", 2 => "Duet", 3 => "Trio", 4 => "Quartet",
+                5 => "Quintet", 6 => "Sextet", 7 => "Septet",
+                _ => { s.error("I cannot guess a style", false); "" }
+            }
+            if !st_guess.is_empty() {
+                s.cline[CMD_STYLE] = st_guess.clone()
+                s.sayln("I guess this piece is a $st_guess for strings in C major.")
+                s.sayln("  Why not provide a STYLE in the setup paragraph to make sure?")
+            }
+        } else {
+            s.error("No voices found", false)
+        }
+    }
+
+    // doMusic
+    s.first_paragraph = true; s.pmx_preamble_done = false; s.bar_no = 1
+    s.repeat_sign = ""; s.must_respace = false; s.must_restyle = false
+    while !s.halted {
+        s.final_paragraph = s.eof_all()
+        s.orig_para = s.para.clone()
+        if s.para_len > 0 && !s.ignore_input && s.this_case() {
+            if s.no_commands_yet {
+                s.interpret_commands()
+                if s.halted { break }
+                s.print_features(false)
+                s.one_beat = 64 / s.meterdenom
+                s.full_bar = s.meternum * s.one_beat
+                if s.nvoices > MTX_STD_PMX_VOICES {
+                    s.warning("You have ${s.nvoices} voices; standard PMX can only handle $MTX_STD_PMX_VOICES", false)
+                }
+                // initStatus
+                let v: i32 = 1
+                while v <= s.nvoices {
+                    let vu = v.to_u64()
+                    s.status[vu].duration = s.default_duration
+                    s.status[vu].octave = s.init_octave_for(s.info[vu].voice_stave)
+                    s.status[vu].slur_id = 'S'; s.status[vu].tie_id = 'T'
+                    s.status[vu].lastnote = 'f'
+                    s.status[vu].pitch = 7 * (s.status[vu].octave.to_i32() - 48) - 3
+                    s.status[vu].chord_pitch = s.status[vu].pitch
+                    s.status[vu].chord_lastnote = 'f'
+                    v += 1
+                }
+                s.no_commands_yet = false
+            }
+            if m_starts_with_braced(s.para[1]) {
+                s.lyrics_paragraph()
+            } else {
+                s.music_paragraph()
+                s.first_paragraph = false
+                let rs = s.repeat_sign.clone()
+                s.write_repeat(mut rs)
+                s.repeat_sign = rs
+            }
+        }
+        if s.halted { break }
+        s.read_paragraph()
+        if s.para_len == 0 { break }
+    }
+
+    if !s.halted && !s.pmx_preamble_done { s.error("No music paragraphs!", false) }
+    if s.halted {
+        return MtxResult { exit_code: s.exit_code, stdout: s.stdout, out_file: if s.outfile_open { .Some((s.outfile_name, Vec.new())) } else { .None } }
+    }
+    s.put_line("% Coded by M-Tx")
+    s.sayln("PrePMX done.  Now run PMX.")
+    MtxResult { exit_code: 0, stdout: s.stdout, out_file: .Some((s.outfile_name, s.outfile_buf)) }
+}

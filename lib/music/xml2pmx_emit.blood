@@ -1,0 +1,1664 @@
+/// Tag enumeration, direction distribution, PMX generation, and top-level runner for `xml2pmx`.
+namespace music
+
+// =========================================================================
+// Note pool addressing helpers
+// =========================================================================
+
+fn XState.init_note_table(mut s: XState) {
+    s.note_stride_m = (s.maxmeasure + 2).to_u64()
+    let total = (s.nostaves + 1).to_u64() * 3 * s.note_stride_m * X2P_MAX_NOTES
+    s.note_idx = Vec.filled(total, -1)
+    s.notes_pool = []
+}
+
+@inline
+fn XState.note_slot(s: XState, ps: i32, voice: i32, measure: i32, note: i32) -> u64 {
+    if ps < 0 || voice < 0 || voice >= 3 || measure < 0 || note < 0 || note.to_u64() >= X2P_MAX_NOTES {
+        return s.note_idx.len()
+    }
+    (((ps.to_u64() * 3 + voice.to_u64()) * s.note_stride_m + measure.to_u64()) * X2P_MAX_NOTES) + note.to_u64()
+}
+
+fn XState.alloc_note(mut s: XState, ps: i32, voice: i32, measure: i32, note: i32) -> u64 {
+    let slot = s.note_slot(ps, voice, measure, note)
+    let pid = s.notes_pool.len()
+    s.notes_pool.push(XNote {})
+    if slot < s.note_idx.len() { s.note_idx[slot] = pid.to_i32() }
+    pid
+}
+
+fn XState.get_note_id(s: XState, ps: i32, voice: i32, measure: i32, note: i32) -> Option<u64> {
+    let slot = s.note_slot(ps, voice, measure, note)
+    if slot >= s.note_idx.len() { return .None }
+    let v = s.note_idx[slot]
+    if v < 0 { .None } else { .Some(v.to_u64()) }
+}
+
+// =========================================================================
+// Helper conversions (slur, tie, beam, repeat, ending, grace, tremolo, dyn)
+// =========================================================================
+
+fn XState.slur2pmx(s: XState, idx: u64) -> str {
+    let t = s.tags[idx]
+    let tp = x_find_att(t, "type") ?? ""
+    if tp == "continue" { return "" }
+    let num = x_find_att(t, "number") ?? ""
+    let cs: u8 = if !num.is_empty() { (x_str_to_int(num) + 65).to_u8() } else { 'A' }
+    let pl = x_find_att(t, "placement") ?? ""
+    let out: Vec<u8> = [' ']
+    let c: u8 = if tp == "start" { '(' } else if tp == "stop" { ')' } else { '?' }
+    out.push(c)
+    out.push(cs)
+    if x_in_set(s.outputset, 8) { out.push('x') }
+    if tp == "start" {
+        if pl == "below" { out.push('l') }
+        else if pl == "above" { out.push('u') }
+    }
+    out.push(' ')
+    out.to_str() ?? ""
+}
+
+fn XState.tied2pmx(mut s: XState, idx: u64, tp: str, ps: i32, voice: i32) -> str {
+    let orient = x_find_att(s.tags[idx], "orientation") ?? ""
+    let ori: u8 = if orient == "over" { 'u' } else if orient == "under" { 'l' } else { ' ' }
+    let out: Vec<u8> = [' ']
+    let ui = (ps * 3 + voice).to_u64()
+    let qi = (ps * 2 + voice).to_u64()
+    if tp == "start" {
+        out.push('{')
+        let key = x_smallfree(s.tie_unused[ui])
+        s.tie_unused[ui] = x_excl(s.tie_unused[ui], key.to_u32())
+        s.tie_q[qi].push(key)
+        out.push_str("$key")
+        out.push(ori)
+    } else if tp == "stop" {
+        out.push('}')
+        if !s.tie_q[qi].is_empty() {
+            let key = s.tie_q[qi][0]
+            let rem: Vec<i32> = []
+            let k: u64 = 1
+            while k < s.tie_q[qi].len() { rem.push(s.tie_q[qi][k]); k += 1 }
+            s.tie_q[qi] = rem
+            s.tie_unused[ui] = x_incl(s.tie_unused[ui], key.to_u32())
+            out.push_str("$key")
+        }
+    } else {
+        s.out_str("wrong type of tie ")
+    }
+    out.push(' ')
+    out.to_str() ?? ""
+}
+
+fn x_repeat2pmx(t: XTag) -> str {
+    let dir = x_find_att(t, "direction") ?? ""
+    if dir == "backward" { " Rr " }
+    else if dir == "forward" { " Rl " }
+    else { "  " }
+}
+
+fn x_ending2pmx(t: XTag) -> (str, str) {
+    let num = x_find_att(t, "number") ?? ""
+    let tp = x_find_att(t, "type") ?? ""
+    if tp == "discontinue" { return ("Vx ", tp) }
+    let out: Vec<u8> = [' ']
+    if tp == "start" {
+        out.push('V')
+        out.push_str(num)
+        if num == "2" { out.push('b') }
+    }
+    out.push(' ')
+    (out.to_str() ?? "  ", tp)
+}
+
+fn XState.beam2pmx(mut s: XState, idx: u64, stem: u8, staff: i32) -> str {
+    let tp = s.tags[idx].between.clone()
+    let num = x_find_att(s.tags[idx], "number") ?? ""
+    s.closebeam = ""
+    let j: u8 = 0
+    let out: Vec<u8> = []
+    if num == "1" {
+        out.push(' ')
+        let c: u8 = '?'
+        if tp == "begin" { c = '[' }
+        else if tp == "end" {
+            if s.lasttype == "continue" && s.laststaff != staff {
+                c = '['; j = 'j'; s.closebeam = " ] "
+            } else { c = ']' }
+        } else if tp == "continue" {
+            if s.lasttype == "continue" && s.laststaff != staff {
+                c = '['; j = 'j'
+            } else {
+                let m_staff = match s.find_next_note(idx) {
+                    .Some(mi) => s.tags[mi].staff,
+                    .None => staff,
+                }
+                if m_staff != staff { j = 'j'; c = ']' } else { c = '?' }
+            }
+        }
+        out.push(c)
+        if j == 'j' {
+            out.push('j')
+            if c == '[' {
+                out.push('f')
+                out.push(if stem == 'u' { 'l' } else { 'u' })
+                out.push(' ')
+            }
+        } else if c == '[' {
+            if stem == 'd' { out.push('l') } else if stem == 'u' { out.push('u') }
+            out.push(' ')
+        }
+    }
+    let res = if (tp == "continue" && j != 'j') || (num != "" && num != "1" && num != "0") { "" } else { out.to_str() ?? "" }
+    s.lasttype = tp
+    s.laststaff = staff
+    res
+}
+
+fn XState.pmx_dyn(mut s: XState, xml_dyn: str) -> str {
+    let res = match xml_dyn {
+        "<f />" | "<f/>" => " Df ",
+        "<ff />" | "<ff/>" => " Dff ",
+        "<fff />" | "<fff/>" => " Dfff ",
+        "<ffff/>" => " Dffff ",
+        "<mf />" | "<mf/>" => " Dmf ",
+        "<p />" | "<p/>" => " Dp ",
+        "<pp />" | "<pp/>" => " Dpp ",
+        "<ppp />" | "<ppp/>" => " Dppp ",
+        "<pppp />" | "<pppp/>" => " Dpppp ",
+        "<mp />" | "<mp/>" => " Dmp ",
+        "<sf />" | "<sf/>" => " Dsfz ",
+        "<fp />" | "<fp/>" => " Dfp ",
+        _ => "",
+    }
+    if xml_dyn == "crescendo" && s.lastdyn != " D<" {
+        s.lastdyn = " D<"
+        return " D<"
+    }
+    if xml_dyn == "diminuendo" && s.lastdyn != " D>" {
+        s.lastdyn = " D>"
+        return " D>"
+    }
+    if xml_dyn == "stop" {
+        let out = s.lastdyn.clone()
+        s.lastdyn = ""
+        if !out.is_empty() { return "$out+0+3" }
+        return ""
+    }
+    res
+}
+
+fn x_dia_diff(pn: u8, po: i32, rn: u8, ro: i32) -> i32 {
+    (pn.to_i32() - rn.to_i32()) + (po - ro) * 7
+}
+
+fn XState.pmx_tremolo(mut s: XState, pitchstep: u8, pitchoctave: i32, stem_in: u8, clef: u8, nobeams: i32, pmxdur0: u8) -> str {
+    let pos: i32 = if clef == 't' { x_dia_diff(pitchstep, pitchoctave, 'g', 4) + 2 }
+        else if clef == 'b' { x_dia_diff(pitchstep, pitchoctave, 'f', 3) + 6 }
+        else if clef == 'a' { x_dia_diff(pitchstep, pitchoctave, 'c', 4) + 4 }
+        else if clef == 'n' { x_dia_diff(pitchstep, pitchoctave, 'c', 4) + 6 }
+        else { s.out_ln(); s.out_str("PosinStaff: clef not implemented : "); s.out_ch(clef); 0 }
+
+    let stem = stem_in
+    if stem == 'd' || stem == 0 { stem = 'l' }
+    if pmxdur0 == '0' { stem = if pos > 4 { 'l' } else { 'u' } }
+    let out: Vec<u8> = ['\\']
+    if pmxdur0 == '0' { out.push('T') }
+    else if pmxdur0 == '2' || pmxdur0 == '4' { out.push('t') }
+    else { s.out_str(" pmxTremolo ; unknown pmx duration : "); s.out_ch(pmxdur0) }
+    let i: i32 = 0
+    while i < nobeams { out.push('r'); i += 1 }
+    out.push('m')
+    out.push(stem)
+    out.push_str("{$pos}\\ ")
+    out.to_str() ?? ""
+}
+
+fn XState.pmx_duration(mut s: XState, tuplettype: str, tremolotype: str, div: i32, xmldur: i32, actual: i32, normal: i32, istuplet: bool, ntype: str) -> str {
+    if istuplet && tremolotype.is_empty() {
+        let tdur = s.tupletduration(div, ntype, normal)
+        let res = if tuplettype == "start" { x_dur2pmx(div, tdur) } else { "" }
+        let d1 = actual * xmldur - tdur
+        let a1 = if d1 < 0 { -d1 } else { d1 }
+        if a1 > 5 {
+            let d2 = xmldur * actual - 2 * tdur
+            let a2 = if d2 < 0 { -d2 } else { d2 }
+            let d3 = xmldur * actual * 2 - 3 * tdur
+            let a3 = if d3 < 0 { -d3 } else { d3 }
+            let dbl: u8 = 0
+            if a2 < 5 { dbl = 'D' }
+            if a3 < 5 { dbl = 'd' }
+            if dbl != 0 {
+                let v: Vec<u8> = []
+                v.push_str(res)
+                v.push(dbl)
+                return v.to_str() ?? res
+            }
+        }
+        return res
+    } else if istuplet && tremolotype == "start" {
+        let tdur = s.tupletduration(div, ntype, normal)
+        return x_dur2pmx(div, tdur)
+    } else if tremolotype == "stop" {
+        return ""
+    }
+    x_dur2pmx(div, xmldur)
+}
+
+fn x_appzca(s: str, t: str) -> str {
+    let sb: [u8] = s
+    let tb: [u8] = t
+    let out: Vec<u8> = []
+    if sb.len >= 2 { out.push_bytes(sb[..sb.len - 2]) }
+    out.push(' ')
+    let j: u64 = 0
+    while j < tb.len && tb[j] != '}' { j += 1 }
+    if j + 2 < tb.len { out.push_bytes(tb[j + 2..]) }
+    out.to_str() ?? ""
+}
+
+fn x_min_dist(x: i32, pos: [i32], posmax: i32) -> i32 {
+    if posmax <= 0 { return 0 }
+    let d0 = x - pos[0]
+    let delta = if d0 < 0 { -d0 } else { d0 }
+    let imin: i32 = 0
+    let i: i32 = 1
+    while i < posmax {
+        let d = x - pos[i.to_u64()]
+        let ad = if d < 0 { -d } else { d }
+        if ad < delta { imin = i; delta = ad }
+        i += 1
+    }
+    imin
+}
+
+fn XState.accidentals(mut s: XState, idx: u64, pid: u64) {
+    if s.tags[idx].tagname != "<accidental>" { return }
+    let ed = x_find_att(s.tags[idx], "editorial") ?? ""
+    let cau = x_find_att(s.tags[idx], "cautionary") ?? ""
+    let par = x_find_att(s.tags[idx], "parentheses") ?? ""
+    let bw = s.tags[idx].between.clone()
+    let acc = s.notes_pool[pid].accidental.clone()
+    if bw == "sharp" {
+        acc = if ed == "yes" { "s oes " } else { "s" }
+    } else if bw == "flat" {
+        acc = if ed == "yes" { "f oef " } else { "f" }
+    } else if bw == "double-sharp" || bw == "sharp-sharp" {
+        acc = "ss"
+    } else if bw == "flat-flat" || bw == "double-flat" {
+        acc = "ff"
+    } else if bw == "natural" {
+        acc = if ed == "yes" { "n oen " } else { "n" }
+    }
+    if cau == "yes" || par == "yes" { acc = "${acc}c" }
+    s.notes_pool[pid].accidental = acc
+}
+
+fn XState.gracelen(s: XState, idx: u64) -> i32 {
+    let maxg: i32 = 0
+    if s.tags[idx].grace == 1 {
+        let cur = idx
+        loop {
+            let nxt = s.find_next_note(cur) ?? cur
+            if s.tags[cur].chord != 'c' && s.tags[cur].grace > maxg {
+                maxg = s.tags[cur].grace
+            }
+            cur = nxt
+            if s.tags[cur].grace == 0 { break }
+        }
+    }
+    maxg
+}
+
+fn XState.find_next_grace(s: XState, mut idx: u64) -> (bool, u8, i32, str) {
+    let isgrace = false
+    let step: u8 = 0
+    let oct: i32 = -1
+    let acc = ""
+    while s.tags[idx].tagname != "</note>" {
+        let tn = s.tags[idx].tagname.clone()
+        let bw = s.tags[idx].between.clone()
+        if tn == "<grace/>" { isgrace = true }
+        if tn == "<step>" { let bb: [u8] = bw; if bb.len > 0 { step = x_lower_ch(bb[0]) } }
+        if tn == "<octave>" { oct = x_str_to_int(bw) }
+        if tn == "<accidental>" {
+            if bw == "sharp" { acc = "s" }
+            else if bw == "flat" { acc = "f" }
+            else if bw == "double-sharp" || bw == "sharp-sharp" { acc = "ss" }
+            else if bw == "flat-flat" || bw == "double-flat" { acc = "ff" }
+            else if bw == "natural" { acc = "n" }
+        }
+        match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+    }
+    (isgrace, step, oct, acc)
+}
+
+fn XState.grace_to_pmx(mut s: XState, idx_in: u64, pid: u64, maxgrace: i32) -> str {
+    let idx = idx_in
+    let isgrace = false
+    let slash = ""
+    let gtype = ""
+    let stem = ""
+    while s.tags[idx].tagname != "</note>" {
+        let tn = s.tags[idx].tagname.clone()
+        let bw = s.tags[idx].between.clone()
+        if tn == "<grace/>" || tn == "<grace>" {
+            if x_find_att(s.tags[idx], "slash") is .Some(sl) { slash = sl }
+            isgrace = true
+        }
+        if tn == "<step>" {
+            let bb: [u8] = bw
+            if bb.len > 0 { s.notes_pool[pid].pitchstep = x_lower_ch(bb[0]) }
+        }
+        if tn == "<octave>" { s.notes_pool[pid].pitchoctave = x_str_to_int(bw) }
+        s.accidentals(idx, pid)
+        if tn == "<type>" { gtype = bw.clone() }
+        if tn == "stem" { stem = bw.clone() }
+        match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+    }
+
+    let nograce = maxgrace
+    let out: Vec<u8> = []
+    out.push_str("G${nograce}m")
+    if gtype == "eighth" { out.push('1') }
+    else if gtype == "16th" { out.push('2') }
+    else if gtype == "32nd" { out.push('3') }
+    if x_in_set(s.outputset, 7) { out.push('s') }
+    if slash == "yes" { out.push('x') }
+    if stem == "up" { out.push('u') } else if stem == "down" { out.push('l') }
+    if s.notes_pool[pid].pitchstep != 0 { out.push(s.notes_pool[pid].pitchstep) }
+    out.push_str("${s.notes_pool[pid].pitchoctave}${s.notes_pool[pid].accidental} ")
+
+    if s.next_live_tag(idx) is .Some(n2) {
+        idx = n2
+        while nograce > 1 && isgrace {
+            let (ig, ns, no, accpmx) = s.find_next_grace(mut idx)
+            isgrace = ig
+            out.push(' ')
+            if ns != 0 { out.push(ns) }
+            out.push_str("$no")
+            if !accpmx.is_empty() { out.push_str(accpmx) }
+            match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+            nograce -= 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn XState.lyric_collect(mut s: XState, ps: i32, mut idx: u64) {
+    if s.tags[idx].tagname != "<lyric>" { return }
+    let endtag = s.tags[idx].endtag.clone()
+    let num = x_find_att(s.tags[idx], "number") ?? ""
+    let istr = x_str_to_int(num)
+    if ps >= 0 && ps < 8 && istr >= 0 && istr < 6 {
+        if istr > s.nstr[ps.to_u64()] { s.nstr[ps.to_u64()] = istr }
+        let syllabic = ""
+        let li = (ps * 6 + istr).to_u64()
+        while s.tags[idx].tagname != endtag {
+            if s.tags[idx].tagname == "<syllabic>" { syllabic = s.tags[idx].between.clone() }
+            if s.tags[idx].tagname == "<text>" { s.lyrics[li] = "${s.lyrics[li]}${s.tags[idx].between}" }
+            match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+        }
+        if syllabic == "single" || syllabic == "end" { s.lyrics[li] = "${s.lyrics[li]} " }
+        if syllabic == "begin" || syllabic == "middle" { s.lyrics[li] = "${s.lyrics[li]}-" }
+    }
+}
+
+// =========================================================================
+// NotesProp, MeasureProp, DirectionProp, AttributesPropM, EnumerateTags
+// =========================================================================
+
+fn XState.notes_prop(mut s: XState, part: i32, staff: i32, voice: i32, measure: i32, note: i32, mut idx: u64) {
+    let ps = s.linstaff(part, staff)
+    let pid = s.alloc_note(ps, voice, measure, note)
+    let t0 = s.tags[idx]
+    s.notes_pool[pid].voicetime = t0.voicetime
+    s.notes_pool[pid].cue = t0.cue
+    s.notes_pool[pid].from = t0.from
+    s.notes_pool[pid].to = t0.to
+    let pu = part.to_u64()
+    let su = staff.to_u64()
+    let mu = measure.to_u64()
+    if voice == 0 {
+        if note > s.get_mn(s.maxnote0, pu, su, mu) { s.set_mn(mut s.maxnote0, pu, su, mu, note) }
+        if note < s.get_mn(s.minnote0, pu, su, mu) { s.set_mn(mut s.minnote0, pu, su, mu, note) }
+    }
+    if voice == 1 {
+        if note > s.get_mn(s.maxnote1, pu, su, mu) { s.set_mn(mut s.maxnote1, pu, su, mu, note) }
+        if note < s.get_mn(s.minnote1, pu, su, mu) { s.set_mn(mut s.minnote1, pu, su, mu, note) }
+    }
+    s.notes_pool[pid].probj = t0.probj != 'n'
+    s.notes_pool[pid].clef = s.lastclef[ps.to_u64()]
+    if t0.newclef != 0 { s.notes_pool[pid].clefchanged = t0.newclef }
+    let dxs = x_find_att(t0, "default-x") ?? ""
+    s.notes_pool[pid].defaultx = x_str_to_int(dxs)
+
+    let number = ""
+    let ntype = ""
+    let mtype = ""
+    let placement = ""
+    let tp = ""
+
+    while s.tags[idx].tagname != "</note>" {
+        let gr = s.tags[idx].grace
+        if gr > 0 { s.notes_pool[pid].grace = gr }
+        if gr > 0 && s.tags[idx].chord == 'c' { s.notes_pool[pid].grace = -1 }
+        if gr == 1 {
+            let mg = s.gracelen(idx)
+            s.notes_pool[pid].pmxgrace = s.grace_to_pmx(idx, pid, mg)
+        } else {
+            let tn = s.tags[idx].tagname.clone()
+            let bw = s.tags[idx].between.clone()
+            if tn == "<forward>" { s.notes_pool[pid].blind = 'b' }
+            if tn == "<step>" { let bb: [u8] = bw; if bb.len > 0 { s.notes_pool[pid].pitchstep = x_lower_ch(bb[0]) } }
+            if tn == "<octave>" { s.notes_pool[pid].pitchoctave = x_str_to_int(bw) }
+            if tn == "<unpitched>" {
+                if s.next_live_tag(idx) is .Some(n1) {
+                    idx = n1
+                    if s.tags[idx].tagname == "<display-step>" {
+                        let bb: [u8] = s.tags[idx].between
+                        if bb.len > 0 { s.notes_pool[pid].pitchstep = x_lower_ch(bb[0]) }
+                    }
+                    if s.next_live_tag(idx) is .Some(n2) {
+                        idx = n2
+                        if s.tags[idx].tagname == "<display-octave>" {
+                            s.notes_pool[pid].pitchoctave = x_str_to_int(s.tags[idx].between)
+                        }
+                    }
+                }
+            }
+            if tn == "<duration>" { s.notes_pool[pid].duration = x_str_to_int(bw) }
+            if tn == "<dot/>" || tn == "<dot />" || tn == "<dot>" {
+                s.notes_pool[pid].dot = if s.notes_pool[pid].dot == 'd' { 'D' } else { 'd' }
+            }
+            if tn == "<actual-notes>" { s.notes_pool[pid].actual = x_str_to_int(bw) }
+            if tn == "<stem>" { let bb: [u8] = bw; if bb.len > 0 { s.notes_pool[pid].stem = bb[0] } }
+            if tn == "<normal-notes>" { s.notes_pool[pid].normal = x_str_to_int(bw) }
+            if tn == "<type>" { s.notes_pool[pid].ntype = bw.clone() }
+            if tn == "<normal-type>" {
+                s.notes_pool[pid].normaltype = bw.clone()
+                s.notes_pool[pid].ntype = bw.clone()
+            }
+            s.accidentals(idx, pid)
+            if tn == "<rest/>" || tn == "<rest>" || tn == "</rest>" { s.notes_pool[pid].rest = 'r' }
+            if tn == "<chord/>" || tn == "<chord>" { s.notes_pool[pid].chord = 'z' }
+            if tn == "<fermata>" {
+                if x_find_att(s.tags[idx], "type") is .Some(ft) { tp = ft }
+                s.notes_pool[pid].fermata = if tp == "inverted" { " ofd " } else { " of" }
+            }
+            if tn == "<beam>" {
+                if x_find_att(s.tags[idx], "number") is .Some(bn) { number = bn }
+                s.notes_pool[pid].maxbeam = x_str_to_int(number)
+            }
+            if tn == "<tremolo>" {
+                if x_find_att(s.tags[idx], "type") is .Some(tt) { s.notes_pool[pid].tremolotype = tt }
+                s.out_ln(); s.out_str("tremolotype : "); s.out_str(s.notes_pool[pid].tremolotype.clone())
+                s.out_ln(); s.out_str("BEams in tremolo : "); s.out_str(bw.clone())
+                s.notes_pool[pid].maxbeam = x_str_to_int(bw)
+            }
+            if tn == "<slur>" {
+                s.notes_pool[pid].slur0 = s.slur2pmx(idx)
+                if s.next_live_tag(idx) is .Some(n1) {
+                    idx = n1
+                    if s.tags[idx].tagname == "<slur>" {
+                        s.notes_pool[pid].slur1 = s.slur2pmx(idx)
+                        if s.next_live_tag(idx) is .Some(n2) { idx = n2 }
+                    }
+                }
+            }
+            // Note: re-check current tag after slur advance (exact match to Oberon)
+            let tn2 = s.tags[idx].tagname.clone()
+            let bw2 = s.tags[idx].between.clone()
+            if tn2 == "<tied>" {
+                if x_find_att(s.tags[idx], "type") is .Some(tt) { ntype = tt }
+                if ntype == "start" {
+                    s.notes_pool[pid].tied0 = s.tied2pmx(idx, ntype.clone(), ps, voice)
+                } else if ntype == "stop" {
+                    if s.next_live_tag(idx) is .Some(mi) {
+                        if s.tags[mi].tagname == "<tied>" {
+                            if x_find_att(s.tags[mi], "type") is .Some(mt) { mtype = mt }
+                            if mtype == "start" {
+                                s.notes_pool[pid].tied0 = s.tied2pmx(mi, mtype.clone(), ps, voice)
+                                s.notes_pool[pid].tied1 = s.tied2pmx(idx, ntype.clone(), ps, voice)
+                            } else {
+                                s.out_ln(); s.out_str("===========Notesprop: tie inconsistent")
+                                s.out_int(ps, 5); s.out_int(voice, 5); s.out_int(measure, 5)
+                            }
+                            idx = mi
+                        } else {
+                            s.notes_pool[pid].tied1 = s.tied2pmx(idx, ntype.clone(), ps, voice)
+                        }
+                    } else {
+                        s.notes_pool[pid].tied1 = s.tied2pmx(idx, ntype.clone(), ps, voice)
+                    }
+                }
+            }
+            if tn2 == "<beam>" {
+                if x_find_att(s.tags[idx], "number") is .Some(bn) { number = bn }
+                if number == "1" {
+                    let bstr = s.beam2pmx(idx, s.notes_pool[pid].stem, staff)
+                    if s.notes_pool[pid].chord != 'z' {
+                        s.notes_pool[pid].beam = bstr
+                        s.notes_pool[pid].closebeam = s.closebeam.clone()
+                    }
+                }
+            }
+            if tn2 == "<trill-mark>" || tn2 == "<trill-mark/>" { s.notes_pool[pid].trill = " oT0 " }
+            if tn2 == "<staccato/>" { s.notes_pool[pid].staccato = " o. " }
+            if tn2 == "<accent>" || tn2 == "<accent />" || tn2 == "<accent/>" {
+                if x_find_att(s.tags[idx], "placement") is .Some(pl) { placement = pl }
+                s.notes_pool[pid].accent = if placement == "below" { " o>-12  " } else { " o> " }
+            }
+            if tn2 == "<strong-accent>" || tn2 == "<strong-accent/>" || tn2 == "<strong-accent />" {
+                s.notes_pool[pid].strongaccent = " o^ "
+            }
+            if tn2 == "<tuplet>" {
+                if x_find_att(s.tags[idx], "type") is .Some(tt) { tp = tt }
+                s.notes_pool[pid].tuplet = tp.clone()
+            }
+            if tn2 == "<staff>" {
+                let bb: [u8] = bw2
+                if bb.len > 0 { s.notes_pool[pid].staff = (bb[0].to_i32() - 48) }
+            }
+            if tn2 == "<repeat>" { s.notes_pool[pid].repeat = x_repeat2pmx(s.tags[idx]) }
+        }
+        if s.tags[idx].tagname == "<tremolo>" && s.notes_pool[pid].tremolotype == "single" {
+            s.notes_pool[pid].trembeam = x_str_to_int(s.tags[idx].between)
+        }
+        if x_in_set(s.outputset, 4) && s.tags[idx].tagname == "<lyric>" {
+            s.lyric_collect(ps, mut idx)
+        }
+        if s.tags[idx].tagname != "</note>" {
+            match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+        }
+    }
+}
+
+fn XState.measure_prop(mut s: XState, measure: i32, idx: u64) {
+    let mu = measure.to_u64()
+    if mu >= X2P_MEASURE_LIMIT { return }
+    let tn = s.tags[idx].tagname.clone()
+    if tn == "<bar-style>" && s.tags[idx].between == "light-light" {
+        s.measures[mu].barstyle = " Rd "
+    }
+    if tn == "<repeat>" { s.measures[mu].repeat = x_repeat2pmx(s.tags[idx]) }
+    if tn == "<ending>" {
+        let (pmxend, tp) = x_ending2pmx(s.tags[idx])
+        if tp == "start" { s.measures[mu].ending = pmxend.clone() }
+        if tp == "discontinue" && mu + 1 < X2P_MEASURE_LIMIT { s.measures[mu + 1].ending = pmxend }
+    }
+}
+
+fn XState.pmx_directions(mut s: XState, idir: i32, dnr: i32) -> str {
+    let di = (idir * 5 + dnr).to_u64()
+    let dt = s.directions[di].dirtype
+    if dt == 'w' {
+        let txt = s.directions[di].text.clone()
+        if !txt.is_empty() {
+            if s.directions[di].note == 0 { s.directions[di].note = 1 }
+            let h = if s.directions[di].placement == 'h' { "12" }
+                else if s.directions[di].placement == 'l' { "-6" } else { "" }
+            return " \\zcharnote{$h}{$txt}\\"
+        }
+        return ""
+    }
+    if dt == 'd' { return s.pmx_dyn(s.directions[di].dyntype.clone()) }
+    if dt == 'h' { return s.pmx_dyn(s.directions[di].wedgetype.clone()) }
+    if dt == 'p' {
+        let pt = s.directions[di].pedaltype.clone()
+        if pt == "start" { return " \\PED\\ " }
+        if pt == "stop" { return " \\DEP\\ " }
+        return ""
+    }
+    if dt == 's' { return " oG " }
+    if dt == 'c' { return " oC " }
+    s.out_ln(); s.out_str("Direction type "); s.out_ch(dt); s.out_str(" not implemented.")
+    ""
+}
+
+fn XState.direction_prop(mut s: XState, mut idx: u64, voice01: i32) {
+    if s.tags[idx].tagname != "<direction>" { return }
+    let endtag = s.tags[idx].endtag.clone()
+    let dirnum = s.tags[idx].dirnum
+    let d0 = (dirnum * 5).to_u64()
+    s.directions[d0].part = s.tags[idx].part
+    s.directions[d0].measure = s.tags[idx].measure
+    s.directions[d0].staff = s.tags[idx].staff
+    s.directions[d0].used = false
+    s.maxdirtype[dirnum.to_u64()] = 0
+    s.directions[d0].note = s.tags[idx].note
+    s.directions[d0].lastnote = s.tags[idx].lastnote
+    s.directions[d0].voice = voice01
+    s.directions[d0].before = false
+    if s.tags[idx].measure == 96 {
+        s.out_ln(); s.out_str("DirectionProp : dirnum, note | lastnote ")
+        s.out_int(dirnum, 5); s.out_int(s.tags[idx].note, 5); s.out_ch('|'); s.out_int(s.tags[idx].lastnote, 5)
+    }
+    let placement = x_find_att(s.tags[idx], "placement") ?? ""
+    let dnr: i32 = 0
+    let sbeatunit = ""
+    let dxs = ""
+    let tp = ""
+    while s.tags[idx].tagname != endtag {
+        if s.tags[idx].tagname == "<direction-type>" {
+            dnr += 1
+            if s.next_live_tag(idx) is .Some(n1) { idx = n1 } else { break }
+            let dj = (dirnum * 5 + dnr).to_u64()
+            s.directions[dj].lastnote = s.directions[d0].lastnote
+            let tn = s.tags[idx].tagname.clone()
+            if tn == "<dynamics>" {
+                if x_find_att(s.tags[idx], "default-x") is .Some(v) { dxs = v }
+                s.directions[dj].defaultx = x_str_to_int(dxs)
+                if s.next_live_tag(idx) is .Some(n2) { idx = n2 }
+                s.directions[dj].dirtype = 'd'
+                s.directions[dj].dyntype = s.tags[idx].tagname.clone()
+                s.directions[dj].before = false
+                if s.directions[dj].note == 0 { s.directions[dj].note = 1; s.directions[dj].placement = 'l' }
+            } else if tn == "<words>" {
+                if placement == "above" || placement.is_empty() { s.directions[dj].placement = 'h' }
+                else if placement == "below" { s.directions[dj].placement = 'l' }
+                s.directions[dj].dirtype = 'w'
+                s.directions[dj].text = s.tags[idx].between.clone()
+                s.directions[dj].before = true
+            } else if tn == "<pedal>" {
+                s.directions[dj].dirtype = 'p'
+                if x_find_att(s.tags[idx], "type") is .Some(v) { tp = v }
+                s.directions[dj].before = true
+                s.directions[dj].pedaltype = tp.clone()
+            } else if tn == "<wedge>" {
+                s.directions[dj].dirtype = 'h'
+                if x_find_att(s.tags[idx], "type") is .Some(v) { tp = v }
+                s.directions[dj].wedgetype = tp.clone()
+                s.directions[dj].before = false
+                if s.directions[dj].note == 0 { s.directions[dj].note = 1 }
+                s.directions[dj].placement = 'l'
+            } else if tn == "<metronome>" {
+                s.directions[dj].placement = 'h'
+                s.directions[dj].dirtype = 'w'
+                while s.tags[idx].tagname != "</metronome>" {
+                    if s.tags[idx].tagname == "<beat-unit>" { sbeatunit = s.tags[idx].between.clone() }
+                    if s.tags[idx].tagname == "<per-minute>" {
+                        let pm = s.tags[idx].between.clone()
+                        let unit = if sbeatunit == "half" { "{\\hu}{" }
+                            else if sbeatunit == "quarter" { "{\\qu}{" }
+                            else if sbeatunit == "eighth" { "{\\cu}{" }
+                            else {
+                                s.out_ln(); s.out_str("metron2PMX : beatunit ")
+                                s.out_str(sbeatunit.clone()); s.out_str("unknown")
+                                ""
+                            }
+                        s.directions[dj].text = "\\metron$unit$pm}"
+                        s.directions[dj].before = true
+                    }
+                    match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+                }
+            } else if tn == "<segno>" {
+                s.directions[dj].dirtype = 's'; s.directions[dj].before = false
+            } else if tn == "<coda>" {
+                s.directions[dj].dirtype = 'c'; s.directions[dj].before = false
+            } else if tn == "<rehearsal>" {
+                s.directions[dj].placement = 'h'
+                s.directions[dj].dirtype = 'w'
+                s.directions[dj].before = true
+                let rehtext = " \\boxit{${s.tags[idx].between} } "
+                s.directions[dj].text = rehtext.clone()
+                s.out_ln(); s.out_str("rehearsal : "); s.out_str(rehtext.clone())
+                s.out_ln(); s.out_str("text :"); s.out_str(rehtext)
+            } else {
+                s.out_ln(); s.out_str("<direction-type> "); s.out_str(tn); s.out_str(" not implemented. ")
+            }
+            if dnr > s.maxdirtype[dirnum.to_u64()] { s.maxdirtype[dirnum.to_u64()] = dnr }
+            s.directions[dj].pmxdirection = s.pmx_directions(dirnum, dnr)
+        }
+        match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+    }
+}
+
+fn XState.attributes_prop_m(mut s: XState, measure: i32, mut idx: u64, cur_ps: i32) {
+    if s.tags[idx].tagname != "<attributes>" || s.tags[idx].used { return }
+    let part = s.tags[idx].part
+    while s.tags[idx].tagname != "</attributes>" {
+        let tn = s.tags[idx].tagname.clone()
+        let bw = s.tags[idx].between.clone()
+        if tn == "<clef>" {
+            let (sign, line, number) = s.read_clef(mut idx)
+            let oc = s.clefspec[cur_ps.to_u64()]
+            let clef = s.clef_pmx(sign, line, mut oc)
+            s.clefspec[cur_ps.to_u64()] = oc
+            if s.find_next_note_staff(idx, number) is .Some(mi) {
+                s.tags[mi].newclef = clef
+            }
+        }
+        if tn == "<beats>" { s.measures[measure.to_u64()].beats = x_str_to_int(bw) }
+        if tn == "<beat-type>" { s.measures[measure.to_u64()].beattype = x_str_to_int(bw) }
+        if tn == "<fifths>" {
+            let f = x_str_to_int(bw)
+            s.attrs[part.to_u64()].fifth = f
+            s.measures[measure.to_u64()].keys[part.to_u64()] = f
+            if part == s.maxpart { s.measures[measure.to_u64()].fifth = f }
+            let mi = measure + 1
+            while mi <= s.maxmeasure {
+                s.measures[mi.to_u64()].keys[part.to_u64()] = f
+                if part == s.maxpart { s.measures[mi.to_u64()].fifth = f }
+                mi += 1
+            }
+            s.mkeys[part.to_u64()] = f
+        }
+        if tn == "<divisions>" { s.attrs[part.to_u64()].divisions = x_str_to_int(bw) }
+        match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+    }
+}
+
+fn XState.enumerate_tags(mut s: XState) {
+    s.init_note_table()
+    if s.tags.is_empty() { return }
+    let idx: u64 = 0
+    while idx < s.tags.len() && s.tags[idx].deleted { idx += 1 }
+    let voice01: i32 = 0
+    let cur_ps: i32 = 0
+    loop {
+        if s.next_live_tag(idx) is .None { break }
+        let part = s.tags[idx].part
+        let measure = s.tags[idx].measure
+        let note = s.tags[idx].note
+        if s.tags[idx].tagname == "<note>" {
+            let voice = s.tags[idx].voice
+            let staff = s.tags[idx].staff
+            if s.next_live_tag(idx) is .Some(nx) {
+                if s.tags[nx].tagname == "<cue/>" { s.tags[idx].cue = true }
+            }
+            cur_ps = s.linstaff(part, staff)
+            voice01 = s.voice01(cur_ps, voice, measure)
+            s.notes_prop(part, staff, voice01, measure, note, mut idx)
+        }
+        if s.tags[idx].tagname == "<attributes>" {
+            s.attributes_prop_m(measure, mut idx, cur_ps)
+        }
+        if s.tags[idx].tagname == "<direction>" {
+            s.direction_prop(mut idx, voice01)
+        }
+        s.measure_prop(measure, idx)
+        match s.next_live_tag(idx) { .None => break, .Some(nxt) => idx = nxt }
+    }
+
+    let ps: i32 = 0
+    while ps < s.nostaves {
+        let p = s.partstaff_p[ps.to_u64()].to_u64()
+        let m: i32 = 1
+        while m <= s.maxmeasure {
+            let mu = m.to_u64()
+            if s.measures[mu].beattype > 0 {
+                s.measures[mu].duration[p] = (s.measures[mu].beats * 4 * s.attrs[p].divisions) / s.measures[mu].beattype
+            }
+            m += 1
+        }
+        ps += 1
+    }
+}
+
+// =========================================================================
+// DistributeDirections, ControlData, FillRests, WriteNote2PMX, WritePMX, Copywo
+// =========================================================================
+
+fn XState.out_dir(mut s: XState, i: i32, j: i32) {
+    let d0 = s.directions[(i * 5).to_u64()]
+    let dj = s.directions[(i * 5 + j).to_u64()]
+    s.out_ln(); s.out_str(" OutDir : "); s.out_int(i, 5); s.out_int(j, 5)
+    s.out_int(d0.part, 5); s.out_int(d0.staff, 5); s.out_int(d0.measure, 5)
+    s.out_ch('|'); s.out_int(d0.lastnote, 5); s.out_ch('|'); s.out_int(d0.voice, 5)
+    s.out_ch('|'); s.out_int(d0.note, 5); s.out_ch('|'); s.out_ch(dj.dirtype)
+    s.out_ch('|'); s.out_ch(dj.placement); s.out_ch('|'); s.out_str(dj.wedgetype)
+    s.out_ch('|'); s.out_str(dj.dyntype); s.out_ch('|'); s.out_str(dj.pedaltype)
+    s.out_ch('|'); s.out_str(dj.text); s.out_ch('|'); s.out_str(dj.pmxdirection)
+    s.out_ch('|'); s.out_int(dj.defaultx, 5)
+}
+
+fn XState.distribute_directions(mut s: XState) {
+    let lastnote: i32 = 0
+    let idir: i32 = 1
+    while idir <= s.maxdir {
+        let j: i32 = 1
+        while j <= s.maxdirtype[idir.to_u64()] {
+            let d0_i = (idir * 5).to_u64()
+            let dj_i = (idir * 5 + j).to_u64()
+            let part = s.directions[d0_i].part
+            let staff = s.directions[d0_i].staff
+            let measure = s.directions[d0_i].measure
+            lastnote = s.directions[d0_i].lastnote
+            if x_in_set(s.outputset, 1) { s.out_dir(idir, j) }
+            let ps = s.linstaff(part, staff)
+            let firstnote = s.get_mn(s.minnote0, part.to_u64(), staff.to_u64(), measure.to_u64())
+            if s.get_note_id(ps, 0, measure, firstnote) is .Some(fpid) {
+                if s.notes_pool[fpid].grace > 0 {
+                    loop {
+                        firstnote += 1
+                        let is_zero = match s.get_note_id(ps, 0, measure, firstnote) {
+                            .Some(np) => s.notes_pool[np].grace == 0,
+                            .None => true,
+                        }
+                        if is_zero { break }
+                    }
+                    s.out_ln(); s.out_str(" first real note at ps, measure, note :")
+                    s.out_int(ps, 5); s.out_int(measure, 5); s.out_int(firstnote, 5)
+                    s.out_ch('|')
+                    let fg = match s.get_note_id(ps, 0, measure, firstnote) { .Some(np) => s.notes_pool[np].grace, .None => 0 }
+                    s.out_int(fg, 5)
+                }
+            }
+            let dt = s.directions[dj_i].dirtype
+            if dt == 'w' {
+                if lastnote < firstnote { lastnote = firstnote }
+                if s.get_note_id(ps, 0, measure, lastnote) is .Some(pid) {
+                    let pd = s.directions[dj_i].pmxdirection.clone()
+                    if s.notes_pool[pid].lefttext.is_empty() {
+                        s.notes_pool[pid].lefttext = pd
+                    } else {
+                        s.notes_pool[pid].lefttext = x_appzca(s.notes_pool[pid].lefttext, pd)
+                        s.directions[dj_i].pmxdirection = ""
+                    }
+                }
+            } else if dt == 'h' {
+                if lastnote < firstnote { lastnote = firstnote }
+                let mx0 = s.get_mn(s.maxnote0, part.to_u64(), staff.to_u64(), measure.to_u64())
+                if lastnote > mx0 { lastnote = mx0 }
+                if s.get_note_id(ps, 0, measure, lastnote) is .Some(pid) {
+                    s.notes_pool[pid].righttext = "${s.notes_pool[pid].righttext}${s.directions[dj_i].pmxdirection}"
+                }
+            } else if dt == 'd' {
+                let dln = s.directions[dj_i].lastnote
+                let ddx = s.directions[dj_i].defaultx
+                let mx0 = s.get_mn(s.maxnote0, part.to_u64(), staff.to_u64(), measure.to_u64())
+                if dln == 0 && ddx == 0 {
+                    s.directions[dj_i].lastnote = firstnote
+                    lastnote = firstnote
+                } else if dln > 0 && dln < mx0 {
+                    s.directions[dj_i].lastnote = dln + 1
+                    lastnote = dln + 1
+                } else if dln == 0 && ddx > 0 {
+                    let mn0 = s.get_mn(s.minnote0, part.to_u64(), staff.to_u64(), measure.to_u64())
+                    let cnt = mx0 - mn0 + 1
+                    let posnote: [i32; 64] = [0; 64]
+                    let n = mn0
+                    while n <= mx0 {
+                        let k = (n - mn0).to_u64()
+                        if k < 64 {
+                            posnote[k] = match s.get_note_id(ps, 0, measure, n) { .Some(np) => s.notes_pool[np].defaultx, .None => 0 }
+                        }
+                        n += 1
+                    }
+                    lastnote = x_min_dist(ddx, posnote, cnt) + 1
+                }
+                if s.get_note_id(ps, 0, measure, lastnote) is .Some(pid) {
+                    s.notes_pool[pid].righttext = "${s.notes_pool[pid].righttext}${s.directions[dj_i].pmxdirection}"
+                }
+            } else if dt == 'p' {
+                lastnote += 1
+                if lastnote < firstnote { lastnote = firstnote }
+                if s.get_note_id(ps, 0, measure, lastnote) is .Some(pid) {
+                    s.notes_pool[pid].lefttext = "${s.notes_pool[pid].lefttext}${s.directions[dj_i].pmxdirection}"
+                }
+            } else if dt == 's' || dt == 'c' {
+                if lastnote < firstnote { lastnote = firstnote }
+                if s.get_note_id(ps, 0, measure, lastnote) is .Some(pid) {
+                    s.notes_pool[pid].righttext = "${s.notes_pool[pid].righttext}${s.directions[dj_i].pmxdirection}"
+                }
+            } else {
+                s.out_ln(); s.out_str("DistributeDirections : dirtype unknown.")
+            }
+            j += 1
+        }
+        idir += 1
+    }
+}
+
+fn XState.pmx_type(mut s: XState, xmltype: i32) -> i32 {
+    match xmltype {
+        1 => 0, 2 => 2, 4 => 4, 8 => 8, 16 => 1, 32 => 3, 64 => 6,
+        _ => {
+            s.out_ln(); s.out_str("xml note type  : "); s.out_int(xmltype, 5)
+            s.out_str(" not implemented."); s.out_ln(); -1
+        }
+    }
+}
+
+fn w_crlf(mut w: Vec<u8>) { w.push('\r'); w.push('\n') }
+fn w_lint(mut w: Vec<u8>, v: i32) { w.push(' '); w.push_str("$v") }
+
+fn XState.control_data(mut s: XState, mut w: Vec<u8>) {
+    w.push_str("---\r\n%\\input musixlyr\r\n%\\special{papersize=297mm,420mm}%\r\n---\r\n")
+    w.push_str("%|\r\n")
+    w.push_str("%${s.ctrl.xml}\r\n")
+    w.push_str("%${s.ctrl.dtd}\r\n")
+    w.push_str("%${s.ctrl.title}\r\n")
+    if !s.ctrl.worknumber.is_empty() { w.push_str("%%  work number : ${s.ctrl.worknumber}\r\n") }
+    w.push_str("%${s.ctrl.composer}\r\n")
+    if !s.ctrl.lyricist.is_empty() { w.push_str("%${s.ctrl.lyricist}\r\n") }
+    w.push_str("%${s.ctrl.info}\r\n")
+    if !s.ctrl.rights.is_empty() { w.push_str("% Rights : ${s.ctrl.rights}\r\n") }
+    w.push_str("%${s.ctrl.software}\r\n")
+
+    let part: i32 = 1
+    s.nostaves = 0
+    while part <= s.maxpart {
+        let p = part.to_u64()
+        w.push_str("%Part ${s.ctrl.parts[p]} : ${s.ctrl.instruments[p]}\r\n")
+        s.nostaves += s.attrs[p].staves
+        part += 1
+    }
+    s.all_staves()
+    w.push_str("%\r\n%\r\n")
+    w.push_str("%  nv, -noinst, nostaves per instrument\r\n")
+    w_lint(mut w, s.nostaves)
+    w_lint(mut w, -s.maxpart)
+    let i = s.maxpart
+    while i > 0 { w_lint(mut w, s.staves[i.to_u64()]); i -= 1 }
+    w_crlf(mut w)
+
+    w.push_str("% mtrnuml,mtrdenl,mtrnmp,mtrdnp,xmtrnum0,isig\r\n")
+    let a1 = s.attrs[1]
+    w_lint(mut w, a1.beats)
+    let pt = s.pmx_type(a1.beattype)
+    w_lint(mut w, pt)
+    if a1.mtrdenp != 0 { w_lint(mut w, 0); w_lint(mut w, a1.mtrdenp) }
+    else { w_lint(mut w, a1.beats); w_lint(mut w, a1.beattype) }
+
+    let xmtrnum0: f64 = if a1.pickup > 0 && a1.divisions != 0 {
+        let v = a1.pickup.to_f64() / a1.divisions.to_f64()
+        if a1.beattype == 2 { v / 2.0 }
+        else if a1.beattype == 8 { v * 2.0 }
+        else if a1.beattype == 16 { v * 4.0 }
+        else { v }
+    } else { 0.0 }
+    w.push(' ')
+    w.push_str(x_real_to_str(xmtrnum0))
+    w_lint(mut w, s.attrs[s.maxpart.to_u64()].fifth)
+    w.push_str("\r\n%\r\n")
+    w.push_str("% npages,nsyst,musicsize,fracindent \r\n")
+    w_lint(mut w, 0); w_lint(mut w, 5); w_lint(mut w, 16); w.push_str(" 0.07")
+
+    let pi = s.maxpart
+    while pi >= 1 {
+        w_crlf(mut w)
+        if s.ctrl.instruments[pi.to_u64()] == "Acoustic Grand Piano" {
+            s.ctrl.instruments[pi.to_u64()] = "Piano"
+        }
+        w.push_str(s.ctrl.instruments[pi.to_u64()])
+        pi -= 1
+    }
+    w_crlf(mut w)
+
+    let si = s.nostaves - 1
+    while si >= 0 {
+        let su = si.to_u64()
+        let p = s.partstaff_p[su].to_u64()
+        let st = s.partstaff_s[su].to_u64()
+        let oc = s.clefspec[su]
+        let clef = s.clef_pmx(s.attrs[p].clefsign[st], s.attrs[p].clefline[st], mut oc)
+        s.clefspec[su] = oc
+        s.lastclef[su] = clef
+        w.push(clef)
+        si -= 1
+    }
+    w.push_str("\r\n./\r\nTt\r\n${s.ctrl.title}\r\nTc\r\n${s.ctrl.composer}\r\nAbepl\r\n\\\\input musixper\\\r\n")
+    let ci: i32 = 0
+    while ci < s.nostaves {
+        if s.clefspec[ci.to_u64()] == 'p' {
+            s.out_ln(); s.out_str("percussion"); s.out_int(ci, 5); s.out_ch('p'); s.out_int(s.maxpart - ci, 5)
+            let pnum = s.maxpart - ci
+            w.push_str("\\\\setclefsymbol{$pnum}\\drumclef\\\r\n")
+            w.push_str("\\\\setlines{$pnum}{1}\\\r\n")
+        }
+        ci += 1
+    }
+    w.push_str("%%w277m\r\n%%h390m\r\n")
+}
+
+fn XState.fill_rests(mut s: XState, notefrom: i32, noteto: i32, measure: i32, ps: i32, voice: i32) {
+    let part = s.partstaff_p[ps.to_u64()].to_u64()
+    let mu = measure.to_u64()
+    let vt_i = ps.to_u64() * 4 + voice.to_u64()
+    if s.measures[mu].voicetime[vt_i] >= s.measures[mu].duration[part] { return }
+    let lastto: i32 = 0
+    let lastnote: i32 = 0
+    let note = notefrom
+    if s.get_note_id(ps, voice, measure, note) is .Some(pid) {
+        if s.notes_pool[pid].from > 0 {
+            let delta = s.notes_pool[pid].from - 1
+            if delta > 0 { s.notes_pool[pid].rbleft = x_int2br(s.attrs[part].divisions, delta) }
+            lastnote = note
+            lastto = s.notes_pool[pid].to
+        }
+    }
+    note += 1
+    while note <= noteto {
+        if s.get_note_id(ps, voice, measure, note) is .Some(pid) {
+            if s.notes_pool[pid].from > 0 {
+                let delta = s.notes_pool[pid].from - lastto - 1
+                if delta > 0 { s.notes_pool[pid].rbleft = x_int2br(s.attrs[part].divisions, delta) }
+                lastnote = note
+                lastto = s.notes_pool[pid].to
+            }
+        }
+        note += 1
+    }
+    let delta = s.measures[mu].duration[part] - lastto
+    if delta > 0 {
+        if s.get_note_id(ps, voice, measure, lastnote) is .Some(pid) {
+            s.notes_pool[pid].rbright = x_int2br(s.attrs[part].divisions, delta)
+        }
+    }
+}
+
+fn x_new_beat(beat: i32, beattype: i32, blind: bool) -> str {
+    if !blind { "m$beat/$beattype/$beat/$beattype " } else { "m$beat/$beattype/0/0 " }
+}
+
+fn XState.write_note_to_pmx(mut s: XState, mut w: Vec<u8>, pid: u64, ps: i32, voice: i32, voicefrom: i32, measure: i32, note: i32, mut istuplet: bool) {
+    if s.notes_pool[pid].grace == -1 {
+        s.out_ln(); s.out_str("grace = -1"); s.out_int(ps, 5); s.out_int(measure, 5); s.out_int(note, 5)
+        return
+    }
+    let part = s.partstaff_p[ps.to_u64()]
+    let staff = s.partstaff_s[ps.to_u64()]
+    let nt = s.notes_pool[pid].clone()
+    let pmxnote: Vec<u8> = [' ']
+
+    if nt.clefchanged != 0 { w.push(' '); w.push('C'); w.push(nt.clefchanged); w.push(' ') }
+    if !nt.lefttext.is_empty() { w.push_str(nt.lefttext) }
+    if !nt.rbleft.is_empty() { w.push_str(nt.rbleft) }
+
+    let bo_i = (ps * 3 + voice).to_u64()
+    if nt.pitchstep != 0 {
+        s.count += 1
+        istuplet = nt.actual != 0
+        let pdur = if nt.grace == 0 {
+            s.pmx_duration(nt.tuplet.clone(), nt.tremolotype.clone(), s.attrs[part.to_u64()].divisions, nt.duration, nt.actual, nt.normal, istuplet, nt.ntype.clone())
+        } else { "" }
+
+        if !x_in_set(s.outputset, 7) || nt.grace == 0 {
+            let s0b: [u8] = nt.slur0
+            let s1b: [u8] = nt.slur1
+            if s0b.len > 1 && s0b[1] == '(' { pmxnote.push_bytes(s0b) }
+            if s1b.len > 1 && s1b[1] == '(' { pmxnote.push_bytes(s1b) }
+        }
+        if nt.grace == 1 { pmxnote.push_str(nt.pmxgrace) }
+        let t0b: [u8] = nt.tied0
+        let t1b: [u8] = nt.tied1
+        if t0b.len > 1 && t0b[1] == '{' { pmxnote.push_bytes(t0b) }
+        else if t1b.len > 1 && t1b[1] == '{' { pmxnote.push_bytes(t1b) }
+
+        let bb: [u8] = nt.beam
+        if (!istuplet || nt.tuplet == "start") && bb.len > 1 && bb[1] == '[' && nt.grace == 0 && nt.tremolotype != "start" {
+            pmxnote.push_bytes(bb)
+            s.beamopen[bo_i] = true
+        }
+        if nt.trembeam > 0 {
+            let pdb: [u8] = pdur
+            let d0: u8 = if pdb.len > 0 { pdb[0] } else { 0 }
+            let tr = s.pmx_tremolo(nt.pitchstep, nt.pitchoctave, nt.stem, nt.clef, nt.trembeam, d0)
+            pmxnote.push_str(tr)
+            s.out_ln(); s.out_str("tremolo&&&&"); s.out_int(ps, 5); s.out_int(measure, 5); s.out_str(tr)
+        }
+        if nt.chord != 0 { pmxnote.push(nt.chord) }
+        if nt.grace == 0 { pmxnote.push(nt.pitchstep) }
+        if nt.chord != 'z' { pmxnote.push_str(pdur) }
+        if nt.grace == 0 {
+            pmxnote.push((nt.pitchoctave + 48).to_u8())
+            pmxnote.push_str(nt.accidental)
+        }
+        if nt.tuplet == "start" && nt.actual != 0 { pmxnote.push_str("x${nt.actual}") }
+        if nt.tremolotype == "start" && nt.actual != 0 { pmxnote.push_str("xT${nt.maxbeam}0") }
+        if nt.chord != 'z' && nt.tuplet != "start" && nt.grace == 0 && nt.tremolotype != "start" {
+            let sc = if nt.stem == 'd' { 'l' } else { nt.stem }
+            if sc != 0 { pmxnote.push(sc) }
+        }
+        if nt.actual == 0 { pmxnote.push(' '); pmxnote.push_str(nt.fermata) }
+        pmxnote.push(' '); pmxnote.push_str(nt.staccato)
+        pmxnote.push(' '); pmxnote.push_str(nt.accent)
+        pmxnote.push(' '); pmxnote.push_str(nt.strongaccent)
+        pmxnote.push(' '); pmxnote.push_str(nt.trill)
+
+        let allow_close_slur = if !x_in_set(s.outputset, 7) { true }
+            else if note == 1 && nt.grace == 0 {
+                let mnlm = if voice == 1 {
+                    s.get_mn(s.maxnote1, part.to_u64(), staff.to_u64(), (measure - 1).to_u64())
+                } else {
+                    s.get_mn(s.maxnote0, part.to_u64(), staff.to_u64(), (measure - 1).to_u64())
+                }
+                match s.get_note_id(ps, voice, measure, mnlm) { .Some(p2) => s.notes_pool[p2].grace == 0, .None => true }
+            } else if note > 1 && nt.grace == 0 {
+                match s.get_note_id(ps, voice, measure, note - 1) { .Some(p2) => s.notes_pool[p2].grace == 0, .None => true }
+            } else { false }
+
+        if allow_close_slur && nt.grace == 0 {
+            let s0b: [u8] = nt.slur0
+            let s1b: [u8] = nt.slur1
+            if s0b.len > 1 && s0b[1] == ')' { pmxnote.push_bytes(s0b) }
+            if s1b.len > 1 && s1b[1] == ')' { pmxnote.push_bytes(s1b) }
+        }
+        if t0b.len > 1 && t0b[1] == '}' { pmxnote.push_bytes(t0b) }
+        else if t1b.len > 1 && t1b[1] == '}' { pmxnote.push_bytes(t1b) }
+
+        if (!istuplet || nt.tuplet == "stop") && bb.len > 1 && bb[1] == ']' && nt.grace == 0 && nt.tremolotype != "stop" {
+            if s.beamopen[bo_i] {
+                pmxnote.push_bytes(bb)
+                s.beamopen[bo_i] = false
+            }
+        }
+        let cb: [u8] = nt.closebeam
+        if !istuplet && cb.len > 1 && cb[1] == ']' && nt.grace == 0 {
+            if s.beamopen[bo_i] {
+                pmxnote.push_bytes(cb)
+                s.beamopen[bo_i] = false
+            }
+        }
+        w.push_bytes(pmxnote)
+    } else if nt.rest == 'r' {
+        s.count += 1
+        istuplet = nt.actual != 0
+        let pdur = s.pmx_duration(nt.tuplet.clone(), nt.tremolotype.clone(), s.attrs[part.to_u64()].divisions, nt.duration, nt.actual, nt.normal, istuplet, nt.ntype.clone())
+        if nt.blind == 'b' {
+            pmxnote.push_str(x_calc_forward(nt.duration, s.attrs[part.to_u64()].divisions))
+        } else {
+            if nt.duration == s.attrs[part.to_u64()].duration {
+                pmxnote.push_str("rp")
+            } else {
+                pmxnote.push(nt.rest)
+                pmxnote.push_str(pdur)
+                if nt.tuplet == "start" && nt.actual != 0 { pmxnote.push_str("x${nt.actual}") }
+            }
+            let s0b: [u8] = nt.slur0
+            let s1b: [u8] = nt.slur1
+            if s0b.len > 1 && s0b[1] == ')' { pmxnote.push_bytes(s0b) }
+            if s1b.len > 1 && s1b[1] == ')' { pmxnote.push_bytes(s1b) }
+        }
+        pmxnote.push(' ')
+        w.push_bytes(pmxnote)
+    }
+
+    if !nt.righttext.is_empty() { w.push_str(nt.righttext) }
+    if !nt.rbright.is_empty() { w.push_str(nt.rbright) }
+
+    let pu = part.to_u64()
+    let su = staff.to_u64()
+    let mu = measure.to_u64()
+    if note == s.get_mn(s.maxnote, pu, su, mu)
+        || (note == s.get_mn(s.maxnote0, pu, su, mu) && voice == 0)
+        || (note == s.get_mn(s.maxnote1, pu, su, mu) && voice == 1)
+    {
+        if ps == s.nostaves - 1 && voice == voicefrom {
+            if !s.measures[mu].barstyle.is_empty() { w.push_str(s.measures[mu].barstyle) }
+            if s.measures[mu].repeat == " Rr " {
+                w_crlf(mut w)
+                w.push_str(s.measures[mu].repeat)
+            }
+        }
+        w.push_str(" /")
+    }
+    if nt.tuplet == "stop" { istuplet = false }
+}
+
+fn XState.write_pmx(mut s: XState, mut w: Vec<u8>) {
+    let ipickup: i32 = if s.attrs[1].pickup > 0 { 1 } else { 0 }
+    let minmeasure: i32 = if s.attrs[1].pickup > 0 { 1 } else { 0 }
+    let keychanged = false
+    let istuplet = false
+    w_crlf(mut w)
+    if s.uptomeasure > 0 && s.uptomeasure <= s.maxmeasure { s.maxmeasure = s.uptomeasure }
+
+    let measure: i32 = 1
+    while measure <= s.maxmeasure {
+        let mu = measure.to_u64()
+        let k: u64 = 0
+        while k < 108 { s.voicetime[k] = 0; k += 1 }
+
+        if s.maxpart > 1 {
+            if measure == 1 || (measure > 1 && s.measures[mu].fifth != s.measures[mu - 1].fifth) {
+                keychanged = true
+            } else if measure > 1 {
+                let i: i32 = 1
+                loop {
+                    keychanged = (s.measures[mu].keys[i.to_u64()] != s.measures[mu].keys[s.maxpart.to_u64()])
+                        && (s.measures[mu].keys[i.to_u64()] != s.measures[mu - 1].keys[i.to_u64()])
+                    i += 1
+                    if i == s.maxpart || keychanged { break }
+                }
+            }
+            if keychanged && !s.ctrl.equalkeys {
+                let i: i32 = 1
+                while i <= s.maxpart { s.mkeys[i.to_u64()] = s.measures[mu].keys[i.to_u64()]; i += 1 }
+                s.testmakekey(s.maxpart, measure)
+                let mk = s.measures[mu].keys[s.maxpart.to_u64()]
+                let sign = if mk >= 0 { "+" } else { "" }
+                if measure >= 1 { w.push_str("K+0$sign$mk\r\n") }
+                w.push_str("${s.keytotal}\r\n")
+            }
+        }
+
+        let ps = s.nostaves - 1
+        while ps >= 0 {
+            let psu = ps.to_u64()
+            let part = s.partstaff_p[psu]
+            let staff = s.partstaff_s[psu]
+            let pu = part.to_u64()
+            let su = staff.to_u64()
+            let voiceto = s.voicelimm[psu * X2P_MEASURE_LIMIT + mu] - 1
+            let voicefrom: i32 = 0
+            let voice = voicefrom
+            while voice <= voiceto {
+                let nnotes: i32 = 0
+                let vm = s.vmap[(psu * X2P_MEASURE_LIMIT + mu) * 5 + voice.to_u64()]
+                w.push_str("% ( $part| $staff| $vm) ${measure - ipickup}\r\n")
+
+                if measure > 1 {
+                    if s.measures[mu].beats != s.measures[mu - 1].beats || s.measures[mu].beattype != s.measures[mu - 1].beattype {
+                        if s.measures[mu].beattype > 0 {
+                            s.measures[mu].meterchange = x_new_beat(s.measures[mu].beats, s.measures[mu].beattype, false)
+                            s.attrs[pu].duration = (s.measures[mu].beats * 4 * s.attrs[pu].divisions) / s.measures[mu].beattype
+                        } else {
+                            s.out_ln(); s.out_str("PROC. WritePMX: measure = "); s.out_int(measure, 5)
+                        }
+                        s.measures[mu].duration[pu] = s.attrs[pu].duration
+                        if ps == s.nostaves - 1 && voice == voicefrom {
+                            w.push_str("\r\n${s.measures[mu].meterchange}\r\n")
+                        }
+                    }
+                }
+                if s.attrs[1].pickup > 0 && measure == 2 && ps == s.nostaves - 1 && voice == voicefrom {
+                    let bmc = x_new_beat(s.attrs[1].beats, s.attrs[1].beattype, true)
+                    w.push_str("$bmc\r\n")
+                }
+                if s.ctrl.equalkeys && ps == s.nostaves - 1 && measure > 1 && voice == voicefrom
+                    && s.measures[mu].fifth != s.measures[mu - 1].fifth
+                {
+                    let f = s.measures[mu].fifth
+                    let sg = if f >= 0 { "+" } else { "" }
+                    w.push_str("K+0$sg$f\r\n")
+                }
+                if !s.measures[mu].ending.is_empty() && ps == s.nostaves - 1 {
+                    w.push_str(s.measures[mu].ending)
+                }
+                if s.measures[mu].repeat == " Rl " && ps == s.nostaves - 1 && voice == voicefrom {
+                    w.push_str(s.measures[mu].repeat)
+                }
+
+                let notefrom = if voice == 1 { s.get_mn(s.minnote1, pu, su, mu) } else { s.get_mn(s.minnote0, pu, su, mu) }
+                let noteto = if voice == 1 { s.get_mn(s.maxnote1, pu, su, mu) } else { s.get_mn(s.maxnote0, pu, su, mu) }
+                if measure > minmeasure { s.fill_rests(notefrom, noteto, measure, ps, voice) }
+
+                let note = notefrom
+                while note <= noteto {
+                    if s.get_note_id(ps, voice, measure, note) is .Some(pid) {
+                        let pstep = s.notes_pool[pid].pitchstep
+                        let rst = s.notes_pool[pid].rest
+                        if x_is_alpha(pstep) || rst == 'r' {
+                            if !x_in_set(s.outputset, 10) || s.notes_pool[pid].probj {
+                                s.write_note_to_pmx(mut w, pid, ps, voice, voicefrom, measure, note, mut istuplet)
+                                nnotes += 1
+                            }
+                        }
+                    }
+                    note += 1
+                }
+
+                let vlim = s.voicelimm[psu * X2P_MEASURE_LIMIT + mu]
+                let mn1 = s.get_mn(s.minnote1, pu, su, mu)
+                let second_ok = !x_in_set(s.outputset, 10) || match s.get_note_id(ps, 0, measure, mn1) {
+                    .Some(p2) => s.notes_pool[p2].probj,
+                    .None => false,
+                }
+                if vlim == 2 && voice == 0 && nnotes > 0 && second_ok {
+                    w.push('/')
+                }
+                w_crlf(mut w)
+                voice += 1
+            }
+            ps -= 1
+        }
+        measure += 1
+    }
+}
+
+fn x_copywo(prep: [u8], unix: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(prep.len)
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < prep.len {
+        let ch = prep[i]
+        if !unix {
+            out.push(x_oberon_to_iso(ch))
+            col += 1
+        } else if ch != '\r' {
+            out.push(x_oberon_to_iso(ch))
+            col += 1
+        }
+        if ch == '\n' { col = 0 }
+        if col > 100 && ch == ' ' {
+            col = 0
+            if !unix { out.push('\r') }
+            out.push('\n')
+        }
+        if ch == ' ' {
+            while i < prep.len && prep[i] == ' ' { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn XState.write_songtext(mut s: XState) {
+    let fname = "songtext.txt"
+    s.out_ln(); s.out_str("Storage for verses : "); s.out_str(fname)
+    let out: Vec<u8> = []
+    let i: i32 = 0
+    while i < s.nostaves && i < 8 {
+        let istr: i32 = 1
+        while istr <= s.nstr[i.to_u64()] && istr < 6 {
+            let txt = s.lyrics[(i * 6 + istr).to_u64()]
+            let tb: [u8] = txt
+            if tb.len > 0 {
+                out.push('\n')
+                out.push_str("${i + 1}|$istr")
+                let j: u64 = 0
+                let col: u64 = 0
+                while j < tb.len {
+                    loop {
+                        if j >= tb.len { break }
+                        if tb[j] != '_' { out.push(tb[j]) }
+                        j += 1
+                        col += 1
+                        if col > 80 && j < tb.len && tb[j] == ' ' {
+                            if !s.unix { out.push('\r') }
+                            out.push('\n')
+                            col = 0
+                        }
+                        if j >= tb.len || tb[j] == ' ' { break }
+                    }
+                    if j < tb.len && tb[j] == ' ' { out.push(' ') }
+                    j += 1
+                }
+            }
+            istr += 1
+            if !s.unix { out.push('\r') }
+            out.push('\n')
+        }
+        if !s.unix { out.push('\r') }
+        out.push('\n')
+        i += 1
+    }
+    s.songtext = .Some((fname, out))
+}
+
+fn XState.sort_tags(mut s: XState) {
+    let counts: Map<str, i32> = Map.new()
+    let keys: Vec<str> = []
+    for t in s.tags {
+        if t.deleted || t.tagname.is_empty() { continue }
+        let cur: Option<i32> = try { .Some(counts.get(t.tagname)?) } catch { _ => .None }
+        if cur is .Some(v) {
+            counts.insert(t.tagname.clone(), v + 1)
+        } else {
+            counts.insert(t.tagname.clone(), 1)
+            keys.push(t.tagname.clone())
+        }
+    }
+    // Insertion sort keys lexicographically
+    let i: u64 = 1
+    while i < keys.len() {
+        let k = keys[i].clone()
+        let j = i
+        while j > 0 && keys[j - 1] > k {
+            keys[j] = keys[j - 1].clone()
+            j -= 1
+        }
+        keys[j] = k
+        i += 1
+    }
+    s.out_ln(); s.out_str("===============================================")
+    s.out_ln(); s.out_str(" Sorted List of Tags ")
+    for k in keys {
+        let kb: [u8] = k
+        if kb.len > 1 && kb[1] == '/' { continue }
+        let c = try { counts.get(k)? } catch { _ => 0 }
+        s.out_ln(); s.out_str(k); s.out_int(c, 5)
+    }
+}
+
+fn XState.out_tag(mut s: XState, idx: u64) {
+    let n = s.tags[idx]
+    s.out_ln()
+    s.out_int(n.nr, 5); s.out_str(" :  ")
+    s.out_int(n.part, 5); s.out_str(" :  ")
+    s.out_int(n.staff, 5); s.out_int(n.voice, 5)
+    s.out_int(n.measure, 5); s.out_int(n.note, 5)
+    s.out_int(n.grace, 5); s.out_int(n.from, 5); s.out_int(n.to, 5)
+    s.out_ch(if n.chord != 0 { n.chord } else { '-' })
+    s.out_int(n.dirnum, 5); s.out_int(n.lastnote, 5)
+    s.out_int(n.nextnote, 5); s.out_int(n.nextvoice, 5); s.out_int(n.attnum, 5)
+    s.out_ch(n.newclef); s.out_ch(n.probj)
+    s.out_str(n.tagname)
+    let i: u64 = 0
+    while i < n.novalues {
+        s.out_str(n.names[i]); s.out_ch('='); s.out_str(n.values[i]); s.out_ch('|')
+        i += 1
+    }
+    s.out_str(n.between)
+    if n.used { s.out_ch('+') }
+}
+
+fn XState.delete_ts(mut s: XState, tag: str) {
+    let cnt: i32 = 0
+    let i: u64 = 0
+    while i < s.tags.len() {
+        if !s.tags[i].deleted && s.tags[i].tagname == tag {
+            if i > 0 { s.tags[i].deleted = true }
+            cnt += 1
+        }
+        i += 1
+    }
+    s.out_ln(); s.out_str("********************************")
+    s.out_int(cnt, 5); s.out_str(tag); s.out_str("deleted")
+}
+
+pub fn run_xml2pmx(in_name: str, out_name: str, opt_str: str, uptomeasure: i32, raw_opt: Option<[u8]>) -> X2pResult {
+    let parts_v: Vec<str> = []
+    let instr_v: Vec<str> = []
+    let attrs_v: Vec<XAttr> = []
+    let plabel: Vec<str> = []
+    let i: u64 = 0
+    while i < 30 {
+        parts_v.push(""); instr_v.push("")
+        attrs_v.push(XAttr { clefsign: [0; 4], clefline: [0; 4] })
+        if i < 27 { plabel.push("") }
+        i += 1
+    }
+    let tie_q: Vec<Vec<i32>> = []
+    let ti: u64 = 0
+    while ti < 54 { tie_q.push([]); ti += 1 }
+    let tie_unused: [u32; 81] = [0; 81]
+    let pi: u64 = 0
+    while pi < 24 {
+        tie_unused[pi * 3] = 0x3FF
+        tie_unused[pi * 3 + 1] = 0x3FF
+        pi += 1
+    }
+    let lyrics: Vec<str> = []
+    let li: u64 = 0
+    while li < 48 { lyrics.push(""); li += 1 }
+
+    let measures: Vec<XMeasure> = []
+    let mi: u64 = 0
+    while mi < X2P_MEASURE_LIMIT {
+        measures.push(XMeasure { voicetime: [0; 108], duration: [0; 27], keys: [0; 27], clefchange: [0; 27] })
+        mi += 1
+    }
+    let dirs: Vec<XDir> = []
+    let di: u64 = 0
+    while di < 10000 { dirs.push(XDir {}); di += 1 }
+
+    let mn_sz = 30 * 3 * X2P_MEASURE_LIMIT
+    let s = XState {
+        stdout: [],
+        out_pmx: [],
+        songtext: .None,
+        uptomeasure,
+        in_name: in_name.clone(),
+        out_name: out_name.clone(),
+        sout_name: x_change_suffix(out_name, "txt"),
+        tags: [],
+        ctrl: XControl { parts: parts_v, instruments: instr_v },
+        attrs: attrs_v,
+        staves: [0; 30],
+        partstaff_p: [0; 30],
+        partstaff_s: [0; 30],
+        partlabel: plabel,
+        akeys: [0; 27],
+        mkeys: [0; 27],
+        clefspec: [0; 27],
+        lastclef: [0; 27],
+        tie_unused,
+        tie_q,
+        nstr: [0; 8],
+        lyrics,
+        voicemeasure: Vec.filled(30 * X2P_MEASURE_LIMIT, 0),
+        voiceps: [0; 30],
+        voicelimmps: [0; 30],
+        vmapps: [0; 150],
+        voicelimm: Vec.filled(30 * X2P_MEASURE_LIMIT, 0),
+        vmap: Vec.filled(30 * X2P_MEASURE_LIMIT * 5, 0),
+        minvoice: Vec.filled(27 * X2P_MEASURE_LIMIT, 10),
+        maxvoice: Vec.filled(27 * X2P_MEASURE_LIMIT, 0),
+        maxnote: Vec.filled(mn_sz, 0),
+        minnote: Vec.filled(mn_sz, 100),
+        maxnote0: Vec.filled(mn_sz, 0),
+        minnote0: Vec.filled(mn_sz, 100),
+        maxnote1: Vec.filled(mn_sz, 0),
+        minnote1: Vec.filled(mn_sz, 100),
+        measures,
+        directions: dirs,
+        maxdirtype: Vec.filled(2000, 0),
+        note_idx: [],
+        notes_pool: [],
+        beamopen: [false; 90],
+        voicetime: [0; 108],
+    }
+
+    // Parse options (SetOutput)
+    let up = x_upper_str(opt_str)
+    let ub: [u8] = up
+    for c in ub {
+        if c == 'R' { s.outputset = x_incl(s.outputset, 10) }
+        else if c == 'P' { s.outputset = x_incl(s.outputset, 9) }
+        else if c == 'D' { s.outputset = x_incl(s.outputset, 1) }
+        else if c == 'V' { s.outputset = x_incl(s.outputset, 2) }
+        else if c == 'A' { s.outputset = x_incl(s.outputset, 3) }
+        else if c == 'L' { s.outputset = x_incl(s.outputset, 4) }
+        else if c == 'S' { s.outputset = x_incl(s.outputset, 5) }
+        else if c == 'T' { s.outputset = x_incl(s.outputset, 6) }
+        else if c == 'G' { s.outputset = x_incl(s.outputset, 7) }
+        else if c == 'X' { s.outputset = x_incl(s.outputset, 8) }
+        else if c == 'N' {}
+        else { s.out_str(" option not implemented.") }
+    }
+    s.voutput = x_in_set(s.outputset, 2)
+
+    s.out_str("Linux Binary XML2PMX Copyright 2015/2021 Dieter Gloetzel\n")
+    s.out_str("This is XML2PMX Version 16. dyn. alloc.")
+
+    let .Some(raw) = raw_opt else {
+        s.out_ln(); s.out_str("input file: "); s.out_str(in_name); s.out_str(" not found "); s.out_ln()
+        return X2pResult { exit_code: 0, stdout: s.stdout, stderr: [], out_pmx: .None, songtext: .None }
+    }
+
+    s.analyze_xml2(raw)
+    if s.halted {
+        return X2pResult { exit_code: 20, stdout: s.stdout, stderr: [], out_pmx: .None, songtext: .None }
+    }
+    if x_in_set(s.outputset, 5) { s.delete_ts("<slur>") }
+    if x_in_set(s.outputset, 6) { s.delete_ts("<tied>") }
+
+    let outprep = "${out_name}prep"
+    s.out_ln(); s.out_str("Intermediate output file "); s.out_str(outprep); s.out_str(" created. ")
+
+    s.all_staves()
+    s.out_ln(); s.out_str("3: Allstaves done!")
+    s.control_prop()
+    s.out_ln(); s.out_str("4: ControlProp done!")
+    s.enrich()
+    s.out_ln(); s.out_str("5: Enrich done!")
+    s.voicing()
+    s.out_ln(); s.out_str("6 : Voicing done!")
+
+    if x_in_set(s.outputset, 2) {
+        s.out_ln(); s.out_str("*************** voices per instrument (part/staff) ")
+        s.out_ln(); s.out_str("nostaves"); s.out_int(s.nostaves, 5)
+        let ps: i32 = 0
+        while ps < s.nostaves {
+            s.out_ln(); s.out_int(ps, 5)
+            let (cnt, em) = s.outset(s.voiceps[ps.to_u64()])
+            s.voicelimmps[ps.to_u64()] = cnt
+            let k: u64 = 0
+            while k < 5 { s.vmapps[ps.to_u64() * 5 + k] = em[k]; k += 1 }
+            ps += 1
+        }
+        s.out_ln(); s.out_str("*************** voices per measure and  instrument (part/staff) "); s.out_ln()
+    }
+    let ps: i32 = 0
+    while ps < s.nostaves {
+        let m: i32 = 1
+        while m <= s.maxmeasure {
+            if x_in_set(s.outputset, 2) { s.out_ln(); s.out_int(ps, 5); s.out_int(m, 5) }
+            let vm_i = ps.to_u64() * X2P_MEASURE_LIMIT + m.to_u64()
+            let (cnt, em) = s.outset(s.voicemeasure[vm_i])
+            s.voicelimm[vm_i] = cnt
+            let k: u64 = 0
+            while k < 5 { s.vmap[vm_i * 5 + k] = em[k]; k += 1 }
+            m += 1
+        }
+        ps += 1
+    }
+
+    // 7. Pickup (upstream leaves attributes[1].pickup = 0)
+    s.out_ln(); s.out_str("7: Pickup done!")
+
+    // 8. ControlData
+    let prep_buf: Vec<u8> = Vec.with_capacity(8192)
+    s.control_data(mut prep_buf)
+    s.out_ln(); s.out_str("8: ControlData done!")
+
+    // 9. progress
+    s.progress()
+    s.out_ln(); s.out_str("9: progress done!")
+
+    // 10. EnumerateTags
+    s.enumerate_tags()
+    s.out_ln(); s.out_str("10: EnumerateTags done!")
+
+    if x_in_set(s.outputset, 9) {
+        let ti2: u64 = 0
+        while ti2 + 1 < s.tags.len() {
+            if !s.tags[ti2].deleted {
+                if s.tags[ti2].measure >= s.uptomeasure { break }
+                s.out_tag(ti2)
+            }
+            ti2 += 1
+        }
+    }
+
+    // 11. DistributeDirections + WritePMX
+    s.distribute_directions()
+    s.write_pmx(mut prep_buf)
+    s.out_ln(); s.out_str("11: nach WritePMX")
+
+    // 12. Copywo
+    let final_pmx = x_copywo(prep_buf, s.unix)
+    s.out_ln(); s.out_str("Intermediate data deleted")
+    s.out_ln(); s.out_str(out_name); s.out_str(" registered")
+
+    if x_in_set(s.outputset, 4) { s.write_songtext() }
+    if x_in_set(s.outputset, 3) { s.sort_tags() }
+    s.out_ln()
+
+    X2pResult { exit_code: 0, stdout: s.stdout, stderr: [], out_pmx: .Some(final_pmx), songtext: s.songtext }
+}

@@ -2,7 +2,7 @@
 """Time the Blood programs against native TeX Live binaries on the same inputs.
 
 usage: bench.py [-r REPS] [-o OUT.json] [-s SIDE[,SIDE]] [CASE...]
-Sides: blood (build/bin), release (the official 2026 binaries), ref (our own clang -O2 build of the
+Sides: new (hand-written, texlive-release/bin/new, from tools/make.py), blood (machine-translated, build/bin), release (the official 2026 binaries), ref (our own clang -O2 build of the
 same sources). The first side is the baseline for the ratio. Every run of a case starts from the same
 files in its own directory, and the outputs of all sides are compared byte for byte.
 """
@@ -39,6 +39,7 @@ def find_ref(n):
 
 SIDES = {
     'blood': lambda n: os.path.join(ROOT, 'build', 'bin', n),
+    'new': lambda n: os.path.join(REL, 'bin', 'new', n),
     'release': lambda n: os.path.join(REL, 'bin', 'universal-darwin', n),
     'ref': find_ref,
 }

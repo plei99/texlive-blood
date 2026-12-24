@@ -1,0 +1,734 @@
+/// Czech/Slovak non-breaking space inserter (`vlna` v1.5).
+namespace lint
+
+const VLNA_MAXLEN: u64 = 120
+const VLNA_MAXPATT: u64 = 200
+const VLNA_MAXBUFF: u64 = 500
+const VLNA_BUFI: u64 = 300
+
+const VLNA_ONE: i32 = 1
+const VLNA_ANY: i32 = 2
+const VLNA_ONE_NOT: i32 = -1
+const VLNA_ANY_NOT: i32 = -2
+
+const VLNA_FOUND: i32 = -1
+const VLNA_NOFOUND: i32 = -2
+
+const VLNA_TEXT: i32 = 0
+const VLNA_MATH: i32 = 1
+const VLNA_DISPLAY: i32 = 2
+const VLNA_VERB: i32 = 3
+
+pub struct VlnaOpts {
+    pub isfilter: bool = false
+    pub silent: bool = false
+    pub rmbackup: bool = false
+    pub nomath: bool = false
+    pub noverb: bool = false
+    pub web: bool = false
+    pub latex: bool = false
+    pub charset: str = "KkSsVvZzOoUuAI"
+    pub tiestr: Vec<u8> = ['~']
+}
+
+pub struct VlnaResult {
+    pub out: Vec<u8>
+    pub err: Vec<u8>
+    pub status: u8
+}
+
+@derive(Copy, Eq)
+enum VlnaAction {
+    VlnkaIn,
+    VlnkaCr,
+    TieLock,
+    OneDollar,
+    MathIn,
+    MathOut,
+    CheckMode,
+    TwoDollars,
+    DisplayIn,
+    DisplayOut,
+    VerbInChar,
+    VerbIn,
+    VerbOut,
+    TieOff,
+    TieOn,
+}
+
+struct PatItem {
+    // 256-bit membership mask (4 x u64) for O(1) char lookup
+    m0: u64
+    m1: u64
+    m2: u64
+    m3: u64
+    flag: i32
+    is_verbchar: bool
+    next: i32 // index into items Vec, or -1
+}
+
+struct Pattern {
+    patt: i32 // index into items Vec, or -1
+    proc: VlnaAction
+    next: i32 // index into patterns Vec, or -1
+}
+
+fn mask_empty() -> (u64, u64, u64, u64) { (0, 0, 0, 0) }
+
+fn mask_from_str(s: str) -> (u64, u64, u64, u64) {
+    let m0: u64 = 0
+    let m1: u64 = 0
+    let m2: u64 = 0
+    let m3: u64 = 0
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c < 64 { m0 = m0 | (1u64 << c.to_u64()) }
+        else if c < 128 { m1 = m1 | (1u64 << (c - 64).to_u64()) }
+        else if c < 192 { m2 = m2 | (1u64 << (c - 128).to_u64()) }
+        else { m3 = m3 | (1u64 << (c - 192).to_u64()) }
+        i += 1
+    }
+    (m0, m1, m2, m3)
+}
+
+fn mask_single(c: u8) -> (u64, u64, u64, u64) {
+    if c < 64 { (1u64 << c.to_u64(), 0, 0, 0) }
+    else if c < 128 { (0, 1u64 << (c - 64).to_u64(), 0, 0) }
+    else if c < 192 { (0, 0, 1u64 << (c - 128).to_u64(), 0) }
+    else { (0, 0, 0, 1u64 << (c - 192).to_u64()) }
+}
+
+fn mask_has(m0: u64, m1: u64, m2: u64, m3: u64, c: u8) -> bool {
+    if c < 64 { (m0 & (1u64 << c.to_u64())) != 0 }
+    else if c < 128 { (m1 & (1u64 << (c - 64).to_u64())) != 0 }
+    else if c < 192 { (m2 & (1u64 << (c - 128).to_u64())) != 0 }
+    else { (m3 & (1u64 << (c - 192).to_u64())) != 0 }
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+fn is_blankscr(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+struct VlnaEngine {
+    opts: VlnaOpts
+    items: Vec<PatItem>
+    patterns: Vec<Pattern>
+    lastpt: i32
+    lastpi: i32
+
+    vlnkalist: i32
+    mathlist: i32
+    parcheck: i32
+    verblist: i32
+    commentlist: i32
+    verboutlist: Vec<i32>
+
+    listpatt: i32
+    normallist: i32
+    prevlist: i32
+    prevmode: i32
+    verbchar: u8
+
+    lapi: Vec<i32>
+    lapt: Vec<i32>
+    ap: u64
+
+    c: u8
+    buff: Vec<u8>
+    ind: u64
+    buffnz: Vec<u8>
+    inz: u64
+
+    filename: str
+    numline: i64
+    numchanges: i64
+    mode: i32
+    status: u8
+    err: Vec<u8>
+    fatal: bool
+}
+
+fn VlnaEngine.setpattern(mut e: VlnaEngine, proc: VlnaAction) -> i32 {
+    let idx = e.patterns.len().to_i32()
+    e.patterns.push(Pattern { patt: -1, proc, next: -1 })
+    if e.lastpt >= 0 {
+        e.patterns[e.lastpt.to_u64()].next = idx
+    }
+    e.lastpt = idx
+    e.lastpi = -1
+    idx
+}
+
+fn VlnaEngine.setpi_mask(mut e: VlnaEngine, m: (u64, u64, u64, u64), flag: i32, is_vc: bool) {
+    let idx = e.items.len().to_i32()
+    e.items.push(PatItem { m0: m.0, m1: m.1, m2: m.2, m3: m.3, flag, is_verbchar: is_vc, next: -1 })
+    if e.lastpi < 0 {
+        e.patterns[e.lastpt.to_u64()].patt = idx
+    } else {
+        e.items[e.lastpi.to_u64()].next = idx
+    }
+    e.lastpi = idx
+}
+
+fn VlnaEngine.setpi(mut e: VlnaEngine, chars: str, flag: i32) {
+    e.setpi_mask(mask_from_str(chars), flag, false)
+}
+
+fn VlnaEngine.normalpattern(mut e: VlnaEngine, proc: VlnaAction, s: str) -> i32 {
+    let pp = e.setpattern(proc)
+    let b: [u8] = s
+    let j: u64 = 0
+    let bm = mask_from_str(" \t\n")
+    while j < b.len {
+        if b[j] == '.' {
+            j += 1
+            if j >= b.len || b[j] != '.' {
+                e.setpi_mask(bm, VLNA_ANY, false)
+                continue
+            }
+        }
+        e.setpi_mask(mask_single(b[j]), VLNA_ONE, false)
+        j += 1
+    }
+    pp
+}
+
+fn VlnaEngine.init_patterns(mut e: VlnaEngine) {
+    let tblanks = " ~\t"
+    let blanks = " \t"
+    let blankscr = " \t\n"
+    let tblankscr = " ~\t\n"
+    let nochar = "%~\n"
+    let cr = "\n"
+    let prefixes = "[({~"
+    let dolar = "$"
+    let backslash = "\\"
+    let openbrace = "{"
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let charset = e.opts.charset.clone()
+
+    e.vlnkalist = e.setpattern(.VlnkaIn)
+    e.setpi(tblankscr, VLNA_ONE)
+    e.setpi(tblanks, VLNA_ANY)
+    e.setpi(prefixes, VLNA_ANY)
+    e.setpi(charset, VLNA_ONE)
+    e.setpi(blanks, VLNA_ONE)
+    e.setpi(blanks, VLNA_ANY)
+    e.setpi(nochar, VLNA_ONE_NOT)
+
+    let _ = e.setpattern(.VlnkaCr)
+    e.setpi(tblankscr, VLNA_ONE)
+    e.setpi(tblanks, VLNA_ANY)
+    e.setpi(prefixes, VLNA_ANY)
+    e.setpi(charset, VLNA_ONE)
+    e.setpi(blanks, VLNA_ANY)
+    e.setpi(cr, VLNA_ONE)
+    e.setpi(blanks, VLNA_ANY)
+    e.setpi(nochar, VLNA_ONE_NOT)
+
+    let _ = e.setpattern(.VlnkaIn)
+    e.setpi(tblankscr, VLNA_ONE)
+    e.setpi(backslash, VLNA_ONE)
+    e.setpi(letters, VLNA_ONE)
+    e.setpi(letters, VLNA_ANY)
+    e.setpi(openbrace, VLNA_ONE)
+    e.setpi(prefixes, VLNA_ANY)
+    e.setpi(charset, VLNA_ONE)
+    e.setpi(blanks, VLNA_ONE)
+    e.setpi(blanks, VLNA_ANY)
+    e.setpi(nochar, VLNA_ONE_NOT)
+
+    let _ = e.setpattern(.VlnkaCr)
+    e.setpi(tblankscr, VLNA_ONE)
+    e.setpi(backslash, VLNA_ONE)
+    e.setpi(letters, VLNA_ONE)
+    e.setpi(letters, VLNA_ANY)
+    e.setpi(openbrace, VLNA_ONE)
+    e.setpi(prefixes, VLNA_ANY)
+    e.setpi(charset, VLNA_ONE)
+    e.setpi(blanks, VLNA_ANY)
+    e.setpi(cr, VLNA_ONE)
+    e.setpi(blanks, VLNA_ANY)
+    e.setpi(nochar, VLNA_ONE_NOT)
+
+    let _ = e.normalpattern(.TieLock, "\\TeX")
+    e.setpi(blankscr, VLNA_ONE)
+    let _ = e.normalpattern(.TieLock, "\\LaTeX")
+    e.setpi(blankscr, VLNA_ONE)
+
+    if !e.opts.nomath {
+        e.mathlist = e.setpattern(.OneDollar)
+        e.setpi(dolar, VLNA_ONE)
+        e.setpi(dolar, VLNA_ONE_NOT)
+        if e.opts.latex {
+            let _ = e.normalpattern(.MathIn, "\\begin.{math}")
+            let _ = e.normalpattern(.MathOut, "\\end.{math}")
+        }
+    }
+
+    e.parcheck = e.setpattern(.CheckMode)
+    e.setpi(cr, VLNA_ONE)
+    e.setpi(blanks, VLNA_ANY)
+    e.setpi(cr, VLNA_ONE)
+
+    if !e.opts.nomath {
+        let _ = e.normalpattern(.TwoDollars, "$$$$")
+        if e.opts.latex {
+            let _ = e.normalpattern(.DisplayIn, "\\begin.{displaymath")
+            let _ = e.normalpattern(.DisplayIn, "\\begin.{equation")
+            let _ = e.normalpattern(.DisplayOut, "\\end.{displaymath")
+            let _ = e.normalpattern(.DisplayOut, "\\end.{equation")
+        }
+    }
+
+    if !e.opts.noverb {
+        e.verblist = e.normalpattern(.VerbInChar, "\\verb")
+        e.setpi(blankscr, VLNA_ANY)
+        e.setpi(blankscr, VLNA_ONE_NOT)
+        let _ = e.normalpattern(.VerbIn, "\\begtt")
+        if e.opts.latex {
+            let _ = e.normalpattern(.VerbIn, "\\begin.{verbatim")
+        }
+    }
+    if e.opts.web {
+        let _ = e.normalpattern(.VerbIn, "@<")
+        let _ = e.normalpattern(.VerbIn, "@d")
+    }
+    if !e.opts.noverb {
+        e.verboutlist[0] = e.setpattern(.VerbOut)
+        e.setpi_mask(mask_empty(), VLNA_ONE, true)
+        e.verboutlist[1] = e.normalpattern(.VerbOut, "\\endtt")
+        if e.opts.latex {
+            e.verboutlist[2] = e.normalpattern(.VerbOut, "\\end{verbatim")
+        }
+    }
+    if e.opts.web {
+        e.verboutlist[3] = e.normalpattern(.VerbOut, "@ ")
+        let _ = e.normalpattern(.VerbOut, "@*")
+        let _ = e.normalpattern(.VerbOut, "@>|")
+    }
+
+    e.lastpt = -1
+    e.commentlist = e.normalpattern(.TieOff, "%.~.-")
+    let _ = e.normalpattern(.TieOn, "%.~.+")
+}
+
+fn VlnaEngine.match_item(e: VlnaEngine, p_idx: i32) -> i32 {
+    let it = e.items[p_idx.to_u64()]
+    let hit = if it.is_verbchar {
+        e.c == e.verbchar
+    } else {
+        mask_has(it.m0, it.m1, it.m2, it.m3, e.c)
+    }
+    let m: i32 = if hit { 1 } else { -1 }
+    let prod = m * it.flag
+    if prod == VLNA_ANY { return 0 }
+    if prod == VLNA_ONE {
+        if it.next < 0 { return VLNA_FOUND }
+        return 1
+    }
+    if prod == VLNA_ONE_NOT { return VLNA_NOFOUND }
+    if prod == VLNA_ANY_NOT {
+        let m2 = e.match_item(it.next)
+        if m2 == VLNA_NOFOUND { return VLNA_NOFOUND }
+        if m2 == VLNA_FOUND { return VLNA_FOUND }
+        return 1 + m2
+    }
+    0
+}
+
+fn VlnaEngine.printwarning(mut e: VlnaEngine) {
+    if !e.opts.silent {
+        let ln = e.numline - (if e.c == '\n' { 1 } else { 0 })
+        e.err.push_str("~!~ warning: text/math/verb mode mismatch,  file: ${e.filename},  line: $ln\n")
+    }
+    e.status = 1
+}
+
+fn VlnaEngine.run_action(mut e: VlnaEngine, act: VlnaAction) {
+    match act {
+        .VlnkaIn => {
+            e.ind -= 1
+            let p = e.buff[e.ind]
+            e.ind -= 1
+            let z = e.buff[e.ind]
+            while e.buff[e.ind] == 0 || is_blank(e.buff[e.ind]) { e.ind -= 1 }
+            e.ind += 1
+            if e.buff[e.ind] == 0 && e.opts.tiestr.len() > 0 && e.opts.tiestr[0] != 0 { e.ind += 1 }
+            let ti: u64 = 0
+            while ti < e.opts.tiestr.len() {
+                e.buff[e.ind] = e.opts.tiestr[ti]
+                e.ind += 1
+                ti += 1
+            }
+            let tlen = e.opts.tiestr.len()
+            if tlen > 0 && e.opts.tiestr[0] == 0 { tlen -= 1 }
+            if z == 0 && (tlen % 2) == 1 { e.buff[e.ind] = 0; e.ind += 1 }
+            e.buff[e.ind] = p
+            e.ind += 1
+            e.numchanges += 1
+        },
+        .VlnkaCr => {
+            e.ind -= 1
+            let p = e.buff[e.ind]
+            e.ind -= 1
+            let z = e.buff[e.ind]
+            while e.buff[e.ind] == 0 || is_blankscr(e.buff[e.ind]) { e.ind -= 1 }
+            let i: i64 = e.ind.to_i64()
+            while i >= 0 && !is_blankscr(e.buff[i.to_u64()]) { i -= 1 }
+            let j = i
+            while i >= 0 && (e.buff[e.ind] == 0 || is_blank(e.buff[i.to_u64()])) { i -= 1 }
+            if i >= 0 && e.buff[i.to_u64()] == '\n' { j = -1 }
+            if j >= 0 { e.buff[j.to_u64()] = '\n' } else { e.numline -= 1 }
+            e.ind += 1
+            if e.buff[e.ind] == 0 && e.opts.tiestr.len() > 0 && e.opts.tiestr[0] != 0 { e.ind += 1 }
+            let ti: u64 = 0
+            while ti < e.opts.tiestr.len() {
+                e.buff[e.ind] = e.opts.tiestr[ti]
+                e.ind += 1
+                ti += 1
+            }
+            let tlen = e.opts.tiestr.len()
+            if tlen > 0 && e.opts.tiestr[0] == 0 { tlen -= 1 }
+            if z == 0 && (tlen % 2) == 1 { e.buff[e.ind] = 0; e.ind += 1 }
+            e.buff[e.ind] = p
+            e.ind += 1
+            e.numchanges += 1
+        },
+        .TieLock => { e.c = 1 },
+        .MathIn => {
+            if e.mode != VLNA_TEXT { e.printwarning() }
+            e.mode = VLNA_MATH
+            e.normallist = e.mathlist
+            e.listpatt = e.mathlist
+        },
+        .MathOut => {
+            if e.mode != VLNA_MATH { e.printwarning() }
+            e.mode = VLNA_TEXT
+            e.normallist = e.vlnkalist
+            e.listpatt = e.vlnkalist
+        },
+        .OneDollar => {
+            if e.buffnz[e.inz - 3] == '\\' || (e.buffnz[e.inz - 3] == '$' && e.buffnz[e.inz - 4] != '\\') { return }
+            if e.mode == VLNA_DISPLAY { e.printwarning() }
+            else if e.mode == VLNA_TEXT { e.run_action(.MathIn) }
+            else { e.run_action(.MathOut) }
+        },
+        .CheckMode => {
+            if e.mode != VLNA_TEXT {
+                e.printwarning()
+                e.mode = VLNA_TEXT
+                e.normallist = e.vlnkalist
+                e.listpatt = e.vlnkalist
+            }
+        },
+        .DisplayIn => {
+            if e.mode != VLNA_TEXT { e.printwarning() }
+            e.mode = VLNA_DISPLAY
+            e.normallist = e.parcheck
+            e.listpatt = e.parcheck
+        },
+        .DisplayOut => {
+            if e.mode != VLNA_DISPLAY { e.printwarning() }
+            e.mode = VLNA_TEXT
+            e.normallist = e.vlnkalist
+            e.listpatt = e.vlnkalist
+        },
+        .TwoDollars => {
+            if e.buffnz[e.inz - 3] == '\\' { return }
+            if e.mode == VLNA_DISPLAY { e.run_action(.DisplayOut) }
+            else { e.run_action(.DisplayIn) }
+        },
+        .VerbInChar => {
+            e.prevmode = e.mode
+            e.verbchar = e.c
+            e.c = 1
+            let vo = e.verboutlist[0]
+            e.listpatt = vo
+            e.normallist = vo
+            e.prevlist = e.patterns[vo.to_u64()].next
+            e.patterns[vo.to_u64()].next = -1
+            e.mode = VLNA_VERB
+        },
+        .VerbIn => {
+            let idx: u64 = 0
+            e.prevmode = e.mode
+            if e.c == 't' { idx = 1 }
+            else if e.c == 'm' { idx = 2 }
+            else if e.c == '<' || e.c == 'd' {
+                idx = 3
+                if e.buffnz[e.inz - 3] == '@' { return }
+            }
+            let vo = e.verboutlist[idx]
+            e.listpatt = vo
+            e.normallist = vo
+            e.prevlist = e.patterns[vo.to_u64()].next
+            if e.c != '<' && e.c != 'd' { e.patterns[vo.to_u64()].next = -1 }
+            e.mode = VLNA_VERB
+        },
+        .VerbOut => {
+            if e.mode != VLNA_VERB { return }
+            if e.opts.web && e.buffnz[e.inz - 2] == '@' && e.buffnz[e.inz - 3] == '@' { return }
+            e.mode = e.prevmode
+            e.patterns[e.normallist.to_u64()].next = e.prevlist
+            if e.mode == VLNA_DISPLAY { e.normallist = e.parcheck; e.listpatt = e.parcheck }
+            else if e.mode == VLNA_MATH { e.normallist = e.mathlist; e.listpatt = e.mathlist }
+            else { e.normallist = e.vlnkalist; e.listpatt = e.vlnkalist }
+        },
+        .TieOff => { e.normallist = -1 },
+        .TieOn => { e.normallist = e.vlnkalist },
+    }
+}
+
+pub fn vlna_process(opts: VlnaOpts, filename: str, input: [u8]) -> VlnaResult {
+    let e = VlnaEngine {
+        opts: VlnaOpts {
+            isfilter: opts.isfilter,
+            silent: opts.silent,
+            rmbackup: opts.rmbackup,
+            nomath: opts.nomath,
+            noverb: opts.noverb,
+            web: opts.web,
+            latex: opts.latex,
+            charset: opts.charset.clone(),
+            tiestr: opts.tiestr.clone(),
+        },
+        items: [],
+        patterns: [],
+        lastpt: -1,
+        lastpi: -1,
+        vlnkalist: -1,
+        mathlist: -1,
+        parcheck: -1,
+        verblist: -1,
+        commentlist: -1,
+        verboutlist: Vec.filled(4, -1),
+        listpatt: -1,
+        normallist: -1,
+        prevlist: -1,
+        prevmode: VLNA_TEXT,
+        verbchar: 0,
+        lapi: Vec.filled(VLNA_MAXPATT, -1),
+        lapt: Vec.filled(VLNA_MAXPATT, -1),
+        ap: 0,
+        c: '\n',
+        buff: Vec.zeroed_u8(VLNA_MAXBUFF),
+        ind: 1,
+        buffnz: Vec.zeroed_u8(8),
+        inz: 4,
+        filename: filename.clone(),
+        numline: 1,
+        numchanges: 0,
+        mode: VLNA_TEXT,
+        status: 0,
+        err: [],
+        fatal: false,
+    }
+    e.init_patterns()
+    e.buff[0] = 1
+    e.listpatt = e.vlnkalist
+    e.normallist = e.vlnkalist
+
+    // Precompute per-byte start bitmasks for the 4 fixed pattern lists so bytes that
+    // cannot start any pattern skip the entire pattern-list walk.
+    let n_patts = e.patterns.len()
+    let m_vlnka: Vec<u32> = Vec.filled(256, 0u32)
+    let m_math: Vec<u32> = Vec.filled(256, 0u32)
+    let m_par: Vec<u32> = Vec.filled(256, 0u32)
+    let m_comm: Vec<u32> = Vec.filled(256, 0u32)
+    if n_patts <= 32 {
+        let b: u64 = 1
+        while b < 256 {
+            let saved_c = e.c
+            e.c = b.to_u8()
+            let p1 = e.vlnkalist
+            let mv: u32 = 0
+            while p1 >= 0 {
+                if e.match_item(e.patterns[p1.to_u64()].patt) != VLNA_NOFOUND { mv = mv | (1u32 << p1.to_u32()) }
+                p1 = e.patterns[p1.to_u64()].next
+            }
+            m_vlnka[b] = mv
+
+            let p2 = e.mathlist
+            let mm: u32 = 0
+            while p2 >= 0 {
+                if e.match_item(e.patterns[p2.to_u64()].patt) != VLNA_NOFOUND { mm = mm | (1u32 << p2.to_u32()) }
+                p2 = e.patterns[p2.to_u64()].next
+            }
+            m_math[b] = mm
+
+            let p3 = e.parcheck
+            let mp: u32 = 0
+            while p3 >= 0 {
+                if e.match_item(e.patterns[p3.to_u64()].patt) != VLNA_NOFOUND { mp = mp | (1u32 << p3.to_u32()) }
+                p3 = e.patterns[p3.to_u64()].next
+            }
+            m_par[b] = mp
+
+            let p4 = e.commentlist
+            let mc: u32 = 0
+            while p4 >= 0 {
+                if e.match_item(e.patterns[p4.to_u64()].patt) != VLNA_NOFOUND { mc = mc | (1u32 << p4.to_u32()) }
+                p4 = e.patterns[p4.to_u64()].next
+            }
+            m_comm[b] = mc
+            e.c = saved_c
+            b += 1
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(input.len + 64)
+    let pos: u64 = 0
+    let in_len = input.len
+
+    loop {
+        if e.ap == 0 && e.ind > VLNA_BUFI && e.c != '\\' {
+            out.push_bytes(e.buff[1..e.ind])
+            e.ind = 1
+        }
+        // Start new pattern matches on current `e.c`
+        let pp = e.listpatt
+        if e.c != 0 && pp >= 0 {
+            let use_fast = n_patts <= 32 && (pp == e.vlnkalist || pp == e.mathlist || pp == e.parcheck || pp == e.commentlist)
+            let mask: u32 = if !use_fast { 0xffffffffu32 }
+                else if pp == e.vlnkalist { m_vlnka[e.c.to_u64()] }
+                else if pp == e.mathlist { m_math[e.c.to_u64()] }
+                else if pp == e.parcheck { m_par[e.c.to_u64()] }
+                else { m_comm[e.c.to_u64()] }
+            if mask != 0 {
+                while pp >= 0 {
+                    if !use_fast || (mask & (1u32 << pp.to_u32())) != 0 {
+                        let p_patt = e.patterns[pp.to_u64()].patt
+                        let m = e.match_item(p_patt)
+                        if m == VLNA_FOUND {
+                            let act = e.patterns[pp.to_u64()].proc
+                            e.run_action(act)
+                        } else if m != VLNA_NOFOUND {
+                            let pi = p_patt
+                            let steps = m
+                            while steps > 0 { pi = e.items[pi.to_u64()].next; steps -= 1 }
+                            let n = e.ap
+                            let k: u64 = 0
+                            while n > 0 {
+                                if e.lapi[k] == pi { break }
+                                if e.lapi[k] >= 0 { n -= 1 }
+                                k += 1
+                            }
+                            if n == 0 {
+                                let k2: u64 = 0
+                                while k2 < VLNA_MAXPATT && e.lapi[k2] >= 0 { k2 += 1 }
+                                if k2 >= VLNA_MAXPATT {
+                                    e.err.push_str("I cannot allocate pp, is anything wrong?\n")
+                                    return VlnaResult { out, err: e.err, status: 4 }
+                                }
+                                e.lapt[k2] = pp
+                                e.lapi[k2] = pi
+                                e.ap += 1
+                            }
+                        }
+                    }
+                    pp = e.patterns[pp.to_u64()].next
+                }
+            }
+        }
+
+        // Fast-path skip when no active patterns and in normal text/math/display/comment list:
+        if e.ap == 0 && e.c != '\\' && n_patts <= 32 && pos < in_len && (e.listpatt == e.vlnkalist || e.listpatt == e.mathlist || e.listpatt == e.parcheck || e.listpatt == e.commentlist) {
+            let tbl = if e.listpatt == e.vlnkalist { m_vlnka }
+                else if e.listpatt == e.mathlist { m_math }
+                else if e.listpatt == e.parcheck { m_par }
+                else { m_comm }
+            let run_start = pos
+            while pos < in_len {
+                let b = input[pos]
+                if b == 0 || b == '\n' || b == '%' || b == '\\' || tbl[b.to_u64()] != 0 { break }
+                pos += 1
+            }
+            if pos > run_start {
+                if e.ind > 1 {
+                    out.push_bytes(e.buff[1..e.ind])
+                    e.ind = 1
+                }
+                out.push_bytes(input[run_start..pos])
+                let tail_start = if pos - run_start >= 4 { pos - 4 } else { run_start }
+                let ti = tail_start
+                while ti < pos {
+                    if e.inz >= 8 {
+                        e.buffnz[0] = e.buffnz[4]; e.buffnz[1] = e.buffnz[5]
+                        e.buffnz[2] = e.buffnz[6]; e.buffnz[3] = e.buffnz[7]
+                        e.inz = 4
+                    }
+                    e.buffnz[e.inz] = input[ti]
+                    e.inz += 1
+                    ti += 1
+                }
+                e.c = input[pos - 1]
+                // Check next byte without re-running start check on input[pos - 1] (since tbl[e.c] == 0)
+                if pos >= in_len { break }
+            }
+        }
+
+        if e.ind >= VLNA_MAXBUFF {
+            e.err.push_str("Operating buffer overflow, is anything wrong?\n")
+            return VlnaResult { out, err: e.err, status: 4 }
+        }
+        if pos >= in_len { break }
+        let ic = input[pos]
+        pos += 1
+        e.c = ic
+        e.buff[e.ind] = ic
+        e.ind += 1
+        if e.c == 0 { continue }
+        if e.inz >= 8 {
+            e.buffnz[0] = e.buffnz[4]
+            e.buffnz[1] = e.buffnz[5]
+            e.buffnz[2] = e.buffnz[6]
+            e.buffnz[3] = e.buffnz[7]
+            e.inz = 4
+        }
+        e.buffnz[e.inz] = e.c
+        e.inz += 1
+        if e.c == '\n' {
+            e.numline += 1
+            e.listpatt = e.normallist
+        }
+        if e.c == '%' && e.mode != VLNA_VERB && e.buffnz[e.inz - 2] != '\\' {
+            e.listpatt = e.commentlist
+        }
+
+        // Advance active pattern matches
+        let n = e.ap
+        let k: u64 = 0
+        while n > 0 {
+            while e.lapi[k] < 0 { k += 1 }
+            let m = e.match_item(e.lapi[k])
+            if m == VLNA_FOUND {
+                let act = e.patterns[e.lapt[k].to_u64()].proc
+                e.run_action(act)
+                e.lapi[k] = -1
+                e.ap -= 1
+            } else if m == VLNA_NOFOUND {
+                e.lapi[k] = -1
+                e.ap -= 1
+            } else {
+                let steps = m
+                while steps > 0 {
+                    e.lapi[k] = e.items[e.lapi[k].to_u64()].next
+                    steps -= 1
+                }
+            }
+            k += 1
+            n -= 1
+        }
+    }
+
+    if e.ind > 1 {
+        out.push_bytes(e.buff[1..e.ind])
+    }
+    if !e.opts.web { e.run_action(.CheckMode) }
+    if !e.opts.silent {
+        e.err.push_str("~~~ file: ${e.filename}\t  lines: ${e.numline}, changes: ${e.numchanges}\n")
+    }
+    VlnaResult { out, err: e.err, status: e.status }
+}

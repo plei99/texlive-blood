@@ -1,0 +1,4442 @@
+namespace music
+
+// =========================================================================
+// Gregorio GABC reader: notes lexer, glyph/element determination,
+// post-passes, and score lexer/parser.
+// Mirrors gabc/gabc-notes-determination.l, gabc/gabc-glyphs-determination.c,
+// gabc/gabc-elements-determination.c, gabc/gabc-score-determination.{l,y,c}.
+// =========================================================================
+
+const DET_NO_END: i32 = 0
+const DET_END_OF_CURRENT: i32 = 1
+const DET_END_OF_PREVIOUS: i32 = 2
+const DET_END_OF_BOTH: i32 = 3
+const USELESS_VALUE: i32 = 0
+
+const SB_IGNORE: i32 = 0x00
+const SB_ITALIC: i32 = 0x01
+const SB_BOLD: i32 = 0x02
+const SB_TT: i32 = 0x04
+const SB_SMALL_CAPS: i32 = 0x08
+const SB_UNDERLINED: i32 = 0x10
+const SB_COLORED: i32 = 0x20
+const SB_ELISION: i32 = 0x40
+
+fn gabc_style_bits_to_str(bit: i32) -> str {
+    if bit == SB_IGNORE { "SB_IGNORE" }
+    else if bit == SB_ITALIC { "SB_ITALIC" }
+    else if bit == SB_BOLD { "SB_BOLD" }
+    else if bit == SB_TT { "SB_TT" }
+    else if bit == SB_SMALL_CAPS { "SB_SMALL_CAPS" }
+    else if bit == SB_UNDERLINED { "SB_UNDERLINED" }
+    else if bit == SB_COLORED { "SB_COLORED" }
+    else if bit == SB_ELISION { "SB_ELISION" }
+    else { "" }
+}
+
+fn gabc_unescape(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len.to_i64()
+    // Fast path: no '$' in string
+    if std.bytes.find_byte(b, 0, b.len, '$') == b.len { return s.clone() }
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    let i: i64 = 0
+    while i < n {
+        if b[i.to_u64()] == '$' {
+            i += 1
+            if i < n {
+                out.push(b[i.to_u64()])
+                i += 1
+            }
+        } else {
+            out.push(b[i.to_u64()])
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn gabc_slice_str(data: [u8], a: i64, b: i64) -> str {
+    let out: Vec<u8> = Vec.with_capacity((b - a).to_u64())
+    out.push_bytes(data[a.to_u64()..b.to_u64()])
+    out.to_str() ?? ""
+}
+
+fn gabc_update_location(mut loc: GLocation, bytes: [u8], start: i64, end_pos: i64) {
+    loc.first_line = loc.last_line
+    loc.first_column = loc.last_column
+    loc.first_offset = loc.last_offset
+    let s = start.to_u64()
+    let e = end_pos.to_u64()
+    let i = s
+    while i < e {
+        let ch = bytes[i]
+        if ch < 32u8 || ch >= 128u8 {
+            if ch == '\n' {
+                loc.last_line += 1
+                loc.last_column = 0
+                loc.last_offset = 0
+            } else if (ch & 0xc0u8) != 0x80u8 {
+                if ch == '\t' {
+                    loc.last_column = (loc.last_column / 8 + 1) * 8
+                } else {
+                    loc.last_column += 1
+                }
+                loc.last_offset += 1
+            }
+            i += 1
+        } else {
+            let run = i
+            while i < e && bytes[i] >= 32u8 && bytes[i] < 128u8 { i += 1 }
+            let d = (i - run).to_i32()
+            loc.last_column += d
+            loc.last_offset += d
+        }
+    }
+}
+
+fn gabc_is_lower_pitch(b: u8) -> bool {
+    (b >= 'a' && b <= 'n') || b == 'p'
+}
+
+fn gabc_is_upper_pitch(b: u8) -> bool {
+    (b >= 'A' && b <= 'N') || b == 'P'
+}
+
+fn gabc_is_pitch_char(b: u8) -> bool {
+    gabc_is_lower_pitch(b) || gabc_is_upper_pitch(b)
+}
+
+fn gabc_tolower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn gabc_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn gabc_is_header_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn gabc_parse_atoi(s: str) -> i32 {
+    let b = std.bytes.of_str(s)
+    let n = b.len().to_i64()
+    let i: i64 = 0
+    while i < n && (b[i.to_u64()] == ' ' || b[i.to_u64()] == '\t' || b[i.to_u64()] == '\n' || b[i.to_u64()] == '\r') {
+        i += 1
+    }
+    let neg = false
+    if i < n && (b[i.to_u64()] == '-' || b[i.to_u64()] == '+') {
+        neg = b[i.to_u64()] == '-'
+        i += 1
+    }
+    let val: i32 = 0
+    while i < n && gabc_is_digit(b[i.to_u64()]) {
+        val = val * 10 + (b[i.to_u64()] - '0').to_i32()
+        i += 1
+    }
+    if neg { -val } else { val }
+}
+
+// =========================================================================
+// Notes scanner (gabc-notes-determination.l)
+// =========================================================================
+
+struct GSlurInfo {
+    var_id: i32 = 0,
+    shift: u8 = 0u8,
+    start_note: i32 = -1,
+}
+
+struct GNotesState {
+    overbrace_var: i32 = 0,
+    underbrace_var: i32 = 0,
+    overbrace_var_kind: str = "",
+    ledger_var_over: i32 = 0,
+    ledger_var_under: i32 = 0,
+    slur_over: GSlurInfo = GSlurInfo {},
+    slur_under: GSlurInfo = GSlurInfo {},
+    he_adj_over: i32 = 0,
+    he_adj_under: i32 = 0,
+    left_bracket_texverb: i32 = 0,
+    bracket_low_pitch: i32 = MAX_PITCH,
+    bracket_high_pitch: i32 = LOWEST_PITCH,
+}
+
+fn g_over_or_under(ori: i32) -> str {
+    if ori == SO_OVER { "over" } else { "under" }
+}
+
+fn g_letter_to_so(ch: u8) -> i32 {
+    if ch == 'u' { SO_UNDER } else { SO_OVER }
+}
+
+fn g_letter_to_pitch_adj(ch: u8) -> i32 {
+    if ch == 'u' { -1 } else { 1 }
+}
+
+fn g_punctum_inclinatum_shape(ori: u8) -> i32 {
+    if ori == '0' { S_PUNCTUM_INCLINATUM_DESCENDENS }
+    else if ori == '2' { S_PUNCTUM_INCLINATUM_STANS }
+    else if ori == '1' { S_PUNCTUM_INCLINATUM_ASCENDENS }
+    else { S_PUNCTUM_INCLINATUM_UNDETERMINED }
+}
+
+fn GregorioState.notes_pitch_letter_to_height(mut st: GregorioState, mut ns: GNotesState, pitch: u8) -> i32 {
+    let result = (pitch - 'a').to_i32() + LOWEST_PITCH
+    if pitch == 'p' {
+        result -= 1
+    }
+    if result > st.score.highest_pitch {
+        let ch_s = g_unichar_to_str(pitch.to_u32())
+        st.msg_nf("pitch_letter_to_height", GVERB_ERROR, 0,
+            "invalid pitch for ${st.score.staff_lines} lines: ${ch_s}")
+    }
+    if ns.left_bracket_texverb != 0 {
+        if result < ns.bracket_low_pitch { ns.bracket_low_pitch = result }
+        if result > ns.bracket_high_pitch { ns.bracket_high_pitch = result }
+    }
+    result
+}
+
+fn GregorioState.notes_set_ledger(mut st: GregorioState, note_id: i32, is_high: bool, spec: i32, val: bool) {
+    if note_id < 0 { return }
+    let idx = note_id.to_u64()
+    if is_high {
+        if spec > st.notes[idx].high_ledger_specificity {
+            st.notes[idx].high_ledger_line = val
+            st.notes[idx].high_ledger_specificity = spec
+        }
+    } else {
+        if spec > st.notes[idx].low_ledger_specificity {
+            st.notes[idx].low_ledger_line = val
+            st.notes[idx].low_ledger_specificity = spec
+        }
+    }
+}
+
+fn GregorioState.notes_lex_add_note(
+    mut st: GregorioState,
+    mut ns: GNotesState,
+    mut current_note: i32,
+    mut nbof_isolated: i32,
+    pitch_ch: u8,
+    shape: i32,
+    signs: i32,
+    liq: i32,
+    loc: GLocation,
+) {
+    let height = st.notes_pitch_letter_to_height(mut ns, gabc_tolower(pitch_ch))
+    nbof_isolated = 0
+    st.add_note(mut current_note, height, shape, signs, liq, -1, loc)
+    let idx = current_note.to_u64()
+    st.notes[idx].he_adj_over = ns.he_adj_over
+    st.notes[idx].he_adj_under = ns.he_adj_under
+    if height >= st.score.high_ledger_line_pitch {
+        st.notes_set_ledger(current_note, true, LEDGER_DRAWN, true)
+    } else if ns.ledger_var_over != 0 {
+        st.notes_set_ledger(current_note, true, LEDGER_EXPLICIT, true)
+    }
+    if height <= LOW_LEDGER_LINE_PITCH {
+        st.notes_set_ledger(current_note, false, LEDGER_DRAWN, true)
+    } else if ns.ledger_var_under != 0 {
+        st.notes_set_ledger(current_note, false, LEDGER_EXPLICIT, true)
+    }
+}
+
+fn GregorioState.notes_parse_clef_line(mut st: GregorioState, ch: u8) -> i32 {
+    let line = (ch - '0').to_i32()
+    if line < 0 || line > st.score.staff_lines {
+        st.msg_nf("parse_clef_line", GVERB_ERROR, 0,
+            "invalid clef line for ${st.score.staff_lines} lines: ${line}")
+        return 1
+    }
+    line
+}
+
+fn GregorioState.notes_parse_dominican_bar(mut st: GregorioState, ch: u8) -> i32 {
+    let bar = (ch - '0').to_i32()
+    if bar < 1 || bar > (2 * (st.score.staff_lines - 1)) {
+        st.msg_nf("parse_dominican_line", GVERB_ERROR, 0,
+            "invalid Dominican bar for ${st.score.staff_lines} lines: ;${bar}")
+    }
+    if bar == 1 { B_DIVISIO_MINOR_D1 }
+    else if bar == 2 { B_DIVISIO_MINOR_D2 }
+    else if bar == 3 { B_DIVISIO_MINOR_D3 }
+    else if bar == 4 { B_DIVISIO_MINOR_D4 }
+    else if bar == 5 { B_DIVISIO_MINOR_D5 }
+    else if bar == 6 { B_DIVISIO_MINOR_D6 }
+    else if bar == 7 { B_DIVISIO_MINOR_D7 }
+    else if bar == 8 { B_DIVISIO_MINOR_D8 }
+    else { B_NO_BAR }
+}
+
+fn g_parse_bracket_content(b: [u8], pos: i64, n: i64) -> i64 {
+    // Matches (\$.|[^\]])+
+    let i = pos
+    while i < n {
+        if b[i.to_u64()] == '$' {
+            if i + 1 < n {
+                i += 2
+            } else {
+                break
+            }
+        } else if b[i.to_u64()] == ']' {
+            break
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+fn g_match_number_before_rbracket(b: [u8], pos: i64, n: i64) -> i64 {
+    // Matches -?(\.[0-9]+|[0-9]+(\.[0-9]*)?)/\]
+    let i = pos
+    if i < n && b[i.to_u64()] == '-' { i += 1 }
+    if i < n && b[i.to_u64()] == '.' {
+        i += 1
+        let dstart = i
+        while i < n && gabc_is_digit(b[i.to_u64()]) { i += 1 }
+        if i == dstart { return -1 }
+    } else if i < n && gabc_is_digit(b[i.to_u64()]) {
+        while i < n && gabc_is_digit(b[i.to_u64()]) { i += 1 }
+        if i < n && b[i.to_u64()] == '.' {
+            i += 1
+            while i < n && gabc_is_digit(b[i.to_u64()]) { i += 1 }
+        }
+    } else {
+        return -1
+    }
+    if i < n && b[i.to_u64()] == ']' { i } else { -1 }
+}
+
+fn g_match_he_adj(b: [u8], pos: i64, n: i64) -> i64 {
+    // Matches \[[ou]h(:(m|[ou]?[lh])\{?|:(m|[ou]?[lh])?[+-][^\]\{]+\{?|:?\{)\]
+    if pos + 3 >= n { return -1 }
+    if b[pos.to_u64()] != '[' { return -1 }
+    let c1 = b[(pos + 1).to_u64()]
+    if c1 != 'o' && c1 != 'u' { return -1 }
+    if b[(pos + 2).to_u64()] != 'h' { return -1 }
+    let i = pos + 3
+    if b[i.to_u64()] == '{' {
+        if i + 1 < n && b[(i + 1).to_u64()] == ']' { return i + 2 }
+        return -1
+    }
+    if b[i.to_u64()] != ':' { return -1 }
+    i += 1
+    if i < n && b[i.to_u64()] == '{' {
+        if i + 1 < n && b[(i + 1).to_u64()] == ']' { return i + 2 }
+        return -1
+    }
+    let has_pos = false
+    if i < n && b[i.to_u64()] == 'm' {
+        i += 1
+        has_pos = true
+    } else {
+        let save = i
+        if i < n && (b[i.to_u64()] == 'o' || b[i.to_u64()] == 'u') { i += 1 }
+        if i < n && (b[i.to_u64()] == 'l' || b[i.to_u64()] == 'h') {
+            i += 1
+            has_pos = true
+        } else {
+            i = save
+        }
+    }
+    let has_nudge = false
+    if i < n && (b[i.to_u64()] == '+' || b[i.to_u64()] == '-') {
+        i += 1
+        let nstart = i
+        while i < n && b[i.to_u64()] != ']' && b[i.to_u64()] != '{' { i += 1 }
+        if i == nstart { return -1 }
+        has_nudge = true
+    }
+    if !has_pos && !has_nudge { return -1 }
+    if i < n && b[i.to_u64()] == '{' { i += 1 }
+    if i < n && b[i.to_u64()] == ']' { return i + 1 }
+    -1
+}
+
+fn GregorioState.notes_parse_he_adj(mut st: GregorioState, mut ns: GNotesState, current_note: i32, tok: str) {
+    let b = std.bytes.of_str(tok)
+    let ori = g_letter_to_so(b[1])
+    let det_ori = ori
+    let already = if ori == SO_OVER { ns.he_adj_over != 0 } else { ns.he_adj_under != 0 }
+    if already {
+        st.msg_nf("parse_hepisema_adustment", GVERB_ERROR, 0,
+            "horizontal ${g_over_or_under(ori)}-episema adjustment start before ending the previous adjustment")
+        return
+    }
+    let i: u64 = 3
+    let vbasepos = HVB_AUTO
+    let nudge: Option<str> = .None
+    if i < b.len() && b[i] == ':' {
+        i += 1
+        if i < b.len() && b[i] == 'm' {
+            vbasepos = HVB_MIDDLE
+        } else {
+            if i < b.len() && b[i] == 'o' { i += 1; det_ori = SO_OVER }
+            else if i < b.len() && b[i] == 'u' { i += 1; det_ori = SO_UNDER }
+            if i < b.len() && b[i] == 'l' {
+                vbasepos = if det_ori == SO_OVER { HVB_O_LOW } else { HVB_U_LOW }
+            } else if i < b.len() && b[i] == 'h' {
+                vbasepos = if det_ori == SO_OVER { HVB_O_HIGH } else { HVB_U_HIGH }
+            }
+        }
+        if vbasepos != HVB_AUTO { i += 1 }
+        if i < b.len() && (b[i] == '+' || b[i] == '-') {
+            let nstart = i.to_i64()
+            i += 1
+            while i < b.len() && b[i] != '{' && b[i] != ']' { i += 1 }
+            nudge = .Some(gabc_slice_str(b, nstart, i.to_i64()))
+        }
+    }
+    let adj_id = st.add_hepisema_adjustment(vbasepos, nudge)
+    if i < b.len() && b[i] == '{' {
+        if ori == SO_OVER { ns.he_adj_over = adj_id } else { ns.he_adj_under = adj_id }
+    } else {
+        if current_note < 0 || st.notes[current_note.to_u64()].ntype != GRE_NOTE {
+            st.msg_nf("parse_hepisema_adjustment", GVERB_ERROR, 0,
+                "cannot add a horizontal episema adjustment to something that is not a note")
+            return
+        }
+        if ori == SO_OVER {
+            st.notes[current_note.to_u64()].he_adj_over = adj_id
+        } else {
+            st.notes[current_note.to_u64()].he_adj_under = adj_id
+        }
+    }
+}
+
+fn GregorioState.gabc_det_notes_finish(mut st: GregorioState, mut ns: GNotesState) {
+    if ns.overbrace_var != 0 {
+        st.msg_nf("gabc_det_notes_finish", GVERB_ERROR, 0, "unclosed variable over-staff brace")
+        ns.overbrace_var = 0
+    }
+    if ns.underbrace_var != 0 {
+        st.msg_nf("gabc_det_notes_finish", GVERB_ERROR, 0, "unclosed variable under-staff brace")
+        ns.underbrace_var = 0
+    }
+    let ori: i32 = SO_OVER
+    while ori <= SO_UNDER {
+        let name = g_over_or_under(ori)
+        let lv = if ori == SO_OVER { ns.ledger_var_over } else { ns.ledger_var_under }
+        if lv != 0 {
+            st.msg_nf("gabc_det_notes_finish", GVERB_ERROR, 0, "unclosed variable ${name}-staff ledger line")
+            if ori == SO_OVER { ns.ledger_var_over = 0 } else { ns.ledger_var_under = 0 }
+        }
+        let sv = if ori == SO_OVER { ns.slur_over.var_id } else { ns.slur_under.var_id }
+        if sv != 0 {
+            st.msg_nf("gabc_det_notes_finish", GVERB_ERROR, 0, "unclosed variable ${name}-note slur")
+            if ori == SO_OVER {
+                ns.slur_over = GSlurInfo {}
+            } else {
+                ns.slur_under = GSlurInfo {}
+            }
+        }
+        let hv = if ori == SO_OVER { ns.he_adj_over } else { ns.he_adj_under }
+        if hv != 0 {
+            st.msg_nf("gabc_det_notes_finish", GVERB_ERROR, 0, "unclosed horizontal ${name}-episema adjustment")
+            // Note: upstream resets ledger_var[ori] = 0 here (bug in upstream, harmless at end of score)
+            if ori == SO_OVER { ns.he_adj_over = 0 } else { ns.he_adj_under = 0 }
+        }
+        ori += 1
+    }
+    if ns.left_bracket_texverb != 0 {
+        st.msg_nf("gabc_det_notes_finish", GVERB_ERROR, 0, "unclosed left bracket")
+        ns.left_bracket_texverb = 0
+    }
+}
+
+fn GregorioState.gabc_det_notes_from_string(
+    mut st: GregorioState,
+    mut ns: GNotesState,
+    src: str,
+    loc_in: GLocation,
+) -> i32 {
+    let b: [u8] = src
+    let n = b.len.to_i64()
+    let loc = GLocation {
+        first_line: loc_in.first_line,
+        first_column: loc_in.first_column,
+        first_offset: loc_in.first_offset,
+        last_line: loc_in.first_line,
+        last_column: loc_in.first_column,
+        last_offset: loc_in.first_offset,
+        generate_point_and_click: loc_in.generate_point_and_click,
+    }
+    let legacy = st.score.legacy_oriscus_orientation
+    let nbof_isolated: i32 = 0
+    let current_note: i32 = -1
+    let pos: i64 = 0
+
+    while pos < n {
+        let ch = b[pos.to_u64()]
+        let start = pos
+
+        // 1. Comments: %[^\n\r]*(\n|\r)+
+        if ch == '%' {
+            gabc_update_location(mut loc, b, pos, pos + 1)
+            pos += 1
+            let cstart = pos
+            while pos < n && b[pos.to_u64()] != '\n' && b[pos.to_u64()] != '\r' { pos += 1 }
+            if pos > cstart { gabc_update_location(mut loc, b, cstart, pos) }
+            let nlstart = pos
+            while pos < n && (b[pos.to_u64()] == '\n' || b[pos.to_u64()] == '\r') { pos += 1 }
+            if pos > nlstart { gabc_update_location(mut loc, b, nlstart, pos) }
+            continue
+        }
+
+        // 2. Tabs / newlines: [\t\r\n]+
+        if ch == '\t' || ch == '\r' || ch == '\n' {
+            while pos < n && (b[pos.to_u64()] == '\t' || b[pos.to_u64()] == '\r' || b[pos.to_u64()] == '\n') { pos += 1 }
+            gabc_update_location(mut loc, b, start, pos)
+            continue
+        }
+
+        // 3. Space: ' '
+        if ch == ' ' {
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_space_as_note(mut current_note, SP_GLYPH_SPACE, .None, loc)
+            continue
+        }
+
+        // 4. Square bracket constructs '['
+        if ch == '[' {
+            // [[
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '[' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                if ns.left_bracket_texverb != 0 {
+                    st.msg_nf("left_bracket", GVERB_ERROR, 0,
+                        "cannot add a left bracket before closing the previous one")
+                } else {
+                    let tv = if loc.generate_point_and_click {
+                        "${loc.first_line}:${loc.first_offset}:${loc.first_column + 1}"
+                    } else { "" }
+                    ns.left_bracket_texverb = st.add_texverb_as_note(mut current_note, tv, GRE_TEXVERB_GLYPH, loc)
+                    ns.bracket_low_pitch = MAX_PITCH
+                    ns.bracket_high_pitch = LOWEST_PITCH
+                }
+                continue
+            }
+            // [nocustos]
+            if pos + 10 <= n && gabc_slice_str(b, pos, pos + 10) == "[nocustos]" {
+                pos += 10
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_suppress_custos_as_note(mut current_note, loc)
+                continue
+            }
+            // [hl:1], [hl:0], [ll:1], [ll:0]
+            if pos + 6 <= n && b[(pos + 2).to_u64()] == 'l' && b[(pos + 3).to_u64()] == ':'
+                && (b[(pos + 4).to_u64()] == '0' || b[(pos + 4).to_u64()] == '1')
+                && b[(pos + 5).to_u64()] == ']'
+                && (b[(pos + 1).to_u64()] == 'h' || b[(pos + 1).to_u64()] == 'l') {
+                let is_high = b[(pos + 1).to_u64()] == 'h'
+                let val = b[(pos + 4).to_u64()] == '1'
+                pos += 6
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_set_ledger(current_note, is_high, LEDGER_EXPLICIT, val)
+                continue
+            }
+            // [oll:1], [oll:0], [oll:}], [oll:...] and [ull:...]
+            if pos + 5 <= n && (b[(pos + 1).to_u64()] == 'o' || b[(pos + 1).to_u64()] == 'u')
+                && b[(pos + 2).to_u64()] == 'l' && b[(pos + 3).to_u64()] == 'l' && b[(pos + 4).to_u64()] == ':' {
+                let ori = if b[(pos + 1).to_u64()] == 'o' { SO_OVER } else { SO_UNDER }
+                let is_high = ori == SO_OVER
+                if pos + 7 <= n && b[(pos + 6).to_u64()] == ']' {
+                    let c5 = b[(pos + 5).to_u64()]
+                    if c5 == '1' || c5 == '0' {
+                        pos += 7
+                        gabc_update_location(mut loc, b, start, pos)
+                        st.notes_set_ledger(current_note, is_high, LEDGER_EXPLICITLY_DRAWN, c5 == '1')
+                        continue
+                    } else if c5 == '}' {
+                        pos += 7
+                        gabc_update_location(mut loc, b, start, pos)
+                        let lv = if ori == SO_OVER { ns.ledger_var_over } else { ns.ledger_var_under }
+                        if lv == 0 {
+                            let tn = g_over_or_under(ori)
+                            st.msg_nf("end_variable_ledger", GVERB_ERROR, 0,
+                                "variable ${tn}-staff ledger line termination without variable ${tn}-staff ledger line start")
+                        } else {
+                            let tv = "\\GreVarBraceSavePos{${lv}}{0}{2}"
+                            if ori == SO_OVER { ns.ledger_var_over = 0 } else { ns.ledger_var_under = 0 }
+                            let _ = st.add_texverb_as_note(mut current_note, tv, GRE_TEXVERB_GLYPH, loc)
+                        }
+                        continue
+                    }
+                }
+                // [oll:before;after] or [oll:before{after]
+                gabc_update_location(mut loc, b, pos, pos + 5)
+                pos += 5
+                let bstart = pos
+                while pos < n && b[pos.to_u64()] != ';' && b[pos.to_u64()] != '{' { pos += 1 }
+                let before_s = gabc_slice_str(b, bstart, pos)
+                gabc_update_location(mut loc, b, bstart, pos)
+                let before_type: i32 = if before_s == "0" { 0 } else if before_s == "1" { 1 } else { 2 }
+                let before_len: str = if before_type == 2 { before_s } else { "" }
+                if pos < n && (b[pos.to_u64()] == ';' || b[pos.to_u64()] == '{') {
+                    let is_var = b[pos.to_u64()] == '{'
+                    let astart = pos
+                    pos += 1
+                    while pos < n && b[pos.to_u64()] != ']' { pos += 1 }
+                    let after_s = gabc_slice_str(b, astart + 1, pos)
+                    gabc_update_location(mut loc, b, astart, pos)
+                    if !is_var {
+                        let tv = "\\GreDrawAdditionalLine{${ori}}{${after_s}}{${before_type}}{${before_len}}{0}{}"
+                        let _ = st.add_texverb_as_note(mut current_note, tv, GRE_TEXVERB_GLYPH, loc)
+                    } else {
+                        let lv = if ori == SO_OVER { ns.ledger_var_over } else { ns.ledger_var_under }
+                        if lv != 0 {
+                            let tn = g_over_or_under(ori)
+                            st.msg_nf("add_variable_ledger", GVERB_ERROR, 0,
+                                "variable ${tn}-staff ledger line without termination of previous ${tn}-staff ledger line")
+                        } else {
+                            let after_type: i32 = if after_s == "0" { 0 } else if after_s == "1" { 1 } else { 2 }
+                            let after_len: str = if after_type == 2 { after_s } else { "" }
+                            st.tex_position_id += 1
+                            let id = st.tex_position_id
+                            if ori == SO_OVER { ns.ledger_var_over = id } else { ns.ledger_var_under = id }
+                            let tv = "\\GreVarBraceSavePos{${id}}{0}{1}\\GreDrawAdditionalLine{${ori}}{\\GreVarBraceLength{${id}}}{${before_type}}{${before_len}}{${after_type}}{${after_len}}"
+                            let _ = st.add_texverb_as_note(mut current_note, tv, GRE_TEXVERB_GLYPH, loc)
+                        }
+                    }
+                    if pos < n && b[pos.to_u64()] == ']' {
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        pos += 1
+                    }
+                }
+                continue
+            }
+            // [cs:, [cn:, [nv:, [gv:, [ev:, [alt:, [shape:
+            if pos + 4 <= n && b[(pos + 3).to_u64()] == ':' {
+                let tag = gabc_slice_str(b, pos + 1, pos + 3)
+                if tag == "cs" || tag == "cn" || tag == "nv" || tag == "gv" || tag == "ev" {
+                    gabc_update_location(mut loc, b, pos, pos + 4)
+                    pos += 4
+                    let cend = g_parse_bracket_content(b, pos, n)
+                    if cend > pos {
+                        let content = gabc_unescape(gabc_slice_str(b, pos, cend))
+                        gabc_update_location(mut loc, b, pos, cend)
+                        pos = cend
+                        if tag == "cs" { st.add_cs_to_note(current_note, content, false) }
+                        else if tag == "cn" { st.add_cs_to_note(current_note, content, true) }
+                        else if tag == "nv" { st.add_texverb_to_note(current_note, content) }
+                        else if tag == "gv" { let _ = st.add_texverb_as_note(mut current_note, content, GRE_TEXVERB_GLYPH, loc) }
+                        else { let _ = st.add_texverb_as_note(mut current_note, content, GRE_TEXVERB_ELEMENT, loc) }
+                    }
+                    if pos < n && b[pos.to_u64()] == ']' {
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        pos += 1
+                    }
+                    continue
+                }
+            }
+            if pos + 5 <= n && gabc_slice_str(b, pos, pos + 5) == "[alt:" {
+                gabc_update_location(mut loc, b, pos, pos + 5)
+                pos += 5
+                let cend = g_parse_bracket_content(b, pos, n)
+                if cend > pos {
+                    let content = gabc_unescape(gabc_slice_str(b, pos, cend))
+                    gabc_update_location(mut loc, b, pos, cend)
+                    pos = cend
+                    let _ = st.add_texverb_as_note(mut current_note, content, GRE_ALT, loc)
+                }
+                if pos < n && b[pos.to_u64()] == ']' {
+                    gabc_update_location(mut loc, b, pos, pos + 1)
+                    pos += 1
+                }
+                continue
+            }
+            if pos + 7 <= n && gabc_slice_str(b, pos, pos + 7) == "[shape:" {
+                gabc_update_location(mut loc, b, pos, pos + 7)
+                pos += 7
+                let cend = g_parse_bracket_content(b, pos, n)
+                if cend > pos {
+                    let content = gabc_unescape(gabc_slice_str(b, pos, cend))
+                    gabc_update_location(mut loc, b, pos, cend)
+                    pos = cend
+                    st.add_shape_hint_to_note(current_note, content)
+                }
+                if pos < n && b[pos.to_u64()] == ']' {
+                    gabc_update_location(mut loc, b, pos, pos + 1)
+                    pos += 1
+                }
+                continue
+            }
+            // Macros: [nm1]..[nm9], [gm1]..[gm9], [em1]..[em9], [altm1]..[altm9]
+            if pos + 5 <= n && b[(pos + 2).to_u64()] == 'm'
+                && b[(pos + 3).to_u64()] >= '1' && b[(pos + 3).to_u64()] <= '9'
+                && b[(pos + 4).to_u64()] == ']'
+                && (b[(pos + 1).to_u64()] == 'n' || b[(pos + 1).to_u64()] == 'g' || b[(pos + 1).to_u64()] == 'e') {
+                let kind = b[(pos + 1).to_u64()]
+                let midx = (b[(pos + 3).to_u64()] - '0').to_i32()
+                pos += 5
+                gabc_update_location(mut loc, b, start, pos)
+                match st.macros[midx.to_u64()] {
+                    .Some(mval) => {
+                        if kind == 'n' { st.add_texverb_to_note(current_note, mval.clone()) }
+                        else if kind == 'g' { let _ = st.add_texverb_as_note(mut current_note, mval.clone(), GRE_TEXVERB_GLYPH, loc) }
+                        else { let _ = st.add_texverb_as_note(mut current_note, mval.clone(), GRE_TEXVERB_ELEMENT, loc) }
+                    },
+                    .None => {
+                        st.msg_nf("gabc_notes_determination", GVERB_ERROR, 0, "undefined macro used: m${midx}")
+                    },
+                }
+                continue
+            }
+            if pos + 7 <= n && gabc_slice_str(b, pos, pos + 5) == "[altm"
+                && b[(pos + 5).to_u64()] >= '1' && b[(pos + 5).to_u64()] <= '9'
+                && b[(pos + 6).to_u64()] == ']' {
+                let midx = (b[(pos + 5).to_u64()] - '0').to_i32()
+                pos += 7
+                gabc_update_location(mut loc, b, start, pos)
+                match st.macros[midx.to_u64()] {
+                    .Some(mval) => {
+                        let _ = st.add_texverb_as_note(mut current_note, mval.clone(), GRE_TEXVERB_ELEMENT, loc)
+                    },
+                    .None => {
+                        // Upstream error() prints text[3]-'0' (which for [altm1] is 't'-'0'), keep matching!
+                        let bug_idx = (b[(start + 3).to_u64()].to_i32()) - 48
+                        st.msg_nf("gabc_notes_determination", GVERB_ERROR, 0, "undefined macro used: m${bug_idx}")
+                    },
+                }
+                continue
+            }
+            // Braces: [ob:[01];, [ub:[01];, [ocb:[01];, [ocba:[01]; and {] / }] variants
+            let brace_handled = false
+            if pos + 6 <= n && (b[(pos + 1).to_u64()] == 'o' || b[(pos + 1).to_u64()] == 'u') {
+                // Check ob, ub, ocb, ocba
+                let bkind = ""
+                let bprefix_len: i64 = 0
+                if pos + 8 <= n && gabc_slice_str(b, pos, pos + 6) == "[ocba:" {
+                    bkind = "ocba"; bprefix_len = 6
+                } else if pos + 7 <= n && gabc_slice_str(b, pos, pos + 5) == "[ocb:" {
+                    bkind = "ocb"; bprefix_len = 5
+                } else if pos + 6 <= n && gabc_slice_str(b, pos, pos + 4) == "[ob:" {
+                    bkind = "ob"; bprefix_len = 4
+                } else if pos + 6 <= n && gabc_slice_str(b, pos, pos + 4) == "[ub:" {
+                    bkind = "ub"; bprefix_len = 4
+                }
+                if bprefix_len > 0 && pos + bprefix_len + 1 < n {
+                    let digit_ch = b[(pos + bprefix_len).to_u64()]
+                    let next_ch = b[(pos + bprefix_len + 1).to_u64()]
+                    if (digit_ch == '0' || digit_ch == '1') {
+                        let cfb = (digit_ch - '0').to_i32()
+                        if next_ch == ';' {
+                            gabc_update_location(mut loc, b, pos, pos + bprefix_len + 2)
+                            pos += bprefix_len + 2
+                            let cend = g_parse_bracket_content(b, pos, n)
+                            if cend > pos {
+                                let raw = gabc_slice_str(b, pos, cend)
+                                gabc_update_location(mut loc, b, pos, cend)
+                                pos = cend
+                                let tv = if bkind == "ob" {
+                                    gabc_unescape("\\GreOverBrace{${raw}}{0pt}{0pt}{${cfb}}")
+                                } else if bkind == "ub" {
+                                    gabc_unescape("\\GreUnderBrace{${raw}}{0pt}{0pt}{${cfb}}")
+                                } else if bkind == "ocb" {
+                                    gabc_unescape("\\GreOverCurlyBrace{${raw}}{0pt}{0pt}{${cfb}}{0}")
+                                } else {
+                                    gabc_unescape("\\GreOverCurlyBrace{${raw}}{0pt}{0pt}{${cfb}}{1}")
+                                }
+                                st.add_texverb_to_note(current_note, tv)
+                            }
+                            if pos < n && b[pos.to_u64()] == ']' {
+                                gabc_update_location(mut loc, b, pos, pos + 1)
+                                pos += 1
+                            }
+                            brace_handled = true
+                        } else if next_ch == '{' && pos + bprefix_len + 2 < n && b[(pos + bprefix_len + 2).to_u64()] == ']' {
+                            pos += bprefix_len + 3
+                            gabc_update_location(mut loc, b, start, pos)
+                            if bkind == "ub" {
+                                if ns.underbrace_var != 0 {
+                                    st.msg_nf("gabc_notes_determination", GVERB_ERROR, 0,
+                                        "variable underbrace without termination of previous underbrace")
+                                } else {
+                                    st.tex_position_id += 1
+                                    ns.underbrace_var = st.tex_position_id
+                                    let tv = "\\GreVarBraceSavePos{${ns.underbrace_var}}{${cfb}}{1}\\GreUnderBrace{\\GreVarBraceLength{${ns.underbrace_var}}}{0pt}{0pt}{${cfb}}"
+                                    st.add_texverb_to_note(current_note, tv)
+                                }
+                            } else {
+                                if ns.overbrace_var != 0 {
+                                    st.msg_nf("gabc_notes_determination", GVERB_ERROR, 0,
+                                        "variable overbrace without termination of previous overbrace")
+                                } else {
+                                    st.tex_position_id += 1
+                                    ns.overbrace_var = st.tex_position_id
+                                    ns.overbrace_var_kind = bkind.clone()
+                                    let tv = if bkind == "ob" {
+                                        "\\GreVarBraceSavePos{${ns.overbrace_var}}{${cfb}}{1}\\GreOverBrace{\\GreVarBraceLength{${ns.overbrace_var}}}{0pt}{0pt}{${cfb}}"
+                                    } else if bkind == "ocb" {
+                                        "\\GreVarBraceSavePos{${ns.overbrace_var}}{${cfb}}{1}\\GreOverCurlyBrace{\\GreVarBraceLength{${ns.overbrace_var}}}{0pt}{0pt}{${cfb}}{0}"
+                                    } else {
+                                        "\\GreVarBraceSavePos{${ns.overbrace_var}}{${cfb}}{1}\\GreOverCurlyBrace{\\GreVarBraceLength{${ns.overbrace_var}}}{0pt}{0pt}{${cfb}}{1}"
+                                    }
+                                    st.add_texverb_to_note(current_note, tv)
+                                }
+                            }
+                            brace_handled = true
+                        } else if next_ch == '}' && pos + bprefix_len + 2 < n && b[(pos + bprefix_len + 2).to_u64()] == ']' {
+                            pos += bprefix_len + 3
+                            gabc_update_location(mut loc, b, start, pos)
+                            if bkind == "ub" {
+                                if ns.underbrace_var == 0 {
+                                    st.msg_nf("gabc_notes_determination", GVERB_ERROR, 0,
+                                        "variable underbrace termination without variable underbrace start")
+                                } else {
+                                    let tv = "\\GreVarBraceSavePos{${ns.underbrace_var}}{${cfb}}{2}"
+                                    ns.underbrace_var = 0
+                                    st.add_texverb_to_note(current_note, tv)
+                                }
+                            } else {
+                                if ns.overbrace_var == 0 {
+                                    st.msg_nf("gabc_notes_determination", GVERB_ERROR, 0,
+                                        "variable overbrace termination without variable overbrace start")
+                                } else if ns.overbrace_var_kind != bkind {
+                                    st.msg_nf("gabc_notes_determination", GVERB_ERROR, 0,
+                                        "variable overbrace started with ${ns.overbrace_var_kind} and terminated with ${bkind}")
+                                } else {
+                                    let tv = "\\GreVarBraceSavePos{${ns.overbrace_var}}{${cfb}}{2}"
+                                    ns.overbrace_var = 0
+                                    st.add_texverb_to_note(current_note, tv)
+                                }
+                            }
+                            brace_handled = true
+                        }
+                    }
+                }
+            }
+            if brace_handled { continue }
+
+            // Slurs: [[ou]slur:[012];[^,]+,[^\]]+], [[ou]slur:[012]{], [[ou]slur:[012]}]
+            if pos + 9 <= n && (b[(pos + 1).to_u64()] == 'o' || b[(pos + 1).to_u64()] == 'u')
+                && gabc_slice_str(b, pos + 2, pos + 7) == "slur:"
+                && (b[(pos + 7).to_u64()] == '0' || b[(pos + 7).to_u64()] == '1' || b[(pos + 7).to_u64()] == '2') {
+                let ori_ch = b[(pos + 1).to_u64()]
+                let ori = g_letter_to_so(ori_ch)
+                let dir = g_letter_to_pitch_adj(ori_ch)
+                let shift_ch = b[(pos + 7).to_u64()]
+                let next_ch = b[(pos + 8).to_u64()]
+                if next_ch == '{' && pos + 9 < n && b[(pos + 9).to_u64()] == ']' {
+                    pos += 10
+                    gabc_update_location(mut loc, b, start, pos)
+                    if current_note < 0 || st.notes[current_note.to_u64()].ntype != GRE_NOTE {
+                        st.msg_nf("start_var_slur", GVERB_ERROR, 0,
+                            "cannot add a slur to something that is not a note")
+                    } else {
+                        let already = if ori == SO_OVER { ns.slur_over.var_id != 0 } else { ns.slur_under.var_id != 0 }
+                        if already {
+                            st.msg_nf("start_var_slur", GVERB_ERROR, 0,
+                                "variable ${g_over_or_under(ori)}-note slur without termination of previous slur")
+                        } else {
+                            st.tex_position_id += 1
+                            let si = GSlurInfo { var_id: st.tex_position_id, shift: shift_ch, start_note: current_note }
+                            if ori == SO_OVER { ns.slur_over = si } else { ns.slur_under = si }
+                        }
+                    }
+                    continue
+                } else if next_ch == '}' && pos + 9 < n && b[(pos + 9).to_u64()] == ']' {
+                    pos += 10
+                    gabc_update_location(mut loc, b, start, pos)
+                    if current_note < 0 || st.notes[current_note.to_u64()].ntype != GRE_NOTE {
+                        st.msg_nf("end_var_slur", GVERB_ERROR, 0,
+                            "cannot add a slur to something that is not a note")
+                    } else {
+                        let si = if ori == SO_OVER { ns.slur_over } else { ns.slur_under }
+                        if si.var_id == 0 || si.shift == 0u8 || si.start_note < 0 {
+                            st.msg_nf("end_var_slur", GVERB_ERROR, 0,
+                                "variable ${g_over_or_under(ori)}-note slur end without start")
+                        } else {
+                            let s_shift = g_unichar_to_str(si.shift.to_u32())
+                            let e_shift = g_unichar_to_str(shift_ch.to_u32())
+                            let spitch = st.notes[si.start_note.to_u64()].pitch + dir
+                            let epitch = st.notes[current_note.to_u64()].pitch + dir
+                            let tv1 = "\\GreVarBraceSavePos{${si.var_id}}{${s_shift}}{1}\\GreSlur{${spitch}}{${dir}}{${s_shift}}{\\GreVarBraceLength{${si.var_id}}}{}{${epitch}}"
+                            st.add_texverb_to_note(si.start_note, tv1)
+                            let tv2 = "\\GreVarBraceSavePos{${si.var_id}}{${e_shift}}{2}"
+                            st.add_texverb_to_note(current_note, tv2)
+                            if ori == SO_OVER { ns.slur_over = GSlurInfo {} } else { ns.slur_under = GSlurInfo {} }
+                        }
+                    }
+                    continue
+                } else if next_ch == ';' {
+                    // Find comma and ']'
+                    let wstart = pos + 9
+                    let comma: i64 = wstart
+                    while comma < n && b[comma.to_u64()] != ',' { comma += 1 }
+                    if comma > wstart && comma + 1 < n {
+                        let hstart = comma + 1
+                        let hend = hstart
+                        while hend < n && b[hend.to_u64()] != ']' { hend += 1 }
+                        if hend > hstart && hend < n && b[hend.to_u64()] == ']' {
+                            let width_s = gabc_slice_str(b, wstart, comma)
+                            let height_s = gabc_slice_str(b, hstart, hend)
+                            pos = hend + 1
+                            gabc_update_location(mut loc, b, start, pos)
+                            if current_note < 0 || st.notes[current_note.to_u64()].ntype != GRE_NOTE {
+                                st.msg_nf("parse_slur", GVERB_ERROR, 0,
+                                    "cannot add a slur to something that is not a note")
+                            } else {
+                                let shift_s = g_unichar_to_str(shift_ch.to_u32())
+                                let pitch = st.notes[current_note.to_u64()].pitch + dir
+                                let tv = "\\GreSlur{${pitch}}{${dir}}{${shift_s}}{${width_s}}{${height_s}}{}"
+                                st.add_texverb_to_note(current_note, tv)
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Horizontal episema adjustment end: \[[ou]h:?\}\]
+            if pos + 5 <= n && (b[(pos + 1).to_u64()] == 'o' || b[(pos + 1).to_u64()] == 'u')
+                && b[(pos + 2).to_u64()] == 'h' {
+                let end_len: i64 = 0
+                if b[(pos + 3).to_u64()] == '}' && b[(pos + 4).to_u64()] == ']' {
+                    end_len = 5
+                } else if pos + 6 <= n && b[(pos + 3).to_u64()] == ':' && b[(pos + 4).to_u64()] == '}' && b[(pos + 5).to_u64()] == ']' {
+                    end_len = 6
+                }
+                if end_len > 0 {
+                    let ori = g_letter_to_so(b[(pos + 1).to_u64()])
+                    pos += end_len
+                    gabc_update_location(mut loc, b, start, pos)
+                    let active = if ori == SO_OVER { ns.he_adj_over != 0 } else { ns.he_adj_under != 0 }
+                    if !active {
+                        st.msg_nf("end_hepisema_adustment", GVERB_ERROR, 0,
+                            "horizontal ${g_over_or_under(ori)}-episema adjustment end with no matching start")
+                    } else {
+                        if ori == SO_OVER { ns.he_adj_over = 0 } else { ns.he_adj_under = 0 }
+                    }
+                    continue
+                }
+            }
+            // Horizontal episema adjustment start/note
+            let he_end = g_match_he_adj(b, pos, n)
+            if he_end > 0 {
+                let tok = gabc_slice_str(b, pos, he_end)
+                pos = he_end
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_parse_he_adj(mut ns, current_note, tok)
+                continue
+            }
+        }
+
+        // 5. ']]' vs ']'
+        if ch == ']' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == ']' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                if ns.left_bracket_texverb == 0 {
+                    st.msg_nf("right_bracket", GVERB_ERROR, 0,
+                        "cannot add a right bracket without a matching left bracket")
+                } else if ns.bracket_high_pitch < ns.bracket_low_pitch {
+                    st.msg_nf("right_bracket", GVERB_ERROR, 0,
+                        "cannot add brackets without notes between them")
+                } else {
+                    let old_pc = match st.get_texverb(ns.left_bracket_texverb) {
+                        .Some(s) => s,
+                        .None => "",
+                    }
+                    let ltv = "\\GreBracket{0}{${ns.bracket_low_pitch}}{${ns.bracket_high_pitch}}{${old_pc}}"
+                    st.change_texverb(ns.left_bracket_texverb, ltv)
+                    let rtv = if loc.generate_point_and_click {
+                        "\\GreBracket{1}{${ns.bracket_low_pitch}}{${ns.bracket_high_pitch}}{${loc.first_line}:${loc.first_offset}:${loc.first_column + 1}}"
+                    } else {
+                        "\\GreBracket{1}{${ns.bracket_low_pitch}}{${ns.bracket_high_pitch}}{}"
+                    }
+                    let _ = st.add_texverb_as_note(mut current_note, rtv, GRE_TEXVERB_GLYPH, loc)
+                    ns.left_bracket_texverb = 0
+                }
+                continue
+            } else {
+                pos += 1
+                gabc_update_location(mut loc, b, start, pos)
+                st.end_autofuse(mut current_note, loc)
+                continue
+            }
+        }
+
+        // 6. <nlba> and </nlba> and <
+        if ch == '<' {
+            if pos + 6 <= n && gabc_slice_str(b, pos, pos + 6) == "<nlba>" {
+                pos += 6
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_nlba_as_note(mut current_note, NLBA_BEGINNING, loc)
+                continue
+            }
+            if pos + 7 <= n && gabc_slice_str(b, pos, pos + 7) == "</nlba>" {
+                pos += 7
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_nlba_as_note(mut current_note, NLBA_END, loc)
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_tail_liquescentia(current_note, L_AUCTUS_ASCENDENS, legacy)
+            continue
+        }
+
+        // 7. '{' and '}'
+        if ch == '{' {
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            let _ = st.add_texverb_as_note(mut current_note, "\\hbox to 0pt{", GRE_TEXVERB_ELEMENT, loc)
+            continue
+        }
+        if ch == '}' {
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            let _ = st.add_texverb_as_note(mut current_note, "\\hss%\n}%\n\\GreNoBreak\\relax ", GRE_TEXVERB_ELEMENT, loc)
+            continue
+        }
+
+        // 8. '@' constructs: @[, @[cf]b[1-5], @[cf][1-5], @[a-np], @[A-NP][012]?
+        if ch == '@' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '[' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.start_autofuse(mut current_note, loc)
+                continue
+            }
+            if pos + 3 < n && (b[(pos + 1).to_u64()] == 'c' || b[(pos + 1).to_u64()] == 'f')
+                && b[(pos + 2).to_u64()] == 'b' && b[(pos + 3).to_u64()] >= '1' && b[(pos + 3).to_u64()] <= '5' {
+                let clef = if b[(pos + 1).to_u64()] == 'c' { CLEF_C } else { CLEF_F }
+                let line = st.notes_parse_clef_line(b[(pos + 3).to_u64()])
+                pos += 4
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_secondary_clef_to_note(current_note, clef, line, true)
+                continue
+            }
+            if pos + 2 < n && (b[(pos + 1).to_u64()] == 'c' || b[(pos + 1).to_u64()] == 'f')
+                && b[(pos + 2).to_u64()] >= '1' && b[(pos + 2).to_u64()] <= '5' {
+                let clef = if b[(pos + 1).to_u64()] == 'c' { CLEF_C } else { CLEF_F }
+                let line = st.notes_parse_clef_line(b[(pos + 2).to_u64()])
+                pos += 3
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_secondary_clef_to_note(current_note, clef, line, false)
+                continue
+            }
+            if pos + 1 < n && gabc_is_lower_pitch(b[(pos + 1).to_u64()]) {
+                let pch = b[(pos + 1).to_u64()]
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, pch, S_PUNCTUM, GSIGN_NO_SIGN, L_FUSED, loc)
+                continue
+            }
+            if pos + 1 < n && gabc_is_upper_pitch(b[(pos + 1).to_u64()]) {
+                let pch = b[(pos + 1).to_u64()]
+                let ori: u8 = 0u8
+                pos += 2
+                if pos < n && (b[pos.to_u64()] == '0' || b[pos.to_u64()] == '1' || b[pos.to_u64()] == '2') {
+                    ori = b[pos.to_u64()]
+                    pos += 1
+                }
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, pch, g_punctum_inclinatum_shape(ori), GSIGN_NO_SIGN, L_FUSED, loc)
+                continue
+            }
+        }
+
+        // 9. '-' initio debilis: -[a-np], -[A-NP][012]?
+        if ch == '-' {
+            if pos + 1 < n && gabc_is_lower_pitch(b[(pos + 1).to_u64()]) {
+                let pch = b[(pos + 1).to_u64()]
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, pch, S_PUNCTUM, GSIGN_NO_SIGN, L_INITIO_DEBILIS, loc)
+                continue
+            }
+            if pos + 1 < n && gabc_is_upper_pitch(b[(pos + 1).to_u64()]) {
+                let pch = b[(pos + 1).to_u64()]
+                let ori: u8 = 0u8
+                pos += 2
+                if pos < n && (b[pos.to_u64()] == '0' || b[pos.to_u64()] == '1' || b[pos.to_u64()] == '2') {
+                    ori = b[pos.to_u64()]
+                    pos += 1
+                }
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, pch, g_punctum_inclinatum_shape(ori), GSIGN_NO_SIGN, L_INITIO_DEBILIS, loc)
+                continue
+            }
+        }
+
+        // 10. '/' and '!' spaces
+        if ch == '/' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '[' {
+                gabc_update_location(mut loc, b, pos, pos + 2)
+                pos += 2
+                let nend = g_match_number_before_rbracket(b, pos, n)
+                if nend > pos {
+                    let fac = gabc_slice_str(b, pos, nend)
+                    gabc_update_location(mut loc, b, pos, nend)
+                    pos = nend
+                    st.add_space_as_note(mut current_note, SP_AD_HOC_SPACE, .Some(fac), loc)
+                    if pos < n && b[pos.to_u64()] == ']' {
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        pos += 1
+                    }
+                } else {
+                    // Fallback: scan until ']'
+                    while pos < n && b[pos.to_u64()] != ']' {
+                        let bad = g_unichar_to_str(b[pos.to_u64()].to_u32())
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        st.msg_nf("det_notes_from_string", GVERB_ERROR, 0, "unrecognized character: \"${bad}\"")
+                        pos += 1
+                    }
+                    if pos < n && b[pos.to_u64()] == ']' {
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        pos += 1
+                    }
+                }
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '0' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_HALF_SPACE, .None, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '!' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_INTERGLYPH_SPACE, .None, loc)
+                continue
+            }
+            // / followed by /[ -> SP_NEUMATIC_CUT (len 1), else // -> SP_LARGER_SPACE (len 2), else / -> SP_NEUMATIC_CUT
+            if pos + 2 < n && b[(pos + 1).to_u64()] == '/' && b[(pos + 2).to_u64()] == '[' {
+                pos += 1
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_NEUMATIC_CUT, .None, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '/' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_LARGER_SPACE, .None, loc)
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_space_as_note(mut current_note, SP_NEUMATIC_CUT, .None, loc)
+            continue
+        }
+
+        if ch == '!' {
+            if pos + 2 < n && b[(pos + 1).to_u64()] == '/' && b[(pos + 2).to_u64()] == '[' {
+                gabc_update_location(mut loc, b, pos, pos + 3)
+                pos += 3
+                let nend = g_match_number_before_rbracket(b, pos, n)
+                if nend > pos {
+                    let fac = gabc_slice_str(b, pos, nend)
+                    gabc_update_location(mut loc, b, pos, nend)
+                    pos = nend
+                    st.add_space_as_note(mut current_note, SP_AD_HOC_SPACE_NB, .Some(fac), loc)
+                    if pos < n && b[pos.to_u64()] == ']' {
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        pos += 1
+                    }
+                } else {
+                    while pos < n && b[pos.to_u64()] != ']' {
+                        let bad = g_unichar_to_str(b[pos.to_u64()].to_u32())
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        st.msg_nf("det_notes_from_string", GVERB_ERROR, 0, "unrecognized character: \"${bad}\"")
+                        pos += 1
+                    }
+                    if pos < n && b[pos.to_u64()] == ']' {
+                        gabc_update_location(mut loc, b, pos, pos + 1)
+                        pos += 1
+                    }
+                }
+                continue
+            }
+            if pos + 2 < n && b[(pos + 1).to_u64()] == '/' && b[(pos + 2).to_u64()] == '0' {
+                pos += 3
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_HALF_SPACE, .None, loc)
+                continue
+            }
+            if pos + 2 < n && b[(pos + 1).to_u64()] == '/' && b[(pos + 2).to_u64()] == '!' {
+                pos += 3
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_INTERGLYPH_SPACE, .None, loc)
+                continue
+            }
+            if pos + 3 < n && b[(pos + 1).to_u64()] == '/' && b[(pos + 2).to_u64()] == '/' && b[(pos + 3).to_u64()] == '[' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_NEUMATIC_CUT_NB, .None, loc)
+                continue
+            }
+            if pos + 2 < n && b[(pos + 1).to_u64()] == '/' && b[(pos + 2).to_u64()] == '/' {
+                pos += 3
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_LARGER_SPACE_NB, .None, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '/' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_NEUMATIC_CUT_NB, .None, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == ' ' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_GLYPH_SPACE_NB, .None, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] != '/' && b[(pos + 1).to_u64()] != ' ' {
+                pos += 1
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_space_as_note(mut current_note, SP_ZERO_WIDTH, .None, loc)
+                continue
+            }
+            // trailing '!' at end of string -> unrecognized
+        }
+
+        // 11. 'z' and 'Z'
+        if ch == 'z' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '0' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_custos_as_note(mut current_note, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '+' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_eol_as_note(mut current_note, false, true, true, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '-' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_eol_as_note(mut current_note, false, true, false, loc)
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_eol_as_note(mut current_note, false, false, false, loc)
+            continue
+        }
+        if ch == 'Z' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '+' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_eol_as_note(mut current_note, true, true, true, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '-' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_eol_as_note(mut current_note, true, true, false, loc)
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_eol_as_note(mut current_note, true, false, false, loc)
+            continue
+        }
+
+        // 12. Clefs: [cf]b[1-5], [cf][1-5] (checked before pitches!)
+        if ch == 'c' || ch == 'f' {
+            if pos + 2 < n && b[(pos + 1).to_u64()] == 'b' && b[(pos + 2).to_u64()] >= '1' && b[(pos + 2).to_u64()] <= '5' {
+                let clef = if ch == 'c' { CLEF_C } else { CLEF_F }
+                let line = st.notes_parse_clef_line(b[(pos + 2).to_u64()])
+                pos += 3
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_clef_as_note(mut current_note, clef, line, true, loc)
+                continue
+            }
+            if pos + 1 < n && b[(pos + 1).to_u64()] >= '1' && b[(pos + 1).to_u64()] <= '5' {
+                let clef = if ch == 'c' { CLEF_C } else { CLEF_F }
+                let line = st.notes_parse_clef_line(b[(pos + 1).to_u64()])
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                st.add_clef_as_note(mut current_note, clef, line, false, loc)
+                continue
+            }
+        }
+
+        // 13. Pitches: [a-npA-NP] (including manual custos [a-np]+, vv/vvv/VV/VVV/ss/sss)
+        if gabc_is_pitch_char(ch) {
+            // Check [a-npA-NP](vvv|vv|VVV|VV|sss[<>]?|ss[<>]?)
+            if pos + 2 < n {
+                let c1 = b[(pos + 1).to_u64()]
+                let c2 = b[(pos + 2).to_u64()]
+                if (c1 == 'v' && c2 == 'v') || (c1 == 'V' && c2 == 'V') {
+                    if pos + 3 < n && b[(pos + 3).to_u64()] == c1 {
+                        pos += 4
+                        gabc_update_location(mut loc, b, start, pos)
+                        st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, S_TRIVIRGA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, loc)
+                        continue
+                    } else {
+                        pos += 3
+                        gabc_update_location(mut loc, b, start, pos)
+                        st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, S_BIVIRGA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, loc)
+                        continue
+                    }
+                }
+                if c1 == 's' && c2 == 's' {
+                    if pos + 3 < n && b[(pos + 3).to_u64()] == 's' {
+                        if pos + 4 < n && (b[(pos + 4).to_u64()] == '<' || b[(pos + 4).to_u64()] == '>') {
+                            pos += 5
+                            gabc_update_location(mut loc, b, start, pos)
+                            st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, S_TRISTROPHA, GSIGN_NO_SIGN, L_AUCTUS_ASCENDENS, loc)
+                            continue
+                        } else {
+                            pos += 4
+                            gabc_update_location(mut loc, b, start, pos)
+                            st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, S_TRISTROPHA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, loc)
+                            continue
+                        }
+                    } else if pos + 3 < n && (b[(pos + 3).to_u64()] == '<' || b[(pos + 3).to_u64()] == '>') {
+                        pos += 4
+                        gabc_update_location(mut loc, b, start, pos)
+                        st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, S_DISTROPHA, GSIGN_NO_SIGN, L_AUCTUS_ASCENDENS, loc)
+                        continue
+                    } else {
+                        pos += 3
+                        gabc_update_location(mut loc, b, start, pos)
+                        st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, S_DISTROPHA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, loc)
+                        continue
+                    }
+                }
+            }
+            // Manual custos [a-np]+
+            if gabc_is_lower_pitch(ch) && pos + 1 < n && b[(pos + 1).to_u64()] == '+' {
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                let h = st.notes_pitch_letter_to_height(mut ns, ch)
+                st.add_manual_custos_as_note(mut current_note, h, loc)
+                continue
+            }
+            if gabc_is_lower_pitch(ch) {
+                pos += 1
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, S_PUNCTUM, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, loc)
+                continue
+            } else {
+                let ori: u8 = 0u8
+                pos += 1
+                if pos < n && (b[pos.to_u64()] == '0' || b[pos.to_u64()] == '1' || b[pos.to_u64()] == '2') {
+                    ori = b[pos.to_u64()]
+                    pos += 1
+                }
+                gabc_update_location(mut loc, b, start, pos)
+                st.notes_lex_add_note(mut ns, mut current_note, mut nbof_isolated, ch, g_punctum_inclinatum_shape(ori), GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, loc)
+                continue
+            }
+        }
+
+        // 14. Bars: `, ^, ,, ;, :
+        if ch == '`' {
+            let bar = B_VIRGULA
+            if pos + 2 < n && ((b[(pos + 1).to_u64()] == '0' && b[(pos + 2).to_u64()] == '?')
+                || (b[(pos + 1).to_u64()] == '?' && b[(pos + 2).to_u64()] == '0')) {
+                bar = B_VIRGULA_PAREN_HIGH; pos += 3
+            } else if pos + 1 < n && b[(pos + 1).to_u64()] == '0' {
+                bar = B_VIRGULA_HIGH; pos += 2
+            } else if pos + 1 < n && b[(pos + 1).to_u64()] == '?' {
+                bar = B_VIRGULA_PAREN; pos += 2
+            } else {
+                pos += 1
+            }
+            gabc_update_location(mut loc, b, start, pos)
+            nbof_isolated = 0
+            st.add_bar_as_note(mut current_note, bar, loc)
+            continue
+        }
+        if ch == '^' {
+            let bar = B_DIVISIO_MINIMIS
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '0' {
+                bar = B_DIVISIO_MINIMIS_HIGH; pos += 2
+            } else { pos += 1 }
+            gabc_update_location(mut loc, b, start, pos)
+            nbof_isolated = 0
+            st.add_bar_as_note(mut current_note, bar, loc)
+            continue
+        }
+        if ch == ',' {
+            let bar = B_DIVISIO_MINIMA
+            if pos + 2 < n && ((b[(pos + 1).to_u64()] == '0' && b[(pos + 2).to_u64()] == '?')
+                || (b[(pos + 1).to_u64()] == '?' && b[(pos + 2).to_u64()] == '0')) {
+                bar = B_DIVISIO_MINIMA_PAREN_HIGH; pos += 3
+            } else if pos + 1 < n && b[(pos + 1).to_u64()] == '0' {
+                bar = B_DIVISIO_MINIMA_HIGH; pos += 2
+            } else if pos + 1 < n && b[(pos + 1).to_u64()] == '?' {
+                bar = B_DIVISIO_MINIMA_PAREN; pos += 2
+            } else if pos + 1 < n && b[(pos + 1).to_u64()] >= '1' && b[(pos + 1).to_u64()] <= '8' {
+                bar = st.notes_parse_dominican_bar(b[(pos + 1).to_u64()]); pos += 2
+            } else {
+                pos += 1
+            }
+            gabc_update_location(mut loc, b, start, pos)
+            nbof_isolated = 0
+            st.add_bar_as_note(mut current_note, bar, loc)
+            continue
+        }
+        if ch == ';' {
+            let bar = B_DIVISIO_MINOR
+            if pos + 1 < n && b[(pos + 1).to_u64()] >= '1' && b[(pos + 1).to_u64()] <= '8' {
+                bar = st.notes_parse_dominican_bar(b[(pos + 1).to_u64()]); pos += 2
+            } else {
+                pos += 1
+            }
+            gabc_update_location(mut loc, b, start, pos)
+            nbof_isolated = 0
+            st.add_bar_as_note(mut current_note, bar, loc)
+            continue
+        }
+        if ch == ':' {
+            let bar = B_DIVISIO_MAIOR
+            if pos + 1 < n && b[(pos + 1).to_u64()] == ':' {
+                bar = B_DIVISIO_FINALIS; pos += 2
+            } else if pos + 1 < n && b[(pos + 1).to_u64()] == '?' {
+                bar = B_DIVISIO_MAIOR_DOTTED; pos += 2
+            } else {
+                pos += 1
+            }
+            gabc_update_location(mut loc, b, start, pos)
+            nbof_isolated = 0
+            st.add_bar_as_note(mut current_note, bar, loc)
+            continue
+        }
+
+        // 15. r/R modifiers
+        if ch == 'r' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] >= '0' && b[(pos + 1).to_u64()] <= '8' {
+                let d = b[(pos + 1).to_u64()]
+                pos += 2
+                gabc_update_location(mut loc, b, start, pos)
+                if d == '0' {
+                    st.change_shape(current_note, S_LINEA_PUNCTUM, legacy)
+                    st.add_cavum(current_note)
+                } else if d == '1' { st.add_special_sign(current_note, GSIGN_ACCENTUS) }
+                else if d == '2' { st.add_special_sign(current_note, GSIGN_ACCENTUS_REVERSUS) }
+                else if d == '3' { st.add_special_sign(current_note, GSIGN_CIRCULUS) }
+                else if d == '4' { st.add_special_sign(current_note, GSIGN_SEMI_CIRCULUS) }
+                else if d == '5' { st.add_special_sign(current_note, GSIGN_SEMI_CIRCULUS_REVERSUS) }
+                else if d == '6' { st.add_special_sign(current_note, GSIGN_MUSICA_FICTA_FLAT) }
+                else if d == '7' { st.add_special_sign(current_note, GSIGN_MUSICA_FICTA_NATURAL) }
+                else { st.add_special_sign(current_note, GSIGN_MUSICA_FICTA_SHARP) }
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_cavum(current_note)
+            continue
+        }
+        if ch == 'R' {
+            pos += 1
+            gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_LINEA_PUNCTUM, legacy)
+            continue
+        }
+
+        // 16. Accidentals: x, x?, X, #, #?, ##, y, y?, Y
+        if ch == 'x' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '?' {
+                pos += 2; gabc_update_location(mut loc, b, start, pos)
+                st.change_shape(current_note, S_FLAT_PAREN, legacy)
+            } else {
+                pos += 1; gabc_update_location(mut loc, b, start, pos)
+                st.change_shape(current_note, S_FLAT, legacy)
+            }
+            continue
+        }
+        if ch == 'X' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_FLAT_SOFT, legacy)
+            continue
+        }
+        if ch == '#' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '?' {
+                pos += 2; gabc_update_location(mut loc, b, start, pos)
+                st.change_shape(current_note, S_SHARP_PAREN, legacy)
+            } else if pos + 1 < n && b[(pos + 1).to_u64()] == '#' {
+                pos += 2; gabc_update_location(mut loc, b, start, pos)
+                st.change_shape(current_note, S_SHARP_SOFT, legacy)
+            } else {
+                pos += 1; gabc_update_location(mut loc, b, start, pos)
+                st.change_shape(current_note, S_SHARP, legacy)
+            }
+            continue
+        }
+        if ch == 'y' {
+            if pos + 1 < n && b[(pos + 1).to_u64()] == '?' {
+                pos += 2; gabc_update_location(mut loc, b, start, pos)
+                st.change_shape(current_note, S_NATURAL_PAREN, legacy)
+            } else {
+                pos += 1; gabc_update_location(mut loc, b, start, pos)
+                st.change_shape(current_note, S_NATURAL, legacy)
+            }
+            continue
+        }
+        if ch == 'Y' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_NATURAL_SOFT, legacy)
+            continue
+        }
+
+        // 17. Signs & shapes: ', _, ., ~, >, =, q, o, O, w, W, v, V, s
+        if ch == '\'' {
+            let vp = VPOS_AUTO
+            pos += 1
+            if pos < n && b[pos.to_u64()] == '0' { vp = VPOS_BELOW; pos += 1 }
+            else if pos < n && b[pos.to_u64()] == '1' { vp = VPOS_ABOVE; pos += 1 }
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_sign(current_note, GSIGN_V_EPISEMA, vp)
+            continue
+        }
+        if ch == '_' {
+            let size = H_NORMAL
+            let vp = VPOS_AUTO
+            let disable_bridge = false
+            pos += 1
+            while pos < n && b[pos.to_u64()] >= '0' && b[pos.to_u64()] <= '5' {
+                let m = b[pos.to_u64()]
+                if m == '0' { vp = VPOS_BELOW }
+                else if m == '1' { vp = VPOS_ABOVE }
+                else if m == '2' { disable_bridge = true }
+                else if m == '3' { size = H_SMALL_LEFT }
+                else if m == '4' { size = H_SMALL_CENTRE }
+                else if m == '5' { size = H_SMALL_RIGHT }
+                pos += 1
+            }
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_h_episema(current_note, size, vp, disable_bridge, mut nbof_isolated)
+            continue
+        }
+        if ch == '.' {
+            let vp = VPOS_AUTO
+            pos += 1
+            if pos < n && b[pos.to_u64()] == '0' { vp = VPOS_BELOW; pos += 1 }
+            else if pos < n && b[pos.to_u64()] == '1' { vp = VPOS_ABOVE; pos += 1 }
+            gabc_update_location(mut loc, b, start, pos)
+            st.add_sign(current_note, GSIGN_PUNCTUM_MORA, vp)
+            continue
+        }
+        if ch == '~' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.add_tail_liquescentia(current_note, L_DEMINUTUS, legacy)
+            continue
+        }
+        if ch == '>' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.add_tail_liquescentia(current_note, L_AUCTUS_DESCENDENS, legacy)
+            continue
+        }
+        if ch == '=' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_LINEA, legacy)
+            continue
+        }
+        if ch == 'q' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_QUADRATUM, legacy)
+            continue
+        }
+        if ch == 'o' {
+            let sh = S_ORISCUS_UNDETERMINED
+            pos += 1
+            if pos < n && b[pos.to_u64()] == '0' { sh = S_ORISCUS_DESCENDENS; pos += 1 }
+            else if pos < n && b[pos.to_u64()] == '1' { sh = S_ORISCUS_ASCENDENS; pos += 1 }
+            gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, sh, legacy)
+            continue
+        }
+        if ch == 'O' {
+            let sh = S_ORISCUS_SCAPUS_UNDETERMINED
+            pos += 1
+            if pos < n && b[pos.to_u64()] == '0' { sh = S_ORISCUS_SCAPUS_DESCENDENS; pos += 1 }
+            else if pos < n && b[pos.to_u64()] == '1' { sh = S_ORISCUS_SCAPUS_ASCENDENS; pos += 1 }
+            gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, sh, legacy)
+            continue
+        }
+        if ch == 'w' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_QUILISMA, legacy)
+            continue
+        }
+        if ch == 'W' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_QUILISMA_QUADRATUM, legacy)
+            continue
+        }
+        if ch == 'v' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_VIRGA, legacy)
+            continue
+        }
+        if ch == 'V' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_VIRGA_REVERSA, legacy)
+            continue
+        }
+        if ch == 's' {
+            pos += 1; gabc_update_location(mut loc, b, start, pos)
+            st.change_shape(current_note, S_STROPHA, legacy)
+            continue
+        }
+
+        // Unrecognized character
+        pos += 1
+        gabc_update_location(mut loc, b, start, pos)
+        let bad = g_unichar_to_str(ch.to_u32())
+        st.msg_nf("det_notes_from_string", GVERB_ERROR, 0, "unrecognized character: \"${bad}\"")
+    }
+
+    st.go_to_first_note(mut current_note)
+    current_note
+}
+
+// =========================================================================
+// Glyph determination (gabc-glyphs-determination.c)
+// =========================================================================
+
+fn g_is_normal_punctum(st: GregorioState, note_id: i32) -> bool {
+    if note_id < 0 { return false }
+    let nd = st.notes[note_id.to_u64()]
+    nd.shape == S_PUNCTUM && nd.liquescentia != L_INITIO_DEBILIS
+}
+
+fn g_is_punctum_inclinatum_shape(shape: i32, determined_only: bool) -> bool {
+    if shape == S_PUNCTUM_INCLINATUM_ASCENDENS
+        || shape == S_PUNCTUM_INCLINATUM_STANS
+        || shape == S_PUNCTUM_INCLINATUM_DESCENDENS {
+        true
+    } else if shape == S_PUNCTUM_INCLINATUM_UNDETERMINED {
+        !determined_only
+    } else {
+        false
+    }
+}
+
+fn g_copy_note_loc(st: GregorioState, note_id: i32) -> GLocation {
+    let nd = st.notes[note_id.to_u64()]
+    GLocation {
+        first_line: nd.src_line,
+        first_column: nd.src_column,
+        first_offset: nd.src_offset,
+        last_line: nd.src_line,
+        last_column: nd.src_column,
+        last_offset: nd.src_offset,
+        generate_point_and_click: false,
+    }
+}
+
+fn GregorioState.add_note_to_a_glyph(
+    mut st: GregorioState,
+    current_glyph_type_in: i32,
+    current_pitch: i32,
+    last_pitch: i32,
+    shape: i32,
+    liq: i32,
+    first_note_id: i32,
+    mut end_of_glyph: i32,
+    mut pi_orientation: i32,
+) -> i32 {
+    let current_glyph_type = current_glyph_type_in
+    let next_glyph_type = G_UNDETERMINED
+    end_of_glyph = DET_NO_END
+
+    if last_pitch != 0 {
+        if current_pitch - last_pitch > MAX_AMBITUS || current_pitch - last_pitch < -MAX_AMBITUS {
+            current_glyph_type = G_UNDETERMINED
+        }
+    }
+
+    if shape == S_LINEA_PUNCTUM || shape == S_LINEA {
+        next_glyph_type = G_PUNCTUM
+        end_of_glyph = DET_END_OF_BOTH
+    } else if shape == S_FLAT || shape == S_FLAT_PAREN || shape == S_FLAT_SOFT
+        || shape == S_SHARP || shape == S_SHARP_PAREN || shape == S_SHARP_SOFT
+        || shape == S_NATURAL || shape == S_NATURAL_PAREN || shape == S_NATURAL_SOFT {
+        next_glyph_type = G_ALTERATION
+        end_of_glyph = DET_END_OF_BOTH
+    } else if shape == S_PUNCTUM {
+        if current_pitch == last_pitch {
+            next_glyph_type = G_PUNCTUM
+            end_of_glyph = DET_END_OF_PREVIOUS
+        } else if current_glyph_type == G_PUNCTUM {
+            if current_pitch > last_pitch { next_glyph_type = G_PODATUS }
+            else { next_glyph_type = G_FLEXA }
+        } else if current_glyph_type == G_PODATUS {
+            if current_pitch > last_pitch {
+                if g_is_normal_punctum(st, first_note_id) {
+                    next_glyph_type = G_SCANDICUS
+                    end_of_glyph = DET_END_OF_CURRENT
+                } else {
+                    next_glyph_type = G_PUNCTUM
+                    end_of_glyph = DET_END_OF_PREVIOUS
+                }
+            } else {
+                next_glyph_type = G_TORCULUS
+            }
+        } else if current_glyph_type == G_PES_QUADRATUM_FIRST_PART {
+            if current_pitch > last_pitch {
+                next_glyph_type = G_PES_QUADRATUM
+                end_of_glyph = DET_END_OF_CURRENT
+            } else {
+                next_glyph_type = G_FLEXA
+            }
+        } else if current_glyph_type == G_PES_QUILISMA_QUADRATUM_FIRST_PART {
+            if current_pitch > last_pitch {
+                next_glyph_type = G_PES_QUADRATUM
+                end_of_glyph = DET_END_OF_CURRENT
+            } else {
+                next_glyph_type = G_PUNCTUM
+                end_of_glyph = DET_END_OF_PREVIOUS
+            }
+        } else if current_glyph_type == G_PES_ASCENDENS_ORISCUS || current_glyph_type == G_PES_DESCENDENS_ORISCUS {
+            if current_pitch > last_pitch {
+                next_glyph_type = G_SALICUS
+            } else {
+                next_glyph_type = G_PUNCTUM
+                end_of_glyph = DET_END_OF_PREVIOUS
+            }
+        } else if current_glyph_type == G_SALICUS {
+            if current_pitch < last_pitch {
+                next_glyph_type = G_SALICUS_FLEXUS
+                end_of_glyph = DET_END_OF_CURRENT
+            } else {
+                next_glyph_type = G_PUNCTUM
+                end_of_glyph = DET_END_OF_PREVIOUS
+            }
+        } else if current_glyph_type == G_FLEXA {
+            if current_pitch > last_pitch {
+                if g_is_normal_punctum(st, first_note_id) {
+                    next_glyph_type = G_PORRECTUS
+                } else {
+                    next_glyph_type = G_PUNCTUM
+                    end_of_glyph = DET_END_OF_PREVIOUS
+                }
+            } else if (liq & L_DEMINUTUS) != 0 {
+                end_of_glyph = DET_END_OF_CURRENT
+                next_glyph_type = G_ANCUS
+            } else {
+                next_glyph_type = G_PUNCTUM
+                end_of_glyph = DET_END_OF_PREVIOUS
+            }
+        } else if current_glyph_type == G_TORCULUS {
+            if current_pitch > last_pitch {
+                next_glyph_type = G_TORCULUS_RESUPINUS
+            } else if liq == L_DEMINUTUS {
+                end_of_glyph = DET_END_OF_CURRENT
+                next_glyph_type = G_TORCULUS_LIQUESCENS
+            } else {
+                next_glyph_type = G_PUNCTUM
+                end_of_glyph = DET_END_OF_PREVIOUS
+            }
+        } else if current_glyph_type == G_TORCULUS_RESUPINUS {
+            if current_pitch > last_pitch {
+                next_glyph_type = G_PUNCTUM
+                end_of_glyph = DET_END_OF_PREVIOUS
+            } else {
+                end_of_glyph = DET_END_OF_CURRENT
+                next_glyph_type = G_TORCULUS_RESUPINUS_FLEXUS
+            }
+        } else if current_glyph_type == G_PORRECTUS {
+            if current_pitch > last_pitch {
+                next_glyph_type = G_PUNCTUM
+                end_of_glyph = DET_END_OF_PREVIOUS
+            } else {
+                end_of_glyph = DET_END_OF_CURRENT
+                next_glyph_type = G_PORRECTUS_FLEXUS
+            }
+        } else {
+            next_glyph_type = G_PUNCTUM
+            end_of_glyph = DET_END_OF_PREVIOUS
+        }
+    } else if shape == S_ORISCUS_UNDETERMINED || shape == S_ORISCUS_ASCENDENS
+        || shape == S_ORISCUS_DESCENDENS || shape == S_ORISCUS_DEMINUTUS || shape == S_QUILISMA {
+        next_glyph_type = G_PUNCTUM
+        end_of_glyph = DET_END_OF_PREVIOUS
+    } else if shape == S_VIRGA {
+        if current_glyph_type == G_VIRGA && last_pitch == current_pitch {
+            next_glyph_type = G_BIVIRGA
+        } else if current_glyph_type == G_BIVIRGA && last_pitch == current_pitch {
+            next_glyph_type = G_TRIVIRGA
+        } else {
+            end_of_glyph = DET_END_OF_PREVIOUS
+            next_glyph_type = G_VIRGA
+        }
+    } else if shape == S_VIRGA_REVERSA {
+        end_of_glyph = DET_END_OF_PREVIOUS
+        next_glyph_type = G_VIRGA_REVERSA
+    } else if shape == S_BIVIRGA {
+        if current_glyph_type == G_VIRGA && last_pitch == current_pitch {
+            end_of_glyph = DET_END_OF_CURRENT
+            next_glyph_type = G_TRIVIRGA
+        } else {
+            end_of_glyph = DET_END_OF_PREVIOUS
+            next_glyph_type = G_BIVIRGA
+        }
+    } else if shape == S_TRIVIRGA {
+        end_of_glyph = DET_END_OF_BOTH
+        next_glyph_type = G_TRIVIRGA
+    } else if shape == S_QUADRATUM {
+        end_of_glyph = DET_END_OF_PREVIOUS
+        next_glyph_type = G_PES_QUADRATUM_FIRST_PART
+    } else if shape == S_QUILISMA_QUADRATUM {
+        end_of_glyph = DET_END_OF_PREVIOUS
+        next_glyph_type = G_PES_QUILISMA_QUADRATUM_FIRST_PART
+    } else if shape == S_ORISCUS_SCAPUS_UNDETERMINED || shape == S_ORISCUS_SCAPUS_ASCENDENS {
+        if current_glyph_type == G_PUNCTUM && last_pitch < current_pitch {
+            next_glyph_type = G_PES_ASCENDENS_ORISCUS
+        } else {
+            next_glyph_type = G_PUNCTUM
+            end_of_glyph = DET_END_OF_PREVIOUS
+        }
+    } else if shape == S_ORISCUS_SCAPUS_DESCENDENS {
+        if current_glyph_type == G_PUNCTUM && last_pitch < current_pitch {
+            next_glyph_type = G_PES_DESCENDENS_ORISCUS
+        } else {
+            next_glyph_type = G_PUNCTUM
+            end_of_glyph = DET_END_OF_PREVIOUS
+        }
+    } else if shape == S_PUNCTUM_INCLINATUM_UNDETERMINED || shape == S_PUNCTUM_INCLINATUM_ASCENDENS
+        || shape == S_PUNCTUM_INCLINATUM_STANS || shape == S_PUNCTUM_INCLINATUM_DESCENDENS {
+        if current_glyph_type > G_PUNCTA_INCLINATA || current_pitch == last_pitch
+            || (g_is_punctum_inclinatum_shape(shape, true) && pi_orientation != shape
+                && pi_orientation != S_PUNCTUM_INCLINATUM_UNDETERMINED) {
+            end_of_glyph = DET_END_OF_PREVIOUS
+            next_glyph_type = G_PUNCTUM_INCLINATUM
+        } else if current_glyph_type == G_PUNCTUM_INCLINATUM {
+            next_glyph_type = if last_pitch < current_pitch { G_2_PUNCTA_INCLINATA_ASCENDENS } else { G_2_PUNCTA_INCLINATA_DESCENDENS }
+        } else if current_glyph_type == G_2_PUNCTA_INCLINATA_ASCENDENS {
+            next_glyph_type = if last_pitch < current_pitch { G_3_PUNCTA_INCLINATA_ASCENDENS } else { G_PUNCTA_INCLINATA }
+        } else if current_glyph_type == G_3_PUNCTA_INCLINATA_ASCENDENS {
+            next_glyph_type = if last_pitch < current_pitch { G_4_PUNCTA_INCLINATA_ASCENDENS } else { G_PUNCTA_INCLINATA }
+        } else if current_glyph_type == G_4_PUNCTA_INCLINATA_ASCENDENS {
+            next_glyph_type = if last_pitch < current_pitch { G_5_PUNCTA_INCLINATA_ASCENDENS } else { G_PUNCTA_INCLINATA }
+        } else if current_glyph_type == G_2_PUNCTA_INCLINATA_DESCENDENS {
+            next_glyph_type = if last_pitch < current_pitch { G_PUNCTA_INCLINATA } else { G_3_PUNCTA_INCLINATA_DESCENDENS }
+        } else if current_glyph_type == G_3_PUNCTA_INCLINATA_DESCENDENS {
+            next_glyph_type = if last_pitch < current_pitch { G_PUNCTA_INCLINATA } else { G_4_PUNCTA_INCLINATA_DESCENDENS }
+        } else if current_glyph_type == G_4_PUNCTA_INCLINATA_DESCENDENS {
+            next_glyph_type = if last_pitch < current_pitch { G_PUNCTA_INCLINATA } else { G_5_PUNCTA_INCLINATA_DESCENDENS }
+        } else {
+            next_glyph_type = G_PUNCTA_INCLINATA
+        }
+    } else if shape == S_STROPHA {
+        if last_pitch != current_pitch {
+            end_of_glyph = DET_END_OF_PREVIOUS
+            next_glyph_type = G_STROPHA
+        } else if current_glyph_type == G_STROPHA {
+            next_glyph_type = G_DISTROPHA
+        } else if current_glyph_type == G_DISTROPHA {
+            end_of_glyph = DET_END_OF_CURRENT
+            next_glyph_type = G_TRISTROPHA
+        } else {
+            end_of_glyph = DET_END_OF_PREVIOUS
+            next_glyph_type = G_STROPHA
+        }
+    } else if shape == S_DISTROPHA {
+        if last_pitch == current_pitch && current_glyph_type == G_STROPHA {
+            end_of_glyph = DET_END_OF_CURRENT
+            next_glyph_type = G_TRISTROPHA
+        } else {
+            end_of_glyph = DET_END_OF_PREVIOUS
+            next_glyph_type = G_DISTROPHA
+        }
+    } else if shape == S_TRISTROPHA {
+        end_of_glyph = DET_END_OF_BOTH
+        next_glyph_type = G_TRISTROPHA
+    }
+
+    if current_glyph_type == G_UNDETERMINED {
+        if end_of_glyph == DET_END_OF_PREVIOUS {
+            end_of_glyph = DET_NO_END
+        } else if end_of_glyph == DET_END_OF_BOTH {
+            end_of_glyph = DET_END_OF_CURRENT
+        }
+    }
+
+    if last_pitch != 0 {
+        if current_pitch - last_pitch > MAX_AMBITUS || current_pitch - last_pitch < -MAX_AMBITUS {
+            if end_of_glyph == DET_END_OF_CURRENT || end_of_glyph == DET_END_OF_BOTH {
+                st.msg_nf("add_note_to_a_glyph", GVERB_WARNING, 0,
+                    "Encountered the need to switch DET_END_OF_CURRENT to DET_END_OF_BOTH because of overly large ambitus")
+                end_of_glyph = DET_END_OF_BOTH
+            } else {
+                end_of_glyph = DET_END_OF_PREVIOUS
+            }
+        }
+    }
+
+    if shape == S_PUNCTUM_INCLINATUM_ASCENDENS || shape == S_PUNCTUM_INCLINATUM_STANS
+        || shape == S_PUNCTUM_INCLINATUM_DESCENDENS {
+        pi_orientation = shape
+    } else if shape != S_PUNCTUM_INCLINATUM_UNDETERMINED {
+        pi_orientation = S_PUNCTUM_INCLINATUM_UNDETERMINED
+    }
+
+    next_glyph_type
+}
+
+fn GregorioState.notes_are_cavum(st: GregorioState, first_note: i32, last_note: i32) -> bool {
+    let cav = false
+    let n = first_note
+    while n >= 0 {
+        if st.notes[n.to_u64()].ntype == GRE_NOTE && st.notes[n.to_u64()].is_cavum {
+            cav = true
+        }
+        if n == last_note { break }
+        n = st.notes[n.to_u64()].next
+    }
+    cav
+}
+
+fn GregorioState.close_normal_glyph(
+    mut st: GregorioState,
+    mut last_glyph: i32,
+    glyph_type_in: i32,
+    mut first_note: i32,
+    liq: i32,
+    current_note_in: i32,
+) -> i32 {
+    let glyph_type = glyph_type_in
+    let current_note = current_note_in
+    let new_current_note = current_note
+
+    if glyph_type == G_PES_QUADRATUM_FIRST_PART || glyph_type == G_PES_QUILISMA_QUADRATUM_FIRST_PART {
+        glyph_type = G_PUNCTUM
+    }
+
+    let cav = st.notes_are_cavum(first_note, current_note)
+    st.add_glyph(mut last_glyph, glyph_type, first_note, liq, cav)
+
+    let cn_next = st.notes[current_note.to_u64()].next
+    if cn_next >= 0 {
+        st.notes[cn_next.to_u64()].previous = -1
+        first_note = cn_next
+        st.notes[current_note.to_u64()].next = -1
+    }
+
+    if glyph_type == G_BIVIRGA || glyph_type == G_DISTROPHA
+        || glyph_type == G_TRIVIRGA || glyph_type == G_TRISTROPHA
+        || glyph_type == G_DISTROPHA_AUCTA || glyph_type == G_TRISTROPHA_AUCTA {
+        st.go_to_first_note(mut current_note)
+        while current_note >= 0 {
+            let added_notes: i32 = -1
+            let ntype = st.notes[current_note.to_u64()].ntype
+            if ntype == GRE_NOTE {
+                let sh = st.notes[current_note.to_u64()].shape
+                let pitch = st.notes[current_note.to_u64()].pitch
+                let signs = st.notes[current_note.to_u64()].signs
+                let nliq = st.notes[current_note.to_u64()].liquescentia
+                let loc = g_copy_note_loc(st, current_note)
+                if sh == S_TRIVIRGA {
+                    st.add_note(mut added_notes, pitch, S_VIRGA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, current_note, loc)
+                    st.add_note(mut added_notes, pitch, S_VIRGA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, current_note, loc)
+                    st.add_note(mut added_notes, pitch, S_VIRGA, signs, nliq, current_note, loc)
+                } else if sh == S_BIVIRGA {
+                    st.add_note(mut added_notes, pitch, S_VIRGA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, current_note, loc)
+                    st.add_note(mut added_notes, pitch, S_VIRGA, signs, nliq, current_note, loc)
+                } else if sh == S_TRISTROPHA {
+                    st.add_note(mut added_notes, pitch, S_STROPHA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, current_note, loc)
+                    st.add_note(mut added_notes, pitch, S_STROPHA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, current_note, loc)
+                    st.add_note(mut added_notes, pitch, S_STROPHA, signs, nliq, current_note, loc)
+                } else if sh == S_DISTROPHA {
+                    st.add_note(mut added_notes, pitch, S_STROPHA, GSIGN_NO_SIGN, L_NO_LIQUESCENTIA, current_note, loc)
+                    st.add_note(mut added_notes, pitch, S_STROPHA, signs, nliq, current_note, loc)
+                }
+            }
+            if added_notes < 0 {
+                let nx = st.notes[current_note.to_u64()].next
+                if nx >= 0 { current_note = nx; continue } else { break }
+            }
+            let next_note = st.notes[current_note.to_u64()].next
+            if next_note >= 0 {
+                st.notes[next_note.to_u64()].previous = added_notes
+                st.notes[added_notes.to_u64()].next = next_note
+            }
+            if current_note == new_current_note {
+                new_current_note = added_notes
+            }
+            st.go_to_first_note(mut added_notes)
+            let prev_note = st.notes[current_note.to_u64()].previous
+            if prev_note >= 0 {
+                st.notes[prev_note.to_u64()].next = added_notes
+                st.notes[added_notes.to_u64()].previous = prev_note
+            }
+            st.notes[current_note.to_u64()].next = -1
+            st.notes[current_note.to_u64()].previous = -1
+            if next_note < 0 {
+                current_note = added_notes
+                break
+            }
+            current_note = next_note
+        }
+        st.go_to_first_note(mut current_note)
+        st.glyphs[last_glyph.to_u64()].first_note = current_note
+    }
+    new_current_note
+}
+
+fn GregorioState.close_fused_glyph(
+    mut st: GregorioState,
+    mut last_glyph: i32,
+    glyph_type: i32,
+    mut first_note: i32,
+    liq: i32,
+    current_note: i32,
+) -> i32 {
+    st.notes[first_note.to_u64()].liquescentia = st.notes[first_note.to_u64()].liquescentia | (liq & L_FUSED)
+    st.close_normal_glyph(mut last_glyph, glyph_type, mut first_note, liq, current_note)
+}
+
+fn GregorioState.next_non_texverb_note(st: GregorioState, first_note: i32, last_note: i32) -> i32 {
+    if first_note < 0 { return -1 }
+    if first_note == last_note { return first_note }
+    let cur = st.notes[first_note.to_u64()].next
+    while cur >= 0 && cur != last_note {
+        if st.notes[cur.to_u64()].ntype != GRE_TEXVERB_GLYPH {
+            return cur
+        }
+        cur = st.notes[cur.to_u64()].next
+    }
+    last_note
+}
+
+fn GregorioState.add_intervening_texverbs(mut st: GregorioState, mut last_glyph: i32, first_note_in: i32, last_note: i32) {
+    let cur = first_note_in
+    while cur >= 0 && st.notes[cur.to_u64()].ntype == GRE_TEXVERB_GLYPH {
+        let on_last = cur == last_note
+        let info = st.notes[cur.to_u64()].other.clone()
+        let tv = st.notes[cur.to_u64()].texverb
+        let ntype = st.notes[cur.to_u64()].ntype
+        st.add_unpitched_element_as_glyph(mut last_glyph, ntype, info, GSIGN_NO_SIGN, tv)
+        st.notes[cur.to_u64()].texverb = 0
+        st.unlink_one_note(mut cur)
+        if on_last { break }
+    }
+}
+
+fn GregorioState.close_fusion_glyph(
+    mut st: GregorioState,
+    mut last_glyph: i32,
+    mut first_note: i32,
+    liq_in: i32,
+    real_last_note: i32,
+    mut pi_orientation: i32,
+) -> i32 {
+    let liq = liq_in
+    let first = true
+    let last_note = real_last_note
+    if first_note < 0 || st.notes[first_note.to_u64()].ntype == GRE_TEXVERB_GLYPH {
+        return real_last_note
+    }
+    while last_note != first_note && st.notes[last_note.to_u64()].ntype == GRE_TEXVERB_GLYPH {
+        last_note = st.notes[last_note.to_u64()].previous
+    }
+    let texverb_tail = if last_note == real_last_note { -1 } else { st.notes[last_note.to_u64()].next }
+    let prev_shift: i32 = 0
+
+    while true {
+        let processed = false
+        if st.notes[first_note.to_u64()].ntype == GRE_TEXVERB_GLYPH {
+            let info = st.notes[first_note.to_u64()].other.clone()
+            let tv = st.notes[first_note.to_u64()].texverb
+            let ntype = st.notes[first_note.to_u64()].ntype
+            st.add_unpitched_element_as_glyph(mut last_glyph, ntype, info, GSIGN_NO_SIGN, tv)
+            st.notes[first_note.to_u64()].texverb = 0
+            if first_note == last_note { return last_note }
+            st.unlink_one_note(mut first_note)
+        }
+        if first_note == last_note {
+            let _ = st.close_fused_glyph(mut last_glyph, G_PUNCTUM, mut first_note,
+                liq & (~TAIL_LIQUESCENTIA_MASK), last_note)
+            return last_note
+        }
+        if st.notes[first_note.to_u64()].next < 0 { return last_note }
+        let next = st.next_non_texverb_note(first_note, last_note)
+        let shift = st.notes[next.to_u64()].pitch - st.notes[first_note.to_u64()].pitch
+        if shift != 0 && next == last_note {
+            st.add_intervening_texverbs(mut last_glyph, st.notes[first_note.to_u64()].next, next)
+            let gtype = if shift < 0 { G_FLEXA } else { G_PODATUS }
+            let res = st.close_fused_glyph(mut last_glyph, gtype, mut first_note, liq, last_note)
+            if texverb_tail >= 0 {
+                st.add_intervening_texverbs(mut last_glyph, texverb_tail, real_last_note)
+            }
+            return res
+        }
+        if prev_shift >= 0 && shift < 0 {
+            let next_next = st.next_non_texverb_note(next, last_note)
+            if next_next < 0 { return last_note }
+            let shift2 = st.notes[next_next.to_u64()].pitch - st.notes[next.to_u64()].pitch
+            if shift2 > 0 {
+                if next_next == last_note {
+                    st.add_intervening_texverbs(mut last_glyph, st.notes[first_note.to_u64()].next, next)
+                    st.add_intervening_texverbs(mut last_glyph, st.notes[next.to_u64()].next, next_next)
+                    let res = st.close_fused_glyph(mut last_glyph, G_PORRECTUS, mut first_note, liq, last_note)
+                    st.add_intervening_texverbs(mut last_glyph, texverb_tail, real_last_note)
+                    return res
+                }
+                st.add_intervening_texverbs(mut last_glyph, first_note, next)
+                let gtype = if shift < 0 { G_FLEXA } else { G_PODATUS }
+                let _ = st.close_fused_glyph(mut last_glyph, gtype, mut first_note,
+                    liq & (~TAIL_LIQUESCENTIA_MASK), next)
+                prev_shift = shift2
+                processed = true
+            }
+        }
+        if !processed {
+            let ignored: i32 = 0
+            let fn_pitch = st.notes[first_note.to_u64()].pitch
+            let fn_shape = st.notes[first_note.to_u64()].shape
+            let fn_liq = st.notes[first_note.to_u64()].liquescentia
+            let ngt = st.add_note_to_a_glyph(G_UNDETERMINED, fn_pitch, 0, fn_shape, fn_liq,
+                first_note, mut ignored, mut pi_orientation)
+            let _ = st.close_fused_glyph(mut last_glyph, ngt, mut first_note,
+                liq & (~TAIL_LIQUESCENTIA_MASK), first_note)
+            prev_shift = shift
+        }
+        if first {
+            first = false
+            liq = (liq & TAIL_LIQUESCENTIA_MASK) | L_FUSED
+        }
+    }
+    real_last_note
+}
+
+fn GregorioState.close_glyph(
+    mut st: GregorioState,
+    mut last_glyph: i32,
+    glyph_type_in: i32,
+    mut first_note: i32,
+    liq: i32,
+    current_note: i32,
+    mut pi_orientation: i32,
+) -> i32 {
+    let glyph_type = glyph_type_in
+    if glyph_type == G_TORCULUS && first_note >= 0 {
+        let sh = st.notes[first_note.to_u64()].shape
+        if sh == S_ORISCUS_UNDETERMINED || sh == S_ORISCUS_ASCENDENS || sh == S_ORISCUS_DESCENDENS
+            || sh == S_ORISCUS_SCAPUS_UNDETERMINED || sh == S_ORISCUS_SCAPUS_ASCENDENS
+            || sh == S_ORISCUS_SCAPUS_DESCENDENS {
+            glyph_type = G_FUSED
+        }
+    }
+    if glyph_type == G_FUSED {
+        st.close_fusion_glyph(mut last_glyph, mut first_note, liq, current_note, mut pi_orientation)
+    } else {
+        st.close_normal_glyph(mut last_glyph, glyph_type, mut first_note, liq, current_note)
+    }
+}
+
+fn GregorioState.gabc_determine_custo_pitch(st: GregorioState, note_in: i32, current_key: i32) -> i32 {
+    let pitch_diff: i32 = 0
+    let cur = note_in
+    while cur >= 0 {
+        let nt = st.notes[cur.to_u64()].ntype
+        if nt == GRE_CLEF {
+            let newkey = g_calculate_new_key(st.notes[cur.to_u64()].clef)
+            pitch_diff = newkey - current_key
+        } else if nt == GRE_NOTE {
+            pitch_diff = st.notes[cur.to_u64()].pitch - pitch_diff
+            while pitch_diff < LOWEST_PITCH { pitch_diff += 7 }
+            while pitch_diff > st.score.highest_pitch { pitch_diff -= 7 }
+            return pitch_diff
+        }
+        cur = st.notes[cur.to_u64()].next
+    }
+    DUMMY_PITCH
+}
+
+fn GregorioState.gabc_det_glyphs_from_notes(
+    mut st: GregorioState,
+    current_note_in: i32,
+    mut current_key: i32,
+    mut pi_orientation: i32,
+) -> i32 {
+    if current_note_in < 0 { return -1 }
+    let current_note = current_note_in
+    st.go_to_first_note(mut current_note)
+
+    let current_glyph_first_note = current_note
+    let last_glyph: i32 = -1
+    let current_glyph_type = G_UNDETERMINED
+    let next_glyph_type = G_UNDETERMINED
+    let last_pitch = USELESS_VALUE
+    let end_of_glyph = DET_NO_END
+    let liq = L_NO_LIQUESCENTIA
+    let autofuse = false
+    let first_autofused_note = false
+
+    while current_note >= 0 {
+        let add = true
+        let next_note = st.notes[current_note.to_u64()].next
+        let ntype = st.notes[current_note.to_u64()].ntype
+
+        if ntype != GRE_NOTE {
+            let gtype = ntype
+            let pitch = USELESS_VALUE
+            let force = false
+            let sign = GSIGN_NO_SIGN
+
+            if current_glyph_type == G_FUSED && (gtype == GRE_TEXVERB_GLYPH || gtype == GRE_TEXVERB_ELEMENT) {
+                current_note = next_note
+                continue
+            }
+
+            if current_glyph_type != G_UNDETERMINED {
+                let prev = st.notes[current_note.to_u64()].previous
+                let _ = st.close_glyph(mut last_glyph, next_glyph_type, mut current_glyph_first_note,
+                    liq, prev, mut pi_orientation)
+                current_glyph_type = G_UNDETERMINED
+                liq = L_NO_LIQUESCENTIA
+            }
+
+            if gtype == GRE_CLEF {
+                pitch = st.notes[current_note.to_u64()].pitch
+                current_key = g_calculate_new_key(st.notes[current_note.to_u64()].clef)
+            } else if gtype == GRE_CUSTOS {
+                pitch = st.gabc_determine_custo_pitch(st.notes[current_note.to_u64()].next, current_key)
+            } else if gtype == GRE_MANUAL_CUSTOS {
+                pitch = st.notes[current_note.to_u64()].pitch
+                gtype = GRE_CUSTOS
+                force = true
+            } else if gtype == GRE_BAR {
+                if st.notes[current_note.to_u64()].signs == GSIGN_V_EPISEMA {
+                    sign = GSIGN_V_EPISEMA
+                } else {
+                    sign = st.notes[current_note.to_u64()].special_sign
+                }
+                if st.notes[current_note.to_u64()].h_episema_above != HEPISEMA_NONE {
+                    if sign == GSIGN_V_EPISEMA { sign = GSIGN_V_EPISEMA_BAR_H_EPISEMA }
+                    else { sign = GSIGN_BAR_H_EPISEMA }
+                }
+            } else if gtype == GRE_AUTOFUSE_START {
+                autofuse = true
+                first_autofused_note = true
+                add = false
+            } else if gtype == GRE_AUTOFUSE_END {
+                autofuse = false
+                add = false
+            }
+
+            if add {
+                let tv = st.notes[current_note.to_u64()].texverb
+                if gtype == GRE_CLEF {
+                    // Upstream checks pitch == USELESS_VALUE first, note that for GRE_CLEF u.note.pitch overlays u.clef.line (nonzero)
+                    st.add_clef_as_glyph(mut last_glyph, st.notes[current_note.to_u64()].clef, tv)
+                } else if pitch == USELESS_VALUE {
+                    let info = st.notes[current_note.to_u64()].other.clone()
+                    st.add_unpitched_element_as_glyph(mut last_glyph, gtype, info, sign, tv)
+                } else {
+                    st.add_pitched_element_as_glyph(mut last_glyph, gtype, pitch, force, tv)
+                }
+            }
+            current_glyph_first_note = st.notes[current_note.to_u64()].next
+            st.notes[current_note.to_u64()].texverb = 0
+            st.unlink_one_note(mut current_note)
+            last_pitch = USELESS_VALUE
+            continue
+        }
+
+        let head_liq = st.notes[current_note.to_u64()].liquescentia & (L_INITIO_DEBILIS | L_FUSED)
+        if head_liq != 0 {
+            if current_glyph_type != G_UNDETERMINED {
+                let prev = st.notes[current_note.to_u64()].previous
+                let _ = st.close_glyph(mut last_glyph, current_glyph_type, mut current_glyph_first_note,
+                    liq, prev, mut pi_orientation)
+                current_glyph_type = G_UNDETERMINED
+            }
+            liq = head_liq
+        }
+
+        if autofuse {
+            if current_glyph_first_note == current_note {
+                if first_autofused_note {
+                    first_autofused_note = false
+                } else if (st.notes[current_note.to_u64()].liquescentia & L_INITIO_DEBILIS) == 0 {
+                    st.notes[current_note.to_u64()].liquescentia = st.notes[current_note.to_u64()].liquescentia | L_FUSED
+                    liq = liq | L_FUSED
+                }
+            } else {
+                let nliq = st.notes[current_note.to_u64()].liquescentia
+                if g_is_tail_liq(nliq) && current_glyph_type > G_PUNCTA_INCLINATA {
+                    liq = liq | nliq
+                    current_note = st.close_glyph(mut last_glyph, G_FUSED, mut current_glyph_first_note,
+                        liq, current_note, mut pi_orientation)
+                    current_glyph_type = G_UNDETERMINED
+                    liq = L_NO_LIQUESCENTIA
+                    add = false
+                } else {
+                    let sh = st.notes[current_note.to_u64()].shape
+                    if sh == S_PUNCTUM || sh == S_ORISCUS_UNDETERMINED || sh == S_ORISCUS_ASCENDENS
+                        || sh == S_ORISCUS_DESCENDENS || sh == S_ORISCUS_SCAPUS_UNDETERMINED
+                        || sh == S_ORISCUS_SCAPUS_ASCENDENS || sh == S_ORISCUS_SCAPUS_DESCENDENS
+                        || sh == S_QUILISMA || sh == S_QUADRATUM || sh == S_QUILISMA_QUADRATUM
+                        || sh == S_VIRGA {
+                        if current_glyph_type <= G_PUNCTA_INCLINATA || sh != S_PUNCTUM {
+                            let prev = st.notes[current_note.to_u64()].previous
+                            let _ = st.close_glyph(mut last_glyph, current_glyph_type,
+                                mut current_glyph_first_note, liq, prev, mut pi_orientation)
+                            if (st.notes[current_note.to_u64()].liquescentia & L_INITIO_DEBILIS) == 0 {
+                                st.notes[current_note.to_u64()].liquescentia = st.notes[current_note.to_u64()].liquescentia | L_FUSED
+                                liq = liq | L_FUSED
+                            }
+                        }
+                        next_glyph_type = G_FUSED
+                        current_glyph_type = G_FUSED
+                        add = false
+                    }
+                }
+            }
+        }
+
+        if add {
+            let npitch = st.notes[current_note.to_u64()].pitch
+            let nshape = st.notes[current_note.to_u64()].shape
+            let nliq = st.notes[current_note.to_u64()].liquescentia
+            next_glyph_type = st.add_note_to_a_glyph(current_glyph_type, npitch, last_pitch,
+                nshape, nliq, current_glyph_first_note, mut end_of_glyph, mut pi_orientation)
+        }
+
+        if st.notes[current_note.to_u64()].shape == S_QUADRATUM {
+            st.notes[current_note.to_u64()].shape = S_PUNCTUM
+        } else if st.notes[current_note.to_u64()].shape == S_QUILISMA_QUADRATUM {
+            st.notes[current_note.to_u64()].shape = S_QUILISMA
+        }
+
+        if add {
+            if end_of_glyph == DET_NO_END {
+                current_glyph_type = next_glyph_type
+                let nliq = st.notes[current_note.to_u64()].liquescentia
+                if g_is_tail_liq(nliq) {
+                    if st.score.legacy_oriscus_orientation {
+                        let nx = st.notes[current_note.to_u64()].next
+                        if st.notes[current_note.to_u64()].shape == S_ORISCUS_DESCENDENS
+                            && nx >= 0 && st.notes[nx.to_u64()].ntype == GRE_NOTE
+                            && st.notes[nx.to_u64()].pitch < st.notes[current_note.to_u64()].pitch {
+                            last_pitch = st.notes[current_note.to_u64()].pitch
+                            st.notes[current_note.to_u64()].shape = S_ORISCUS_ASCENDENS
+                            st.notes[current_note.to_u64()].liquescentia = L_NO_LIQUESCENTIA
+                            current_note = next_note
+                            continue
+                        }
+                    }
+                    if g_is_punctum_inclinatum_shape(st.notes[current_note.to_u64()].shape, false) {
+                        if nliq == L_DEMINUTUS {
+                            st.notes[current_note.to_u64()].shape = S_PUNCTUM_INCLINATUM_DEMINUTUS
+                        }
+                        if nliq == L_AUCTUS_DESCENDENS || nliq == L_AUCTUS_ASCENDENS {
+                            st.notes[current_note.to_u64()].shape = S_PUNCTUM_INCLINATUM_AUCTUS
+                        }
+                        let nx = st.notes[current_note.to_u64()].next
+                        if nx >= 0 && st.notes[nx.to_u64()].ntype == GRE_NOTE
+                            && g_is_punctum_inclinatum_shape(st.notes[nx.to_u64()].shape, false)
+                            && st.notes[nx.to_u64()].liquescentia == L_DEMINUTUS {
+                            last_pitch = st.notes[current_note.to_u64()].pitch
+                            current_note = next_note
+                            continue
+                        }
+                    }
+                    liq = liq | nliq
+                    current_note = st.close_glyph(mut last_glyph, current_glyph_type,
+                        mut current_glyph_first_note, liq, current_note, mut pi_orientation)
+                    current_glyph_type = G_UNDETERMINED
+                    liq = L_NO_LIQUESCENTIA
+                }
+            } else if end_of_glyph == DET_END_OF_PREVIOUS {
+                let prev = st.notes[current_note.to_u64()].previous
+                if prev >= 0 {
+                    let _ = st.close_glyph(mut last_glyph, current_glyph_type,
+                        mut current_glyph_first_note, liq, prev, mut pi_orientation)
+                }
+                current_glyph_type = next_glyph_type
+                liq = L_NO_LIQUESCENTIA
+                last_pitch = USELESS_VALUE
+                let nliq = st.notes[current_note.to_u64()].liquescentia
+                if g_is_tail_liq(nliq) {
+                    if g_is_punctum_inclinatum_shape(st.notes[current_note.to_u64()].shape, false) {
+                        if nliq == L_DEMINUTUS {
+                            st.notes[current_note.to_u64()].shape = S_PUNCTUM_INCLINATUM_DEMINUTUS
+                        }
+                        if nliq == L_AUCTUS_DESCENDENS || nliq == L_AUCTUS_ASCENDENS {
+                            st.notes[current_note.to_u64()].shape = S_PUNCTUM_INCLINATUM_AUCTUS
+                        }
+                        let nx = st.notes[current_note.to_u64()].next
+                        if nx >= 0 && st.notes[nx.to_u64()].ntype == GRE_NOTE
+                            && g_is_punctum_inclinatum_shape(st.notes[nx.to_u64()].shape, false)
+                            && st.notes[nx.to_u64()].liquescentia == L_DEMINUTUS {
+                            current_note = next_note
+                            continue
+                        }
+                    }
+                    current_note = st.close_glyph(mut last_glyph, current_glyph_type,
+                        mut current_glyph_first_note, nliq, current_note, mut pi_orientation)
+                    current_glyph_type = G_UNDETERMINED
+                }
+            } else if end_of_glyph == DET_END_OF_CURRENT {
+                liq += st.notes[current_note.to_u64()].liquescentia
+                current_note = st.close_glyph(mut last_glyph, next_glyph_type,
+                    mut current_glyph_first_note, liq, current_note, mut pi_orientation)
+                current_glyph_type = G_UNDETERMINED
+                liq = L_NO_LIQUESCENTIA
+            } else if end_of_glyph == DET_END_OF_BOTH {
+                let prev = st.notes[current_note.to_u64()].previous
+                if prev >= 0 {
+                    let _ = st.close_glyph(mut last_glyph, current_glyph_type,
+                        mut current_glyph_first_note, liq, prev, mut pi_orientation)
+                }
+                current_glyph_type = G_UNDETERMINED
+                liq = L_NO_LIQUESCENTIA
+                let nliq = st.notes[current_note.to_u64()].liquescentia
+                current_note = st.close_glyph(mut last_glyph, next_glyph_type,
+                    mut current_glyph_first_note, nliq, current_note, mut pi_orientation)
+            }
+        }
+
+        if (next_note < 0 && current_glyph_type != G_UNDETERMINED)
+            || (autofuse && current_note >= 0 && st.notes[current_note.to_u64()].shape == S_VIRGA) {
+            current_note = st.close_glyph(mut last_glyph, current_glyph_type,
+                mut current_glyph_first_note, liq, current_note, mut pi_orientation)
+            next_glyph_type = G_UNDETERMINED
+            current_glyph_type = G_UNDETERMINED
+            liq = L_NO_LIQUESCENTIA
+        }
+
+        last_pitch = st.notes[current_note.to_u64()].pitch
+        current_note = next_note
+    }
+
+    st.go_to_first_glyph(mut last_glyph)
+    last_glyph
+}
+
+// =========================================================================
+// Element determination (gabc-elements-determination.c)
+// =========================================================================
+
+fn g_is_single_note_glyph(gt: i32) -> bool {
+    gt == G_PUNCTUM || gt == G_VIRGA || gt == G_BIVIRGA || gt == G_TRIVIRGA
+        || gt == G_VIRGA_REVERSA || gt == G_STROPHA || gt == G_STROPHA_AUCTA
+        || gt == G_DISTROPHA || gt == G_DISTROPHA_AUCTA
+        || gt == G_TRISTROPHA || gt == G_TRISTROPHA_AUCTA
+}
+
+fn g_is_pi_asc_glyph(gt: i32) -> bool {
+    gt == G_2_PUNCTA_INCLINATA_ASCENDENS || gt == G_3_PUNCTA_INCLINATA_ASCENDENS
+        || gt == G_4_PUNCTA_INCLINATA_ASCENDENS || gt == G_5_PUNCTA_INCLINATA_ASCENDENS
+}
+
+fn g_is_pi_desc_glyph(gt: i32) -> bool {
+    gt == G_2_PUNCTA_INCLINATA_DESCENDENS || gt == G_3_PUNCTA_INCLINATA_DESCENDENS
+        || gt == G_4_PUNCTA_INCLINATA_DESCENDENS || gt == G_5_PUNCTA_INCLINATA_DESCENDENS
+}
+
+fn GregorioState.glyph_note_ambitus(st: GregorioState, cur_glyph: i32, prev_glyph: i32) -> i32 {
+    let fn_id = st.glyphs[cur_glyph.to_u64()].first_note
+    let ln_id = st.glyph_last_note(prev_glyph)
+    st.notes[fn_id.to_u64()].pitch - st.notes[ln_id.to_u64()].pitch
+}
+
+fn GregorioState.close_element(mut st: GregorioState, mut current_el: i32, mut first_glyph: i32, current_glyph: i32) {
+    st.add_element(mut current_el, first_glyph)
+    if first_glyph >= 0 && st.glyphs[first_glyph.to_u64()].previous >= 0 {
+        let prev = st.glyphs[first_glyph.to_u64()].previous
+        st.glyphs[prev.to_u64()].next = -1
+        st.glyphs[first_glyph.to_u64()].previous = -1
+    }
+    first_glyph = st.glyphs[current_glyph.to_u64()].next
+}
+
+fn GregorioState.cut_before(mut st: GregorioState, current_glyph: i32, mut first_glyph: i32, mut current_el: i32) {
+    if first_glyph != current_glyph {
+        st.close_element(mut current_el, mut first_glyph, current_glyph)
+        first_glyph = current_glyph
+    }
+}
+
+fn GregorioState.gabc_det_elements_from_glyphs(mut st: GregorioState, current_glyph_in: i32) -> i32 {
+    if current_glyph_in < 0 { return -1 }
+    let current_glyph = current_glyph_in
+    st.go_to_first_glyph(mut current_glyph)
+
+    let current_el: i32 = -1
+    let first_el: i32 = -1
+    let first_glyph = current_glyph
+    let previous_glyph: i32 = -1
+    let do_not_cut = false
+    let force_cut = false
+
+    while current_glyph >= 0 {
+        let gt = st.glyphs[current_glyph.to_u64()].gtype
+        if gt != GRE_GLYPH {
+            force_cut = false
+            if gt == GRE_SPACE {
+                let sp = st.glyphs[current_glyph.to_u64()].misc.info.space
+                if sp == SP_ZERO_WIDTH || sp == SP_HALF_SPACE || sp == SP_INTERGLYPH_SPACE {
+                    if st.glyphs[current_glyph.to_u64()].next < 0 {
+                        st.close_element(mut current_el, mut first_glyph, current_glyph)
+                    }
+                    current_glyph = st.glyphs[current_glyph.to_u64()].next
+                    do_not_cut = true
+                    continue
+                }
+            } else if gt == GRE_TEXVERB_GLYPH {
+                if st.glyphs[current_glyph.to_u64()].next < 0 {
+                    st.close_element(mut current_el, mut first_glyph, current_glyph)
+                }
+                current_glyph = st.glyphs[current_glyph.to_u64()].next
+                do_not_cut = true
+                continue
+            }
+            st.cut_before(current_glyph, mut first_glyph, mut current_el)
+            let nx = st.glyphs[current_glyph.to_u64()].next
+            if gt != GRE_SPACE || st.glyphs[current_glyph.to_u64()].misc.info.space != SP_NEUMATIC_CUT
+                || (nx >= 0 && st.glyphs[nx.to_u64()].gtype == GRE_SPACE) {
+                if first_el < 0 { first_el = current_el }
+                let misc = st.glyphs[current_glyph.to_u64()].misc.clone()
+                let tv = st.glyphs[current_glyph.to_u64()].texverb
+                st.add_misc_element(mut current_el, gt, misc, tv)
+            }
+            first_glyph = st.glyphs[current_glyph.to_u64()].next
+            previous_glyph = -1
+            st.glyphs[current_glyph.to_u64()].texverb = 0
+            st.unlink_one_glyph(mut current_glyph)
+            continue
+        }
+
+        if g_is_fused(st.glyphs[current_glyph.to_u64()].liquescentia) {
+            do_not_cut = true
+        } else if force_cut {
+            st.cut_before(current_glyph, mut first_glyph, mut current_el)
+            previous_glyph = -1
+        }
+        force_cut = false
+
+        let ntype = st.glyphs[current_glyph.to_u64()].glyph_type
+        if g_is_pi_asc_glyph(ntype) || ntype == G_PUNCTUM_INCLINATUM || ntype == G_ALTERATION {
+            if !do_not_cut {
+                st.cut_before(current_glyph, mut first_glyph, mut current_el)
+                do_not_cut = true
+            }
+        } else if ntype == G_STROPHA_AUCTA || ntype == G_STROPHA || g_is_pi_desc_glyph(ntype) {
+            if (ntype == G_STROPHA_AUCTA || ntype == G_STROPHA)
+                && (st.glyphs[current_glyph.to_u64()].liquescentia & (L_AUCTUS_ASCENDENS | L_AUCTUS_DESCENDENS)) != 0 {
+                force_cut = true
+            }
+            if do_not_cut { do_not_cut = false }
+        } else {
+            let break_early = false
+            if previous_glyph >= 0 && st.glyphs[previous_glyph.to_u64()].gtype == GRE_GLYPH
+                && !g_is_tail_liq(st.glyphs[previous_glyph.to_u64()].liquescentia) {
+                let pgt = st.glyphs[previous_glyph.to_u64()].glyph_type
+                if g_is_single_note_glyph(pgt) {
+                    if st.glyph_note_ambitus(current_glyph, previous_glyph) == 0 {
+                        do_not_cut = false
+                        break_early = true
+                    }
+                } else if g_is_pi_desc_glyph(pgt) || pgt == G_PUNCTUM_INCLINATUM {
+                    if g_is_single_note_glyph(ntype) {
+                        let amb = st.glyph_note_ambitus(current_glyph, previous_glyph)
+                        if amb > -2 && amb < 2 {
+                            do_not_cut = false
+                            break_early = true
+                        }
+                    }
+                } else if pgt == G_PODATUS && ntype == G_VIRGA {
+                    if st.glyph_note_ambitus(current_glyph, previous_glyph) >= 0 {
+                        do_not_cut = false
+                        break_early = true
+                    }
+                }
+            }
+            if !break_early {
+                if do_not_cut { do_not_cut = false }
+                else { st.cut_before(current_glyph, mut first_glyph, mut current_el) }
+            }
+        }
+
+        let ln = st.glyph_last_note(current_glyph)
+        if ln >= 0 && (st.notes[ln.to_u64()].signs & (GSIGN_PUNCTUM_MORA | GSIGN_AUCTUM_DUPLEX)) != 0 {
+            force_cut = true
+        }
+
+        if first_el < 0 && current_el >= 0 { first_el = current_el }
+        if st.glyphs[current_glyph.to_u64()].next < 0 {
+            st.close_element(mut current_el, mut first_glyph, current_glyph)
+        }
+
+        previous_glyph = current_glyph
+        current_glyph = st.glyphs[current_glyph.to_u64()].next
+    }
+
+    if first_el < 0 && current_el >= 0 { first_el = current_el }
+    first_el
+}
+
+fn GregorioState.gabc_det_elements_from_string(
+    mut st: GregorioState,
+    mut ns: GNotesState,
+    src: str,
+    mut current_key: i32,
+    loc: GLocation,
+    mut pi_orientation: i32,
+) -> i32 {
+    let notes = st.gabc_det_notes_from_string(mut ns, src, loc)
+    let glyphs = st.gabc_det_glyphs_from_notes(notes, mut current_key, mut pi_orientation)
+    st.gabc_det_elements_from_glyphs(glyphs)
+}
+
+// =========================================================================
+// Score post-passes (gabc-score-determination.c)
+// =========================================================================
+
+struct GNoteIterPos {
+    syllable: i32 = -1,
+    element: i32 = -1,
+    glyph: i32 = -1,
+    note: i32 = -1,
+}
+
+fn g_collect_all_notes(st: GregorioState) -> Vec<GNoteIterPos> {
+    let res: Vec<GNoteIterPos> = Vec.new()
+    let syl = st.score.first_syllable
+    while syl >= 0 {
+        let el = if st.syllables[syl.to_u64()].elements.len() > 0 {
+            st.syllables[syl.to_u64()].elements[0]
+        } else { -1 }
+        while el >= 0 {
+            if st.elements[el.to_u64()].etype == GRE_ELEMENT {
+                let gl = st.elements[el.to_u64()].first_glyph
+                while gl >= 0 {
+                    if st.glyphs[gl.to_u64()].gtype == GRE_GLYPH {
+                        let nd = st.glyphs[gl.to_u64()].first_note
+                        while nd >= 0 {
+                            if st.notes[nd.to_u64()].ntype == GRE_NOTE {
+                                res.push(GNoteIterPos { syllable: syl, element: el, glyph: gl, note: nd })
+                            }
+                            nd = st.notes[nd.to_u64()].next
+                        }
+                    }
+                    gl = st.glyphs[gl.to_u64()].next
+                }
+            }
+            el = st.elements[el.to_u64()].next
+        }
+        syl = st.syllables[syl.to_u64()].next_syllable
+    }
+    res
+}
+
+fn GregorioState.set_oriscus_range(mut st: GregorioState, positions: Vec<GNoteIterPos>, start_i: u64, end_i: u64, descending: bool) {
+    let i = start_i
+    while i < end_i {
+        let p = positions[i]
+        let nid = p.note.to_u64()
+        let sh = st.notes[nid].shape
+        if sh == S_ORISCUS_UNDETERMINED {
+            st.notes[nid].shape = if descending { S_ORISCUS_DESCENDENS } else { S_ORISCUS_ASCENDENS }
+        } else if sh == S_ORISCUS_SCAPUS_UNDETERMINED {
+            if descending {
+                st.notes[nid].shape = S_ORISCUS_SCAPUS_DESCENDENS
+                if st.glyphs[p.glyph.to_u64()].glyph_type == G_PES_ASCENDENS_ORISCUS {
+                    st.glyphs[p.glyph.to_u64()].glyph_type = G_PES_DESCENDENS_ORISCUS
+                }
+            } else {
+                st.notes[nid].shape = S_ORISCUS_SCAPUS_ASCENDENS
+            }
+        }
+        i += 1
+    }
+}
+
+fn GregorioState.gabc_determine_oriscus_orientation(mut st: GregorioState) {
+    let positions = g_collect_all_notes(st)
+    let n = positions.len()
+    let has_oriscus = false
+    let oriscus_idx: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = positions[i]
+        let pitch = st.notes[p.note.to_u64()].pitch
+        if has_oriscus {
+            let opitch = st.notes[positions[oriscus_idx].note.to_u64()].pitch
+            if pitch != opitch {
+                st.set_oriscus_range(positions, oriscus_idx, i, pitch <= opitch)
+                has_oriscus = false
+            }
+        }
+        if !has_oriscus {
+            let sh = st.notes[p.note.to_u64()].shape
+            if sh == S_ORISCUS_UNDETERMINED || sh == S_ORISCUS_SCAPUS_UNDETERMINED {
+                has_oriscus = true
+                oriscus_idx = i
+            }
+        }
+        i += 1
+    }
+    if has_oriscus {
+        st.set_oriscus_range(positions, oriscus_idx, n, true)
+    }
+}
+
+fn GregorioState.finalize_pi_range(
+    mut st: GregorioState,
+    positions: Vec<GNoteIterPos>,
+    mut first_idx: i64,
+    prev_idx: i64,
+    mut orientation: i32,
+    running: i32,
+    count: i32,
+    mut unison: bool,
+) {
+    if first_idx >= 0 {
+        if orientation == S_UNDETERMINED {
+            if unison && (count > 1 || (count == 1 && running == 0)) {
+                orientation = S_PUNCTUM_INCLINATUM_STANS
+            } else if running > 0 {
+                orientation = S_PUNCTUM_INCLINATUM_ASCENDENS
+            } else {
+                orientation = S_PUNCTUM_INCLINATUM_DESCENDENS
+            }
+        }
+        let j = first_idx
+        while j <= prev_idx {
+            st.notes[positions[j.to_u64()].note.to_u64()].shape = orientation
+            j += 1
+        }
+    }
+    first_idx = -1
+    unison = true
+}
+
+fn GregorioState.gabc_determine_punctum_inclinatum_orientation(mut st: GregorioState) {
+    let positions = g_collect_all_notes(st)
+    let n = positions.len().to_i64()
+    let first_idx: i64 = -1
+    let prev_idx: i64 = -1
+    let orientation = S_UNDETERMINED
+    let running: i32 = 0
+    let count: i32 = 0
+    let unison = true
+
+    let i: i64 = 0
+    while i < n {
+        let p = positions[i.to_u64()]
+        // Check syllable boundary before visiting? Upstream calls end_item AFTER all notes of a syllable!
+        let sh = st.notes[p.note.to_u64()].shape
+        if sh == S_PUNCTUM_INCLINATUM_UNDETERMINED {
+            if orientation != S_UNDETERMINED {
+                st.notes[p.note.to_u64()].shape = orientation
+            } else {
+                if prev_idx >= 0 && (first_idx >= 0 || positions[prev_idx.to_u64()].syllable == p.syllable) {
+                    let ppitch = st.notes[positions[prev_idx.to_u64()].note.to_u64()].pitch
+                    let cpitch = st.notes[p.note.to_u64()].pitch
+                    if ppitch < cpitch {
+                        running += 1
+                        if count > 0 { unison = false }
+                    } else if ppitch > cpitch {
+                        running -= 1
+                        if count > 0 { unison = false }
+                    }
+                }
+                if first_idx < 0 { first_idx = i }
+            }
+            count += 1
+        } else {
+            let is_pi = false
+            if sh == S_PUNCTUM_INCLINATUM_ASCENDENS {
+                orientation = S_PUNCTUM_INCLINATUM_ASCENDENS; is_pi = true
+            } else if sh == S_PUNCTUM_INCLINATUM_STANS {
+                orientation = S_PUNCTUM_INCLINATUM_STANS; is_pi = true
+            } else if sh == S_PUNCTUM_INCLINATUM_DEMINUTUS || sh == S_PUNCTUM_INCLINATUM_AUCTUS {
+                unison = false
+                orientation = S_PUNCTUM_INCLINATUM_DESCENDENS; is_pi = true
+            } else if sh == S_PUNCTUM_INCLINATUM_DESCENDENS {
+                orientation = S_PUNCTUM_INCLINATUM_DESCENDENS; is_pi = true
+            }
+
+            if first_idx >= 0 {
+                if !is_pi {
+                    let ppitch = st.notes[positions[prev_idx.to_u64()].note.to_u64()].pitch
+                    let cpitch = st.notes[p.note.to_u64()].pitch
+                    if ppitch < cpitch && positions[prev_idx.to_u64()].syllable == p.syllable {
+                        running += 1
+                    } else if ppitch > cpitch {
+                        running -= 1
+                    }
+                }
+                st.finalize_pi_range(positions, mut first_idx, prev_idx, mut orientation, running, count, mut unison)
+            }
+            if is_pi {
+                count += 1
+            } else {
+                running = 0
+                count = 0
+                orientation = S_UNDETERMINED
+            }
+        }
+        prev_idx = i
+
+        // End of syllable callback if next note is in a different syllable (or last note in score)
+        let is_end_of_syl = (i + 1 == n) || (positions[(i + 1).to_u64()].syllable != p.syllable)
+        if is_end_of_syl {
+            st.finalize_pi_range(positions, mut first_idx, prev_idx, mut orientation, running, count, mut unison)
+            count = 0
+        }
+        i += 1
+    }
+
+    if first_idx >= 0 {
+        st.finalize_pi_range(positions, mut first_idx, prev_idx, mut orientation, running, count, mut unison)
+    }
+}
+
+fn GregorioState.extend_ledger_one(
+    mut st: GregorioState,
+    note_id: i32,
+    note_before: i32,
+    note_after: i32,
+    is_high: bool,
+) -> bool {
+    let thresh = if is_high { st.score.high_ledger_line_pitch } else { LOW_LEDGER_LINE_PITCH }
+    let np = st.notes[note_id.to_u64()].pitch
+    let extend = false
+    if note_before >= 0 {
+        let bp = st.notes[note_before.to_u64()].pitch
+        extend = bp < np || (bp > thresh && np < thresh)
+    } else if note_after >= 0 {
+        let ap = st.notes[note_after.to_u64()].pitch
+        extend = ap < np || (ap > thresh && np < thresh)
+    }
+    if extend {
+        if is_high {
+            st.notes[note_id.to_u64()].high_ledger_line = true
+            st.notes[note_id.to_u64()].high_ledger_specificity = LEDGER_DRAWN
+        } else {
+            st.notes[note_id.to_u64()].low_ledger_line = true
+            st.notes[note_id.to_u64()].low_ledger_specificity = LEDGER_DRAWN
+        }
+    }
+    extend
+}
+
+fn GregorioState.adjust_ledger_one(
+    mut st: GregorioState,
+    note_id: i32,
+    spec: i32,
+    ledger_line: bool,
+    mut stack: Vec<i32>,
+    mut running: bool,
+    prev_note: i32,
+    is_high: bool,
+) {
+    if (spec & LEDGER_DRAWN) != 0 {
+        if ledger_line {
+            let after = note_id
+            while stack.len() > 0 {
+                let popped = stack[stack.len() - 1]
+                let _ = stack.pop() ?? 0
+                if !st.extend_ledger_one(popped, -1, after, is_high) {
+                    break
+                }
+                after = popped
+            }
+            running = true
+        } else {
+            running = false
+        }
+        stack.clear()
+    } else {
+        if running {
+            if !st.extend_ledger_one(note_id, prev_note, -1, is_high) {
+                stack.push(note_id)
+                running = false
+            }
+        } else {
+            stack.push(note_id)
+        }
+    }
+}
+
+fn GregorioState.gabc_determine_ledger_lines(mut st: GregorioState) {
+    let positions = g_collect_all_notes(st)
+    let n = positions.len().to_i64()
+    let high_stack: Vec<i32> = Vec.new()
+    let low_stack: Vec<i32> = Vec.new()
+    let prev_note: i32 = -1
+    let running_high = false
+    let running_low = false
+
+    let i: i64 = 0
+    while i < n {
+        let p = positions[i.to_u64()]
+        let nd_hs = st.notes[p.note.to_u64()].high_ledger_specificity
+        let nd_hl = st.notes[p.note.to_u64()].high_ledger_line
+        let nd_ls = st.notes[p.note.to_u64()].low_ledger_specificity
+        let nd_ll = st.notes[p.note.to_u64()].low_ledger_line
+        st.adjust_ledger_one(p.note, nd_hs, nd_hl,
+            mut high_stack, mut running_high, prev_note, true)
+        st.adjust_ledger_one(p.note, nd_ls, nd_ll,
+            mut low_stack, mut running_low, prev_note, false)
+        prev_note = p.note
+
+        let is_end_el = (i + 1 == n) || (positions[(i + 1).to_u64()].element != p.element)
+        if is_end_el {
+            high_stack.clear()
+            low_stack.clear()
+            prev_note = -1
+            running_high = false
+            running_low = false
+        }
+        i += 1
+    }
+}
+
+fn GregorioState.gabc_suppress_extra_custos_at_linebreak(mut st: GregorioState) {
+    let custos_el: i32 = -1
+    let custos_syl: i32 = -1
+    let syl = st.score.first_syllable
+    while syl >= 0 {
+        let el = if st.syllables[syl.to_u64()].elements.len() > 0 {
+            st.syllables[syl.to_u64()].elements[0]
+        } else { -1 }
+        while el >= 0 {
+            let next_el = st.elements[el.to_u64()].next
+            let et = st.elements[el.to_u64()].etype
+            if et == GRE_CUSTOS {
+                if !st.elements[el.to_u64()].misc.force_pitch {
+                    custos_el = el
+                    custos_syl = syl
+                } else {
+                    custos_el = -1
+                    custos_syl = -1
+                }
+            } else if et == GRE_CLEF || et == GRE_BAR {
+                // keep custos_el
+            } else if et == GRE_END_OF_LINE {
+                if custos_el >= 0 {
+                    let prev_c = st.elements[custos_el.to_u64()].previous
+                    let next_c = st.elements[custos_el.to_u64()].next
+                    if prev_c >= 0 {
+                        st.elements[prev_c.to_u64()].next = next_c
+                    } else if custos_syl >= 0 && st.syllables[custos_syl.to_u64()].elements.len() > 0 {
+                        st.syllables[custos_syl.to_u64()].elements[0] = next_c
+                    }
+                    if next_c >= 0 {
+                        st.elements[next_c.to_u64()].previous = prev_c
+                    }
+                    st.elements[custos_el.to_u64()].previous = -1
+                    st.elements[custos_el.to_u64()].next = -1
+                }
+                custos_el = -1
+                custos_syl = -1
+            } else {
+                custos_el = -1
+                custos_syl = -1
+            }
+            el = next_el
+        }
+        syl = st.syllables[syl.to_u64()].next_syllable
+    }
+}
+
+fn GregorioState.gabc_fix_custos_pitches(mut st: GregorioState) {
+    if st.score.first_syllable < 0 || st.score.voices.len() == 0 { return }
+    let current_key = g_calculate_new_key(st.score.voices[0].initial_clef)
+    let syl = st.score.first_syllable
+    while syl >= 0 {
+        let el = if st.syllables[syl.to_u64()].elements.len() > 0 {
+            st.syllables[syl.to_u64()].elements[0]
+        } else { -1 }
+        while el >= 0 {
+            if st.elements[el.to_u64()].etype == GRE_CLEF {
+                let newkey = g_calculate_new_key(st.elements[el.to_u64()].misc.clef)
+                st.elements[el.to_u64()].misc.clef.pitch_difference = newkey - current_key
+                current_key = newkey
+            }
+            el = st.elements[el.to_u64()].next
+        }
+        syl = st.syllables[syl.to_u64()].next_syllable
+    }
+
+    let custos_el: i32 = -1
+    syl = st.score.first_syllable
+    while syl >= 0 {
+        let el = if st.syllables[syl.to_u64()].elements.len() > 0 {
+            st.syllables[syl.to_u64()].elements[0]
+        } else { -1 }
+        while el >= 0 {
+            let et = st.elements[el.to_u64()].etype
+            if et == GRE_CUSTOS {
+                if st.elements[el.to_u64()].misc.force_pitch {
+                    custos_el = -1
+                } else {
+                    custos_el = el
+                    let dummy_shape: i32 = 0
+                    st.elements[el.to_u64()].misc.pitch = st.determine_next_pitch(syl, el, -1, mut dummy_shape)
+                }
+            } else if et == GRE_ELEMENT {
+                custos_el = -1
+            } else if et == GRE_CLEF {
+                if custos_el >= 0 {
+                    let p = st.elements[custos_el.to_u64()].misc.pitch
+                        - st.elements[el.to_u64()].misc.clef.pitch_difference
+                    st.elements[custos_el.to_u64()].misc.pitch = st.adjust_pitch_into_staff(p)
+                }
+            }
+            el = st.elements[el.to_u64()].next
+        }
+        syl = st.syllables[syl.to_u64()].next_syllable
+    }
+}
+
+fn GregorioState.gabc_check_score_integrity(mut st: GregorioState) -> bool {
+    let good = true
+    let fs = st.score.first_syllable
+    if fs >= 0 && st.syllables[fs.to_u64()].elements.len() > 0 && st.syllables[fs.to_u64()].elements[0] >= 0 {
+        let first_el = st.syllables[fs.to_u64()].elements[0]
+        if st.elements[first_el.to_u64()].etype == GRE_END_OF_LINE {
+            st.msg_nf("check_score_integrity", GVERB_ERROR, 0,
+                "line break is not supported on the first syllable")
+            good = false
+        }
+        if st.get_clef_change(fs) >= 0 {
+            st.msg_nf("check_score_integrity", GVERB_ERROR, 0,
+                "clef change is not supported on the first syllable")
+            good = false
+        }
+        let ch = st.syllables[fs.to_u64()].text
+        while ch >= 0 {
+            if st.chars[ch.to_u64()].is_character { break }
+            let style = st.chars[ch.to_u64()].style
+            if style == ST_VERBATIM || style == ST_SPECIAL_CHAR { break }
+            if style == ST_ELISION {
+                st.msg_nf("check_score_integrity", GVERB_ERROR, 0,
+                    "score initial may not be in an elision")
+                break
+            }
+            ch = st.chars[ch.to_u64()].next_character
+        }
+    }
+    good
+}
+
+fn GregorioState.gabc_check_infos_integrity(mut st: GregorioState) -> bool {
+    match st.score.name {
+        .None => {
+            st.msg_nf("det_score", GVERB_WARNING, 0,
+                "no name specified, put `name:...;' at the beginning of the file, can be dangerous with some output formats")
+        },
+        .Some(_) => {},
+    }
+    true
+}
+
+// =========================================================================
+// Score lexer & parser (gabc-score-determination.{l,y})
+// =========================================================================
+
+// Token kinds
+const GTK_EOF: i32 = 0
+const GTK_END_OF_FILE: i32 = 1
+const GTK_END_OF_DEFINITIONS: i32 = 2
+const GTK_COLON: i32 = 3
+const GTK_SEMICOLON: i32 = 4
+const GTK_ATTRIBUTE: i32 = 5
+const GTK_DEF_MACRO: i32 = 6
+const GTK_NAME: i32 = 7
+const GTK_SCORE_COPYRIGHT: i32 = 8
+const GTK_GABC_COPYRIGHT: i32 = 9
+const GTK_MODE: i32 = 10
+const GTK_MODE_MODIFIER: i32 = 11
+const GTK_MODE_DIFFERENTIA: i32 = 12
+const GTK_ANNOTATION: i32 = 13
+const GTK_AUTHOR: i32 = 14
+const GTK_LANGUAGE: i32 = 15
+const GTK_STAFF_LINES: i32 = 16
+const GTK_NABC_LINES: i32 = 17
+const GTK_ORISCUS_ORIENTATION: i32 = 18
+const GTK_OTHER_HEADER: i32 = 19
+const GTK_CHARACTERS: i32 = 20
+const GTK_HYPHEN: i32 = 21
+const GTK_PROTRUDING_PUNCTUATION: i32 = 22
+const GTK_NLBA_B: i32 = 23
+const GTK_NLBA_E: i32 = 24
+const GTK_I_BEGIN: i32 = 25
+const GTK_I_END: i32 = 26
+const GTK_TT_BEGIN: i32 = 27
+const GTK_TT_END: i32 = 28
+const GTK_UL_BEGIN: i32 = 29
+const GTK_UL_END: i32 = 30
+const GTK_C_BEGIN: i32 = 31
+const GTK_C_END: i32 = 32
+const GTK_B_BEGIN: i32 = 33
+const GTK_B_END: i32 = 34
+const GTK_SC_BEGIN: i32 = 35
+const GTK_SC_END: i32 = 36
+const GTK_ELISION_BEGIN: i32 = 37
+const GTK_ELISION_END: i32 = 38
+const GTK_SP_BEGIN: i32 = 39
+const GTK_SP_END: i32 = 40
+const GTK_VERB_BEGIN: i32 = 41
+const GTK_VERB_END: i32 = 42
+const GTK_CENTER_BEGIN: i32 = 43
+const GTK_CENTER_END: i32 = 44
+const GTK_ALT_BEGIN: i32 = 45
+const GTK_ALT_END: i32 = 46
+const GTK_EUOUAE_B: i32 = 47
+const GTK_EUOUAE_E: i32 = 48
+const GTK_TRANSLATION_CENTER_END: i32 = 49
+const GTK_TRANSLATION_BEGIN: i32 = 50
+const GTK_TRANSLATION_END: i32 = 51
+const GTK_CLEAR: i32 = 52
+const GTK_PROTRUSION: i32 = 53
+const GTK_PROTRUSION_VALUE: i32 = 54
+const GTK_PROTRUSION_END: i32 = 55
+const GTK_OPENING_BRACKET: i32 = 56
+const GTK_NOTES: i32 = 57
+const GTK_NABC_CUT: i32 = 58
+const GTK_CLOSING_BRACKET: i32 = 59
+const GTK_CLOSING_BRACKET_WITH_SPACE: i32 = 60
+
+// Lexer modes
+const GLX_INITIAL: i32 = 0
+const GLX_ATTRIBUTE: i32 = 1
+const GLX_SCORE: i32 = 2
+const GLX_NOTES: i32 = 3
+const GLX_SP: i32 = 4
+const GLX_VERB: i32 = 5
+const GLX_ALT: i32 = 6
+const GLX_PROTRUSION_VALUE: i32 = 7
+const GLX_PROTRUSION_END: i32 = 8
+
+struct GToken {
+    kind: i32 = GTK_EOF,
+    text: str = "",
+    loc: GLocation = GLocation {},
+}
+
+fn g_is_ws_nl(b: u8) -> bool {
+    b == '\n' || b == '\r' || b == ' ' || b == '\t'
+}
+
+fn g_match_tag_ws_keyword(b: [u8], pos: i64, n: i64, kw: str, allow_colon: bool) -> i64 {
+    // Matches <[\n\r \t]*KW[\n\r \t]*(/?[\n\r \t]*> | :[\n\r \t]*)
+    // Returns end pos (>0) if matched with '>', or -(end pos) if matched with ':'
+    if pos >= n || b[pos.to_u64()] != '<' { return 0 }
+    let i = pos + 1
+    while i < n && g_is_ws_nl(b[i.to_u64()]) { i += 1 }
+    let kb = std.bytes.of_str(kw)
+    let kn = kb.len().to_i64()
+    if i + kn > n { return 0 }
+    let k: i64 = 0
+    while k < kn {
+        if b[(i + k).to_u64()] != kb[k.to_u64()] { return 0 }
+        k += 1
+    }
+    i += kn
+    while i < n && g_is_ws_nl(b[i.to_u64()]) { i += 1 }
+    if allow_colon && i < n && b[i.to_u64()] == ':' {
+        i += 1
+        while i < n && g_is_ws_nl(b[i.to_u64()]) { i += 1 }
+        return -i
+    }
+    if i < n && b[i.to_u64()] == '/' {
+        i += 1
+        while i < n && g_is_ws_nl(b[i.to_u64()]) { i += 1 }
+    }
+    if i < n && b[i.to_u64()] == '>' { return i + 1 }
+    0
+}
+
+fn g_is_score_plain_char(ch: u8) -> bool {
+    ch != '-' && ch != ',' && ch != ';' && ch != ':' && ch != '.'
+        && ch != '{' && ch != '}' && ch != '(' && ch != '[' && ch != ']'
+        && ch != '<' && ch != '%' && ch != '\n' && ch != '\r'
+}
+
+fn g_is_sp_plain_char(ch: u8) -> bool {
+    ch != '<' && ch != '{' && ch != '}' && ch != '\n' && ch != '\r'
+}
+
+fn g_header_keyword_kind(s: str) -> i32 {
+    if s == "name" { GTK_NAME }
+    else if s == "score-copyright" { GTK_SCORE_COPYRIGHT }
+    else if s == "gabc-copyright" { GTK_GABC_COPYRIGHT }
+    else if s == "mode" { GTK_MODE }
+    else if s == "mode-modifier" { GTK_MODE_MODIFIER }
+    else if s == "mode-differentia" { GTK_MODE_DIFFERENTIA }
+    else if s == "annotation" { GTK_ANNOTATION }
+    else if s == "author" { GTK_AUTHOR }
+    else if s == "language" { GTK_LANGUAGE }
+    else if s == "staff-lines" { GTK_STAFF_LINES }
+    else if s == "nabc-lines" { GTK_NABC_LINES }
+    else if s == "oriscus-orientation" { GTK_ORISCUS_ORIENTATION }
+    else { GTK_OTHER_HEADER }
+}
+
+fn GregorioState.lex_gabc(mut st: GregorioState, data: [u8], point_and_click: bool) -> Vec<GToken> {
+    let tokens: Vec<GToken> = Vec.with_capacity(data.len() / 2 + 64)
+    let n = data.len().to_i64()
+    let pos: i64 = 0
+    let mode = GLX_INITIAL
+    let at_bol = true
+    let loc = GLocation {
+        first_line: 1, first_column: 0, first_offset: 0,
+        last_line: 1, last_column: 0, last_offset: 0,
+        generate_point_and_click: point_and_click,
+    }
+
+    while pos < n {
+        let start = pos
+        let ch = data[pos.to_u64()]
+
+        if mode == GLX_INITIAL {
+            // ^(\xBB|\xEF|\xBF)+
+            if at_bol && (ch == 0xBBu8 || ch == 0xEFu8 || ch == 0xBFu8) {
+                while pos < n && (data[pos.to_u64()] == 0xBBu8 || data[pos.to_u64()] == 0xEFu8 || data[pos.to_u64()] == 0xBFu8) {
+                    pos += 1
+                }
+                gabc_update_location(mut loc, data, start, pos)
+                at_bol = false
+                continue
+            }
+            // ^[\n\r]+
+            if at_bol && (ch == '\n' || ch == '\r') {
+                while pos < n && (data[pos.to_u64()] == '\n' || data[pos.to_u64()] == '\r') { pos += 1 }
+                gabc_update_location(mut loc, data, start, pos)
+                at_bol = data[(pos - 1).to_u64()] == '\n'
+                continue
+            }
+            // %%+(\n|\r)+ (must be checked BEFORE ^[\%#] comment rule, matching flex longest-match!)
+            if ch == '%' && pos + 1 < n && data[(pos + 1).to_u64()] == '%' {
+                let j = pos + 2
+                while j < n && data[j.to_u64()] == '%' { j += 1 }
+                let nlstart = j
+                while j < n && (data[j.to_u64()] == '\n' || data[j.to_u64()] == '\r') { j += 1 }
+                if j > nlstart {
+                    pos = j
+                    gabc_update_location(mut loc, data, start, pos)
+                    mode = GLX_SCORE
+                    at_bol = data[(pos - 1).to_u64()] == '\n'
+                    tokens.push(GToken { kind: GTK_END_OF_DEFINITIONS, text: "", loc: loc.clone() })
+                    continue
+                }
+            }
+            // ^[%#] -> inicomments
+            if at_bol && (ch == '%' || ch == '#') {
+                gabc_update_location(mut loc, data, pos, pos + 1)
+                pos += 1
+                let cstart = pos
+                while pos < n && data[pos.to_u64()] != '\n' && data[pos.to_u64()] != '\r' { pos += 1 }
+                if pos > cstart { gabc_update_location(mut loc, data, cstart, pos) }
+                let nlstart = pos
+                while pos < n && (data[pos.to_u64()] == '\n' || data[pos.to_u64()] == '\r') { pos += 1 }
+                if pos > nlstart { gabc_update_location(mut loc, data, nlstart, pos) }
+                at_bol = pos > 0 && data[(pos - 1).to_u64()] == '\n'
+                continue
+            }
+            // :(\ )?
+            if ch == ':' {
+                pos += 1
+                if pos < n && data[pos.to_u64()] == ' ' { pos += 1 }
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_ATTRIBUTE
+                at_bol = false
+                tokens.push(GToken { kind: GTK_COLON, text: "", loc: loc.clone() })
+                continue
+            }
+            // Header names: [A-Za-z0-9_]+(-[A-Za-z0-9_]+)*
+            if gabc_is_header_char(ch) {
+                let j = pos + 1
+                while j < n {
+                    if gabc_is_header_char(data[j.to_u64()]) {
+                        j += 1
+                    } else if data[j.to_u64()] == '-' && j + 1 < n && gabc_is_header_char(data[(j + 1).to_u64()]) {
+                        j += 2
+                    } else {
+                        break
+                    }
+                }
+                let word = gabc_slice_str(data, pos, j)
+                pos = j
+                gabc_update_location(mut loc, data, start, pos)
+                at_bol = false
+                let wb = std.bytes.of_str(word)
+                if word.len() == 6 && gabc_slice_str(wb.view_of(), 0, 5) == "def-m" && gabc_is_digit(wb[5]) {
+                    tokens.push(GToken { kind: GTK_DEF_MACRO, text: word, loc: loc.clone() })
+                } else {
+                    tokens.push(GToken { kind: g_header_keyword_kind(word), text: word, loc: loc.clone() })
+                }
+                continue
+            }
+            // Unrecognized in INITIAL (note: '\n' falls through to global .|\n or INITIAL .?)
+            pos += 1
+            gabc_update_location(mut loc, data, start, pos)
+            at_bol = ch == '\n'
+            let bad = g_unichar_to_str(ch.to_u32())
+            if ch == '\n' {
+                st.msg_nf("gabc_score_determination_lex", GVERB_ERROR, 0, "unrecognized character: \"\n\"")
+            } else {
+                st.msg_nf("det_score", GVERB_ERROR, 0, "unrecognized character: \"${bad}\" in definition part")
+            }
+            continue
+        }
+
+        if mode == GLX_ATTRIBUTE {
+            if ch == ';' {
+                // Check ;;?[\n\r \t]*[\n\r]
+                let j = pos + 1
+                if j < n && data[j.to_u64()] == ';' { j += 1 }
+                let ws_start = j
+                let last_nl: i64 = -1
+                while j < n && g_is_ws_nl(data[j.to_u64()]) {
+                    if data[j.to_u64()] == '\n' || data[j.to_u64()] == '\r' { last_nl = j }
+                    j += 1
+                }
+                if last_nl >= ws_start {
+                    pos = last_nl + 1
+                    gabc_update_location(mut loc, data, start, pos)
+                    mode = GLX_INITIAL
+                    at_bol = data[(pos - 1).to_u64()] == '\n'
+                    tokens.push(GToken { kind: GTK_SEMICOLON, text: "", loc: loc.clone() })
+                    continue
+                }
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                at_bol = false
+                tokens.push(GToken { kind: GTK_ATTRIBUTE, text: ";", loc: loc.clone() })
+                continue
+            }
+            let j = pos + 1
+            while j < n && data[j.to_u64()] != ';' { j += 1 }
+            let val = gabc_slice_str(data, pos, j)
+            pos = j
+            gabc_update_location(mut loc, data, start, pos)
+            at_bol = data[(pos - 1).to_u64()] == '\n'
+            tokens.push(GToken { kind: GTK_ATTRIBUTE, text: val, loc: loc.clone() })
+            continue
+        }
+
+        if mode == GLX_SCORE {
+            // [\n\r][\n\r \t]* -> RETURN_SPACE
+            if ch == '\n' || ch == '\r' {
+                pos += 1
+                while pos < n && g_is_ws_nl(data[pos.to_u64()]) { pos += 1 }
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CHARACTERS, text: " ", loc: loc.clone() })
+                continue
+            }
+            // % -> comments
+            if ch == '%' {
+                gabc_update_location(mut loc, data, pos, pos + 1)
+                pos += 1
+                let cstart = pos
+                while pos < n && data[pos.to_u64()] != '\n' && data[pos.to_u64()] != '\r' { pos += 1 }
+                if pos > cstart { gabc_update_location(mut loc, data, cstart, pos) }
+                let nlstart = pos
+                while pos < n && (data[pos.to_u64()] == '\n' || data[pos.to_u64()] == '\r') { pos += 1 }
+                if pos > nlstart { gabc_update_location(mut loc, data, nlstart, pos) }
+                continue
+            }
+            if ch == '-' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_HYPHEN, text: "-", loc: loc.clone() })
+                continue
+            }
+            if ch == ',' || ch == ';' || ch == ':' || ch == '.' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_PROTRUDING_PUNCTUATION, text: g_unichar_to_str(ch.to_u32()), loc: loc.clone() })
+                continue
+            }
+            if ch == '{' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CENTER_BEGIN, text: "", loc: loc.clone() })
+                continue
+            }
+            if ch == '}' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CENTER_END, text: "", loc: loc.clone() })
+                continue
+            }
+            if ch == '[' {
+                if pos + 2 < n && data[(pos + 1).to_u64()] == '/' && data[(pos + 2).to_u64()] == ']' {
+                    pos += 3
+                    gabc_update_location(mut loc, data, start, pos)
+                    tokens.push(GToken { kind: GTK_TRANSLATION_CENTER_END, text: "", loc: loc.clone() })
+                } else {
+                    pos += 1
+                    gabc_update_location(mut loc, data, start, pos)
+                    tokens.push(GToken { kind: GTK_TRANSLATION_BEGIN, text: "", loc: loc.clone() })
+                }
+                continue
+            }
+            if ch == ']' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_TRANSLATION_END, text: "", loc: loc.clone() })
+                continue
+            }
+            if ch == '(' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_NOTES
+                tokens.push(GToken { kind: GTK_OPENING_BRACKET, text: "", loc: loc.clone() })
+                continue
+            }
+            if ch == '<' {
+                // Check tags
+                let matched_kind: i32 = -1
+                let matched_len: i64 = 0
+                let new_mode = GLX_SCORE
+                if pos + 3 <= n {
+                    let s3 = gabc_slice_str(data, pos, pos + 3)
+                    if s3 == "<i>" { matched_kind = GTK_I_BEGIN; matched_len = 3 }
+                    else if s3 == "<c>" { matched_kind = GTK_C_BEGIN; matched_len = 3 }
+                    else if s3 == "<b>" { matched_kind = GTK_B_BEGIN; matched_len = 3 }
+                    else if s3 == "<e>" { matched_kind = GTK_ELISION_BEGIN; matched_len = 3 }
+                    else if s3 == "<v>" { matched_kind = GTK_VERB_BEGIN; matched_len = 3; new_mode = GLX_VERB }
+                }
+                if matched_kind < 0 && pos + 4 <= n {
+                    let s4 = gabc_slice_str(data, pos, pos + 4)
+                    if s4 == "</i>" { matched_kind = GTK_I_END; matched_len = 4 }
+                    else if s4 == "</c>" { matched_kind = GTK_C_END; matched_len = 4 }
+                    else if s4 == "</b>" { matched_kind = GTK_B_END; matched_len = 4 }
+                    else if s4 == "</e>" { matched_kind = GTK_ELISION_END; matched_len = 4 }
+                    else if s4 == "<tt>" { matched_kind = GTK_TT_BEGIN; matched_len = 4 }
+                    else if s4 == "<ul>" { matched_kind = GTK_UL_BEGIN; matched_len = 4 }
+                    else if s4 == "<sc>" { matched_kind = GTK_SC_BEGIN; matched_len = 4 }
+                    else if s4 == "<sp>" { matched_kind = GTK_SP_BEGIN; matched_len = 4; new_mode = GLX_SP }
+                    else if s4 == "<eu>" { matched_kind = GTK_EUOUAE_B; matched_len = 4 }
+                }
+                if matched_kind < 0 && pos + 5 <= n {
+                    let s5 = gabc_slice_str(data, pos, pos + 5)
+                    if s5 == "</tt>" { matched_kind = GTK_TT_END; matched_len = 5 }
+                    else if s5 == "</ul>" { matched_kind = GTK_UL_END; matched_len = 5 }
+                    else if s5 == "</sc>" { matched_kind = GTK_SC_END; matched_len = 5 }
+                    else if s5 == "</eu>" { matched_kind = GTK_EUOUAE_E; matched_len = 5 }
+                    else if s5 == "<alt>" { matched_kind = GTK_ALT_BEGIN; matched_len = 5; new_mode = GLX_ALT }
+                }
+                if matched_kind < 0 && pos + 6 <= n && gabc_slice_str(data, pos, pos + 6) == "<nlba>" {
+                    matched_kind = GTK_NLBA_B; matched_len = 6
+                }
+                if matched_kind < 0 && pos + 7 <= n && gabc_slice_str(data, pos, pos + 7) == "</nlba>" {
+                    matched_kind = GTK_NLBA_E; matched_len = 7
+                }
+                if matched_kind >= 0 {
+                    pos += matched_len
+                    gabc_update_location(mut loc, data, start, pos)
+                    mode = new_mode
+                    tokens.push(GToken { kind: matched_kind, text: "", loc: loc.clone() })
+                    continue
+                }
+                let cl_end = g_match_tag_ws_keyword(data, pos, n, "clear", false)
+                if cl_end > 0 {
+                    pos = cl_end
+                    gabc_update_location(mut loc, data, start, pos)
+                    tokens.push(GToken { kind: GTK_CLEAR, text: "", loc: loc.clone() })
+                    continue
+                }
+                let pr_end = g_match_tag_ws_keyword(data, pos, n, "pr", true)
+                if pr_end > 0 {
+                    pos = pr_end
+                    gabc_update_location(mut loc, data, start, pos)
+                    tokens.push(GToken { kind: GTK_PROTRUSION, text: "", loc: loc.clone() })
+                    continue
+                } else if pr_end < 0 {
+                    pos = -pr_end
+                    gabc_update_location(mut loc, data, start, pos)
+                    mode = GLX_PROTRUSION_VALUE
+                    tokens.push(GToken { kind: GTK_PROTRUSION, text: "", loc: loc.clone() })
+                    continue
+                }
+                // Bare '<' -> RETURN_CHARACTERS
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CHARACTERS, text: "<", loc: loc.clone() })
+                continue
+            }
+            // (\$.|[^-,;:.\{\}\(\[\]<%\n\r])+
+            let j = pos
+            let has_esc = false
+            while j < n {
+                if data[j.to_u64()] == '$' {
+                    has_esc = true
+                    if j + 1 < n { j += 2 } else { j += 1 }
+                } else if g_is_score_plain_char(data[j.to_u64()]) {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j > pos {
+                let raw = gabc_slice_str(data, pos, j)
+                let txt = if has_esc { gabc_unescape(raw) } else { raw }
+                pos = j
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CHARACTERS, text: txt, loc: loc.clone() })
+                continue
+            }
+            // Unrecognized
+            pos += 1
+            gabc_update_location(mut loc, data, start, pos)
+            let bad = g_unichar_to_str(ch.to_u32())
+            st.msg_nf("gabc_score_determination_lex", GVERB_ERROR, 0, "unrecognized character: \"${bad}\"")
+            continue
+        }
+
+        if mode == GLX_SP {
+            if pos + 5 <= n && gabc_slice_str(data, pos, pos + 5) == "</sp>" {
+                pos += 5
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_SCORE
+                tokens.push(GToken { kind: GTK_SP_END, text: "", loc: loc.clone() })
+                continue
+            }
+            if ch == '\n' || ch == '\r' {
+                pos += 1
+                while pos < n && g_is_ws_nl(data[pos.to_u64()]) { pos += 1 }
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CHARACTERS, text: " ", loc: loc.clone() })
+                continue
+            }
+            let j = pos
+            while j < n {
+                if data[j.to_u64()] == '$' {
+                    if j + 1 < n { j += 2 } else { j += 1 }
+                } else if g_is_sp_plain_char(data[j.to_u64()]) {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j > pos {
+                let txt = gabc_unescape(gabc_slice_str(data, pos, j))
+                pos = j
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CHARACTERS, text: txt, loc: loc.clone() })
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, data, start, pos)
+            let bad = g_unichar_to_str(ch.to_u32())
+            st.msg_nf("gabc_score_determination_lex", GVERB_ERROR, 0, "unrecognized character: \"${bad}\"")
+            continue
+        }
+
+        if mode == GLX_VERB || mode == GLX_ALT {
+            if mode == GLX_VERB && pos + 4 <= n && gabc_slice_str(data, pos, pos + 4) == "</v>" {
+                pos += 4
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_SCORE
+                tokens.push(GToken { kind: GTK_VERB_END, text: "", loc: loc.clone() })
+                continue
+            }
+            if mode == GLX_ALT && pos + 6 <= n && gabc_slice_str(data, pos, pos + 6) == "</alt>" {
+                pos += 6
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_SCORE
+                tokens.push(GToken { kind: GTK_ALT_END, text: "", loc: loc.clone() })
+                continue
+            }
+            if ch == '<' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_CHARACTERS, text: "<", loc: loc.clone() })
+                continue
+            }
+            let j = pos
+            while j < n {
+                if data[j.to_u64()] == '$' {
+                    if j + 1 < n { j += 2 } else { j += 1 }
+                } else if data[j.to_u64()] != '<' {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let txt = gabc_unescape(gabc_slice_str(data, pos, j))
+            pos = j
+            gabc_update_location(mut loc, data, start, pos)
+            tokens.push(GToken { kind: GTK_CHARACTERS, text: txt, loc: loc.clone() })
+            continue
+        }
+
+        if mode == GLX_PROTRUSION_VALUE {
+            // ([0-9]*\.?[0-9]+|[0-9]+\.)
+            let j = pos
+            let has_int = false
+            while j < n && gabc_is_digit(data[j.to_u64()]) { j += 1; has_int = true }
+            let has_dot = false
+            if j < n && data[j.to_u64()] == '.' { j += 1; has_dot = true }
+            let has_frac = false
+            while j < n && gabc_is_digit(data[j.to_u64()]) { j += 1; has_frac = true }
+            if has_int || (has_dot && has_frac) {
+                let txt = gabc_slice_str(data, pos, j)
+                pos = j
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_PROTRUSION_END
+                tokens.push(GToken { kind: GTK_PROTRUSION_VALUE, text: txt, loc: loc.clone() })
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, data, start, pos)
+            let bad = g_unichar_to_str(ch.to_u32())
+            st.msg_nf("gabc_score_determination_lex", GVERB_ERROR, 0, "unrecognized character: \"${bad}\"")
+            continue
+        }
+
+        if mode == GLX_PROTRUSION_END {
+            let j = pos
+            while j < n && g_is_ws_nl(data[j.to_u64()]) { j += 1 }
+            if j < n && data[j.to_u64()] == '/' {
+                j += 1
+                while j < n && g_is_ws_nl(data[j.to_u64()]) { j += 1 }
+            }
+            if j < n && data[j.to_u64()] == '>' {
+                pos = j + 1
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_SCORE
+                tokens.push(GToken { kind: GTK_PROTRUSION_END, text: "", loc: loc.clone() })
+                continue
+            }
+            pos += 1
+            gabc_update_location(mut loc, data, start, pos)
+            let bad = g_unichar_to_str(ch.to_u32())
+            st.msg_nf("gabc_score_determination_lex", GVERB_ERROR, 0, "unrecognized character: \"${bad}\"")
+            continue
+        }
+
+        if mode == GLX_NOTES {
+            if ch == '|' {
+                pos += 1
+                gabc_update_location(mut loc, data, start, pos)
+                tokens.push(GToken { kind: GTK_NABC_CUT, text: "", loc: loc.clone() })
+                continue
+            }
+            if ch == ')' {
+                pos += 1
+                let ws_start = pos
+                while pos < n && (data[pos.to_u64()] == ' ' || data[pos.to_u64()] == '\t'
+                    || data[pos.to_u64()] == '\n' || data[pos.to_u64()] == '\r') {
+                    pos += 1
+                }
+                gabc_update_location(mut loc, data, start, pos)
+                mode = GLX_SCORE
+                if pos > ws_start {
+                    tokens.push(GToken { kind: GTK_CLOSING_BRACKET_WITH_SPACE, text: "", loc: loc.clone() })
+                } else {
+                    tokens.push(GToken { kind: GTK_CLOSING_BRACKET, text: "", loc: loc.clone() })
+                }
+                continue
+            }
+            // (\$.|[^|\)])+
+            let j = pos
+            while j < n {
+                if data[j.to_u64()] == '$' {
+                    if j + 1 < n { j += 2 } else { j += 1 }
+                } else if data[j.to_u64()] != '|' && data[j.to_u64()] != ')' {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let txt = gabc_slice_str(data, pos, j)
+            pos = j
+            gabc_update_location(mut loc, data, start, pos)
+            tokens.push(GToken { kind: GTK_NOTES, text: txt, loc: loc.clone() })
+            continue
+        }
+    }
+
+    tokens.push(GToken { kind: GTK_END_OF_FILE, text: "", loc: loc.clone() })
+    tokens.push(GToken { kind: GTK_EOF, text: "", loc: loc.clone() })
+    tokens
+}
+
+// =========================================================================
+// Score parser state & actions (gabc-score-determination.y)
+// =========================================================================
+
+struct GParserState {
+    current_element: i32 = -1,
+    syl_elements: Vec<i32> = Vec.new(),
+    current_character: i32 = -1,
+    suspended_character: i32 = -1,
+    first_text_character: i32 = -1,
+    first_translation_character: i32 = -1,
+    translation_type: i32 = TR_NORMAL,
+    no_linebreak_area: i32 = NLBA_NORMAL,
+    euouae: i32 = EUOUAE_NORMAL,
+    number_of_voices: i32 = 1,
+    voice: i32 = 0,
+    center_is_determined: i32 = CENTER_NOT_DETERMINED,
+    current_key: i32 = 0,
+    got_language: bool = false,
+    got_staff_lines: bool = false,
+    started_first_word: bool = false,
+    styles: i32 = 0,
+    generate_point_and_click: bool = false,
+    clear_syllable_text: bool = false,
+    has_protrusion: bool = false,
+    pi_orientation: i32 = S_PUNCTUM_INCLINATUM_UNDETERMINED,
+    position: i32 = WORD_BEGINNING,
+    current_syllable: i32 = -1,
+    abovelinestext: Option<str> = .None,
+    nabc_state: i32 = 0,
+    nabc_lines: i32 = 0,
+    ns: GNotesState = GNotesState {},
+}
+
+fn GregorioState.gp_check_multiple(mut st: GregorioState, name: str, exists: bool) {
+    if exists {
+        st.msg_nf("det_score", GVERB_WARNING, 0,
+            "several ${name} definitions found, only the last will be taken into consideration")
+    }
+}
+
+fn GregorioState.gp_maybe_insert_open_styles(mut st: GregorioState, mut ps: GParserState) {
+    if ps.current_character < 0 {
+        if (ps.styles & SB_ITALIC) != 0 { st.begin_style(mut ps.current_character, ST_ITALIC) }
+        if (ps.styles & SB_BOLD) != 0 { st.begin_style(mut ps.current_character, ST_BOLD) }
+        if (ps.styles & SB_TT) != 0 { st.begin_style(mut ps.current_character, ST_TT) }
+        if (ps.styles & SB_SMALL_CAPS) != 0 { st.begin_style(mut ps.current_character, ST_SMALL_CAPS) }
+        if (ps.styles & SB_UNDERLINED) != 0 { st.begin_style(mut ps.current_character, ST_UNDERLINED) }
+        if (ps.styles & SB_COLORED) != 0 { st.begin_style(mut ps.current_character, ST_COLORED) }
+    }
+}
+
+fn GregorioState.gp_add_style(mut st: GregorioState, mut ps: GParserState, style: i32, bit: i32) {
+    st.gp_maybe_insert_open_styles(mut ps)
+    if bit != 0 {
+        if (ps.styles & bit) != 0 {
+            st.msg_nf("add_style", GVERB_ERROR, 0, "style already started: ${gabc_style_bits_to_str(bit)}")
+        } else {
+            ps.styles = ps.styles ^ bit
+        }
+    }
+    st.begin_style(mut ps.current_character, style)
+}
+
+fn GregorioState.gp_end_style(mut st: GregorioState, mut ps: GParserState, style: i32, bit: i32) {
+    st.gp_maybe_insert_open_styles(mut ps)
+    if bit != 0 {
+        if (ps.styles & bit) != 0 {
+            ps.styles = ps.styles ^ bit
+        } else {
+            st.msg_nf("end_style", GVERB_ERROR, 0, "style not started: ${gabc_style_bits_to_str(bit)}")
+        }
+    }
+    st.end_style(mut ps.current_character, style)
+}
+
+fn GregorioState.gp_add_text(mut st: GregorioState, mut ps: GParserState, txt: str) {
+    st.gp_maybe_insert_open_styles(mut ps)
+    let added = st.build_char_list_from_str(txt)
+    if ps.current_character >= 0 {
+        if added >= 0 {
+            st.chars[ps.current_character.to_u64()].next_character = added
+            st.chars[added.to_u64()].previous_character = ps.current_character
+        }
+    } else {
+        ps.current_character = added
+    }
+    while ps.current_character >= 0 && st.chars[ps.current_character.to_u64()].next_character >= 0 {
+        ps.current_character = st.chars[ps.current_character.to_u64()].next_character
+    }
+}
+
+fn GregorioState.gp_ready_characters(mut st: GregorioState, mut ps: GParserState) {
+    if ps.current_character >= 0 {
+        st.go_to_first_character(mut ps.current_character)
+        if st.score.first_syllable < 0
+            || (ps.current_syllable >= 0 && st.syllables[ps.current_syllable.to_u64()].previous_syllable < 0
+                && st.syllables[ps.current_syllable.to_u64()].text < 0) {
+            ps.started_first_word = true
+        }
+    }
+}
+
+fn GregorioState.gp_save_text(mut st: GregorioState, mut ps: GParserState) {
+    if ps.has_protrusion {
+        st.gp_end_style(mut ps, ST_PROTRUSION, SB_IGNORE)
+    }
+    st.gp_ready_characters(mut ps)
+    ps.first_text_character = ps.current_character
+}
+
+fn GregorioState.gp_add_protrusion(mut st: GregorioState, mut ps: GParserState, factor: str) {
+    if ps.has_protrusion {
+        st.msg_nf("det_score", GVERB_WARNING, 0, "syllable already has protrusion; pr tag ignored")
+    } else {
+        if ps.center_is_determined == CENTER_HALF_DETERMINED {
+            st.msg_nf("det_score", GVERB_WARNING, 0, "closing open syllable center before protrusion")
+            st.gp_end_style(mut ps, ST_FORCED_CENTER, SB_IGNORE)
+            ps.center_is_determined = CENTER_FULLY_DETERMINED
+        }
+        st.gp_add_style(mut ps, ST_PROTRUSION_FACTOR, SB_IGNORE)
+        st.gp_add_text(mut ps, factor)
+        st.gp_end_style(mut ps, ST_PROTRUSION_FACTOR, SB_IGNORE)
+        st.gp_add_style(mut ps, ST_PROTRUSION, SB_IGNORE)
+        ps.has_protrusion = true
+    }
+}
+
+fn GregorioState.gp_add_auto_protrusion(mut st: GregorioState, mut ps: GParserState, punct: str) {
+    if ps.has_protrusion {
+        st.gp_add_text(mut ps, punct)
+    } else {
+        let name = if punct == "," { "comma" }
+            else if punct == ";" { "semicolon" }
+            else if punct == ":" { "colon" }
+            else { "period" }
+        st.gp_add_style(mut ps, ST_PROTRUSION_FACTOR, SB_IGNORE)
+        st.gp_add_style(mut ps, ST_VERBATIM, SB_IGNORE)
+        st.gp_add_text(mut ps, "\\GreProtrusionFactor{")
+        st.gp_add_text(mut ps, name)
+        st.gp_add_text(mut ps, "}")
+        st.gp_end_style(mut ps, ST_VERBATIM, SB_IGNORE)
+        st.gp_end_style(mut ps, ST_PROTRUSION_FACTOR, SB_IGNORE)
+        st.gp_add_style(mut ps, ST_PROTRUSION, SB_IGNORE)
+        st.gp_add_text(mut ps, punct)
+        st.gp_end_style(mut ps, ST_PROTRUSION, SB_IGNORE)
+        ps.has_protrusion = true
+    }
+}
+
+fn GregorioState.gp_set_translation_center_beginning(mut st: GregorioState, cur_syl: i32) {
+    let syl = st.syllables[cur_syl.to_u64()].previous_syllable
+    while syl >= 0 {
+        if st.syllables[syl.to_u64()].translation_type == TR_WITH_CENTER_END {
+            st.msg_nf("set_translation_center_beginning", GVERB_ERROR, 0,
+                "encountering translation centering end but cannot find translation centering beginning...")
+            st.syllables[cur_syl.to_u64()].translation_type = TR_NORMAL
+            return
+        }
+        if st.syllables[syl.to_u64()].translation >= 0 {
+            st.syllables[syl.to_u64()].translation_type = TR_WITH_CENTER_BEGINNING
+            return
+        }
+        syl = st.syllables[syl.to_u64()].previous_syllable
+    }
+    st.msg_nf("set_translation_center_beginning", GVERB_ERROR, 0,
+        "encountering translation centering end but cannot find translation centering beginning...")
+    st.syllables[cur_syl.to_u64()].translation_type = TR_NORMAL
+}
+
+fn GregorioState.gp_close_syllable(mut st: GregorioState, mut ps: GParserState, loc: Option<GLocation>) {
+    let depth: i32 = 0
+    let ch = ps.first_text_character
+    while ch >= 0 {
+        if !st.chars[ch.to_u64()].is_character {
+            let sty = st.chars[ch.to_u64()].style
+            if sty == ST_ELISION {
+                if st.chars[ch.to_u64()].stype == ST_T_BEGIN { depth += 1 }
+                else if st.chars[ch.to_u64()].stype == ST_T_END { depth -= 1 }
+            } else if sty == ST_FORCED_CENTER && depth > 0 {
+                st.msg_nf("close_syllable", GVERB_ERROR, 0, "forced center may not be within an elision")
+            }
+        }
+        ch = st.chars[ch.to_u64()].next_character
+    }
+
+    let els_copy: Vec<i32> = Vec.with_capacity(ps.syl_elements.len())
+    let i: u64 = 0
+    while i < ps.syl_elements.len() {
+        els_copy.push(ps.syl_elements[i])
+        i += 1
+    }
+
+    st.add_syllable(
+        mut ps.current_syllable,
+        els_copy,
+        ps.first_text_character,
+        ps.first_translation_character,
+        ps.position,
+        ps.abovelinestext.clone(),
+        ps.translation_type,
+        ps.no_linebreak_area,
+        ps.euouae,
+        loc,
+        ps.started_first_word,
+        ps.clear_syllable_text,
+    )
+    if st.score.first_syllable < 0 {
+        st.score.first_syllable = ps.current_syllable
+    }
+    if ps.translation_type == TR_WITH_CENTER_END {
+        st.gp_set_translation_center_beginning(ps.current_syllable)
+    }
+
+    if ps.position == WORD_BEGINNING {
+        ps.position = WORD_MIDDLE
+    }
+    if ps.position == WORD_ONE_SYLLABLE || ps.position == WORD_END {
+        ps.position = WORD_BEGINNING
+        if ps.started_first_word { ps.started_first_word = false }
+    }
+
+    ps.center_is_determined = CENTER_NOT_DETERMINED
+    ps.current_character = -1
+    ps.suspended_character = -1
+    ps.first_text_character = -1
+    ps.first_translation_character = -1
+    ps.translation_type = TR_NORMAL
+    ps.no_linebreak_area = NLBA_NORMAL
+    ps.euouae = EUOUAE_NORMAL
+    ps.abovelinestext = .None
+    let v: u64 = 0
+    while v < ps.syl_elements.len() {
+        ps.syl_elements[v] = -1
+        v += 1
+    }
+    ps.current_element = -1
+    ps.clear_syllable_text = false
+    ps.has_protrusion = false
+}
+
+fn GregorioState.gp_add_notes(mut st: GregorioState, mut ps: GParserState, notes: str, loc: GLocation) {
+    let v = ps.voice.to_u64()
+    if ps.nabc_state == 0 {
+        let new_els = st.gabc_det_elements_from_string(mut ps.ns, notes, mut ps.current_key, loc, mut ps.pi_orientation)
+        if ps.syl_elements[v] < 0 {
+            ps.syl_elements[v] = new_els
+            ps.current_element = new_els
+        } else if new_els >= 0 {
+            let last_el = ps.syl_elements[v]
+            while st.elements[last_el.to_u64()].next >= 0 {
+                last_el = st.elements[last_el.to_u64()].next
+            }
+            st.elements[last_el.to_u64()].next = new_els
+            st.elements[new_els.to_u64()].previous = last_el
+            ps.current_element = new_els
+        }
+    } else {
+        if ps.syl_elements[v] < 0 {
+            let el: i32 = -1
+            st.add_element(mut el, -1)
+            ps.syl_elements[v] = el
+            ps.current_element = el
+        }
+        if ps.current_element >= 0 {
+            let cel = ps.current_element.to_u64()
+            while st.elements[cel].nabc.len().to_i32() < ps.nabc_state {
+                st.elements[cel].nabc.push(.None)
+            }
+            if ps.nabc_state - 1 < st.elements[cel].nabc.len().to_i32() {
+                st.elements[cel].nabc[(ps.nabc_state - 1).to_u64()] = .Some(notes.clone())
+            }
+        }
+    }
+}
+
+fn g_is_style_begin(k: i32) -> bool {
+    k == GTK_I_BEGIN || k == GTK_TT_BEGIN || k == GTK_UL_BEGIN || k == GTK_C_BEGIN
+        || k == GTK_B_BEGIN || k == GTK_SC_BEGIN || k == GTK_VERB_BEGIN || k == GTK_SP_BEGIN
+}
+
+fn g_is_style_end(k: i32) -> bool {
+    k == GTK_I_END || k == GTK_TT_END || k == GTK_UL_END || k == GTK_C_END
+        || k == GTK_B_END || k == GTK_SC_END || k == GTK_VERB_END || k == GTK_SP_END
+}
+
+fn GregorioState.gp_apply_style_token(mut st: GregorioState, mut ps: GParserState, k: i32) {
+    if k == GTK_I_BEGIN { st.gp_add_style(mut ps, ST_ITALIC, SB_ITALIC) }
+    else if k == GTK_TT_BEGIN { st.gp_add_style(mut ps, ST_TT, SB_TT) }
+    else if k == GTK_UL_BEGIN { st.gp_add_style(mut ps, ST_UNDERLINED, SB_UNDERLINED) }
+    else if k == GTK_C_BEGIN { st.gp_add_style(mut ps, ST_COLORED, SB_COLORED) }
+    else if k == GTK_B_BEGIN { st.gp_add_style(mut ps, ST_BOLD, SB_BOLD) }
+    else if k == GTK_SC_BEGIN { st.gp_add_style(mut ps, ST_SMALL_CAPS, SB_SMALL_CAPS) }
+    else if k == GTK_VERB_BEGIN { st.gp_add_style(mut ps, ST_VERBATIM, SB_IGNORE) }
+    else if k == GTK_SP_BEGIN { st.gp_add_style(mut ps, ST_SPECIAL_CHAR, SB_IGNORE) }
+    else if k == GTK_I_END { st.gp_end_style(mut ps, ST_ITALIC, SB_ITALIC) }
+    else if k == GTK_TT_END { st.gp_end_style(mut ps, ST_TT, SB_TT) }
+    else if k == GTK_UL_END { st.gp_end_style(mut ps, ST_UNDERLINED, SB_UNDERLINED) }
+    else if k == GTK_C_END { st.gp_end_style(mut ps, ST_COLORED, SB_COLORED) }
+    else if k == GTK_B_END { st.gp_end_style(mut ps, ST_BOLD, SB_BOLD) }
+    else if k == GTK_SC_END { st.gp_end_style(mut ps, ST_SMALL_CAPS, SB_SMALL_CAPS) }
+    else if k == GTK_VERB_END { st.gp_end_style(mut ps, ST_VERBATIM, SB_IGNORE) }
+    else if k == GTK_SP_END { st.gp_end_style(mut ps, ST_SPECIAL_CHAR, SB_IGNORE) }
+}
+
+fn GregorioState.gp_parse_translation(mut st: GregorioState, mut ps: GParserState, tokens: Vec<GToken>, mut idx: u64) -> bool {
+    let k = tokens[idx].kind
+    if k == GTK_TRANSLATION_CENTER_END {
+        idx += 1
+        ps.suspended_character = ps.current_character
+        ps.current_character = -1
+        ps.translation_type = TR_WITH_CENTER_END
+        st.gp_ready_characters(mut ps)
+        ps.first_translation_character = ps.current_character
+        ps.current_character = ps.suspended_character
+        return true
+    }
+    if k != GTK_TRANSLATION_BEGIN { return false }
+    idx += 1
+    ps.suspended_character = ps.current_character
+    ps.current_character = -1
+    ps.translation_type = TR_NORMAL
+    while idx < tokens.len() {
+        let tk = tokens[idx].kind
+        if tk == GTK_TRANSLATION_END {
+            idx += 1
+            st.gp_ready_characters(mut ps)
+            ps.first_translation_character = ps.current_character
+            ps.current_character = ps.suspended_character
+            return true
+        } else if tk == GTK_CHARACTERS {
+            st.gp_add_text(mut ps, tokens[idx].text.clone())
+            idx += 1
+        } else if g_is_style_begin(tk) || g_is_style_end(tk) {
+            st.gp_apply_style_token(mut ps, tk)
+            idx += 1
+        } else if tk == GTK_HYPHEN {
+            st.gp_add_text(mut ps, "-")
+            idx += 1
+        } else if tk == GTK_PROTRUDING_PUNCTUATION {
+            st.gp_add_text(mut ps, tokens[idx].text.clone())
+            idx += 1
+        } else {
+            st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+            return false
+        }
+    }
+    false
+}
+
+fn GregorioState.gp_parse_notes_group(mut st: GregorioState, mut ps: GParserState, tokens: Vec<GToken>, mut idx: u64) fails { GExit } {
+    // Assumes OPENING_BRACKET was already consumed.
+    // Parses: notes -> (note)* where note ends at CLOSING_BRACKET(_WITH_SPACE) (and continues across NABC_CUT).
+    while idx < tokens.len() {
+        let tk = tokens[idx].kind
+        if tk == GTK_NOTES {
+            let ntxt = tokens[idx].text.clone()
+            let nloc = tokens[idx].loc
+            idx += 1
+            if idx >= tokens.len() { break }
+            let nk = tokens[idx].kind
+            if nk == GTK_NABC_CUT {
+                idx += 1
+                if ps.nabc_lines == 0 {
+                    st.msg("det_score", GVERB_FATAL, 0,
+                        "You used character \"|\" in gabc without setting \"nabc-lines\" parameter. Please set it in your gabc header.")?
+                }
+                st.gp_add_notes(mut ps, ntxt, nloc)
+                ps.nabc_state = (ps.nabc_state + 1) % (ps.nabc_lines + 1)
+                continue
+            } else if nk == GTK_CLOSING_BRACKET {
+                idx += 1
+                let with_space = false
+                if idx < tokens.len() && tokens[idx].kind == GTK_END_OF_FILE {
+                    idx += 1
+                    with_space = true
+                }
+                st.gp_add_notes(mut ps, ntxt, nloc)
+                ps.nabc_state = 0
+                if with_space {
+                    if ps.position == WORD_MIDDLE { ps.position = WORD_END }
+                    if ps.position == WORD_BEGINNING { ps.position = WORD_ONE_SYLLABLE }
+                }
+                return
+            } else if nk == GTK_CLOSING_BRACKET_WITH_SPACE {
+                idx += 1
+                if idx < tokens.len() && tokens[idx].kind == GTK_END_OF_FILE {
+                    idx += 1
+                }
+                st.gp_add_notes(mut ps, ntxt, nloc)
+                ps.nabc_state = 0
+                if ps.position == WORD_MIDDLE { ps.position = WORD_END }
+                if ps.position == WORD_BEGINNING { ps.position = WORD_ONE_SYLLABLE }
+                return
+            } else {
+                st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+                return
+            }
+        } else if tk == GTK_CLOSING_BRACKET {
+            idx += 1
+            let with_space = false
+            if idx < tokens.len() && tokens[idx].kind == GTK_END_OF_FILE {
+                idx += 1
+                with_space = true
+            }
+            ps.syl_elements[ps.voice.to_u64()] = -1
+            ps.nabc_state = 0
+            if with_space {
+                if ps.position == WORD_MIDDLE { ps.position = WORD_END }
+                if ps.position == WORD_BEGINNING { ps.position = WORD_ONE_SYLLABLE }
+            }
+            return
+        } else if tk == GTK_CLOSING_BRACKET_WITH_SPACE {
+            idx += 1
+            if idx < tokens.len() && tokens[idx].kind == GTK_END_OF_FILE {
+                idx += 1
+            }
+            ps.syl_elements[ps.voice.to_u64()] = -1
+            ps.nabc_state = 0
+            if ps.position == WORD_MIDDLE { ps.position = WORD_END }
+            if ps.position == WORD_BEGINNING { ps.position = WORD_ONE_SYLLABLE }
+            return
+        } else {
+            return
+        }
+    }
+}
+
+fn GregorioState.gp_rebuild_score_characters(mut st: GregorioState) {
+    let syl = st.score.first_syllable
+    while syl >= 0 {
+        let center = CENTER_NOT_DETERMINED
+        let t = st.syllables[syl.to_u64()].text
+        while t >= 0 {
+            if !st.chars[t.to_u64()].is_character && st.chars[t.to_u64()].style == ST_FORCED_CENTER {
+                st.syllables[syl.to_u64()].forced_center = true
+                center = CENTER_FULLY_DETERMINED
+                break
+            }
+            t = st.chars[t.to_u64()].next_character
+        }
+        if syl != st.score.first_syllable {
+            let txt = st.syllables[syl.to_u64()].text
+            st.rebuild_characters(mut txt, center, false)
+            if st.syllables[syl.to_u64()].first_word {
+                st.set_first_word(mut txt)
+            }
+            st.syllables[syl.to_u64()].text = txt
+        }
+        syl = st.syllables[syl.to_u64()].next_syllable
+    }
+}
+
+fn GregorioState.gabc_read_score(
+    mut st: GregorioState,
+    mut kp: kpath.Kpse,
+    data: [u8],
+    point_and_click: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { GExit } {
+    // 1. Compute SHA-1 digest of GREGORIO_VERSION + input bytes
+    let sha = GSha1 {}
+    let vb = std.bytes.of_str(GREGORIO_VERSION)
+    sha.update(vb.view_of())
+    sha.update(data)
+
+    // 2. Initialize score & parser state (pre-size AST arenas proportional to input)
+    let dl = data.len()
+    if dl > 1024 {
+        st.notes = Vec.with_capacity(dl / 3)
+        st.glyphs = Vec.with_capacity(dl / 4)
+        st.elements = Vec.with_capacity(dl / 5)
+        st.chars = Vec.with_capacity(dl / 2)
+        st.syllables = Vec.with_capacity(dl / 8)
+    }
+    st.score.voices.clear()
+    st.score.voices.push(GVoiceInfo { initial_clef: GClefInfo { line: 0, clef: CLEF_C } })
+
+    let ps = GParserState {
+        current_key: g_calculate_new_key(g_default_clef()),
+        generate_point_and_click: point_and_click,
+    }
+    let tokens = st.lex_gabc(data, point_and_click)
+    let idx: u64 = 0
+
+    // 3. Parse definitions until END_OF_DEFINITIONS
+    while idx < tokens.len() && tokens[idx].kind != GTK_END_OF_DEFINITIONS
+        && tokens[idx].kind != GTK_END_OF_FILE && tokens[idx].kind != GTK_EOF {
+        let hk = tokens[idx].kind
+        let hname = tokens[idx].text.clone()
+        if hk < GTK_DEF_MACRO || hk > GTK_OTHER_HEADER {
+            st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+            break
+        }
+        idx += 1
+        if idx >= tokens.len() || tokens[idx].kind != GTK_COLON {
+            st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+            break
+        }
+        idx += 1
+        let val_opt: Option<str> = .None
+        if idx < tokens.len() && tokens[idx].kind == GTK_ATTRIBUTE {
+            let acc: Vec<u8> = Vec.new()
+            while idx < tokens.len() && tokens[idx].kind == GTK_ATTRIBUTE {
+                acc.push_str(tokens[idx].text)
+                idx += 1
+            }
+            val_opt = .Some(acc.to_str() ?? "")
+        }
+        if idx >= tokens.len() || tokens[idx].kind != GTK_SEMICOLON {
+            st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+            break
+        }
+        idx += 1
+
+        let val_str = match val_opt { .Some(v) => v.clone(), .None => "" }
+        if hk == GTK_DEF_MACRO {
+            let midx = (hname.byte(5) - '0').to_u64()
+            st.macros[midx] = val_opt.clone()
+        } else if hk == GTK_NAME {
+            match val_opt {
+                .None => { st.msg_nf("det_score", GVERB_WARNING, 0, "name can't be empty") },
+                .Some(_) => {},
+            }
+            let has_name = match st.score.name { .Some(_) => true, .None => false }
+            st.gp_check_multiple("name", has_name)
+            st.add_score_header(hname, val_str)
+            st.score.name = val_opt.clone()
+        } else if hk == GTK_LANGUAGE {
+            st.gp_check_multiple("language", ps.got_language)
+            st.add_score_header(hname, val_str)
+            match val_opt {
+                .Some(l) => { st.set_centering_language(mut kp, l) },
+                .None => {},
+            }
+            ps.got_language = true
+        } else if hk == GTK_GABC_COPYRIGHT {
+            let has = match st.score.gabc_copyright { .Some(_) => true, .None => false }
+            st.gp_check_multiple("gabc-copyright", has)
+            st.add_score_header(hname, val_str)
+            st.score.gabc_copyright = val_opt.clone()
+        } else if hk == GTK_SCORE_COPYRIGHT {
+            let has = match st.score.score_copyright { .Some(_) => true, .None => false }
+            st.gp_check_multiple("score_copyright", has)
+            st.add_score_header(hname, val_str)
+            st.score.score_copyright = val_opt.clone()
+        } else if hk == GTK_MODE {
+            let has = match st.score.mode { .Some(_) => true, .None => false }
+            st.gp_check_multiple("mode", has)
+            st.add_score_header(hname, val_str)
+            st.score.mode = val_opt.clone()
+        } else if hk == GTK_MODE_MODIFIER {
+            let has = match st.score.mode_modifier { .Some(_) => true, .None => false }
+            st.gp_check_multiple("mode-modifier", has)
+            st.add_score_header(hname, val_str)
+            st.score.mode_modifier = val_opt.clone()
+        } else if hk == GTK_MODE_DIFFERENTIA {
+            let has = match st.score.mode_differentia { .Some(_) => true, .None => false }
+            st.gp_check_multiple("mode-differentia", has)
+            st.add_score_header(hname, val_str)
+            st.score.mode_differentia = val_opt.clone()
+        } else if hk == GTK_STAFF_LINES {
+            st.gp_check_multiple("staff-lines", ps.got_staff_lines)
+            match val_opt {
+                .Some(sv) => {
+                    st.add_score_header(hname, sv.clone())
+                    st.set_score_staff_lines(gabc_parse_atoi(sv))
+                    ps.got_staff_lines = true
+                },
+                .None => {},
+            }
+        } else if hk == GTK_NABC_LINES {
+            st.gp_check_multiple("nabc lines", st.score.nabc_lines != 0)
+            match val_opt {
+                .Some(nv) => {
+                    st.add_score_header(hname, nv.clone())
+                    let nl = gabc_parse_atoi(nv)
+                    ps.nabc_lines = nl
+                    st.score.nabc_lines = nl
+                },
+                .None => {},
+            }
+        } else if hk == GTK_ANNOTATION {
+            let full = match st.score.annotation1 { .Some(_) => true, .None => false }
+            if full {
+                st.msg_nf("det_score", GVERB_WARNING, 0,
+                    "too many definitions of annotation found, only the first ${MAX_ANNOTATIONS} will be taken")
+            }
+            st.add_score_header(hname, val_str.clone())
+            match val_opt {
+                .Some(av) => { st.set_score_annotation(av) },
+                .None => {},
+            }
+        } else if hk == GTK_AUTHOR {
+            let has = match st.score.author { .Some(_) => true, .None => false }
+            st.gp_check_multiple("author", has)
+            st.add_score_header(hname, val_str)
+            st.score.author = val_opt.clone()
+        } else if hk == GTK_ORISCUS_ORIENTATION {
+            st.add_score_header(hname, val_str.clone())
+            st.score.legacy_oriscus_orientation = val_str == "legacy"
+        } else {
+            st.add_score_header(hname, val_str)
+        }
+    }
+
+    if idx < tokens.len() && tokens[idx].kind == GTK_END_OF_DEFINITIONS {
+        idx += 1
+        let _ = st.gabc_check_infos_integrity()
+        let v: i32 = 0
+        while v < ps.number_of_voices {
+            ps.syl_elements.push(-1)
+            v += 1
+        }
+        if !ps.got_language {
+            st.set_centering_language(mut kp, "Latin")
+        }
+    } else {
+        st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+        let v: i32 = 0
+        while v < ps.number_of_voices {
+            ps.syl_elements.push(-1)
+            v += 1
+        }
+    }
+
+    // 4. Parse syllables
+    while idx < tokens.len() && tokens[idx].kind != GTK_EOF && tokens[idx].kind != GTK_END_OF_FILE {
+        let has_text = false
+        let text_loc = tokens[idx].loc
+
+        // Look ahead: optional text characters before translation / '('
+        while idx < tokens.len() {
+            let tk = tokens[idx].kind
+            if tk == GTK_OPENING_BRACKET || tk == GTK_TRANSLATION_BEGIN || tk == GTK_TRANSLATION_CENTER_END
+                || tk == GTK_EOF || tk == GTK_END_OF_FILE {
+                break
+            }
+            // Check special HYPHEN / PROTRUDING_PUNCTUATION immediately before translation or '('
+            let next_k = if idx + 1 < tokens.len() { tokens[idx + 1].kind } else { GTK_EOF }
+            if tk == GTK_HYPHEN && (next_k == GTK_OPENING_BRACKET || next_k == GTK_TRANSLATION_BEGIN || next_k == GTK_TRANSLATION_CENTER_END) {
+                if !has_text { text_loc = tokens[idx].loc; has_text = true }
+                st.gp_add_style(mut ps, ST_VERBATIM, SB_IGNORE)
+                st.gp_add_text(mut ps, "\\GreForceHyphen")
+                st.gp_end_style(mut ps, ST_VERBATIM, SB_IGNORE)
+                idx += 1
+                break
+            }
+            if tk == GTK_PROTRUDING_PUNCTUATION && (next_k == GTK_OPENING_BRACKET || next_k == GTK_TRANSLATION_BEGIN || next_k == GTK_TRANSLATION_CENTER_END) {
+                if !has_text { text_loc = tokens[idx].loc; has_text = true }
+                st.gp_add_auto_protrusion(mut ps, tokens[idx].text.clone())
+                idx += 1
+                break
+            }
+
+            if !has_text { text_loc = tokens[idx].loc; has_text = true }
+
+            if tk == GTK_CHARACTERS {
+                st.gp_add_text(mut ps, tokens[idx].text.clone())
+                idx += 1
+            } else if tk == GTK_HYPHEN {
+                st.gp_add_text(mut ps, "-")
+                idx += 1
+            } else if tk == GTK_PROTRUDING_PUNCTUATION {
+                st.gp_add_text(mut ps, tokens[idx].text.clone())
+                idx += 1
+            } else if g_is_style_begin(tk) || g_is_style_end(tk) {
+                st.gp_apply_style_token(mut ps, tk)
+                idx += 1
+            } else if tk == GTK_ELISION_BEGIN {
+                st.gp_add_style(mut ps, ST_ELISION, SB_ELISION)
+                idx += 1
+            } else if tk == GTK_ELISION_END {
+                st.gp_end_style(mut ps, ST_ELISION, SB_ELISION)
+                idx += 1
+            } else if tk == GTK_CENTER_BEGIN {
+                if ps.center_is_determined != CENTER_NOT_DETERMINED {
+                    st.msg_nf("det_score", GVERB_WARNING, 0,
+                        "syllable already has center; ignoring additional center")
+                } else if ps.has_protrusion {
+                    st.msg_nf("det_score", GVERB_WARNING, 0,
+                        "center not allowed after protrusion; ignored")
+                } else {
+                    st.gp_add_style(mut ps, ST_FORCED_CENTER, SB_IGNORE)
+                    ps.center_is_determined = CENTER_HALF_DETERMINED
+                }
+                idx += 1
+            } else if tk == GTK_CENTER_END {
+                if ps.center_is_determined == CENTER_HALF_DETERMINED {
+                    st.gp_end_style(mut ps, ST_FORCED_CENTER, SB_IGNORE)
+                    ps.center_is_determined = CENTER_FULLY_DETERMINED
+                } else {
+                    st.msg_nf("det_score", GVERB_WARNING, 0, "not within a syllable center")
+                }
+                idx += 1
+            } else if tk == GTK_NLBA_B {
+                ps.no_linebreak_area = NLBA_BEGINNING; idx += 1
+            } else if tk == GTK_NLBA_E {
+                ps.no_linebreak_area = NLBA_END; idx += 1
+            } else if tk == GTK_EUOUAE_B {
+                ps.euouae = EUOUAE_BEGINNING; idx += 1
+            } else if tk == GTK_EUOUAE_E {
+                ps.euouae = EUOUAE_END; idx += 1
+            } else if tk == GTK_CLEAR {
+                ps.clear_syllable_text = true; idx += 1
+            } else if tk == GTK_PROTRUSION {
+                idx += 1
+                if idx + 1 < tokens.len() && tokens[idx].kind == GTK_PROTRUSION_VALUE && tokens[idx + 1].kind == GTK_PROTRUSION_END {
+                    st.gp_add_protrusion(mut ps, tokens[idx].text.clone())
+                    idx += 2
+                } else {
+                    st.gp_add_protrusion(mut ps, "d")
+                }
+            } else if tk == GTK_ALT_BEGIN {
+                idx += 1
+                if idx + 1 < tokens.len() && tokens[idx].kind == GTK_CHARACTERS && tokens[idx + 1].kind == GTK_ALT_END {
+                    ps.abovelinestext = .Some(tokens[idx].text.clone())
+                    idx += 2
+                } else {
+                    st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+                    break
+                }
+            } else {
+                st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+                idx += 1
+                break
+            }
+        }
+
+        // Optional translation
+        if idx < tokens.len() && (tokens[idx].kind == GTK_TRANSLATION_BEGIN || tokens[idx].kind == GTK_TRANSLATION_CENTER_END) {
+            if !st.gp_parse_translation(mut ps, tokens, mut idx) { break }
+        }
+
+        // Required OPENING_BRACKET + notes
+        if idx < tokens.len() && tokens[idx].kind == GTK_OPENING_BRACKET {
+            idx += 1
+            st.gp_parse_notes_group(mut ps, tokens, mut idx)?
+            if has_text {
+                st.gp_save_text(mut ps)
+                st.gp_close_syllable(mut ps, .Some(text_loc))
+            } else {
+                st.gp_close_syllable(mut ps, .None)
+            }
+        } else {
+            if idx < tokens.len() && tokens[idx].kind != GTK_END_OF_FILE && tokens[idx].kind != GTK_EOF {
+                st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+            } else if has_text {
+                // Trailing text after last syllable without notes (e.g., trailing newline space)
+                // Note: in bison, trailing whitespace after final `)` is consumed by CLOSING_BRACKET_WITH_SPACE,
+                // unless there is actual text without notes, which is a syntax error!
+                let is_only_space = false
+                let _ = is_only_space
+                st.msg_nf("gabc_score_determination_parse", GVERB_ERROR, 0, "syntax error")
+            }
+            break
+        }
+    }
+
+    // 5. Post-passes
+    if !st.score.legacy_oriscus_orientation {
+        st.gabc_determine_oriscus_orientation()
+    }
+    st.gabc_determine_punctum_inclinatum_orientation()
+    st.gabc_determine_ledger_lines()
+    st.fix_initial_keys(g_default_clef())
+    st.gp_rebuild_score_characters()
+    st.gabc_suppress_extra_custos_at_linebreak()
+    st.gabc_fix_custos_pitches()
+    st.gabc_det_notes_finish(mut ps.ns)
+
+    if !st.gabc_check_score_integrity() {
+        st.msg_nf("gabc_read_score", GVERB_ERROR, 0, "unable to determine a valid score from file")
+    }
+    st.score.digest = sha.finish()
+}

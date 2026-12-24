@@ -32,6 +32,8 @@ struct Run {
     sizes: Sizes
     /// Japanese encoding state (`jp.active == false` for plain `bibtex`).
     jp: JpMode
+    /// BibTeX8 8-bit mode (`b8.active == false` for plain `bibtex` and `upbibtex`).
+    b8: Bib8
     lex: [Class; 256]
     ends_name: [bool; 256]
     widths: [i64; 256]
@@ -90,7 +92,7 @@ struct Run {
     /// The citation the command runs for.
     entry: Option<u64> = .None
     level: i64 = 0
-    counts: [i64; 38]
+    counts: [i64; 40]
     /// The string being worked on.
     ex: Vec<u8>
     names: NameParts
@@ -110,6 +112,8 @@ pub struct Job {
     pub coder: Option<kanji.Coder> = .None
     /// 0 = off, 1 = on, 2 = read `guess_input_kanji_encoding` from kpathsea.
     pub guess_enc: i32 = 2
+    /// Set for `bibtex8`; leave `.None` for `bibtex`/`upbibtex`.
+    pub bib8: Option<Bib8Opts> = .None
 }
 
 fn default_widths() -> [i64; 256] {
@@ -118,15 +122,25 @@ fn default_widths() -> [i64; 256] {
     w
 }
 
-/// Runs BibTeX (or upBibTeX/pBibTeX when `job.coder` is `.Some`) and returns its exit status.
+/// Runs BibTeX (or upBibTeX/pBibTeX when `job.coder` is `.Some`, or BibTeX8 when `job.bib8` is `.Some`) and returns its exit status.
 pub fn run(mut k: kpath.Kpse, job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let text_limit = at_least(mut k, "ent_str_size", 100)
     let global_limit = at_least(mut k, "glob_str_size", 1000)
     let max_strings = at_least(mut k, "max_strings", 4000)
-    let max_line = at_least(mut k, "max_print_line", 60)
+    let max_line = at_least(mut k, "max_print_line", if job.bib8 is .Some(_) { 3 } else { 60 })
+    if job.bib8 is .Some(b8o) {
+        if k.value("max_print_line") is .None { max_line = 79 }
+        if b8o.big { max_strings = 10000 }
+        if b8o.huge { max_strings = 19000 }
+        if b8o.wolfgang { max_strings = 30000 }
+        if b8o.mstrings > 0 { max_strings = b8o.mstrings.to_u64() }
+        if max_strings < 4000 { max_strings = 4000 }
+    }
     let base = if job.file.ends_with(".aux") { job.file[..job.file.len() - 4].clone() } else { job.file.clone() }
 
     let jp = JpMode.off()
+    let b8 = Bib8.off()
+    let b8_csfile: Option<str> = .None
     let lex = CLASS
     let ends_name = ENDS_NAME
     let widths = default_widths()
@@ -146,31 +160,80 @@ pub fn run(mut k: kpath.Kpse, job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, s
         ends_name = jends
         widths = jw
         jp = JpMode { active: true, coder: move c, term_enc, auto_guess }
+    } else if job.bib8 is .Some(b8o) {
+        let hs = std.num.max(max_strings, 5000)
+        let hp = prime_from(hs / 20 * 17)
+        b8 = Bib8 {
+            active: true,
+            mode_7bit: b8o.mode_7bit,
+            mode_8bit: b8o.mode_8bit,
+            stats: b8o.stats,
+            trace: b8o.trace,
+            debug_flags: b8o.debug_flags,
+            hash_size: hs,
+            hash_prime: hp,
+            ent_str_size: text_limit,
+            glob_str_size: global_limit,
+            max_print_line: max_line,
+            min_crossrefs: job.min_refs,
+        }
+        b8_csfile = if b8o.csfile is .Some(cs) { .Some(cs.clone()) } else { .None }
+        ends_name = bib8_ends_name()
+        widths = bib8_widths()
     }
 
-    let .Some(top_raw) = open_plain("$base.aux") else { return no_file("$base.aux") }
+    let .Some(top_raw) = open_plain("$base.aux") else {
+        if b8.active {
+            std.sys.Stdio.write_out("I couldn't open file name `$base.aux'\n(That was a fatal error)\n") catch { _ => {} }
+            return 3
+        }
+        return no_file("$base.aux")
+    }
     let top_fd: u32 = if jp.active { jp.alloc_fd() } else { 0 }
-    let .Some(log_path) = create(mut k, "$base.blg") else { return no_file("$base.blg") }
+    let .Some(log_path) = create(mut k, "$base.blg") else {
+        if b8.active {
+            std.sys.Stdio.write_out("open_op_file: error opening `$base.blg'\nI couldn't open file name `$base.blg'\n(That was a fatal error)\n") catch { _ => {} }
+            return 3
+        }
+        return no_file("$base.blg")
+    }
     if jp.active { let _ = jp.alloc_fd() }
-    let .Some(bbl_path) = create(mut k, "$base.bbl") else { return no_file("$base.bbl") }
+    let .Some(bbl_path) = create(mut k, "$base.bbl") else {
+        if b8.active {
+            std.sys.Stdio.write_out("open_op_file: error opening `$base.bbl'\nI couldn't open file name `$base.bbl'\n(That was a fatal error)\n") catch { _ => {} }
+            return 3
+        }
+        return no_file("$base.bbl")
+    }
     if jp.active { let _ = jp.alloc_fd() }
     let top = if jp.active { jp.decode_file(move top_raw, top_fd) } else { move top_raw }
 
     let hash_size = std.num.max(max_strings, 5000)
     let is_jp = jp.active
+    let is_b8 = b8.active
+    let pool = Pool.new(max_strings, hash_size)
+    if is_b8 { pool.enable_b8_hash(hash_size, b8.hash_prime) }
+    let sizes = Sizes {}
+    if is_b8 { sizes.texts = 0 }
     let r = Run {
-        tell: Tell { out: [], log: [], log_path, jp: is_jp }
-        pool: Pool.new(max_strings, hash_size)
-        sizes: Sizes {}
+        tell: Tell { out: [], log: [], log_path, jp: is_jp, b8: is_b8 }
+        pool: move pool
+        sizes: move sizes
         jp: move jp
+        b8: move b8
         lex, ends_name, widths
         min_refs: job.min_refs
         src: Source { text: [] }
         aux_names: [], bib_names: [], bibs: [], bib_fds: [], lines: Lines { long: [] }
         cites: [], wanted: [], fields: [], ints: [], texts: [], text_bytes: [], globals: [], order: [], preambles: []
-        code: [], stack: [], counts: [0; 38], ex: [], line: [], bbl: []
+        code: [], stack: [], counts: [0; 40], ex: [], line: [], bbl: []
         names: NameParts { text: [], tokens: [], seps: [] }
         max_line, text_limit, global_limit
+    }
+    if r.b8.active {
+        r.tell.note("This is 8-bit Big BibTeX version 0.99d-x4.03 (TeX Live 2026)\nImplementation:  C for Unix\nRelease version: 4.03 (25 jan 2026)\n\n")
+        r.lex = r.b8.init_csf(mut k, mut r.tell, b8_csfile)
+        if r.b8.stats { r.b8.report_capacity(mut r.tell, max_strings, r.sizes, 0) }
     }
     r.go(mut k, move top, top_fd, base, job.terse, hash_size) catch { _ => {} }
     if r.jp.active {
@@ -181,7 +244,11 @@ pub fn run(mut k: kpath.Kpse, job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, s
     }
     r.finish()
     r.flush_all()
-    match r.tell.history { .Failed => 2, .Fatal => 3, _ => 0 }
+    if r.b8.active {
+        match r.tell.history { .Clean => 0, .Warned => 1, .Failed => 2, .Fatal => 3 }
+    } else {
+        match r.tell.history { .Failed => 2, .Fatal => 3, _ => 0 }
+    }
 }
 
 fn Run.flush_all(mut r: Run) needs { std.sys.Fs, std.sys.Stdio } {
@@ -192,6 +259,10 @@ fn Run.flush_all(mut r: Run) needs { std.sys.Fs, std.sys.Stdio } {
         }
         r.tell.flush_encoded(mut r.jp.coder, r.jp.term_enc)
     } else {
+        if r.b8.active && !r.b8.err.is_empty() {
+            std.sys.Stdio.write_err_bytes(r.b8.err) catch { _ => {} }
+            r.b8.err.clear()
+        }
         r.tell.flush()
     }
 }
@@ -237,10 +308,11 @@ fn Run.go(mut r: Run, mut k: kpath.Kpse, move top: Vec<u8>, top_fd: u32, base: s
     r.aux_names.push(r.pool.text(r.pool.add(mut r.tell, "$base.aux", .AuxFile)?.0))
     if r.jp.active {
         r.progress(terse, "This is upBibTeX, Version 0.99e-j0.36-u2.02 (${r.jp.coder.label()}) (TeX Live 2026)\n")
-    } else {
+        r.tell.note("Capacity: max_strings=${r.pool.max_strings}, hash_size=$hash_size, hash_prime=${prime_from(hash_size / 20 * 17)}\n")
+    } else if !r.b8.active {
         r.progress(terse, BANNER)
+        r.tell.note("Capacity: max_strings=${r.pool.max_strings}, hash_size=$hash_size, hash_prime=${prime_from(hash_size / 20 * 17)}\n")
     }
-    r.tell.note("Capacity: max_strings=${r.pool.max_strings}, hash_size=$hash_size, hash_prime=${prime_from(hash_size / 20 * 17)}\n")
     r.progress(terse, "The top-level auxiliary file: $base.aux\n")
     r.read_aux(mut k, move top, top_fd, base, terse)?
     if r.style == 0 { return }
@@ -273,12 +345,26 @@ fn Run.finish(mut r: Run) {
     if r.reading { r.tell.say("Aborted at line "); r.say_place() }
     let t = "            "
     let n = r.cited
-    r.tell.note("You've used $n ${if n == 1 { "entry" } else { "entries" }},\n$t${r.code.len()} wiz_defined-function locations,\n")
-    let n_bi: u64 = if r.jp.active { 38 } else { 37 }
-    let calls: i64 = 0
-    for i in 0u64..n_bi { calls += r.counts[i] }
-    r.tell.note("$t${r.pool.next} strings with ${r.pool.end} characters,\nand the built_in function-call counts, $calls in all, are:\n")
-    for i in 0u64..n_bi { r.tell.note("${BUILT_INS[i].0} -- ${r.counts[i]}\n") }
+    if r.b8.active {
+        if r.b8.stats {
+            r.tell.note("You've used $n ${if n == 1 { "entry" } else { "entries" }},\n$t${r.code.len()} wiz_defined-function locations,\n")
+            let calls: i64 = 0
+            for i in 0u64..37 { calls += r.counts[i] }
+            calls += r.counts[38] + r.counts[39]
+            r.tell.note("$t${r.pool.next} strings with ${r.pool.end} characters,\nand the built_in function-call counts, $calls in all, are:\n")
+            for i in 0u64..37 { r.tell.note("${BUILT_INS[i].0} -- ${r.counts[i]}\n") }
+            r.tell.note("${BUILT_INS[38].0} -- ${r.counts[38]}\n")
+            r.tell.note("${BUILT_INS[39].0} -- ${r.counts[39]}\n")
+        }
+        r.b8.report_memory(mut r.tell, r.cited, r.b8.field_ptr, r.pool.b8_hash_used, r.pool.next.to_u64(), r.pool.end, r.pool.bytes.len(), r.code.len(), r.sizes, r.pool.max_strings)
+    } else {
+        r.tell.note("You've used $n ${if n == 1 { "entry" } else { "entries" }},\n$t${r.code.len()} wiz_defined-function locations,\n")
+        let n_bi: u64 = if r.jp.active { 38 } else { 37 }
+        let calls: i64 = 0
+        for i in 0u64..n_bi { calls += r.counts[i] }
+        r.tell.note("$t${r.pool.next} strings with ${r.pool.end} characters,\nand the built_in function-call counts, $calls in all, are:\n")
+        for i in 0u64..n_bi { r.tell.note("${BUILT_INS[i].0} -- ${r.counts[i]}\n") }
+    }
     let n = r.tell.count
     match r.tell.history {
         .Clean => {}
@@ -299,5 +385,13 @@ fn Run.say_word(mut r: Run) { r.tell.say(r.src.word()) }
 @inline fn Run.is_letter(r: Run, c: u8) -> bool { r.lex[c.to_u64()] is .Letter }
 
 fn Run.lower_buf(r: Run, mut buf: Vec<u8>, from: u64, to: u64) {
-    if r.jp.active { jp_lower(mut buf, from, to, r.jp.coder.inner) } else { lower(mut buf, from, to) }
+    if r.jp.active { jp_lower(mut buf, from, to, r.jp.coder.inner) }
+    else if r.b8.active { r.b8.lower(mut buf, from, to) }
+    else { lower(mut buf, from, to) }
+}
+
+fn Run.lower_src_word(mut r: Run) {
+    if r.jp.active { jp_lower(mut r.src.text, r.src.token, r.src.at, r.jp.coder.inner) }
+    else if r.b8.active { r.b8.lower(mut r.src.text, r.src.token, r.src.at) }
+    else { lower(mut r.src.text, r.src.token, r.src.at) }
 }
