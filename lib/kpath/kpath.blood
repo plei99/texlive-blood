@@ -1,0 +1,657 @@
+/// Finds TeX's files the way kpathsea does: `texmf.cnf`, environment variables, `ls-R` databases
+/// and directory searches.
+namespace kpath
+
+/// Where to look for files of one kind.
+pub struct Path {
+    kind: Format
+    /// Fully expanded.
+    pub full: str
+    /// As it was set, before defaults were filled in.
+    pub raw: str
+    pub from: str
+}
+
+@derive(Copy, Eq) enum Config { Unread, Reading, Read }
+
+pub struct Kpse {
+    /// The name `texmf.cnf` settings such as `openout_any.bibtex` refer to.
+    pub program: str
+    /// The name the program was started as, for messages.
+    pub invoked: str
+    set: Map<str, str>
+    config: Config = .Unread
+    cnf: Map<str, str>
+    indexes: Vec<Index>
+    aliases: Vec<(str, str)>
+    paths: Vec<Path>
+    listed: Map<str, Vec<str>>
+    expanding: Vec<str>
+    fonts: Option<Map<str, Vec<str>>> = .None
+    /// The font drivers' variable prefix: `DVIPS` makes `DVIPSFONTS` override the font paths.
+    pub driver: str = ""
+    makers: Vec<(Format, bool)>
+    missing: Option<str> = .None
+}
+
+const CNF_PLACES: str = "{$$SELFAUTOLOC,$$SELFAUTOLOC/share/texmf-local/web2c,$$SELFAUTOLOC/share/texmf-dist/web2c,$$SELFAUTOLOC/share/texmf/web2c,$$SELFAUTOLOC/texmf-local/web2c,$$SELFAUTOLOC/texmf-dist/web2c,$$SELFAUTOLOC/texmf/web2c,$$SELFAUTODIR,$$SELFAUTODIR/share/texmf-local/web2c,$$SELFAUTODIR/share/texmf-dist/web2c,$$SELFAUTODIR/share/texmf/web2c,$$SELFAUTODIR/texmf-local/web2c,$$SELFAUTODIR/texmf-dist/web2c,$$SELFAUTODIR/texmf/web2c,$$SELFAUTOGRANDPARENT/texmf-local/web2c,$$SELFAUTOPARENT,$$SELFAUTOPARENT/share/texmf-local/web2c,$$SELFAUTOPARENT/share/texmf-dist/web2c,$$SELFAUTOPARENT/share/texmf/web2c,$$SELFAUTOPARENT/texmf-local/web2c,$$SELFAUTOPARENT/texmf-dist/web2c,$$SELFAUTOPARENT/texmf/web2c}"
+
+pub fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("warning: $text.") }
+
+fn words(line: str) -> Vec<str> { [w.clone() for w in line.replace("\t", " ").split(" ") if !w.is_empty()] }
+
+fn parent(path: str) -> str {
+    let d: [u8] = path
+    match std.bytes.rfind_byte(d, '/') {
+        .Some(0) => "/"
+        .Some(i) => path[..i].clone()
+        .None => "."
+    }
+}
+
+/// `argv0` is the command as typed; `program` the name to look settings up under.
+pub fn Kpse.new(argv0: str, program: str) -> Kpse needs { std.sys.Fs, std.sys.Env } {
+    let me = argv0.clone()
+    if !argv0.contains("/") {
+        me = "./$argv0"
+        for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+            let at = if dir.is_empty() { "./$argv0" } else { "$dir/$argv0" }
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at)) catch { _ => continue }
+            if st.kind is .File && st.mode & 0o111 != 0 { me = move at; break }
+        }
+    }
+    let set: Map<str, str> = Map.new()
+    let dir = parent(std.sys.Fs.resolve(me) ?? me)
+    for name in ["SELFAUTOLOC", "SELFAUTODIR", "SELFAUTOPARENT", "SELFAUTOGRANDPARENT"] {
+        let up = parent(dir)
+        set.insert(name.clone(), move dir)
+        dir = move up
+    }
+    set.insert("progname", program.clone())
+    Kpse {
+        program: program.clone(), invoked: argv0.clone(), set, cnf: Map.new(), indexes: [], aliases: [],
+        paths: [], listed: Map.new(), expanding: [], makers: []
+    }
+}
+
+/// Sets a variable for this run, ahead of the environment.
+pub fn Kpse.put(mut k: Kpse, name: str, value: str) { k.set.insert(name.clone(), value.clone()) }
+
+fn Kpse.env(k: Kpse, name: str) -> Option<str> needs { std.sys.Env } {
+    let v = k.set.get_cloned(name) ?? (std.sys.Env.var(name) ?? "")
+    if v.is_empty() { .None } else { .Some(move v) }
+}
+
+/// The environment's value for `name`, one meant for this program before a general one.
+fn Kpse.env_for(k: Kpse, name: str, dotted: bool) -> Option<str> needs { std.sys.Env } {
+    if dotted { if k.env("$name.${k.program}") is .Some(v) { return .Some(v) } }
+    if k.env("${name}_${k.program}") is .Some(v) { return .Some(v) }
+    k.env(name)
+}
+
+/// `texmf.cnf`'s value for `name`, unexpanded.
+pub fn Kpse.cnf_value(mut k: Kpse, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if k.config is .Reading { return .None }
+    if k.config is .Unread {
+        k.config = .Reading
+        let path = k.path_of(.Cnf)
+        let files = k.search(path, ["texmf.cnf"], true, true)
+        for f in files { k.read_cnf(f) }
+        if files.is_empty() && !((std.sys.Env.var("KPATHSEA_WARNING") ?? "") == "0") {
+            warn("kpathsea: configuration file texmf.cnf not found in these directories: $path")
+        }
+        k.config = .Read
+        k.read_databases()
+    }
+    if k.cnf.get_cloned("$name.${k.program}") is .Some(v) { return .Some(v) }
+    k.cnf.get_cloned(name)
+}
+
+fn Kpse.read_cnf(mut k: Kpse, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read(path) catch { _ => return }
+    let d: [u8] = text
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < d.len() {
+        let line: Vec<u8> = []
+        loop {
+            let from = at
+            let to = if at < d.len() { std.bytes.next_line(d, mut at) } else { at }
+            number += 1
+            line.push_bytes(d[from..to])
+            while line.len() > 0 && std.bytes.is_space(line[line.len() - 1]) { line.truncate(line.len() - 1) }
+            if line.len() == 0 || line[line.len() - 1] != '\\' { break }
+            line.truncate(line.len() - 1)
+            if at >= d.len() { warn("$path:$number: (kpathsea) Last line of file ends with \\"); break }
+        }
+        let bad = k.cnf_line(line)
+        if !bad.is_empty() {
+            let shown = std.text.from_utf8_lossy(line)
+            warn("$path:$number: (kpathsea) $bad on line: $shown")
+        }
+    }
+}
+
+/// Takes a `texmf.cnf` line that goes before the files' own, and before the environment.
+pub fn Kpse.override_line(mut k: Kpse, line: str) needs { std.sys.Stdio } {
+    let kept: Map<str, str> = std.mem.replace(mut k.cnf, Map.new())
+    let bad = k.cnf_line(line)
+    if !bad.is_empty() { warn("kpathsea: $bad in cnf line: $line") }
+    k.cnf.for_each { n, v => k.set.insert(n.clone(), v.clone()) }
+    k.cnf = move kept
+}
+
+/// Takes in one setting and says what is wrong with it, if anything.
+pub fn Kpse.cnf_line(mut k: Kpse, line: [u8]) -> str {
+    let l = std.bytes.trim_ascii_start(line)
+    if l.len() == 0 || l[0] == '%' || l[0] == '#' { return "" }
+    // A comment starts at a % or # with a space before it.
+    let end = l.len()
+    let i = l.len() - 1
+    while i > 0 {
+        if l[i] == '%' || l[i] == '#' {
+            while i > 0 && std.bytes.is_space(l[i - 1]) { i -= 1; end = i }
+        }
+        if i > 0 { i -= 1 }
+    }
+    l = l[..end]
+    let n: u64 = 0
+    while n < l.len() && !std.bytes.is_space(l[n]) && l[n] != '=' && l[n] != '.' { n += 1 }
+    if n == 0 { return "No cnf variable name" }
+    let name = std.text.from_utf8_lossy(l[..n])
+    l = std.bytes.trim_ascii_start(l[n..])
+    if l.len() > 0 && l[0] == '.' {
+        l = std.bytes.trim_ascii_start(l[1..])
+        n = 0
+        while n < l.len() && !std.bytes.is_space(l[n]) && l[n] != '=' {
+            let c = l[n]
+            if c == '$' || c == '{' || c == '}' || c == ':' || c == ';' {
+                let shown = std.text.from_utf8_lossy(l[n..n + 1])
+                return "Unlikely character $shown in program name"
+            }
+            n += 1
+        }
+        if n == 0 { return "Empty program name qualifier" }
+        let program = std.text.from_utf8_lossy(l[..n])
+        name = "$name.$program"
+        l = std.bytes.trim_ascii_start(l[n..])
+    }
+    if l.len() > 0 && l[0] == '=' { l = l[1..] }
+    l = std.bytes.trim_ascii(l)
+    if l.len() == 0 { return "No cnf value" }
+    let value = std.text.from_utf8_lossy(l).replace(";", ":")
+    if !k.cnf.contains(name) { k.cnf.insert(move name, move value) }
+    ""
+}
+
+fn Kpse.read_databases(mut k: Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let path = k.path_of(.Db)
+    for file in k.search(path, ["ls-R"], true, true) {
+        let text = std.sys.Fs.read(file) catch { _ => continue }
+        let x = Index.build(file[..file.len() - 4].clone(), move text)
+        if x.entries.is_empty() {
+            warn("kpathsea: $file: No usable entries in ls-R")
+            warn("kpathsea: See the manual for how to generate ls-R")
+        } else {
+            k.indexes.push(move x)
+        }
+    }
+    for file in k.search(path, ["aliases"], true, true) {
+        let text = std.sys.Fs.read(file) catch { _ => continue }
+        for line in std.text.from_utf8_lossy(text).lines() {
+            if line.starts_with("%") || line.starts_with("#") { continue }
+            let words = words(line)
+            if words.len() > 1 { k.aliases.push((words[1].clone(), words[0].clone())) }
+        }
+    }
+}
+
+/// The value of the variable `name` for this program, expanded.
+pub fn Kpse.value(mut k: Kpse, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let v = k.env_for(name, true)
+    if v is .None { v = k.cnf_value(name) }
+    let .Some(raw) = v else { return .None }
+    .Some(k.expand(raw))
+}
+
+/// Whether the switch `name` is on: set to anything not starting with `f` or `0`.
+pub fn Kpse.flag(mut k: Kpse, name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let v = k.value(name) ?? ""
+    !v.is_empty() && !v.starts_with("f") && !v.starts_with("0")
+}
+
+/// The whole number `text` starts with, or 0.
+pub fn number_in(text: str) -> i64 {
+    let d = std.bytes.trim_ascii_start(text)
+    let n: i64 = 0
+    let i: u64 = if d.len() > 0 && (d[0] == '-' || d[0] == '+') { 1 } else { 0 }
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' && n < 1_000_000_000 { n = n * 10 + (d[i] - '0').to_i64(); i += 1 }
+    if d.len() > 0 && d[0] == '-' { -n } else { n }
+}
+
+/// A whole number set in `texmf.cnf` or the environment.
+pub fn Kpse.number(mut k: Kpse, name: str, default: i64) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let .Some(text) = k.value(name) else { return default }
+    let n = number_in(text)
+    if n < 0 || (n == 0 && default > 0) {
+        std.sys.Stdio.eprintln("${k.invoked}: Bad value ($n) in environment or texmf.cnf for $name, keeping $default.")
+        return default
+    }
+    n
+}
+
+fn word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+
+/// `text` with its variables and leading `~` filled in.
+pub fn Kpse.expand(mut k: Kpse, text: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    tilde(k.expand_vars(text))
+}
+
+/// `text` with its variables filled in.
+pub fn Kpse.expand_vars(mut k: Kpse, text: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if !text.contains("$$") { return text.clone() }
+    let d: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '$' { out.push_byte(d[i]); i += 1; continue }
+        i += 1
+        let from = i
+        if i < d.len() && word(d[i]) {
+            while i < d.len() && word(d[i]) { i += 1 }
+            if !k.push_var(text[from..i].clone(), mut out) { out.push_str(text[from - 1..i]) }
+        } else if i < d.len() && d[i] == '{' {
+            while i < d.len() && d[i] != '}' { i += 1 }
+            if i == d.len() {
+                warn("kpathsea: $text: No matching } for $${")
+            } else {
+                let _ = k.push_var(text[from + 1..i].clone(), mut out)
+                i += 1
+            }
+        } else {
+            let next = if i < d.len() { std.text.from_utf8_lossy(d[i..i + 1]) } else { "" }
+            warn("kpathsea: $text: Unrecognized variable construct `$$$next'")
+            out.push_str("$$$next")
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn Kpse.push_var(mut k: Kpse, name: str, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    for busy in k.expanding {
+        if busy == name { warn("kpathsea: variable `$name' references itself (eventually)"); return false }
+    }
+    let v = k.env_for(name, false)
+    if v is .None { v = k.cnf_value(name) }
+    let .Some(raw) = v else { return false }
+    k.expanding.push(name.clone())
+    out.push_str(k.expand(raw))
+    k.expanding.truncate(k.expanding.len() - 1)
+    true
+}
+
+fn tilde(text: str) -> str needs { std.sys.Env, host.Darwin } {
+    let at: u64 = if text.starts_with("!!") { 2 } else { 0 }
+    if !text[at..].starts_with("~") { return text.clone() }
+    let end = at + 1
+    while end < text.len() && text.byte(end) != '/' { end += 1 }
+    let user = text[at + 1..end]
+    let home = if user.is_empty() { std.sys.Env.var("HOME") ?? "." } else { host.home_of(user) ?? "." }
+    if home.starts_with("//") { home = home[1..].clone() }
+    if home.ends_with("/") && end < text.len() { end += 1 }
+    "${text[..at]}$home${text[end..]}"
+}
+
+/// `path` cut at the colons outside braces.
+pub fn elements(path: str) -> Vec<str> {
+    let d: [u8] = path
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let from: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == '{' { depth += 1 } else if d[i] == '}' { depth -= 1 }
+        if d[i] == ':' && depth == 0 { out.push(path[from..i].clone()); from = i + 1 }
+    }
+    out.push(path[from..].clone())
+    out
+}
+
+fn add_all(mut to: Vec<str>, heads: Vec<str>, tail: str) {
+    for h in heads { to.push("$h$tail") }
+}
+
+/// The alternatives in `d[at..]`, up to an unmatched `}` or the end.
+fn braces(text: str, mut at: u64) -> Vec<str> needs { std.sys.Stdio } {
+    let d: [u8] = text
+    let done: Vec<str> = []
+    let part: Vec<str> = [""]
+    let from = at
+    while at < d.len() && d[at] != '}' {
+        if d[at] == ',' || d[at] == ':' {
+            add_all(mut done, part, text[from..at])
+            part = [""]
+            from = at + 1
+        } else if d[at] == '{' {
+            let heads: Vec<str> = []
+            add_all(mut heads, part, text[from..at])
+            at += 1
+            let inner = braces(text, mut at)
+            part = []
+            for t in inner { for h in heads { part.push("$h$t") } }
+            if at >= d.len() { warn("kpathsea: $text: Unmatched {"); return part }
+            from = at + 1
+        } else if d[at] == '$' && at + 1 < d.len() && d[at + 1] == '{' {
+            while at + 1 < d.len() && d[at] != '}' { at += 1 }
+        }
+        at += 1
+    }
+    add_all(mut done, part, text[from..at])
+    done
+}
+
+fn Kpse.expand_element(mut k: Kpse, elt: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let at: u64 = 0
+    let out: Vec<str> = []
+    for x in braces(elt, mut at) {
+        let y = k.expand(x)
+        if y == x { out.push(move y) } else { for z in k.expand_element(y) { out.push(z.clone()) } }
+    }
+    out
+}
+
+/// `path` with variables, braces and `~` expanded, still a colon-separated list.
+pub fn Kpse.expand_braces(mut k: Kpse, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let all: Vec<str> = []
+    for elt in elements(k.expand_vars(path)) { for x in k.expand_element(elt) { all.push(x.clone()) } }
+    let joined = std.text.join(all, ":")
+    let .Some(dot) = std.sys.Env.var("KPSE_DOT") else { return joined }
+    let moved: Vec<str> = []
+    for e in elements(joined) {
+        if e.starts_with("/") || e.starts_with("!!") { moved.push(e.clone()) }
+        else if e == "." { moved.push(dot.clone()) }
+        else if e.starts_with("./") { moved.push("$dot${e[1..]}") }
+        else if !e.is_empty() { moved.push("$dot/$e") }
+    }
+    std.text.join(moved, ":")
+}
+
+/// Puts `fallback` where `path` has a leading, trailing or doubled colon.
+fn with_default(path: str, fallback: str) -> str {
+    if path.is_empty() || path == ":" { return fallback.clone() }
+    if path.starts_with(":") { return "$fallback$path" }
+    if path.ends_with(":") { return "$path$fallback" }
+    let i = path.find("::") catch { _ => return path.clone() }
+    "${path[..i + 1]}$fallback${path[i + 1..]}"
+}
+
+pub fn upper(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { if b[i] >= 'a' && b[i] <= 'z' { b[i] -= 32 } }
+    std.text.from_utf8_lossy(b)
+}
+
+/// The search path for `kind`, fully expanded.
+pub fn Kpse.path_of(mut k: Kpse, kind: Format) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    k.path_info(kind).full
+}
+
+pub fn Kpse.path_info(mut k: Kpse, kind: Format) -> Path needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    for p in k.paths { if p.kind == kind { return p.clone() } }
+    let vars = kind.kind().vars
+    let path = "/nonesuch"
+    if kind is .Cnf { path = CNF_PLACES }
+    if kind is .TroffFont { path = "/usr{/local,}/share/groff/{current/font,site-font}/devps" }
+    if kind is .Clua { path = "$$TEXMFDOTDIR:$$SELFAUTOLOC/lib/{$$progname,$$engine,}/lua//" }
+    if kind is .ProgramText | .ProgramBinary {
+        path = ".:$$TEXMF/${k.program}//"
+        vars = "${upper(k.program)}INPUTS"
+    }
+    let raw = path.clone()
+    let from = "compile-time paths.h"
+    let from_env: Option<str> = .None
+    let from_cnf: Option<str> = .None
+    let env_name = ""
+    for v in vars.split(" ") {
+        for name in ["$v.${k.program}", "${v}_${k.program}", v.clone()] {
+            if from_env is .None { from_env = k.env(name); env_name = name.clone() }
+        }
+        if from_cnf is .None && !(kind is .Cnf) { from_cnf = k.cnf_value(v) }
+        if from_env is .Some(_) && from_cnf is .Some(_) { break }
+    }
+    if from_cnf is .Some(p) { path = with_default(p, path); raw = p.clone(); from = "texmf.cnf" }
+    if from_env is .Some(p) { raw = p.replace(";", ":"); path = with_default(raw, path); from = "$env_name environment variable" }
+    let own = if k.driver.is_empty() { "" } else if kind is .Pk | .Gf | .AnyGlyph | .Tfm { "${k.driver}FONTS" } else if kind is .TexPsHeader { "${k.driver}HEADERS" } else { "" }
+    if !own.is_empty() {
+        if std.sys.Env.var(own) is .Some(p) { path = with_default(p, path); raw = p.clone(); from = "application override variable" }
+    }
+    let full = k.expand_braces(path)
+    if kind is .Db { full = std.text.join([(if e.starts_with("!!") { e[2..].clone() } else { e.clone() }) for e in elements(full)], ":") }
+    let info = Path { kind, full, raw, from }
+    k.paths.push(info.clone())
+    info
+}
+
+/// `/x`, and with `dotted` also `./x` and `../x`.
+pub fn absolute(name: str, dotted: bool) -> bool {
+    name.starts_with("/") || (dotted && (name.starts_with("./") || name.starts_with("../")))
+}
+
+/// Whether `path` is a file that may be read. Complains about one that is there but may not.
+pub fn readable(path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let denied = false
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if st.kind is .Dir { return false }
+        if st.mode & 0o4 != 0 || host.may_read(path) { return true }
+        denied = true
+    } catch { e => denied = e.kind is .Denied }
+    if denied && !hushed("readable") { std.sys.Stdio.eprintln("$path: Permission denied") }
+    false
+}
+
+/// Whether `TEX_HUSH` turns off messages about `what`.
+pub fn hushed(what: str) -> bool needs { std.sys.Env } {
+    for h in (std.sys.Env.var("TEX_HUSH") ?? "").split(":") { if h == "all" || h == what { return true } }
+    false
+}
+
+/// The file `path` names when the case of its last part is ignored.
+fn casefold(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let dir = parent(path)
+    let want = if std.bytes.rfind_byte(path, '/') is .Some(i) { ascii_lower(path[i + 1..]) } else { ascii_lower(path) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .None }
+    for e in entries {
+        if e.name.len() != want.len() || ascii_lower(e.name) != want { continue }
+        let at = "$dir/${e.name}"
+        if readable(at) { return .Some(move at) }
+    }
+    .None
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    st.kind is .Dir
+}
+
+/// Leading slashes made one, so that a stray pair doesn't search the whole disk.
+fn normal(move elt: str) -> str {
+    let i: u64 = 0
+    while i < elt.len() && elt.byte(i) == '/' { i += 1 }
+    if i > 1 { elt[i - 1..].clone() } else { move elt }
+}
+
+/// Adds the directories `elt[start..]` names on disk below `elt[..start]`, following `//`.
+fn walk(elt: str, start: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let i = start
+    while i + 1 < elt.len() && !(elt.byte(i) == '/' && elt.byte(i + 1) == '/') { i += 1 }
+    if i + 1 >= elt.len() {
+        if is_dir(elt) { out.push(if elt.ends_with("/") { elt.clone() } else { "$elt/" }) }
+        return
+    }
+    let post = i + 1
+    while post < elt.len() && elt.byte(post) == '/' { post += 1 }
+    below(elt[..i + 1].clone(), elt[post..].clone(), mut out)
+}
+
+fn below(dir: str, post: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    if post.is_empty() { out.push(dir.clone()) } else { walk("$dir$post", dir.len(), mut out) }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let sub = "$dir${e.name}"
+        if is_dir(sub) { below("$sub/", post, mut out) }
+    }
+}
+
+/// Files called any of `names` along `path`: all of them, or the first. `insist` looks on disk
+/// even where a database already says no.
+fn Kpse.search(mut k: Kpse, path: str, names: Vec<str>, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let found: Vec<str> = []
+    let relative: Vec<str> = []
+    for n in names {
+        if !absolute(n, true) { relative.push(n.clone()); continue }
+        let hit = if readable(n) { Option.Some(n.clone()) } else if k.flag("texmf_casefold_search") { casefold(n) } else { Option<str>.None }
+        if hit is .Some(f) { found.push(f.clone()); if !all { return found } }
+    }
+    if relative.is_empty() { return found }
+    for whole in elements(path) {
+        let disk = !whole.starts_with("!!")
+        let elt = normal(if disk { whole.clone() } else { whole[2..].clone() })
+        let listed = false
+        let before = found.len()
+        for x in k.indexes {
+            if !elt.starts_with(x.root) { continue }
+            listed = true
+        }
+        if listed {
+            for n in relative { k.look_up(n, elt, all, mut found); if !all && found.len() > before { return found } }
+        }
+        if disk && !elt.is_empty() && (!listed || (insist && found.len() == before)) {
+            if !k.listed.contains(elt) {
+                let dirs: Vec<str> = []
+                walk(elt, 0, mut dirs)
+                k.listed.insert(elt.clone(), move dirs)
+            }
+            if k.listed.get_view(elt) is .Some(dirs) {
+                for i in 0..dirs.len() { for n in relative {
+                    let at = "${dirs[i]}$n"
+                    if readable(at) { if !found.contains(at) { found.push(move at) }; if !all { return found } }
+                } }
+            }
+            if found.len() == before && k.flag("texmf_casefold_search") {
+                let dirs = k.listed.get_cloned(elt) ?? []
+                for d in dirs { for n in relative {
+                    let .Some(at) = casefold("$d$n") else { continue }
+                    if !found.contains(at) { found.push(move at) }
+                    if !all { return found }
+                } }
+            }
+        }
+    }
+    found
+}
+
+/// Database hits for `name` under `elt` that exist on disk.
+fn Kpse.look_up(k: Kpse, name: str, elt: str, all: bool, mut found: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let base = name
+    let under = elt.clone()
+    if std.bytes.rfind_byte(name, '/') is .Some(i) {
+        if i > 0 { base = name[i + 1..]; under = "$elt/${name[..i]}" }
+    }
+    let tries: Vec<str> = [base.clone()]
+    for a in k.aliases { if a.0 == base { tries.push(a.1.clone()) } }
+    for t in tries {
+        let hits: Vec<str> = []
+        for x in k.indexes { x.find(t, under, mut hits) }
+        for h in hits {
+            if readable(h) { if !found.contains(h) { found.push(h.clone()) }; if !all { return } }
+        }
+    }
+}
+
+/// Files called `name` along `path`: all of them, or the first.
+pub fn Kpse.search_path(mut k: Kpse, path: str, name: str, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let full = k.expand(name)
+    k.search(path, [full], insist, all)
+}
+
+/// The directories on disk that `path` names, without the marks that limit a search.
+pub fn Kpse.expand_path(mut k: Kpse, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let all: Vec<str> = []
+    for e in elements(k.expand_braces(path)) {
+        let elt = normal(if e.starts_with("!!") { e[2..].clone() } else { e.clone() })
+        let dirs: Vec<str> = []
+        if !elt.is_empty() { walk(elt, 0, mut dirs) }
+        for d in dirs { all.push(if d.len() > 1 { d[..d.len() - 1].clone() } else { d.clone() }) }
+    }
+    std.text.join(all, ":")
+}
+
+/// Every file of `kind` that `name` may mean, or only the first.
+pub fn Kpse.find_all(mut k: Kpse, name: str, kind: Format, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let path = k.path_of(kind)
+    let base = k.expand(name)
+    let about = kind.kind()
+    let suffixes = [s.clone() for s in about.suffixes.split(" ") if !s.is_empty()]
+    let low = ascii_lower(base)
+    let has_own = false
+    for s in suffixes { if low.ends_with(ascii_lower(s)) { has_own = true } }
+    for s in about.alt.split(" ") { if !s.is_empty() && low.ends_with(s) { has_own = true } }
+    let names: Vec<str> = []
+    if !has_own { for s in suffixes { names.push("$base$s") } }
+    if has_own || !about.suffix_only {
+        let dot = std.bytes.rfind_byte(base, '.') ?? 0
+        let slash = std.bytes.rfind_byte(base, '/') ?? 0
+        let has_any = base.contains(".") && dot >= slash
+        if has_any && !k.flag("try_std_extension_first") { names = [base.clone()]; for s in suffixes { if !has_own { names.push("$base$s") } } } else { names.push(base.clone()) }
+    }
+    let r = k.search(path, names, false, all)
+    if r.is_empty() && insist { r = k.search(path, names, true, all) }
+    if r.is_empty() && insist { if k.make(kind, base) is .Some(f) { r.push(f.clone()) } }
+    r
+}
+
+pub fn Kpse.find(mut k: Kpse, name: str, kind: Format, insist: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let r = k.find_all(name, kind, insist, false)
+    if r.is_empty() { .None } else { .Some(r[0].clone()) }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { if b[i] >= 'A' && b[i] <= 'Z' { b[i] += 32 } }
+    std.text.from_utf8_lossy(b)
+}
+
+fn inside(name: str, dir: Option<str>) -> bool {
+    let .Some(d) = dir else { return false }
+    !d.is_empty() && name.starts_with(d) && (name.len() == d.len() || name.byte(d.len()) == '/')
+}
+
+/// Whether `openout_any` lets this program write `name`; says why not on standard error.
+pub fn Kpse.may_write(mut k: Kpse, name: str, extended: bool, silent: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let rule = k.value("openout_any") ?? "p"
+    if rule.starts_with("a") || rule.starts_with("y") || rule.starts_with("1") { return true }
+    if k.write_allowed(name, rule, extended) { return true }
+    if !silent {
+        let how = if extended { "" } else { "no " }
+        std.sys.Stdio.eprintln("\n${k.invoked}: Not writing to $name (openout_any = $rule; ${how}extended check).")
+    }
+    false
+}
+
+fn Kpse.write_allowed(mut k: Kpse, name: str, rule: str, extended: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let full = k.expand(name)
+    let d: [u8] = name
+    for i in 0..d.len() {
+        if d[i] != '.' || (i > 0 && d[i - 1] != '/') { continue }
+        let next = if i + 1 < d.len() { d[i + 1] } else { 0 }
+        let after = if i + 2 < d.len() { d[i + 2] } else { 0 }
+        if next != '/' && !(next == '.' && after == '/') && !(extended && absolute(full, false)) { return false }
+    }
+    if rule.starts_with("r") || rule.starts_with("n") || rule.starts_with("0") { return true }
+    if absolute(full, false) && !inside(full, std.sys.Env.var("TEXMF_OUTPUT_DIRECTORY")) && !inside(full, k.value("TEXMFOUTPUT")) {
+        if !extended || !(inside(full, k.value("TEXMFVAR")) || inside(full, k.value("TEXMFSYSVAR"))) { return false }
+    }
+    !name.starts_with("../") && !name.contains("/../")
+}
