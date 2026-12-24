@@ -18,10 +18,13 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import front  # noqa: E402
+import irfront  # noqa: E402
 import patches  # noqa: E402
 from emit import BOOL, DOUBLE, Fn, INT, KEYWORDS, PTR, ULONG, Unstructured, X, bt, conv, decode_string, lit, strip, walk  # noqa: E402
 from front import Err, VOID  # noqa: E402
+from irfn import Clash, IrFn, TooDeep, edge_type  # noqa: E402
 
+front.Unit.ir = False
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 REF = os.path.join(ROOT, 'vendor', 'build-ref')
 CACHE = os.path.join(ROOT, 'build', 'c2b')
@@ -68,7 +71,7 @@ class Log:
         names = subprocess.run(['ar', 't', path], stdout=subprocess.PIPE, check=True).stdout.decode().split()
         out = []
         for m in dict.fromkeys(names):
-            if not m.endswith('.o') or m in exclude:
+            if not m.endswith(('.o', '.ao')) or m in exclude:
                 continue
             c = self.by_base.get(m, [])
             if not c:
@@ -127,41 +130,96 @@ def pull(objs, members):
     return out
 
 
+# Sources that throw, catch or hold objects whose destructors must run when a callee throws. Everything
+# else is C++ that never sees an exception and is lowered without landing pads.
+THROWS = ('libs/teckit/', 'texk/dvisvgm/', 'texk/lcdf-typetools/', 'texk/xdvipsk/', 'tests/throw')
+# graphite2 offers its byte-code interpreter with computed gotos or with calls; Blood has only the latter.
+SWAP = {'direct_machine.cpp': 'call_machine.cpp'}
+
+
+# C sources that pass Core Graphics structs by value, which only the IR route lowers.
+C_AS_IR = ('xetexdir/XeTeX_mac.c', 'xetexdir/XeTeX_ext.c')
+
+
+def is_ast(src):
+    return src.endswith('.c') and not src.endswith(C_AS_IR)
+
+
 def load_unit(job):
     cwd, args, src = job
+    src = os.path.join(os.path.dirname(src), SWAP.get(os.path.basename(src), os.path.basename(src)))
     with open(os.path.join(cwd, src), 'rb') as f:
         body = hashlib.sha1(f.read()).hexdigest()
-    key = hashlib.sha1(json.dumps([cwd, args, src, body, front_tag()]).encode()).hexdigest()
+    key = hashlib.sha1(json.dumps([cwd, args, src, body, front_tag(src)]).encode()).hexdigest()
     p = os.path.join(CACHE, 'units', key)
     if os.path.exists(p):
         with open(p, 'rb') as f:
             return pickle.load(f)
     here = '-fmacro-prefix-map=%s/vendor/=' % ROOT        # __FILE__ must not depend on the checkout
-    u = front.parse_unit(cwd, args + [here] + patches.overlay(ROOT, CACHE), src)
     os.makedirs(os.path.dirname(p), exist_ok=True)
+    if is_ast(src):
+        u = front.parse_unit(cwd, args + [here] + patches.overlay(ROOT, CACHE), src)
+    else:
+        flags = [] if any(t in os.path.join(cwd, src) for t in THROWS) else ['-fno-exceptions']
+        u = irfront.parse_ir_unit(cwd, args + [here] + flags, src, p + '.ll', patches.overlay(ROOT, CACHE))
+        os.remove(p + '.ll')
     with open(p + '.tmp%d' % os.getpid(), 'wb') as f:
         pickle.dump(u, f, protocol=4)
     os.rename(p + '.tmp%d' % os.getpid(), p)
     return u
 
 
-_tag = None
+_tag = {}
 
 
-def front_tag():
-    global _tag
-    if _tag is None:
-        with open(front.__file__, 'rb') as f:
-            _tag = hashlib.sha1(f.read()).hexdigest() + patches.tag()
-    return _tag
+def front_tag(src):
+    m = front if is_ast(src) else irfront
+    if m not in _tag:
+        with open(m.__file__, 'rb') as f:
+            _tag[m] = hashlib.sha1(f.read()).hexdigest() + patches.tag()
+    return _tag[m]
+
+
+def pretty_names(names):
+    """Readable identifiers for mangled C++ names."""
+    out = {}
+    for n in names:                        # `switch.table._ZN...`, `foo.str.12`, `_ZL3fooPc.cold.1`
+        m = re.match(r'([a-zA-Z.]+\.)(_Z\w+)', n)
+        if m:
+            out[n] = m.group(1) + pretty_names([m.group(2)])[m.group(2)]
+    names = [n for n in names if n.startswith(('_Z', '__Z'))]
+    if names:
+        txt = subprocess.run(['c++filt', '-n'], input='\n'.join(names).encode(), stdout=subprocess.PIPE, check=True).stdout.decode()
+        for n, d in zip(names, txt.split('\n')):
+            kind = re.match(r'(vtable|typeinfo name|typeinfo|VTT|guard variable|construction vtable|virtual thunk|non-virtual thunk) (for|to) ', d)
+            d = d[kind.end():] if kind else d
+            d = d.replace('(anonymous namespace)', '').replace('operator()', 'operator_call').replace('operator->', 'operator_arrow')
+            d = re.sub(r'operator([^\w\s]+)(?=[(<\s]|$)', lambda m: 'operator_' + '_'.join(OPS.get(c, 'x') for c in m.group(1)), d)
+            d = d.split('::', 1)[1] if d.startswith('std::__1') else d
+            depth, s = 0, ''
+            for c in d:
+                depth += (c in '(<[{') - (c in ')>]}')
+                if depth == 0 and c not in ')>]}':
+                    s += c
+            s = re.sub(r'\b(const|&&?|\*)\s*$', '', s).strip()
+            if ' ' in s and 'operator' not in s:
+                s = s.split(' ')[-1]
+            s = '_'.join(x for x in s.split('::')[-3:] if x and x != '__1')
+            s = re.sub(r'\W+', '_', s).strip('_')[:56]
+            out[n] = (re.sub(r'\W', '_', kind.group(1)) + '_' if kind else '') + (s or 'fn')
+    return out
+
+
+OPS = {'=': 'eq', '<': 'lt', '>': 'gt', '+': 'plus', '-': 'minus', '*': 'star', '/': 'div', '!': 'not', '&': 'and', '|': 'or', '^': 'xor',
+       '[': 'at', ']': '', '%': 'mod', '~': 'compl', ',': 'comma'}
 
 
 # ---- symbols --------------------------------------------------------------------------------------
 class Sym:
-    __slots__ = ('name', 'type', 'call', 'libc', 'unit', 'f', 'key')
+    __slots__ = ('name', 'type', 'call', 'libc', 'unit', 'f', 'key', 'ir')
 
-    def __init__(self, name, type, call, libc=False, unit=None, f=None, key=None):
-        self.name, self.type, self.call, self.libc = name, type, call, libc
+    def __init__(self, name, type, call, libc=False, unit=None, f=None, key=None, ir=False):
+        self.name, self.type, self.call, self.libc, self.ir = name, type, call, libc, ir
         self.unit, self.f, self.key = unit, f, key
 
 
@@ -184,10 +242,15 @@ class Package:
         self.queue, self.done = [], {}
         self.errors = []
         self.blobs = {}
+        self.lazy, self.lazy_vars, self.aliases, self.pretty = {}, {}, {}, {}      # C++ entities translated on demand
+        self.ctors, self.structs, self.ext_names = [], {}, {}
+        self.cxx, self.frameworks = False, []
 
     # ---- loading --------------------------------------------------------------------------------
     def add_units(self, units):
         self.units = units
+        self.add_ir([u for u in units if u.ir])
+        units = [u for u in units if not u.ir]
         for u in units:
             for name, p in u.protos.items():
                 if name in self.libc_types:
@@ -214,14 +277,191 @@ class Package:
                 if old is None or (v['init'] and not old['init']) or (not old['init'] and '[]' in old['type']):
                     self.vars[name] = dict(v, unit=u, bname=old['bname'] if old else self.global_name(name, u))
 
+    def add_ir(self, units):
+        self.cxx = bool(units)
+        self.pretty = pretty_names(list(dict.fromkeys(n for u in units for d in (u.funcs, u.vars, u.decls) for n in d)))
+        for u in units:
+            for a, v in u.alias.items():
+                if v[0] == 'glob':
+                    self.aliases[a] = v[1]
+            for name, f in u.funcs.items():
+                if f['link'] != 'available_externally' and not f['static']:
+                    old = self.lazy.get(name)
+                    if old is None or old[1]['lazy'] and not f['lazy']:
+                        self.lazy[name] = (u, f)
+            for name, v in u.vars.items():
+                if not v['static'] and not v['extern']:
+                    old = self.lazy_vars.get(name)
+                    if old is None or old['lazy'] and not v['lazy']:
+                        self.lazy_vars[name] = dict(v, unit=u)
+        for name, (u, f) in self.lazy.items():         # a library offers everything it defines outright
+            if self.kind == 'lib' and not f['lazy'] or name == 'main':
+                self.ir_func(u, name)
+        if self.kind == 'lib':
+            for name, v in self.lazy_vars.items():
+                if not v['lazy']:
+                    self.ir_global(name)
+        for u in units:
+            for _, c in u.ctors:
+                self.ctors.append((u, c))
+        for u, c in self.ctors:
+            self.ir_func(u, c)
+
+    # ---- C++ entities ---------------------------------------------------------------------------
+    def ir_type(self, u, f):
+        ps = []
+        for _, t, at in f['params']:
+            ps += [edge_type(x, {}) for _, x in u.types.leaves(t)] if u.types.real(t)[0] in ('st', 'arr') else [edge_type(t, at)]
+        r = f['ret']
+        if r == ('void',):
+            ret = VOID
+        elif u.types.real(r)[0] in ('st', 'arr'):
+            ret = ('struct', self.struct_ret([edge_type(x, {}) for _, x in u.types.leaves(r)]))
+        else:
+            ret = edge_type(r, f['rattrs'])
+        return ('fn', ret, tuple(ps), f['variadic'])
+
+    def ir_func(self, u, name):
+        """The symbol of a function defined in some C++ unit, queued for translation on first use."""
+        f = u.funcs.get(name)
+        if f is not None and f['static']:
+            key = (u.path, name)
+        elif name in self.lazy:
+            (u, f), key = self.lazy[name], name
+        else:
+            return None
+        s = self.done.get(key)
+        if s is None:
+            s = Sym(name, self.ir_type(u, f), self.global_name(self.pretty.get(name, name), u), unit=u, f=f, key=key, ir=True)
+            self.done[key] = s
+            if not f['static']:
+                self.funcs[name] = s
+            self.queue.append(s)
+        return s
+
+    def ir_alias(self, u, name):
+        while True:
+            t = u.alias.get(name) or (name in self.aliases and name not in self.lazy and ('glob', self.aliases[name]))
+            if not t or t[0] != 'glob':
+                return name
+            name = t[1]
+
+    def ir_callee(self, fn, name):
+        f = fn.u.funcs.get(name)
+        if f is None or not f['static']:
+            if name in self.funcs and not self.funcs[name].ir:
+                fn.mentions.add(self.funcs[name].call)
+                return self.funcs[name]
+            if f is None or f['lazy'] or f['link'] == 'available_externally':
+                for d in self.deps:
+                    e = d['funcs'].get(name)
+                    if e:
+                        return Sym(name, e[1], d['ns'] + '.' + e[0], ir=e[2])
+        s = self.ir_func(fn.u, name)
+        if s:
+            fn.mentions.add(s.call)
+        return s or Sym(name, None, None, libc=True)
+
+    def ir_global(self, name):
+        if name not in self.vars:
+            v = self.lazy_vars[name]
+            self.vars[name] = dict(v, bname=self.global_name(self.pretty.get(name, name), v['unit']))
+        return self.vars[name]['bname']
+
+    def ir_const(self, fn, ty, v):
+        x = self.ir_value(fn, ty, v)
+        if v[0] == 'glob':
+            fn.mentions.update(re.findall(r'\w+', x.s))
+        return x
+
+    def ir_value(self, fn, ty, v):
+        k = v[0]
+        if k == 'glob':
+            u, name = fn.u, self.ir_alias(fn.u, v[1])
+            if name in u.funcs or name in u.decls:
+                s = self.ir_callee(fn, name)
+                return self.fp_slot(s, name)
+            if name == '__dso_handle':
+                return lit(0, PTR)
+            g = u.vars.get(name)
+            if g is not None and g['static'] and g['cstr'] and g['align'] == 1 and name.startswith('.str'):
+                return X(self.text(g['init'][1], 1), 100, PTR)
+            if g is not None and g['static']:
+                if 'bname' not in g:
+                    g['bname'] = self.global_name(self.pretty.get(name, name.replace('.', '_')), u)
+                    self.statics.append(dict(g, unit=u))
+                return X(g['bname'], 100, PTR)
+            if g is None or g['extern'] or g['lazy']:
+                for d in self.deps:
+                    if name in d['vars']:
+                        return X(d['ns'] + '.' + d['vars'][name], 100, PTR)
+            if name in self.vars:
+                return X(self.vars[name]['bname'], 100, PTR)
+            if name in self.lazy_vars:
+                return X(self.ir_global(name), 100, PTR)
+            if name not in self.data_syms:
+                self.data_syms[name] = self.unique('dp_' + self.pretty.get(name, name.strip('_')))
+            return X('rt.rd_u64(%s)' % self.data_syms[name], 100, PTR)
+        if k == 'gep':
+            return fn.gep(fn.val(*v[2][0]), v[1], [(t, fn.val(t, x)) for t, x in v[2][1:]])
+        if k == 'cast':
+            return fn.cast({'op': v[1], 'from': v[2], 'a': v[3], 'ty': v[4]})
+        if k == 'bin':
+            return fn.binary({'op': v[1], 'ty': v[2], 'a': v[3], 'b': v[4]})
+        raise Err('IR: constant ' + k)
+
+    def struct_ret(self, ts, big=False):
+        """A C struct passed back by value; `big` ones exist only to meet foreign code."""
+        n = 'B%d' % (8 * len(ts)) if big else 'R_' + '_'.join(bt(t) for t in ts)
+        self.structs[n] = [bt(t) for t in ts]
+        return n
+
+    def ext(self, name, ret, ps, rest=()):
+        """Bind a foreign function with the signature the C++ side uses."""
+        ret = ('ptr', VOID) if ret[0] == 'ptr' else ret
+        sig = (ret, tuple(('ptr', VOID) if x[0] == 'ptr' else x for x in ps), tuple(('ptr', VOID) if x[0] == 'ptr' else x for x in rest), name)
+        n = self.pretty.get(name, name.strip('_'))
+        op = 'x_%s_%s' % (n, hashlib.sha1(repr(sig).encode()).hexdigest()[:4])
+        self.libc_used[op] = sig
+        return op
+
+    def rec_size(self, sym, t):
+        return t[2] if t[1] == 'ext' else sym.unit.types.size(t)
+
+    def fill_ir(self, img, off, t, v, fn):
+        ty, k = fn.ty, v[0]
+        if k == 'zero':
+            return
+        if k == 'str':
+            img.put(off, v[1])
+        elif k == 'agg':
+            r = ty.real(t)
+            es = ty.size(r[2]) if r[0] == 'arr' else 0
+            for i, (et, e) in enumerate(v[1]):
+                self.fill_ir(img, off + (i * es if es else ty.offset(r, i)[0]), et, e, fn)
+        elif k == 'int':
+            n = ty.size(t)
+            img.put(off, (v[1] & ((1 << 8 * n) - 1)).to_bytes(n, 'little'))
+        elif k == 'fp':
+            img.put(off, struct.pack('<f', v[1]) if t == ('float',) else struct.pack('<Q', v[2]) if v[2] is not None else struct.pack('<d', v[1]))
+        else:
+            x = fn.val(t, v)
+            if x.lit is not None:
+                n = ty.size(t)
+                img.put(off, int(x.lit).to_bytes(n, 'little'))
+            else:
+                img.rel.append((off, x.s) if bt(x.t) == 'u64' else (off, x.s, bt(x.t)))
+
     def header(self, f, u):
         return f['pos'] and f['pos'][0] and not u.path.endswith(os.path.basename(f['pos'][0]))
 
     def global_name(self, name, u):
-        n = name
+        n = re.sub(r'\W', '_', name)
+        if len(n) > 80:
+            n = n[:70] + '_' + hashlib.sha1(name.encode()).hexdigest()[:6]
         if n == 'main':
             n = 'c_main'
-        if n.startswith('_'):
+        if n.startswith('_') or n[0].isdigit():
             n = 'u' + n
         if n in self.taken:
             stem = re.sub(r'\W', '_', os.path.splitext(os.path.basename(u.path))[0])
@@ -245,13 +485,13 @@ class Package:
                 self.done[key] = s
                 self.queue.append(s)
             return s
-        s = self.funcs.get(name)
+        s = self.funcs.get(name) or name in self.lazy and self.ir_func(self.lazy[name][0], name)
         if s:
             return s
         for d in self.deps:
             e = d['funcs'].get(name)
             if e:
-                return Sym(name, e[1], d['ns'] + '.' + e[0])
+                return Sym(name, e[1], d['ns'] + '.' + e[0], ir=e[2])
         t = self.libc_types.get(name)
         if t is None:
             t = u.types.parse(u.protos[name])
@@ -274,21 +514,24 @@ class Package:
         return 'rt.C.%s' % op
 
     def indirect(self, ret, ps):
-        sig = [('v' if ret[0] in ('void', 'rec') else bt(ret))] + [bt(p) for p in ps]
+        sig = ['v' if ret[0] in ('void', 'rec') else ret[1] if ret[0] == 'struct' else bt(ret)] + [bt(p) for p in ps]
         op = '_'.join(sig)
         self.ind_used[op] = sig
         return op
 
     def func_ptr(self, fn, name, t):
         s = self.func(fn, name) if not self.is_libc_variadic(fn, name) else Sym(name, t, None, libc=True)
+        return self.fp_slot(s, name)
+
+    def fp_slot(self, s, name):
         k = s.key or s.name
         if k not in self.fps:
-            n = 'fp_' + (re.sub(r'\W', '_', s.call.split('.')[-1]) if s.call else name)
-            self.fps[k] = (n, s)
-        return X('rt.rd_u64(%s)' % self.fps[k][0], 100, ('ptr', s.type))
+            n = 'fp_' + (re.sub(r'\W', '_', s.call.split('.')[-1]) if s.call else self.pretty.get(name, name))
+            self.fps[k] = (self.unique(n) if s.ir or self.cxx else n, s)
+        return X('rt.rd_u64(%s)' % self.fps[k][0], 100, ('ptr', s.type or VOID))
 
     def is_libc_variadic(self, fn, name):
-        if name in fn.u.funcs or name in self.funcs or any(name in d['funcs'] for d in self.deps):
+        if name in fn.u.funcs or name in self.funcs or name in self.lazy or any(name in d['funcs'] for d in self.deps):
             return False
         t = self.libc_types.get(name)
         return bool(t and t[3])
@@ -304,6 +547,8 @@ class Package:
         g = self.vars.get(name)
         if g:
             return X(g['bname'], 100, PTR)
+        if name in self.lazy_vars:
+            return X(self.ir_global(name), 100, PTR)
         for d in self.deps:
             e = d['vars'].get(name)
             if e:
@@ -343,6 +588,9 @@ class Package:
         n = t[2] if t[0] == 'arr' and isinstance(t[2], int) else len(units) + 1
         data = b''.join(int(c).to_bytes(w, 'little') for c in units)
         data = (data + b'\0' * (n * w))[:max(n * w, w)]
+        return self.text(data, w)
+
+    def text(self, data, w):
         key = (data, w)
         if key not in self.strings:
             slug = re.sub(r'[^A-Za-z0-9]+', '_', bytes(c for c in data if c < 128 and c).decode())[:32].strip('_').lower()
@@ -405,7 +653,7 @@ class Package:
     def translate(self):
         """Translate every external function and whatever they reach; returns file -> lines."""
         files = {}
-        self.queue = [s for s in self.funcs.values()] + self.queue
+        self.queue = [s for s in self.funcs.values() if not s.ir] + self.queue
         self.items = []
         i = 0
         while True:
@@ -437,6 +685,16 @@ class Package:
 
     def one(self, s):
         forced = set()
+        mode, avoid = (), set()
+        while s.ir:
+            try:
+                return IrFn(self, s.unit, s.f, s.call, mode, avoid).translate()
+            except Clash as e:
+                avoid |= e.args[0]
+            except TooDeep as e:
+                if e.args[0] in mode:
+                    raise Err('function too large')
+                mode += (e.args[0],)
         while True:
             try:
                 return Fn(self, s.unit, s.f, s.call, forced).translate()
@@ -511,6 +769,23 @@ class Package:
                     self.items.append((v['bname'], v['align'], v['image'], None))
                     continue
                 u = v['unit']
+                try:
+                    if u.ir:
+                        size, align = u.types.size_align(v['type'])
+                        img = Image(size)
+                        objc = re.match(r'OBJC_(SELECTOR|CLASSLIST)_REFERENCES_', v['name'])
+                        if objc:           # dyld would fill these in
+                            t = v['init'][1]
+                            t = u.vars[t]['init'][1] if objc.group(1) == 'SELECTOR' else t[len('OBJC_CLASS_$_'):].encode() + b'\0'
+                            op = self.ext({'SELECTOR': 'sel_registerName', 'CLASSLIST': 'objc_getClass'}[objc.group(1)], PTR, (PTR,))
+                            img.rel.append((0, 'rt.adr(rt.C.%s(rt.p(%s)))' % (op, self.text(t, 1))))
+                        else:
+                            self.fill_ir(img, 0, v['type'], v['init'], IrFn(self, u, None, ''))
+                        self.items.append((v['bname'], max(align, v['align']), img, None))
+                        continue
+                except (Err, KeyError, IndexError, TypeError, ValueError) as e:
+                    self.errors.append('%s: data %s: %r' % (os.path.basename(u.path), v['name'], e))
+                    continue
                 fn = v.get('fn') or StaticFn(self, u, v['name'])
                 try:
                     t = self.complete(u.types.parse(v['type']), v['init'])
@@ -565,7 +840,7 @@ class Package:
             for r in img.rel:
                 v = self.resolve(r[1], addr) if len(r) == 2 else None
                 if v is not None:
-                    put(a + r[0], struct.pack('<Q', v))
+                    put(a + r[0], struct.pack('<Q', v & (1 << 64) - 1))
                 else:
                     stores.append('rt.wr_%s(%s + %d, %s)' % (r[2] if len(r) > 2 else 'u64', n, r[0], r[1]))
         seg = (at - self.base + 0x3fff) // 0x4000 * 0x4000
@@ -692,7 +967,17 @@ def emit_package(p, files, outdir):
             if t[3]:
                 ps.append('u64')
             args = ['a%d' % i for i in range(len(ps))]
-            ret = '' if t[1][0] in ('void', 'rec') else ' -> ' + bt(t[1])
+            ret = '' if t[1][0] in ('void', 'rec') else ' -> rt.' + t[1][1] if t[1][0] == 'struct' else ' -> ' + bt(t[1])
+            x8 = next((s.unit.types.size(a['sret']) for _, _, a in s.f['params'] if 'fpos' in str(a.get('sret'))), 0) if s.ir and s.f else 0
+            if x8:                          # called by libc++, which wants the result where x8 points
+                b = 'rt.' + p.struct_ret([ULONG] * (x8 // 8), True)
+                fr = (x8 + 15) // 16 * 16
+                cbs.append('@c_fn("%s")\nfn cb_%s(%s) -> %s {\n    provide { std.Unsafe } { provide { rt.Boot } { provide { rt.C } { provide { rt.I } {\n        let fp_: u64 = rt.enter(%d)\n        %s(%s)\n        let r: %s = rt.get_%s(fp_)\n        rt.leave(fp_, %d)\n        r\n    } } } }\n}' % (
+                    csym, n[3:], ', '.join('%s: %s' % x for x in list(zip(args, ps))[1:]), b, fr, s.call, ', '.join(['fp_'] + args[1:]), b, b[3:].lower(), fr))
+                symbols.append(csym)
+                syms.append('    @c_symbol("%s") fn %s() -> std.ffi.CFn<u64>;' % (csym, n))
+                fills.append('    rt.wr_u64(%s, Syms.%s().raw())' % (n, n))
+                continue
             cbs.append('@c_fn("%s")\nfn cb_%s(%s)%s {\n    provide { std.Unsafe } { provide { rt.Boot } { provide { rt.C } { provide { rt.I } { %s(%s) } } } }\n}' % (
                 csym, n[3:], ', '.join('%s: %s' % x for x in zip(args, ps)), ret, s.call, ', '.join(args)))
         symbols.append(csym)
@@ -720,6 +1005,7 @@ def emit_package(p, files, outdir):
     L += fills
     for i in range(0, len(stores), 200):
         L.append('    init_pointers_%d()' % (i // 200))
+    L += ['    %s()' % p.ir_func(u, c).call for u, c in p.ctors]
     L.append('}')
     for i in range(0, len(stores), 200):
         L += ['', 'fn init_pointers_%d() needs { rt.M } {' % (i // 200)] + ['    ' + s for s in stores[i:i + 200]] + ['}']
@@ -734,15 +1020,18 @@ def emit_package(p, files, outdir):
         m = p.funcs['main']
         n = len(m.type[2] or ())
         a = ['rt.argc()', 'rt.argv()', 'rt.environ()'][:n]
-        L.append(('        rt.quit(c_main(%s))' if m.type[1] != VOID else '        c_main(%s)\n        rt.quit(0)') % ', '.join(a))
+        if m.ir and a:
+            a[0] += '.to_u32()'
+        L.append((('        rt.quit(rt.checked(c_main(%s)))'.replace('))', ').to_i32())' if m.ir else '))', 1) if p.cxx else '        rt.quit(c_main(%s))') if m.type[1] != VOID else '        c_main(%s)\n        rt.quit(0)') % ', '.join(a))
         L += ['    } } } }', '    0', '}']
         write(os.path.join(outdir, 'main_.blood'), '\n'.join(L) + '\n')
     dep = ''.join('        Dep { name: "%s", allow_ffi: true }\n' % n for n in ['rt'] + [d['ns'] for d in alldeps])
     cbn = sorted({c for c in symbols if c.startswith('tl_')})
-    write(os.path.join(outdir, 'package.blood'), 'Package {\n    name: "%s"\n%s    deps: [\n%s    ]\n    ffi: Ffi { symbols: [%s] }\n}\n' % (
+    write(os.path.join(outdir, 'package.blood'), 'Package {\n    name: "%s"\n%s    deps: [\n%s    ]\n    ffi: Ffi { symbols: [%s]%s }\n}\n' % (
         ns, '    entry: "%s.main"\n' % ns if p.kind == 'app' else '', dep,
-        ', '.join(['"@indirect"'] + (['"tl_%s_*"' % ns] if cbn else []) + ['"%s"' % c for c in symbols if not c.startswith('tl_')])))
-    iface = {'ns': ns, 'funcs': {n: (s.call, s.type_plain()) for n, s in p.funcs.items()} if False else {n: (s.call, plain(s.type, s.unit)) for n, s in p.funcs.items()},
+        ', '.join(['"@indirect"'] + (['"tl_%s_*"' % ns] if cbn else []) + ['"%s"' % c for c in symbols if not c.startswith('tl_')]),
+        '\n        macos: Link { libs: ["c++"]%s }' % (', frameworks: [%s]' % ', '.join('"%s"' % f for f in p.frameworks) if p.frameworks else '') if p.cxx else ''))
+    iface = {'ns': ns, 'funcs': {n: (s.call, plain(s.type, s.unit), s.ir) for n, s in p.funcs.items()}, 'structs': p.structs,
              'vars': {n: v['bname'] for n, v in p.vars.items()}, 'addr': addr, 'syms': has,
              'libc': p.libc_used, 'ind': p.ind_used, 'deps': [d['ns'] for d in p.deps], 'noreturn': p.noreturn}
     with open(os.path.join(CACHE, ns + '.iface'), 'wb') as f:
@@ -766,7 +1055,7 @@ def plain(t, u):
 
 def emit_runtime():
     """Union of the libc functions and indirect signatures used by every translated package."""
-    libc, ind = {}, {}
+    libc, ind, structs = {}, {}, {'R_u64_u64': ['u64', 'u64']}
     for f in sorted(os.listdir(CACHE)):
         if f.endswith('.iface'):
             with open(os.path.join(CACHE, f), 'rb') as h:
@@ -774,11 +1063,15 @@ def emit_runtime():
             for k, v in i['libc'].items():
                 libc.setdefault(k, v)
             ind.update(i['ind'])
+            structs.update(i.get('structs', {}))
     L = ['/// Generated by tools/c2b: the libc surface and call signatures used by translated packages.', 'namespace rt;', '',
          'pub shareable extern service C {']
     names = set()
     libc.setdefault('getpid', (INT, (), ()))
     ind.setdefault('v', ['v'])
+    ind.update({'v_u64': ['v', 'u64'], 'u8_u64_u64_u64': ['u8', 'u64', 'u64', 'u64']})      # what cxx.blood calls
+    for n, t in (('malloc', (PTR, (ULONG,), ())), ('free', (VOID, (PTR,), ())), ('memmove', (PTR, (PTR, PTR, ULONG), ()))):
+        libc.setdefault(n, t)
     for k, v in sorted(libc.items()):
         sym = v[3] if len(v) > 3 else k
         names.add(sym)
@@ -789,13 +1082,22 @@ def emit_runtime():
         vs = ['v%d: %s' % (i, ct(t)) for i, t in enumerate(v[2])]
         if vs:
             vs[0] = '...' + vs[0]
-        ret = '' if v[0][0] in ('void', 'rec') else ' -> ' + ct(v[0])
+        ret = '' if v[0][0] in ('void', 'rec') else ' -> ' + (v[0][1] if v[0][0] == 'struct' else ct(v[0]))
         L.append('    fn %s(%s)%s = "%s";' % (fn, ', '.join(ps + vs), ret, sym))
     L += ['}', '', 'pub shareable extern service I {']
     for op, sig in sorted(ind.items()):
         ps = ['fp: u64'] + ['a%d: %s' % (i, t) for i, t in enumerate(sig[1:])]
         L.append('    @indirect fn %s(%s)%s;' % (op, ', '.join(ps), '' if sig[0] == 'v' else ' -> ' + sig[0]))
     L += ['}', '', 'pub bundle M = { std.Unsafe, Boot, C, I }']
+    for n, fs in sorted(structs.items()):
+        big = n[0] == 'B'
+        # Classes with constructors come back through x8 whatever their size; C structs only above 16 bytes.
+        body = 'w: [u64; %d]' % max(len(fs), 3) if big else ', '.join('f%d: %s' % x for x in enumerate(fs))
+        L += ['', '@repr(C) @derive(Copy) pub struct %s { %s }' % (n, body)]
+        if big:
+            put = 'std.ffi.MutPtr.from_raw<%s>(p).write(v)' % n if len(fs) > 2 else '; '.join('wr_u64(p + %d, v.w[%d])' % (8 * i, i) for i in range(len(fs)))
+            L += ['pub fn put_%s(p: u64, v: %s) needs { std.Unsafe } { %s }' % (n.lower(), n, put),
+                  'pub fn get_%s(p: u64) -> %s needs { std.Unsafe } { std.ffi.MutPtr.from_raw<%s>(p).read() }' % (n.lower(), n, n)]
     write(os.path.join(ROOT, 'pkg', 'rt', 'm.blood'), '\n'.join(L) + '\n')
     base = {'mmap', 'memcpy', 'memset', 'exit', 'abort', '_NSGetArgc', '_NSGetArgv', '_NSGetEnviron', '@indirect'} | names
     write(os.path.join(ROOT, 'pkg', 'rt', 'package.blood'),
@@ -805,16 +1107,14 @@ def emit_runtime():
 LIBS = json.load(open(os.path.join(ROOT, 'tools', 'c2b', 'libs.json')))
 
 
-def build(ns, kind, objs, deps, outdir, exclude=()):
+def build(ns, kind, objs, deps, outdir, exclude=(), frameworks=()):
     log = LOG
     jobs = [log.objs[o] for o in objs if os.path.basename(o) not in exclude]
-    cxx = [j for j in jobs if not j[2].endswith('.c')]
-    if cxx:
-        raise SystemExit('%s: C++ sources: %s' % (ns, ' '.join(j[2] for j in cxx[:5])))
     with cf.ProcessPoolExecutor(18) as ex:
         units = list(ex.map(load_unit, jobs))
     slot = APP_SLOT if kind == 'app' else LIBS[ns]['slot']
     p = Package(ns, kind, slot, deps)
+    p.frameworks = list(frameworks)
     p.add_units(units)
     files = p.translate()
     iface = emit_package(p, files, outdir)
@@ -839,7 +1139,7 @@ def main(argv):
     if argv[0] == 'runtime':
         return emit_runtime()
     if argv[0] == 'file':                  # translator self-tests: one C file, no libraries
-        units = [load_unit((ROOT, [], argv[2]))]
+        units = [load_unit((ROOT, ['-std=c++17'] if argv[2].endswith('.cpp') else [], argv[2]))]
         LOG = None
         p = Package(argv[1], 'app', APP_SLOT, [])
         p.add_units(units)
@@ -851,6 +1151,10 @@ def main(argv):
     if argv[0] == 'lib':
         ns = argv[1]
         spec = LIBS[ns]
+        if spec.get('hand'):               # written by hand: only its interface is needed here
+            with open(os.path.join(CACHE, ns + '.iface'), 'wb') as f:
+                pickle.dump({'ns': ns, 'funcs': {}, 'vars': spec['vars'], 'addr': {}, 'syms': True, 'libc': {}, 'ind': {}, 'deps': [], 'noreturn': set(), 'structs': {}}, f)
+            return 0
         deps = [iface(d) for d in spec.get('deps', [])]
         objs = LOG.archive(os.path.join(REF, spec['archive']), spec.get('exclude', ()))
         _, errs = build(ns, 'lib', objs, deps, os.path.join(ROOT, 'pkg', ns), spec.get('exclude', ()))
@@ -873,7 +1177,8 @@ def main(argv):
             if a not in by_arch:
                 raise SystemExit('%s: unknown archive %s' % (ns, os.path.relpath(a, REF)))
             need(by_arch[a])
-        _, errs = build(ns, 'app', objs, [iface(n) for n in want], os.path.join(ROOT, 'apps', ns))
+        _, errs = build(ns, 'app', objs, [iface(n) for n in want], os.path.join(ROOT, 'apps', ns),
+                        frameworks=[b for a, b in zip(LOG.links[prog][1], LOG.links[prog][1][1:]) if a == '-framework'])
     if not quiet:
         emit_runtime()
     return 1 if errs else 0

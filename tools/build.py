@@ -6,12 +6,14 @@ usage: build.py [-n] [-k] [NAME...]     every program when no name is given
 Binaries land in build/bin. Results are summarised in build/status.json.
 """
 import concurrent.futures as cf
+import glob
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools', 'c2b'))
@@ -51,6 +53,24 @@ def deps_of(prog, log, linkmod):
     return seen
 
 
+def icu_data():
+    """A static library holding ICU's data file and nothing else."""
+    d = os.path.join(ROOT, 'build', 'icudata')
+    lib = os.path.join(d, 'libicudt78.a')
+    with DATA:
+        if not os.path.exists(lib):
+            os.makedirs(d, exist_ok=True)
+            dat = glob.glob(os.path.join(ROOT, 'vendor', 'texlive-*', 'libs/icu/icu-src/source/data/in/icudt78l.dat'))[0]
+            obj = os.path.join(ROOT, 'build', 'icudt78.o')
+            asm = '.section __TEXT,__const\n.globl _icudt78_dat\n.p2align 4\n_icudt78_dat:\n.incbin "%s"\n' % dat
+            subprocess.run(['clang', '-c', '-mmacosx-version-min=15.0', '-x', 'assembler', '-', '-o', obj], input=asm.encode(), check=True)
+            subprocess.run(['ar', 'rcs', lib, obj], check=True)
+    return d
+
+
+DATA = threading.Lock()
+
+
 def stage(n):
     """A workspace holding just this program and its libraries: Blood loads every member it sees."""
     ws = os.path.join(ROOT, 'build', 'ws', n)
@@ -69,6 +89,8 @@ def stage(n):
             shutil.rmtree(os.path.join(ws, x))
     for x, d in want.items():
         subprocess.run(['cp', '-Rc', d, os.path.join(ws, x)], check=True)       # APFS clone
+    if 'icudata' in want:
+        subprocess.run(['cp', '-Rc', icu_data(), os.path.join(ws, 'icudata', 'data')], check=True)
     with open(os.path.join(ws, 'workspace.blood'), 'w') as f:
         f.write('Workspace { members: [%s] }\n' % ', '.join('"%s"' % x for x in sorted(want)))
     return ws
@@ -90,6 +112,8 @@ def compile_one(n):
 
 
 def main(argv):
+    if '-h' in argv or '--help' in argv:
+        return print(__doc__.strip())
     if argv[0:1] == ['--app']:              # one already translated package, for the self-tests
         return subprocess.run([BLOOD, 'build', argv[1] + '.main', '-o', argv[2]], cwd=stage(argv[1])).returncode
     skip = '-n' in argv

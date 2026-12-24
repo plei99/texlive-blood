@@ -22,6 +22,10 @@ PATCHES = [
      '#define POWC(l,r,s) (void) l, (void) r, memset(&s, 0, sizeof(s)), luaL_error(L, "NYI: complex pow")',
      '#define POWC(l,r,s) { double m_ = log(hypot(l.real, l.imag)), a_ = atan2(l.imag, l.real), '
      'e_ = exp(r.real * m_ - r.imag * a_), t_ = r.imag * m_ + r.real * a_; s.real = e_ * cos(t_); s.imag = e_ * sin(t_); }'),
+    # Optimisation barriers and the plain C form of a widening multiply-add.
+    ('texlive-*/texk/dvisvgm/dvisvgm-src/libs/xxHash/xxhash.h', '__asm__("" : "+r" (var))', '((void)0)'),
+    ('texlive-*/texk/dvisvgm/dvisvgm-src/libs/xxHash/xxhash.h',
+     '__asm__("umaddl %x0, %w1, %w2, %x3" : "=r" (ret) : "r" (lhs), "r" (rhs), "r" (acc));', 'ret = (xxh_u64)(xxh_u32)lhs * (xxh_u32)rhs + acc;'),
 ]
 
 

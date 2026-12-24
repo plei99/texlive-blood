@@ -449,7 +449,7 @@ def add_record(u, n):
         for c in n.get('inner', []):
             if c['kind'] != 'EnumConstantDecl':
                 continue
-            init = [x for x in c.get('inner', []) if 'Comment' not in x['kind']]
+            init = [x for x in c.get('inner', []) if 'Comment' not in x['kind'] and 'Attr' not in x['kind']]
             val = const_int(init[0]) if init else val + 1
             u.enumvals[c['id']] = val
             neg |= val < 0

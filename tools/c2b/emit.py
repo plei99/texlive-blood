@@ -23,6 +23,8 @@ def bt(t):
         return 'u8'
     if k == 'flt':
         return 'f%d' % t[1]
+    if k == 'i1':
+        return 'bool'
     if k in ('ptr', 'arr', 'fn', 'rec'):
         return 'u64'
     raise Err('no value type for %r' % (t,))
@@ -159,6 +161,9 @@ CMP = {'<', '>', '<=', '>=', '==', '!='}
 VPRINT = {'printf': 'vprintf', 'fprintf': 'vfprintf', 'sprintf': 'vsprintf', 'snprintf': 'vsnprintf',
           'sscanf': 'vsscanf', 'fscanf': 'vfscanf', 'scanf': 'vscanf', 'asprintf': 'vasprintf',
           'dprintf': 'vdprintf', 'syslog': 'vsyslog'}
+
+
+SETJMP = {'setjmp', '_setjmp', 'sigsetjmp', '__builtin_setjmp'}
 
 
 def strip(n):
@@ -312,12 +317,17 @@ class Fn:
             final.append(ln)
         sig = 'pub fn %s(%s)%s needs { rt.M }' % (
             self.bname, ', '.join(params), '' if self.ret[0] in ('void', 'rec') else ' -> ' + bt(self.ret))
-        return ['@overflow(wrap)', sig + ' {'] + final + ['}']
+        return ['@inline(never)'] * self.sj + ['@overflow(wrap)', sig + ' {'] + final + ['}']
 
     def analyse(self, body):
         """Find address-taken and assigned locals, labels, and whether locals must be hoisted."""
         self.taken, self.assigned = set(), set()
         self.hoist = False
+        # LLVM is not told that setjmp returns twice, so nothing may live in registers across it:
+        # keep every local in memory and stop the function from being inlined.
+        self.sj = any(n['kind'] == 'DeclRefExpr' and n['ref'].get('name') in SETJMP for n in walk(body))
+        if self.sj:
+            self.taken |= {p['id'] for p in self.f['params']} | {n['id'] for n in walk(body) if n['kind'] == 'VarDecl'}
         for n in walk(body):
             k = n['kind']
             if k == 'UnaryOperator' and n['opcode'] == '&':
@@ -993,6 +1003,10 @@ class Fn:
             b = b[:-4]
             drop = {'memcpy': 3, 'memmove': 3, 'memset': 3, 'strcpy': 2, 'strcat': 2, 'strncpy': 3, 'strncat': 3, 'strlcpy': 3, 'strlcat': 3}
             args = args[:drop[b]]
+        m = re.match(r'rotate(left|right)(8|16|32|64)$', b)
+        if m:
+            ut = ('int', int(m.group(2)), False)
+            return X('%s.rotate_%s(%s)' % (conv(self.rv(args[0]), ut).at(95), m.group(1), conv(self.rv(args[1]), ut).bare()), 100, ut)
         m = re.match(r'(clz|ctz|popcount|ffs|bswap)(ll|l|16|32|64)?$', b)
         if m:
             wide = m.group(2) in ('ll', 'l', '64')
@@ -1911,4 +1925,4 @@ def ccall(call, ps, xs, ret):
 
 
 def zero(t):
-    return '0.0' if t[0] == 'flt' else '0'
+    return '0.0' if t[0] == 'flt' else 'false' if t[0] == 'i1' else '0'
