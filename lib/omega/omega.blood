@@ -1,0 +1,1757 @@
+/// Omega OVP2OVF (Version 1.13): translates OVP property lists into OVF + OFM/TFM binaries.
+namespace omega
+
+pub struct OvpResult {
+    pub ofm: Vec<u8>
+    pub ovf: Vec<u8>
+    pub err: Vec<u8>
+    pub ok: bool
+}
+
+const MAX_HEADER_BYTES: u64 = 100
+const MAX_PARAM_WORDS: u64 = 100
+const MAX_FONT: u64 = 1001
+const MAX_STACK: u64 = 100
+const MAX_LIG_STEPS: u64 = 800000
+const XMAX_LABEL: u32 = 800001
+const MAX_KERNS: u64 = 100000
+const MAX_ARRAYS: u64 = 20
+const MAX_ENTRIES: u64 = 200
+
+struct Ovp {
+    r: Reader
+    header: Vec<u8>
+    design_size: i64 = TEN_UNITS
+    design_units: i64 = UNIT
+    frozen_du: bool = false
+    seven_bit_safe: bool = false
+    checksum_specified: bool = false
+    bchar: u64 = XMAX_CHAR
+    bchar_label: u32 = XMAX_LABEL
+    font_dir: i64 = 0
+    ofm_level: i64 = -1
+
+    lig_kern: Vec<LigStep>
+    min_nl: u64 = 0
+    kerns: Vec<i64>
+    kern_map: IntMap
+    exten: Vec<[u16; 4]>
+    params: Vec<i64>
+
+    vf_buf: Vec<u8>
+    vtitle_start: u32 = 0
+    vtitle_len: u8 = 0
+    fonts: Vec<MapFont>
+
+    widths: Sizes
+    heights: Sizes
+    depths: Sizes
+    italics: Sizes
+    chars: CharStore
+
+    // OFM level 1 tables (arrays 0..20, entries grow dynamically up to 200)
+    tables_read: bool = false
+    cat_rem: Vec<i64>
+    max_ival_cat: i64 = -1
+    max_glue_cat: i64 = -1
+    max_pen_cat: i64 = -1
+    npc: i64 = -1
+
+    ivalues: FlatTable
+    nki: i64 = -1
+    nwi: i64 = 0
+    fvalues: FlatTable
+    nkf: i64 = -1
+    nwf: i64 = 0
+    mvalues: FlatTable
+    nkm: i64 = -1
+    nwm: i64 = 0
+    rules: FlatTable
+    nkr: i64 = -1
+    nwr: i64 = 0
+    glues: FlatTable
+    nkg: i64 = -1
+    nwg: i64 = 0
+    penalties: FlatTable
+    nkp: i64 = -1
+    nwp: i64 = 0
+
+    // Outputs
+    ofm: Vec<u8>
+    ovf: Vec<u8>
+    seven_unsafe: bool = false
+    fatal: bool = false
+}
+
+pub fn ovp2ovf(move text: Vec<u8>, verbose: bool) -> OvpResult {
+    let header = Vec.zeroed_u8(72)
+    let unspec: [u8] = "UNSPECIFIED"
+    header[8] = 11
+    header[48] = 11
+    for i in 0u64..11 {
+        header[9 + i] = unspec[i]
+        header[49 + i] = unspec[i]
+    }
+    let o = Ovp {
+        r: Reader.new(move text, verbose),
+        header,
+        lig_kern: [],
+        kerns: [],
+        kern_map: IntMap.new(64),
+        exten: [],
+        params: [],
+        vf_buf: [],
+        fonts: [],
+        widths: Sizes.new(),
+        heights: Sizes.new(),
+        depths: Sizes.new(),
+        italics: Sizes.new(),
+        chars: CharStore.new(),
+        cat_rem: Vec.filled(257, -1i64),
+        ivalues: FlatTable.new(1),
+        fvalues: FlatTable.new(1),
+        mvalues: FlatTable.new(1),
+        rules: FlatTable.new(3),
+        glues: FlatTable.new(8),
+        penalties: FlatTable.new(1),
+        ofm: [],
+        ovf: [],
+    }
+    o.read_input()
+    if o.r.tell.verbose { o.r.tell.say(".") }
+    o.corr_and_check()
+    o.write_outputs()
+    let ok = o.r.tell.perfect && !o.fatal
+    OvpResult { ofm: move o.ofm, ovf: move o.ovf, err: move o.r.tell.err, ok }
+}
+
+fn Ovp.read_four_header(mut o: Ovp, at: u64) {
+    let b = o.r.get_four_bytes()
+    for i in 0u64..4 { o.header[at + i] = b[i] }
+}
+
+fn Ovp.read_bcpl(mut o: Ovp, l: u64, n: u64) {
+    let k = l
+    o.r.skip_spaces()
+    while !o.r.at_paren() {
+        if k < l + n { k += 1 }
+        if k < l + n { o.header[k] = o.r.now }
+        o.r.next()
+    }
+    if k == l + n {
+        o.r.error("String is too long; its first ${n - 1} characters will be kept")
+        k -= 1
+    }
+    o.header[l] = (k - l).to_u8()
+    while k < l + n - 1 {
+        k += 1
+        o.header[k] = 0
+    }
+}
+
+fn Ovp.check_tag(mut o: Ovp, c: u64) {
+    let tag = o.chars.get(c).tag
+    if tag == 1 { o.r.error("This character already appeared in a LIGTABLE LABEL") }
+    else if tag == 2 { o.r.error("This character already has a NEXTLARGER spec") }
+    else if tag == 3 { o.r.error("This character already has a VARCHAR spec") }
+}
+
+fn vf_push_cmd(mut dst: Vec<u8>, opcode: u8, x_in: i64) {
+    let x = x_in
+    if x >= 0 && x < 256 {
+        if opcode == 128 && x <= 127 {
+            dst.push(x.to_u8())
+            return
+        }
+        if opcode == 235 && x < 64 {
+            dst.push((x + 171).to_u8())
+            return
+        }
+        dst.push(opcode)
+        dst.push(x.to_u8())
+    } else if x >= 0 && x < 65536 {
+        dst.push(opcode + 1)
+        dst.push((x >> 8).to_u8())
+        dst.push((x & 255).to_u8())
+    } else if x >= 0 && x < 16777216 {
+        dst.push(opcode + 2)
+        dst.push((x >> 16).to_u8())
+        dst.push(((x >> 8) & 255).to_u8())
+        dst.push((x & 255).to_u8())
+    } else {
+        dst.push(opcode + 3)
+        let u = if x >= 0 { x.to_u64() } else { (x + 4294967296).to_u64() }
+        dst.push(((u >> 24) & 255).to_u8())
+        // Note: matches ovp2ovf.c lines 1802-1823 (which only occurs for >= 2^24 or negative).
+        dst.push(((u >> 16) & 255).to_u8())
+        dst.push(((u >> 8) & 255).to_u8())
+        dst.push((u & 255).to_u8())
+    }
+}
+
+fn Ovp.vf_fix(mut o: Ovp, opcode: u8, x_in: i64) {
+    o.frozen_du = true
+    let x = scale_fix(x_in, o.design_units)
+    let neg = x < 0
+    if neg { x = -1 - x }
+    let k: u64 = 1
+    let t: i64 = 127
+    if opcode == 0 {
+        k = 4
+        t = 16777216
+    } else {
+        while x > t {
+            t = 256 * t + 255
+            k += 1
+        }
+        o.vf_buf.push((opcode.to_u64() + k - 1).to_u8())
+        t = t / 128 + 1
+    }
+    loop {
+        if neg {
+            o.vf_buf.push((255 - x / t).to_u8())
+            neg = false
+            x = (x / t) * t + t - 1 - x
+        } else {
+            o.vf_buf.push(((x / t) % 256).to_u8())
+        }
+        k -= 1
+        t /= 256
+        if k == 0 { break }
+    }
+}
+
+fn Ovp.read_packet(mut o: Ovp, c: u64) {
+    let pkt_start = o.vf_buf.len().to_u32()
+    let ci = o.chars.ensure(c)
+    o.chars.data[ci].pkt_start = pkt_start
+    let h_stack: Vec<u8> = Vec.zeroed_u8(MAX_STACK + 1)
+    let v_stack: Vec<u8> = Vec.zeroed_u8(MAX_STACK + 1)
+    let w_stack: Vec<i64> = Vec.filled(MAX_STACK + 1, 0)
+    let x_stack: Vec<i64> = Vec.filled(MAX_STACK + 1, 0)
+    let y_stack: Vec<i64> = Vec.filled(MAX_STACK + 1, 0)
+    let z_stack: Vec<i64> = Vec.filled(MAX_STACK + 1, 0)
+    let sp: u64 = 0
+    let h: u8 = 0
+    let v: u8 = 0
+    let cur_font: u64 = 0
+    while o.r.level == 2 {
+        o.r.skip_spaces()
+        if o.r.now == '(' {
+            let code = o.r.get_name()
+            if code == 0 { o.r.skip_item() }
+            else if code < 210 || code > 220 {
+                o.r.error("This property name doesn't belong in a MAP list")
+                o.r.skip_item()
+            } else {
+                match code {
+                    210 => {
+                        let fnum = o.r.get_int()
+                        cur_font = o.fonts.len()
+                        for i in 0..o.fonts.len() {
+                            if o.fonts[i].number == fnum { cur_font = i; break }
+                        }
+                        if cur_font == o.fonts.len() {
+                            o.r.error("Undefined MAPFONT cannot be selected")
+                        } else {
+                            vf_push_cmd(mut o.vf_buf, 235, cur_font.to_i64())
+                        }
+                    }
+                    211 => {
+                        if cur_font == o.fonts.len() {
+                            o.r.error("Character cannot be typeset in undefined font")
+                        } else {
+                            let cc = o.r.get_char_code()
+                            vf_push_cmd(mut o.vf_buf, 128, cc.to_i64())
+                        }
+                    }
+                    212 => {
+                        o.vf_buf.push(132)
+                        let a = o.r.get_fix()
+                        let b = o.r.get_fix()
+                        o.vf_fix(0, a)
+                        o.vf_fix(0, b)
+                    }
+                    213 | 214 => {
+                        let x = if code == 213 { o.r.get_fix() } else { -o.r.get_fix() }
+                        if h == 0 { w_stack[sp] = x; h = 1; o.vf_fix(148, x) }
+                        else if x == w_stack[sp] { o.vf_buf.push(147) }
+                        else if h == 1 { x_stack[sp] = x; h = 2; o.vf_fix(153, x) }
+                        else if x == x_stack[sp] { o.vf_buf.push(152) }
+                        else { o.vf_fix(143, x) }
+                    }
+                    215 | 216 => {
+                        let x = if code == 215 { o.r.get_fix() } else { -o.r.get_fix() }
+                        if v == 0 { y_stack[sp] = x; v = 1; o.vf_fix(162, x) }
+                        else if x == y_stack[sp] { o.vf_buf.push(161) }
+                        else if v == 1 { z_stack[sp] = x; v = 2; o.vf_fix(167, x) }
+                        else if x == z_stack[sp] { o.vf_buf.push(166) }
+                        else { o.vf_fix(157, x) }
+                    }
+                    217 => {
+                        if sp == MAX_STACK {
+                            o.r.error("Don't push so much---stack is full!")
+                        } else {
+                            o.vf_buf.push(141)
+                            h_stack[sp] = h
+                            v_stack[sp] = v
+                            sp += 1
+                            h = 0
+                            v = 0
+                        }
+                    }
+                    218 => {
+                        if sp == 0 {
+                            o.r.error("Empty stack cannot be popped")
+                        } else {
+                            o.vf_buf.push(142)
+                            sp -= 1
+                            h = h_stack[sp]
+                            v = v_stack[sp]
+                        }
+                    }
+                    219 | 220 => {
+                        o.vf_buf.push(239)
+                        o.vf_buf.push(0)
+                        let spec_start = o.vf_buf.len()
+                        if code == 219 {
+                            o.r.copy_item(mut o.vf_buf)
+                        } else {
+                            loop {
+                                let hi = o.r.get_hex()
+                                if o.r.now > ')' {
+                                    let lo = o.r.get_hex()
+                                    o.vf_buf.push(hi * 16 + lo)
+                                }
+                                if o.r.now <= ')' { break }
+                            }
+                        }
+                        let slen = o.vf_buf.len() - spec_start
+                        if slen > 255 {
+                            o.vf_buf.push(0); o.vf_buf.push(0); o.vf_buf.push(0)
+                            let k = spec_start + slen
+                            while k > spec_start {
+                                k -= 1
+                                o.vf_buf[k + 3] = o.vf_buf[k]
+                            }
+                            o.vf_buf[spec_start - 2] = 242
+                            o.vf_buf[spec_start - 1] = ((slen >> 24) & 255).to_u8()
+                            o.vf_buf[spec_start] = ((slen >> 16) & 255).to_u8()
+                            o.vf_buf[spec_start + 1] = ((slen >> 8) & 255).to_u8()
+                            o.vf_buf[spec_start + 2] = (slen & 255).to_u8()
+                        } else {
+                            o.vf_buf[spec_start - 1] = slen.to_u8()
+                        }
+                    }
+                    _ => {}
+                }
+                o.r.finish()
+            }
+        } else if o.r.now == ')' {
+            o.r.skip_item()
+        } else {
+            o.r.junk_error()
+        }
+    }
+    while sp > 0 {
+        o.r.error("Missing POP supplied")
+        o.vf_buf.push(142)
+        sp -= 1
+    }
+    let ci2 = o.chars.ensure(c)
+    o.chars.data[ci2].pkt_len = o.vf_buf.len().to_u32() - pkt_start
+    o.r.reopen()
+}
+
+fn Ovp.intern_kern(mut o: Ovp, val: i64) -> u64 {
+    let found = o.kern_map.get(val)
+    if found != 0 { return found.to_u64() - 1 }
+    if o.kerns.len() < MAX_KERNS {
+        let idx = o.kerns.len()
+        o.kerns.push(val)
+        o.kern_map.put(val, (idx + 1).to_u32())
+        idx
+    } else {
+        o.r.error("Sorry, too many different kerns for me to handle")
+        o.kerns.len() - 1
+    }
+}
+
+fn Ovp.read_ligkern(mut o: Ovp) {
+    let step_ended = false
+    while o.r.level == 1 {
+        o.r.skip_spaces()
+        if o.r.now == '(' {
+            let code = o.r.get_name()
+            if code == 0 { o.r.skip_item() }
+            else if code < 130 || code > 154 {
+                o.r.error("This property name doesn't belong in a LIGTABLE list")
+                o.r.skip_item()
+            } else {
+                let nl = o.lig_kern.len()
+                match code {
+                    130 => {
+                        o.r.skip_spaces()
+                        if o.r.now == 'B' {
+                            o.bchar_label = nl.to_u32()
+                            o.r.skip_to_paren()
+                        } else {
+                            o.r.back()
+                            let c = o.r.get_char_code()
+                            o.check_tag(c)
+                            let ci = o.chars.ensure(c)
+                            o.chars.data[ci].tag = 1
+                            o.chars.data[ci].rem = nl.to_u32()
+                        }
+                        if o.min_nl <= nl { o.min_nl = nl + 1 }
+                        step_ended = false
+                    }
+                    131 => {
+                        if !step_ended { o.r.error("STOP must follow LIG or KRN") }
+                        else {
+                            let prev = o.lig_kern[nl - 1].b0
+                            o.lig_kern[nl - 1].b0 = (prev / 256) * 256 + 128
+                            step_ended = false
+                        }
+                    }
+                    132 => {
+                        if !step_ended { o.r.error("SKIP must follow LIG or KRN") }
+                        else {
+                            let c = o.r.get_byte()
+                            if c >= 128 { o.r.error("Maximum SKIP amount is 127") }
+                            else if nl + c >= MAX_LIG_STEPS { o.r.error("Sorry, LIGTABLE too long for me to handle") }
+                            else {
+                                o.lig_kern[nl - 1].b0 = c.to_u16()
+                                if o.min_nl <= nl + c { o.min_nl = nl + c + 1 }
+                            }
+                            step_ended = false
+                        }
+                    }
+                    133 => {
+                        let b1 = o.r.get_byte().to_u16()
+                        let kp = o.intern_kern(o.r.get_fix())
+                        let b2: u16 = if o.ofm_level == -1 { (128 + kp / 256).to_u16() } else { (128 + kp / 65536).to_u16() }
+                        let b3: u16 = if o.ofm_level == -1 { (kp % 256).to_u16() } else { (kp % 65536).to_u16() }
+                        if nl >= MAX_LIG_STEPS - 1 { o.r.error("Sorry, LIGTABLE too long for me to handle") }
+                        else { o.lig_kern.push(LigStep { b0: 0, b1, b2, b3 }) }
+                        step_ended = true
+                    }
+                    134 | 135 | 136 | 137 | 139 | 140 | 141 | 145 => {
+                        let b1 = o.r.get_byte().to_u16()
+                        let b3 = o.r.get_byte().to_u16()
+                        let b2 = code - 134
+                        if nl >= MAX_LIG_STEPS - 1 { o.r.error("Sorry, LIGTABLE too long for me to handle") }
+                        else { o.lig_kern.push(LigStep { b0: 0, b1, b2, b3 }) }
+                        step_ended = true
+                    }
+                    150 => {
+                        let c = o.r.get_char_code()
+                        if c < o.cat_rem.len() { o.cat_rem[c] = nl.to_i64() }
+                        if o.max_ival_cat < c.to_i64() { o.max_ival_cat = c.to_i64() }
+                        if o.min_nl <= nl { o.min_nl = nl + 1 }
+                        step_ended = false
+                    }
+                    151 => {
+                        let b1 = o.r.get_byte().to_u16()
+                        let pcat = o.r.get_byte()
+                        if o.max_pen_cat < pcat.to_i64() { o.max_pen_cat = pcat.to_i64() }
+                        if nl >= MAX_LIG_STEPS - 1 { o.r.error("Sorry, LIGTABLE too long for me to handle") }
+                        else { o.lig_kern.push(LigStep { b0: 256, b1, b2: 17, b3: pcat.to_u16() }) }
+                        step_ended = true
+                    }
+                    152 => {
+                        let b1 = o.r.get_byte().to_u16()
+                        let gcat = o.r.get_byte()
+                        if o.max_glue_cat < gcat.to_i64() { o.max_glue_cat = gcat.to_i64() }
+                        if nl >= MAX_LIG_STEPS - 1 { o.r.error("Sorry, LIGTABLE too long for me to handle") }
+                        else { o.lig_kern.push(LigStep { b0: 256, b1, b2: 18, b3: gcat.to_u16() }) }
+                        step_ended = true
+                    }
+                    153 => {
+                        let b1 = o.r.get_byte().to_u16()
+                        let pcat = o.r.get_byte()
+                        if o.max_pen_cat < pcat.to_i64() { o.max_pen_cat = pcat.to_i64() }
+                        let gcat = o.r.get_byte()
+                        if o.max_glue_cat < gcat.to_i64() { o.max_glue_cat = gcat.to_i64() }
+                        if nl >= MAX_LIG_STEPS - 1 { o.r.error("Sorry, LIGTABLE too long for me to handle") }
+                        else { o.lig_kern.push(LigStep { b0: 256, b1, b2: 19, b3: (pcat * 256 + gcat).to_u16() }) }
+                        step_ended = true
+                    }
+                    154 => {
+                        let b1 = o.r.get_byte().to_u16()
+                        let kp = o.intern_kern(o.r.get_fix())
+                        if kp > 65535 { o.r.error("Sorry, too many different kerns for me to handle") }
+                        if nl >= MAX_LIG_STEPS - 1 { o.r.error("Sorry, LIGTABLE too long for me to handle") }
+                        else { o.lig_kern.push(LigStep { b0: 256, b1, b2: 20, b3: (kp & 65535).to_u16() }) }
+                        step_ended = true
+                    }
+                    _ => {}
+                }
+                o.r.finish()
+            }
+        } else if o.r.now == ')' {
+            o.r.skip_item()
+        } else {
+            o.r.junk_error()
+        }
+    }
+    o.r.reopen()
+}
+
+fn Ovp.compute_new_header_ofm(mut o: Ovp) {
+    o.nwi = 0
+    let i: i64 = 0
+    while i <= o.nki { o.nwi += o.ivalues.lens[i.to_u64()].to_i64(); i += 1 }
+    o.nki += 1
+
+    o.nwf = 0
+    i = 0
+    while i <= o.nkf { o.nwf += o.fvalues.lens[i.to_u64()].to_i64(); i += 1 }
+    o.nkf += 1
+
+    o.nwm = 0
+    i = 0
+    while i <= o.nkm { o.nwm += o.mvalues.lens[i.to_u64()].to_i64(); i += 1 }
+    o.nkm += 1
+
+    o.nwr = 0
+    i = 0
+    while i <= o.nkr { o.nwr += 3 * o.rules.lens[i.to_u64()].to_i64(); i += 1 }
+    o.nkr += 1
+
+    o.nwg = 0
+    i = 0
+    while i <= o.nkg { o.nwg += 4 * o.glues.lens[i.to_u64()].to_i64(); i += 1 }
+    o.nkg += 1
+
+    o.nwp = 0
+    i = 0
+    while i <= o.nkp { o.nwp += o.penalties.lens[i.to_u64()].to_i64(); i += 1 }
+    o.nkp += 1
+}
+
+fn Ovp.read_char_table_prop(mut o: Ovp, c: u64, limit_nk: i64, offset: i64) {
+    let tab = o.r.get_int()
+    if tab < 0 || tab >= limit_nk {
+        o.r.error("Character property index out of range")
+        o.r.skip_item()
+        return
+    }
+    let idx = tab + offset
+    if idx > 8 {
+        o.r.error("Character property exceeds table size")
+        o.r.skip_item()
+        return
+    }
+    if idx > o.npc { o.npc = idx }
+    let val = o.r.get_int()
+    let ci = o.chars.ensure(c)
+    o.chars.data[ci].table[idx.to_u64()] = val.to_u16()
+}
+
+fn Ovp.read_char_property(mut o: Ovp, c: u64) {
+    let code = o.r.get_name()
+    if code == 0 { o.r.skip_item(); return }
+    if code < 71 || code > 117 {
+        o.r.error("This property name doesn't belong in a CHARACTER list")
+        o.r.skip_item()
+        return
+    }
+    if code == 71 {
+        let w = o.widths.add(o.r.get_fix(), true)
+        let ci = o.chars.ensure(c)
+        o.chars.data[ci].wd = w
+    } else if code == 72 {
+        let h = o.heights.add(o.r.get_fix(), false)
+        let ci = o.chars.ensure(c)
+        o.chars.data[ci].ht = h
+    } else if code == 73 {
+        let d = o.depths.add(o.r.get_fix(), false)
+        let ci = o.chars.ensure(c)
+        o.chars.data[ci].dp = d
+    } else if code == 74 {
+        let ic = o.italics.add(o.r.get_fix(), false)
+        let ci = o.chars.ensure(c)
+        o.chars.data[ci].ic = ic
+    } else if code >= 75 && code <= 93 {
+        let _ = o.r.get_fix()
+    } else if code == 100 {
+        o.check_tag(c)
+        let rem = o.r.get_byte().to_u32()
+        let ci = o.chars.ensure(c)
+        o.chars.data[ci].tag = 2
+        o.chars.data[ci].rem = rem
+    } else if code == 101 {
+        o.read_packet(c)
+    } else if code == 117 {
+        if o.exten.len() == XMAX_CHAR {
+            o.r.error("Sorry, too many VARCHAR specs")
+        } else {
+            o.check_tag(c)
+            let ne = o.exten.len().to_u32()
+            let ci = o.chars.ensure(c)
+            o.chars.data[ci].tag = 3
+            o.chars.data[ci].rem = ne
+            let rec: [u16; 4] = [0, 0, 0, 0]
+            while o.r.level == 2 {
+                o.r.skip_spaces()
+                if o.r.now == '(' {
+                    let vc = o.r.get_name()
+                    if vc == 0 { o.r.skip_item() }
+                    else if vc < 118 || vc > 121 {
+                        o.r.error("This property name doesn't belong in a VARCHAR list")
+                        o.r.skip_item()
+                    } else {
+                        rec[(vc - 118).to_u64()] = o.r.get_byte().to_u16()
+                        o.r.finish()
+                    }
+                } else if o.r.now == ')' {
+                    o.r.skip_item()
+                } else {
+                    o.r.junk_error()
+                }
+            }
+            o.exten.push(rec)
+            o.r.reopen()
+        }
+    } else if code == 111 {
+        o.read_char_table_prop(c, o.nki, 0)
+    } else if code == 112 {
+        o.read_char_table_prop(c, o.nkf, o.nki)
+    } else if code == 113 {
+        o.read_char_table_prop(c, o.nkm, o.nki + o.nkf)
+    } else if code == 114 {
+        o.read_char_table_prop(c, o.nkr, o.nki + o.nkf + o.nkm)
+    } else if code == 115 {
+        o.read_char_table_prop(c, o.nkg, o.nki + o.nkf + o.nkm + o.nkr)
+    } else if code == 116 {
+        o.read_char_table_prop(c, o.nkp, o.nki + o.nkf + o.nkm + o.nkr + o.nkg)
+    }
+    o.r.finish()
+}
+
+fn Ovp.read_char_info(mut o: Ovp, repeated: bool) {
+    if !o.tables_read {
+        o.compute_new_header_ofm()
+        o.tables_read = true
+    }
+    let c = o.r.get_char_code()
+    o.r.tell.progress(c)
+    let crange: u64 = 0
+    if repeated {
+        crange = o.r.get_byte()
+        if c + crange > MAX_CHAR {
+            o.r.error("Character range too large")
+            crange = 0
+        }
+        if o.r.tell.verbose {
+            o.r.tell.err.push('-')
+            o.r.tell.put_hex(c + crange)
+            o.r.tell.chars_on_line += 1
+        }
+    }
+    while o.r.level == 1 {
+        o.r.skip_spaces()
+        if o.r.now == '(' { o.read_char_property(c) }
+        else if o.r.now == ')' { o.r.skip_item() }
+        else { o.r.junk_error() }
+    }
+    let ci = o.chars.ensure(c)
+    if o.chars.data[ci].wd == 0 {
+        o.chars.data[ci].wd = o.widths.add(0, true)
+    }
+    o.r.reopen()
+    if repeated && crange > 0 {
+        let src = o.chars.data[ci]
+        let tabs = o.nki + o.nkf + o.nkm + o.nkr + o.nkg + o.nkp
+        for k in 1..crange + 1 {
+            let di = o.chars.ensure(c + k)
+            o.chars.data[di].wd = src.wd
+            o.chars.data[di].ht = src.ht
+            o.chars.data[di].dp = src.dp
+            o.chars.data[di].ic = src.ic
+            o.chars.data[di].tag = src.tag
+            o.chars.data[di].rem = src.rem
+            o.chars.data[di].pkt_start = src.pkt_start
+            o.chars.data[di].pkt_len = src.pkt_len
+            let t: i64 = 0
+            while t < tabs && t < 9 {
+                o.chars.data[di].table[t.to_u64()] = src.table[t.to_u64()]
+                t += 1
+            }
+        }
+    }
+}
+
+fn Ovp.read_font_rule_list(mut o: Ovp) {
+    if o.tables_read {
+        o.r.error("All parameter tables must appear before character info")
+        o.r.skip_item()
+    }
+    let arr = o.r.get_int()
+    if arr > MAX_ARRAYS.to_i64() { o.r.error("This FONTRULE table index is too big for my present size"); o.r.skip_item(); return }
+    if arr < 0 { o.r.error("This FONTRULE index is negative"); o.r.skip_item(); return }
+    if arr > o.nkr { o.nkr = arr }
+    let ai = arr.to_u64()
+    while o.r.level == 1 {
+        o.r.skip_spaces()
+        if o.r.now == '(' {
+            let code = o.r.get_name()
+            if code == 0 { o.r.skip_item() }
+            else if code != 161 {
+                o.r.error("This property name doesn't belong in a FONTRULE list")
+                o.r.skip_item()
+            } else {
+                let num = o.r.get_int()
+                if num > MAX_ENTRIES.to_i64() { o.r.error("This RULE index is too big for my present table size"); o.r.skip_item() }
+                else if num < 0 { o.r.error("This RULE index is negative"); o.r.skip_item() }
+                else {
+                    let ni = num.to_u64()
+                    o.rules.ensure_len(ai, ni)
+                    let base = o.rules.at(ai, ni, 3)
+                    while o.r.level == 2 {
+                        o.r.skip_spaces()
+                        if o.r.now == '(' {
+                            let rc = o.r.get_name()
+                            if rc == 0 { o.r.skip_item() }
+                            else if rc < 162 || rc > 164 {
+                                o.r.error("This property name doesn't belong in a RULE list")
+                                o.r.skip_item()
+                            } else {
+                                if rc == 162 { o.rules.vals[base] = o.r.get_fix() }
+                                else if rc == 163 { o.rules.vals[base + 1] = o.r.get_fix() }
+                                else { o.rules.vals[base + 2] = o.r.get_fix() }
+                                o.r.finish()
+                            }
+                        } else if o.r.now == ')' { o.r.skip_item() }
+                        else { o.r.junk_error() }
+                    }
+                    o.r.reopen()
+                    o.r.finish()
+                }
+            }
+        } else if o.r.now == ')' { o.r.skip_item() }
+        else { o.r.junk_error() }
+    }
+    o.r.reopen()
+}
+
+fn Ovp.read_font_glue_list(mut o: Ovp) {
+    if o.tables_read {
+        o.r.error("All parameter tables must appear before character info")
+        o.r.skip_item()
+    }
+    let arr = o.r.get_int()
+    if arr > MAX_ARRAYS.to_i64() { o.r.error("This FONTGLUE table index is too big for my present size"); o.r.skip_item(); return }
+    if arr < 0 { o.r.error("This FONTGLUE index is negative"); o.r.skip_item(); return }
+    if arr > o.nkg { o.nkg = arr }
+    let ai = arr.to_u64()
+    while o.r.level == 1 {
+        o.r.skip_spaces()
+        if o.r.now == '(' {
+            let code = o.r.get_name()
+            if code == 0 { o.r.skip_item() }
+            else if code != 171 {
+                o.r.error("This property name doesn't belong in a FONTGLUE list")
+                o.r.skip_item()
+            } else {
+                let num = o.r.get_int()
+                if num > MAX_ENTRIES.to_i64() { o.r.error("This GLUE index is too big for my present table size"); o.r.skip_item() }
+                else if num < 0 { o.r.error("This GLUE index is negative"); o.r.skip_item() }
+                else {
+                    let ni = num.to_u64()
+                    o.glues.ensure_len(ai, ni)
+                    let base = o.glues.at(ai, ni, 8)
+                    while o.r.level == 2 {
+                        o.r.skip_spaces()
+                        if o.r.now == '(' {
+                            let gc = o.r.get_name()
+                            if gc == 0 { o.r.skip_item() }
+                            else if gc < 172 || gc > 179 {
+                                o.r.error("This property name doesn't belong in a GLUE list")
+                                o.r.skip_item()
+                            } else {
+                                // 0:wd 1:stretch 2:shrink 3:kind 4:arg_type 5:stretch_ord 6:shrink_ord 7:arg
+                                match gc {
+                                    175 => o.glues.vals[base] = o.r.get_fix()
+                                    176 => o.glues.vals[base + 1] = o.r.get_fix()
+                                    177 => o.glues.vals[base + 2] = o.r.get_fix()
+                                    172 => { let v = o.r.get_int(); o.glues.vals[base + 3] = if v < 0 || v > 3 { 0 } else { v } }
+                                    173 => { let v = o.r.get_int(); o.glues.vals[base + 5] = if v < 0 || v > 4 { 0 } else { v } }
+                                    174 => { let v = o.r.get_int(); o.glues.vals[base + 6] = if v < 0 || v > 4 { 0 } else { v } }
+                                    178 => { o.glues.vals[base + 7] = o.r.get_int(); o.glues.vals[base + 4] = 2 }
+                                    179 => { o.glues.vals[base + 7] = o.r.get_int(); o.glues.vals[base + 4] = 1 }
+                                    _ => {}
+                                }
+                                o.r.finish()
+                            }
+                        } else if o.r.now == ')' { o.r.skip_item() }
+                        else { o.r.junk_error() }
+                    }
+                    o.r.reopen()
+                    o.r.finish()
+                }
+            }
+        } else if o.r.now == ')' { o.r.skip_item() }
+        else { o.r.junk_error() }
+    }
+    o.r.reopen()
+}
+
+/// Reads FONTPENALTY (kind=0), FONTMVALUE (kind=1), FONTFVALUE (kind=2), or FONTIVALUE (kind=3).
+fn Ovp.read_font_scalar_list(mut o: Ovp, kind: u8) {
+    if o.tables_read {
+        o.r.error("All parameter tables must appear before character info")
+        o.r.skip_item()
+    }
+    let fnames: [str; 4] = ["FONTPENALTY", "FONTMVALUE", "FONTFVALUE", "FONTIVALUE"]
+    let inames: [str; 4] = ["PENALTY", "MVALUE", "FVALUE", "IVALUE"]
+    let arts: [str; 4] = ["a", "an", "an", "an"]
+    let icodes: [u16; 4] = [191, 193, 195, 197]
+    let vcodes: [u16; 4] = [192, 194, 196, 198]
+    let k = kind.to_u64()
+    let arr = o.r.get_int()
+    if arr > MAX_ARRAYS.to_i64() { o.r.error("This ${fnames[k]} table index is too big for my present size"); o.r.skip_item(); return }
+    if arr < 0 { o.r.error("This ${fnames[k]} index is negative"); o.r.skip_item(); return }
+    if kind == 0 && arr > o.nkp { o.nkp = arr }
+    else if kind == 1 && arr > o.nkm { o.nkm = arr }
+    else if kind == 2 && arr > o.nkf { o.nkf = arr }
+    else if kind == 3 && arr > o.nki { o.nki = arr }
+    let ai = arr.to_u64()
+    while o.r.level == 1 {
+        o.r.skip_spaces()
+        if o.r.now == '(' {
+            let code = o.r.get_name()
+            if code == 0 { o.r.skip_item() }
+            else if code != icodes[k] {
+                o.r.error("This property name doesn't belong in ${arts[k]} ${fnames[k]} list")
+                o.r.skip_item()
+            } else {
+                let num = o.r.get_int()
+                if num > MAX_ENTRIES.to_i64() { o.r.error("This ${inames[k]} index is too big for my present table size"); o.r.skip_item() }
+                else if num < 0 { o.r.error("This ${inames[k]} index is negative"); o.r.skip_item() }
+                else {
+                    let ni = num.to_u64()
+                    if kind == 0 { o.penalties.ensure_len(ai, ni) }
+                    else if kind == 1 { o.mvalues.ensure_len(ai, ni) }
+                    else if kind == 2 { o.fvalues.ensure_len(ai, ni) }
+                    else { o.ivalues.ensure_len(ai, ni) }
+                    while o.r.level == 2 {
+                        o.r.skip_spaces()
+                        if o.r.now == '(' {
+                            let vc = o.r.get_name()
+                            if vc == 0 { o.r.skip_item() }
+                            else if vc != vcodes[k] {
+                                o.r.error("This property name doesn't belong in a ${inames[k]} list")
+                                o.r.skip_item()
+                            } else {
+                                let pos = ai * STRIDE + ni
+                                if kind == 0 { o.penalties.vals[pos] = o.r.get_int() }
+                                else if kind == 1 { o.mvalues.vals[pos] = o.r.get_fix() }
+                                else if kind == 2 { o.fvalues.vals[pos] = o.r.get_fix() }
+                                else { o.ivalues.vals[pos] = o.r.get_int() }
+                                o.r.finish()
+                            }
+                        } else if o.r.now == ')' { o.r.skip_item() }
+                        else { o.r.junk_error() }
+                    }
+                    o.r.reopen()
+                    o.r.finish()
+                }
+            }
+        } else if o.r.now == ')' { o.r.skip_item() }
+        else { o.r.junk_error() }
+    }
+    o.r.reopen()
+}
+
+fn Ovp.read_font_dir(mut o: Ovp, natural: bool) {
+    let dir: i64 = -1
+    o.r.next_solid()
+    let c1 = o.r.now
+    if c1 == 'T' { o.r.next(); if o.r.now == 'L' { dir = 0 } else if o.r.now == 'R' { dir = 2 } }
+    else if c1 == 'B' { o.r.next(); if o.r.now == 'L' { dir = 4 } else if o.r.now == 'R' { dir = 6 } }
+    else if c1 == 'R' { o.r.next(); if o.r.now == 'T' { dir = 5 } else if o.r.now == 'B' { dir = 7 } }
+    else if c1 == 'L' { o.r.next(); if o.r.now == 'T' { dir = 1 } else if o.r.now == 'B' { dir = 3 } }
+    while o.r.now != ')' { o.r.next() }
+    if dir == -1 {
+        o.r.error(if natural { "NFONTDIR must be valid direction, -- TL assumed" } else { "FONTDIR must be valid direction, -- TL assumed" })
+        o.r.skip_item()
+        o.font_dir = if natural { 8 } else { 0 }
+    } else {
+        o.font_dir = if natural { dir + 8 } else { dir }
+    }
+}
+
+fn Ovp.read_input(mut o: Ovp) {
+    o.r.now = ' '
+    loop {
+        o.r.skip_spaces()
+        if o.r.now == '(' {
+            let code = o.r.get_name()
+            if code == 0 {
+                o.r.skip_item()
+            } else if code > 24 {
+                o.r.error("This property name doesn't belong on the outer level")
+                o.r.skip_item()
+            } else {
+                match code {
+                    1 => { o.checksum_specified = true; o.read_four_header(0) }
+                    2 => {
+                        let d = o.r.get_fix()
+                        if d < UNIT { o.r.error("The design size must be at least 1") }
+                        else { o.design_size = d }
+                    }
+                    3 => {
+                        let d = o.r.get_fix()
+                        if d <= 0 { o.r.error("The number of units per design size must be positive") }
+                        else if o.frozen_du { o.r.error("Sorry, it's too late to change the design units") }
+                        else { o.design_units = d }
+                    }
+                    4 => o.read_bcpl(8, 40)
+                    5 => o.read_bcpl(48, 20)
+                    6 => {
+                        let c = o.r.get_byte()
+                        if c > 255 { o.r.error("FACE clipped to 255"); c = 255 }
+                        o.header[71] = c.to_u8()
+                    }
+                    7 => {
+                        o.r.skip_spaces()
+                        if o.r.now == 'T' { o.seven_bit_safe = true }
+                        else if o.r.now == 'F' { o.seven_bit_safe = false }
+                        else { o.r.error("The flag value should be \"TRUE\" or \"FALSE\"") }
+                        o.r.skip_to_paren()
+                    }
+                    8 => {
+                        let c = o.r.get_byte()
+                        if c < 18 {
+                            o.r.wrong("HEADER indices should be 18 or more")
+                        } else if 4 * c + 4 > MAX_HEADER_BYTES {
+                            o.r.wrong("This HEADER index is too big for my present table size")
+                        } else {
+                            while o.header.len() < 4 * c + 4 { o.header.push(0) }
+                            o.read_four_header(4 * c)
+                        }
+                    }
+                    9 => {
+                        while o.r.level == 1 {
+                            o.r.skip_spaces()
+                            if o.r.now == '(' {
+                                let pc = o.r.get_name()
+                                if pc == 0 { o.r.skip_item() }
+                                else if pc < 30 || pc >= 71 {
+                                    o.r.error("This property name doesn't belong in a FONTDIMEN list")
+                                    o.r.skip_item()
+                                } else {
+                                    let idx = if pc == 30 { o.r.get_int() } else { (pc - 30).to_i64() }
+                                    if idx < 1 {
+                                        o.r.error("PARAMETER index must be at least 1")
+                                        o.r.skip_item()
+                                    } else if idx > MAX_PARAM_WORDS.to_i64() {
+                                        o.r.error("This PARAMETER index is too big for my present table size")
+                                        o.r.skip_item()
+                                    } else {
+                                        let ui = idx.to_u64()
+                                        while o.params.len() < ui { o.params.push(0) }
+                                        o.params[ui - 1] = o.r.get_fix()
+                                        o.r.finish()
+                                    }
+                                }
+                            } else if o.r.now == ')' { o.r.skip_item() }
+                            else { o.r.junk_error() }
+                        }
+                        o.r.reopen()
+                    }
+                    10 => o.read_ligkern()
+                    11 => o.bchar = o.r.get_byte()
+                    12 => {
+                        o.vtitle_start = o.vf_buf.len().to_u32()
+                        o.r.copy_item(mut o.vf_buf)
+                        let len = o.vf_buf.len() - o.vtitle_start.to_u64()
+                        if len > 255 {
+                            o.r.error("VTITLE clipped to 255 characters")
+                            o.vtitle_len = 255
+                        } else {
+                            o.vtitle_len = len.to_u8()
+                        }
+                    }
+                    13 => {
+                        let fnum = o.r.get_int()
+                        let fi = o.fonts.len()
+                        for i in 0..o.fonts.len() {
+                            if o.fonts[i].number == fnum { fi = i; break }
+                        }
+                        if fi == o.fonts.len() {
+                            if o.fonts.len() < MAX_FONT {
+                                o.fonts.push(MapFont { number: fnum })
+                            } else {
+                                o.r.error("Sorry, too many different mapfonts")
+                            }
+                        }
+                        if fi == o.fonts.len() {
+                            o.r.skip_item()
+                        } else {
+                            while o.r.level == 1 {
+                                o.r.skip_spaces()
+                                if o.r.now == '(' {
+                                    let mc = o.r.get_name()
+                                    if mc == 0 { o.r.skip_item() }
+                                    else if mc < 200 || mc > 204 {
+                                        o.r.error("This property name doesn't belong in a MAPFONT list")
+                                        o.r.skip_item()
+                                    } else {
+                                        match mc {
+                                            200 => {
+                                                let st = o.vf_buf.len().to_u32()
+                                                o.fonts[fi].name_start = st
+                                                o.r.copy_item(mut o.vf_buf)
+                                                let len = o.vf_buf.len() - st.to_u64()
+                                                if len > 255 {
+                                                    o.r.error("FONTNAME clipped to 255 characters")
+                                                    o.fonts[fi].name_len = 255
+                                                } else {
+                                                    o.fonts[fi].name_len = len.to_u8()
+                                                }
+                                            }
+                                            201 => {
+                                                let st = o.vf_buf.len().to_u32()
+                                                o.fonts[fi].area_start = st
+                                                o.r.copy_item(mut o.vf_buf)
+                                                let len = o.vf_buf.len() - st.to_u64()
+                                                if len > 255 {
+                                                    o.r.error("FONTAREA clipped to 255 characters")
+                                                    o.fonts[fi].area_len = 255
+                                                } else {
+                                                    o.fonts[fi].area_len = len.to_u8()
+                                                }
+                                            }
+                                            202 => o.fonts[fi].checksum = o.r.get_four_bytes()
+                                            203 => {
+                                                o.frozen_du = true
+                                                o.fonts[fi].at = scale_fix(o.r.get_fix(), o.design_units)
+                                            }
+                                            204 => o.fonts[fi].dsize = o.r.get_fix()
+                                            _ => {}
+                                        }
+                                        o.r.finish()
+                                    }
+                                } else if o.r.now == ')' { o.r.skip_item() }
+                                else { o.r.junk_error() }
+                            }
+                            o.r.reopen()
+                        }
+                    }
+                    14 => o.read_char_info(false)
+                    15 => o.read_font_dir(false)
+                    16 => o.read_font_dir(true)
+                    17 => {
+                        o.ofm_level = o.r.get_int()
+                        if o.ofm_level < 0 || o.ofm_level > 1 {
+                            o.r.error("OFMLEVEL must be 0 or 1 -- 1 assumed")
+                            o.r.skip_item()
+                            o.ofm_level = 1
+                        }
+                    }
+                    18 => o.read_font_rule_list()
+                    19 => o.read_font_glue_list()
+                    20 => o.read_font_scalar_list(0)
+                    21 => o.read_font_scalar_list(1)
+                    22 => o.read_font_scalar_list(2)
+                    23 => o.read_font_scalar_list(3)
+                    24 => o.read_char_info(true)
+                    _ => {}
+                }
+                o.r.finish()
+            }
+        } else if o.r.now == ')' && !o.r.over {
+            o.r.error("Extra right parenthesis")
+            o.r.at += 1
+            o.r.now = ' '
+        } else if !o.r.over {
+            o.r.junk_error()
+        }
+        if o.r.over { break }
+    }
+}
+
+fn Ovp.need_char(mut o: Ovp, g: u64, what: str, c: u64) {
+    if o.chars.has(g) { return }
+    let gi = o.chars.ensure(g)
+    o.chars.data[gi].wd = o.widths.add(0, true)
+    o.r.tell.err.push_str(what)
+    o.r.tell.err.push(' ')
+    o.r.tell.put_hex(c)
+    o.r.tell.say(" had no CHARACTER spec.")
+}
+
+fn Ovp.check_lig_prog(mut o: Ovp, c: u64, start: u64, mut loops: Loops) {
+    let lp = start
+    if lp >= o.lig_kern.len() || o.lig_kern[lp].b0 >= 256 { return }
+    loop {
+        let s = o.lig_kern[lp]
+        if loops.insert(c, s.b1, s.b2, s.b3) {
+            let b1 = s.b1.to_u64()
+            let b3 = s.b3.to_u64()
+            if s.b2 < 128 {
+                if b1 != o.bchar { o.need_char(b1, "LIG character examined by", c) }
+                o.need_char(b3, "LIG character generated by", c)
+                if b3 >= 128 && (c < 128 || c == o.bchar) && (b1 < 128 || b1 == o.bchar) {
+                    o.seven_unsafe = true
+                }
+            } else if b1 != o.bchar {
+                o.need_char(b1, "KRN character examined by", c)
+            }
+        }
+        if s.b0 >= 128 { break }
+        lp = lp + 1 + s.b0.to_u64()
+        if lp >= o.lig_kern.len() { break }
+    }
+}
+
+fn Ovp.lacks_unused(mut o: Ovp, c: u64, what: str) -> bool {
+    if o.chars.has(c) { return false }
+    if !o.chars.has(0) {
+        let z = o.chars.ensure(0)
+        o.chars.data[z].wd = o.widths.add(0, true)
+    }
+    o.r.tell.err.push_str("Unused $what refers to nonexistent character ")
+    o.r.tell.put_hex(c)
+    o.r.tell.say("!")
+    true
+}
+
+fn Ovp.finish_extended_font(mut o: Ovp) {
+    if o.max_pen_cat > 0 {
+        if o.nkp <= 0 { o.r.error("No PENALTY table") }
+        else if o.penalties.lens[0].to_i64() < o.max_pen_cat { o.r.error("Not enough PENALTY entries") }
+    }
+    if o.max_glue_cat > 0 {
+        if o.nkg <= 0 { o.r.error("No GLUE table") }
+        else if o.glues.lens[0].to_i64() < o.max_glue_cat { o.r.error("Not enough GLUE entries") }
+    }
+    if o.max_ival_cat > 0 {
+        if o.nki <= 0 { o.r.error("No IVALUE table") }
+        else if o.ivalues.lens[0].to_i64() < o.max_ival_cat { o.r.error("Not enough IVALUE entries") }
+        else {
+            for pg in 0..NUM_PAGES {
+                let p = o.chars.pages[pg]
+                if p == 0 { continue }
+                let base = (p.to_u64() - 1) << 8
+                for k in 0u64..256 {
+                    let rec = o.chars.data[base + k]
+                    if rec.wd == 0 { continue }
+                    let j = rec.table[0].to_i64()
+                    if j >= 0 && j <= o.max_ival_cat && o.cat_rem[j.to_u64()] != -1 {
+                        if rec.tag != 0 {
+                            o.r.error("Character already has a tag")
+                        } else {
+                            o.chars.data[base + k].ext_tag = true
+                            o.chars.data[base + k].rem = o.cat_rem[j.to_u64()].to_u32()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn Ovp.corr_and_check(mut o: Ovp) {
+    if !o.lig_kern.is_empty() {
+        let stop_step = LigStep { b0: 255, b1: 0, b2: 0, b3: 0 }
+        if o.bchar_label < XMAX_LABEL { o.lig_kern.push(stop_step) }
+        while o.min_nl > o.lig_kern.len() { o.lig_kern.push(stop_step) }
+        let last = o.lig_kern.len() - 1
+        if (o.lig_kern[last].b0 % 256) == 0 {
+            o.lig_kern[last].b0 = (o.lig_kern[last].b0 / 256) * 256 + 128
+        }
+    }
+    o.seven_unsafe = false
+    let loops = Loops.new()
+    for pg in 0..NUM_PAGES {
+        if o.chars.pages[pg] == 0 { continue }
+        for k in 0u64..256 {
+            let c = (pg << 8) + k
+            let rec = o.chars.get(c)
+            if rec.wd == 0 { continue }
+            if rec.tag == 1 {
+                o.check_lig_prog(c, rec.rem.to_u64(), mut loops)
+            } else if rec.tag == 2 {
+                let g = rec.rem.to_u64()
+                if g >= 128 && c < 128 { o.seven_unsafe = true }
+                o.need_char(g, "The character NEXTLARGER than", c)
+            } else if rec.tag == 3 {
+                let ex = o.exten[rec.rem.to_u64()]
+                let labels: [str; 4] = ["TOP", "MID", "BOT", "REP"]
+                for i in 0u64..4 {
+                    let g = ex[i].to_u64()
+                    if g > 0 || i == 3 {
+                        if g >= 128 && c < 128 { o.seven_unsafe = true }
+                        o.need_char(g, "${labels[i]} piece of character", c)
+                    }
+                }
+            }
+        }
+    }
+    if o.bchar_label < XMAX_LABEL {
+        o.check_lig_prog(XMAX_CHAR, o.bchar_label.to_u64(), mut loops)
+    }
+    if o.seven_bit_safe && o.seven_unsafe {
+        o.r.tell.say("The font is not really seven-bit-safe!")
+    }
+    loops.check_all()
+    if loops.full || loops.y_cycle < XMAX_CHAR.to_u32() {
+        if !loops.full {
+            o.r.tell.err.push_str("Infinite ligature loop starting with ")
+            if loops.x_cycle == XMAX_CHAR.to_u32() { o.r.tell.err.push_str("boundary") }
+            else { o.r.tell.put_hex(loops.x_cycle.to_u64()) }
+            o.r.tell.err.push_str(" and ")
+            o.r.tell.put_hex(loops.y_cycle.to_u64())
+            o.r.tell.say("!")
+        } else {
+            o.r.tell.say("Sorry, I haven't room for so many ligature/kern pairs!")
+        }
+        o.r.tell.say("All ligatures will be cleared.")
+        for i in 0..o.chars.data.len() {
+            if o.chars.data[i].tag == 1 {
+                o.chars.data[i].tag = 0
+                o.chars.data[i].rem = 0
+            }
+        }
+        o.lig_kern.clear()
+        o.bchar = XMAX_CHAR
+        o.bchar_label = XMAX_LABEL
+    }
+    for i in 0..o.lig_kern.len() {
+        let s = o.lig_kern[i]
+        if (s.b0 / 256) == 0 {
+            if s.b2 < 128 {
+                if s.b0 < 255 {
+                    let c1 = s.b1.to_u64()
+                    if c1 != o.bchar && o.lacks_unused(c1, "LIG step") { o.lig_kern[i].b1 = 0 }
+                    let c3 = s.b3.to_u64()
+                    if c3 != o.bchar && o.lacks_unused(c3, "LIG step") { o.lig_kern[i].b3 = 0 }
+                }
+            } else {
+                let c1 = s.b1.to_u64()
+                if c1 != o.bchar && o.lacks_unused(c1, "KRN step") { o.lig_kern[i].b1 = 0 }
+            }
+        }
+    }
+    let vlabels: [str; 4] = ["VARCHAR TOP", "VARCHAR MID", "VARCHAR BOT", "VARCHAR REP"]
+    for i in 0..o.exten.len() {
+        for k in 0u64..4 {
+            let c = o.exten[i][k].to_u64()
+            if (c > 0 || k == 3) && o.lacks_unused(c, vlabels[k]) { o.exten[i][k] = 0 }
+        }
+    }
+    o.finish_extended_font()
+    for pg in 0..NUM_PAGES {
+        let p = o.chars.pages[pg]
+        if p == 0 { continue }
+        for k in 0u64..256 {
+            let c = (pg << 8) + k
+            let rec = o.chars.get(c)
+            if rec.tag == 2 {
+                let g = rec.rem.to_u64()
+                while g < c && o.chars.get(g).tag == 2 { g = o.chars.get(g).rem.to_u64() }
+                if g == c {
+                    let ci = o.chars.ensure(c)
+                    o.chars.data[ci].tag = 0
+                    o.r.tell.err.push_str("A cycle of NEXTLARGER characters has been broken at ")
+                    o.r.tell.put_hex(c)
+                    o.r.tell.say(".")
+                }
+            }
+        }
+    }
+    let tw: u64 = if o.ofm_level == -1 { 255 } else { 65535 }
+    let th: u64 = if o.ofm_level == -1 { 15 } else { 255 }
+    let td: u64 = if o.ofm_level == -1 { 15 } else { 255 }
+    let ti: u64 = if o.ofm_level == -1 { 63 } else { 255 }
+    let dw = o.widths.settle(tw)
+    if dw > 0 { o.r.tell.say("I had to round some widths by ${fixed_str((dw + 1) / 2, 20, 7)} units.") }
+    let dh = o.heights.settle(th)
+    if dh > 0 { o.r.tell.say("I had to round some heights by ${fixed_str((dh + 1) / 2, 20, 7)} units.") }
+    let dd = o.depths.settle(td)
+    if dd > 0 { o.r.tell.say("I had to round some depths by ${fixed_str((dd + 1) / 2, 20, 7)} units.") }
+    let di = o.italics.settle(ti)
+    if di > 0 { o.r.tell.say("I had to round some italic corrections by ${fixed_str((di + 1) / 2, 20, 7)} units.") }
+}
+
+fn Ovp.out_scaled(mut o: Ovp, x_in: i64) {
+    let x = x_in
+    let rel = (x.to_f64() / o.design_units.to_f64()).abs()
+    if rel >= 16.0 {
+        o.r.tell.err.push_str("The relative dimension ${fixed_str(x, 20, 3)} is too large.\n")
+        o.r.tell.err.push_str("  (Must be less than 16*designsize")
+        if o.design_units != UNIT {
+            o.r.tell.err.push_str(" =${fixed_str(o.design_units, 16, 3)} designunits")
+        }
+        o.r.tell.say(")")
+        x = 0
+    }
+    x = scale_fix(x, o.design_units)
+    if x < 0 {
+        o.ofm.push(255)
+        x += 16777216
+        if x <= 0 { x = 1 }
+    } else {
+        o.ofm.push(0)
+        if x >= 16777216 { x = 16777215 }
+    }
+    let u = x.to_u64()
+    o.ofm.push(((u >> 16) & 255).to_u8())
+    o.ofm.push(((u >> 8) & 255).to_u8())
+    o.ofm.push((u & 255).to_u8())
+}
+
+fn Ovp.same_level1_char(o: Ovp, a: CharRec, b: CharRec, npc: u64) -> bool {
+    if o.widths.index(a.wd) != o.widths.index(b.wd) { return false }
+    if o.heights.index(a.ht) != o.heights.index(b.ht) { return false }
+    if o.depths.index(a.dp) != o.depths.index(b.dp) { return false }
+    if o.italics.index(a.ic) != o.italics.index(b.ic) { return false }
+    if a.tag != b.tag || a.rem != b.rem { return false }
+    for t in 0..npc { if a.table[t] != b.table[t] { return false } }
+    true
+}
+
+fn Ovp.write_outputs(mut o: Ovp) {
+    let lh = o.header.len() / 4
+    // Find bc and ec across allocated pages.
+    let max_bc_scan: u64 = if o.ofm_level == -1 { 255 } else { MAX_CHAR }
+    let bc = max_bc_scan
+    let found_bc = false
+    for pg in 0..(max_bc_scan >> 8) + 1 {
+        if o.chars.pages[pg] == 0 { continue }
+        for k in 0u64..256 {
+            let c = (pg << 8) + k
+            if c > max_bc_scan { break }
+            if o.chars.has(c) { bc = c; found_bc = true; break }
+        }
+        if found_bc { break }
+    }
+    let ec: u64 = 0
+    let found_ec = false
+    let pg: i64 = NUM_PAGES.to_i64() - 1
+    while pg >= 0 {
+        if o.chars.pages[pg.to_u64()] != 0 {
+            let k: i64 = 255
+            while k >= 0 {
+                let c = (pg.to_u64() << 8) + k.to_u64()
+                if o.chars.has(c) { ec = c; found_ec = true; break }
+                k -= 1
+            }
+            if found_ec { break }
+        }
+        pg -= 1
+    }
+    if o.ofm_level == -1 && ec > 255 {
+        o.r.tell.err.push_str("Char ")
+        o.r.tell.put_hex(ec)
+        o.r.tell.say(" too big for TFM (max \"FF); use OFM file!")
+        o.fatal = true
+        return
+    }
+    if bc > ec { bc = 1 }
+
+    let nw = o.widths.kept.len() + 1
+    let nh = o.heights.kept.len() + 1
+    let nd = o.depths.kept.len() + 1
+    let ni = o.italics.kept.len() + 1
+
+    // Sort lig/kern labels by (rem, cc).
+    let labels: Vec<(i64, u64)> = [(-1, 0)]
+    for pgi in (bc >> 8)..(ec >> 8) + 1 {
+        if o.chars.pages[pgi] == 0 { continue }
+        for k in 0u64..256 {
+            let c = (pgi << 8) + k
+            if c < bc || c > ec { continue }
+            let rec = o.chars.get(c)
+            if rec.tag == 1 {
+                labels.push((rec.rem.to_i64(), c))
+            }
+        }
+    }
+    // Insertion sort preserving order for equal rr (stable, matches ovp2ovf.c).
+    let lp = labels.len() - 1
+    for idx in 1..labels.len() {
+        let cur = labels[idx]
+        let sp = idx - 1
+        while labels[sp].0 > cur.0 {
+            labels[sp + 1] = labels[sp]
+            sp -= 1
+        }
+        labels[sp + 1] = cur
+    }
+
+    let extra_loc = o.bchar < XMAX_CHAR
+    let lk_offset: u64 = if extra_loc { 1 } else { 0 }
+    let max_rem: i64 = if o.ofm_level == -1 { 255 } else { 65535 }
+    let sort_ptr = lp
+    if labels[sort_ptr].0 + lk_offset.to_i64() > max_rem {
+        lk_offset = 0
+        extra_loc = false
+        loop {
+            let r_val = labels[sort_ptr].0
+            let ci = o.chars.ensure(labels[sort_ptr].1)
+            o.chars.data[ci].rem = lk_offset.to_u32()
+            while labels[sort_ptr - 1].0 == r_val {
+                sort_ptr -= 1
+                let ci2 = o.chars.ensure(labels[sort_ptr].1)
+                o.chars.data[ci2].rem = lk_offset.to_u32()
+            }
+            lk_offset += 1
+            sort_ptr -= 1
+            if lk_offset.to_i64() + labels[sort_ptr].0 <= max_rem { break }
+        }
+    }
+    if lk_offset > 0 {
+        while sort_ptr > 0 {
+            let ci = o.chars.ensure(labels[sort_ptr].1)
+            o.chars.data[ci].rem += lk_offset.to_u32()
+            sort_ptr -= 1
+        }
+    }
+    let nl = o.lig_kern.len()
+    if o.bchar_label < XMAX_LABEL && nl > 0 {
+        let v = o.bchar_label.to_u64() + lk_offset
+        if o.ofm_level == -1 {
+            o.lig_kern[nl - 1].b2 = (v / 256).to_u16()
+            o.lig_kern[nl - 1].b3 = (v % 256).to_u16()
+        } else {
+            o.lig_kern[nl - 1].b2 = (v / 65536).to_u16()
+            o.lig_kern[nl - 1].b3 = (v % 65536).to_u16()
+        }
+    }
+
+    // Build OFM level-1 RLE character runs if needed.
+    let runs: Vec<(u64, u64)> = []
+    let ncw: u64 = 0
+    let nco: u64 = 0
+    let npc_val: u64 = 0
+    let extra_bytes: u64 = 0
+    if o.ofm_level == 1 {
+        npc_val = (o.npc + 1).to_u64()
+        let needed_space = (12 + npc_val * 2) / 4
+        extra_bytes = needed_space * 4 - (10 + npc_val * 2)
+        let c = bc
+        let zero_rec = CharRec {}
+        while c <= ec {
+            let rec = o.chars.get(c)
+            let cprime = c + 1
+            // Fast skip for identical empty pages when rec is completely empty.
+            let rec_empty = o.same_level1_char(rec, zero_rec, npc_val)
+            while cprime <= ec && cprime - c < 65536 {
+                if rec_empty && (cprime & 255) == 0 && o.chars.pages[cprime >> 8] == 0 {
+                    let jump = std.num.min(256, std.num.min(ec + 1 - cprime, 65536 - (cprime - c)))
+                    cprime += jump
+                    continue
+                }
+                if !o.same_level1_char(rec, o.chars.get(cprime), npc_val) { break }
+                cprime += 1
+            }
+            runs.push((c, cprime - c - 1))
+            ncw += needed_space
+            c = cprime
+        }
+    }
+
+    let nk = o.kerns.len()
+    let ne = o.exten.len()
+    let np = o.params.len()
+    let nki_u = if o.nki > 0 { o.nki.to_u64() } else { 0 }
+    let nkf_u = if o.nkf > 0 { o.nkf.to_u64() } else { 0 }
+    let nkm_u = if o.nkm > 0 { o.nkm.to_u64() } else { 0 }
+    let nkr_u = if o.nkr > 0 { o.nkr.to_u64() } else { 0 }
+    let nkg_u = if o.nkg > 0 { o.nkg.to_u64() } else { 0 }
+    let nkp_u = if o.nkp > 0 { o.nkp.to_u64() } else { 0 }
+    let extra_tables = o.nki + o.nwi + o.nkf + o.nwf + o.nkm + o.nwm + o.nkr + o.nwr + o.nkg + o.nwg + o.nkp + o.nwp
+    let lf: i64 = if o.ofm_level == -1 {
+        (6 + lh + (ec + 1 - bc) + nw + nh + nd + ni + nl + lk_offset + nk + ne + np).to_i64()
+    } else if o.ofm_level == 0 {
+        (14 + lh + 2 * (ec + 1 - bc) + nw + nh + nd + ni + 2 * (nl + lk_offset) + nk + 2 * ne + np).to_i64()
+    } else {
+        nco = (29 + lh.to_i64() + extra_tables).to_u64()
+        29 + lh.to_i64() + ncw.to_i64() + (nw + nh + nd + ni + 2 * (nl + lk_offset) + nk + 2 * ne + np).to_i64() + extra_tables
+    }
+
+    // Write subfile sizes
+    if o.ofm_level == -1 {
+        push_u16(mut o.ofm, lf.to_u64())
+        push_u16(mut o.ofm, lh)
+        push_u16(mut o.ofm, bc)
+        push_u16(mut o.ofm, ec)
+        push_u16(mut o.ofm, nw)
+        push_u16(mut o.ofm, nh)
+        push_u16(mut o.ofm, nd)
+        push_u16(mut o.ofm, ni)
+        push_u16(mut o.ofm, nl + lk_offset)
+        push_u16(mut o.ofm, nk)
+        push_u16(mut o.ofm, ne)
+        push_u16(mut o.ofm, np)
+    } else {
+        push_u32(mut o.ofm, o.ofm_level.to_u64())
+        push_i32(mut o.ofm, lf)
+        push_u32(mut o.ofm, lh)
+        push_u32(mut o.ofm, bc)
+        push_u32(mut o.ofm, ec)
+        push_u32(mut o.ofm, nw)
+        push_u32(mut o.ofm, nh)
+        push_u32(mut o.ofm, nd)
+        push_u32(mut o.ofm, ni)
+        push_u32(mut o.ofm, nl + lk_offset)
+        push_u32(mut o.ofm, nk)
+        push_u32(mut o.ofm, ne)
+        push_u32(mut o.ofm, np)
+        push_i32(mut o.ofm, o.font_dir)
+        if o.ofm_level == 1 {
+            push_u32(mut o.ofm, nco)
+            push_u32(mut o.ofm, ncw)
+            push_u32(mut o.ofm, npc_val)
+            push_i32(mut o.ofm, o.nki); push_i32(mut o.ofm, o.nwi)
+            push_i32(mut o.ofm, o.nkf); push_i32(mut o.ofm, o.nwf)
+            push_i32(mut o.ofm, o.nkm); push_i32(mut o.ofm, o.nwm)
+            push_i32(mut o.ofm, o.nkr); push_i32(mut o.ofm, o.nwr)
+            push_i32(mut o.ofm, o.nkg); push_i32(mut o.ofm, o.nwg)
+            push_i32(mut o.ofm, o.nkp); push_i32(mut o.ofm, o.nwp)
+        }
+    }
+
+    // Header checksum + designsize + 7-bit-safe flag
+    if !o.checksum_specified {
+        let c0: i64 = (bc & 0xFFFF).to_i64()
+        let c1: i64 = (ec & 0xFFFF).to_i64()
+        let c2: i64 = (bc & 0xFFFF).to_i64()
+        let c3: i64 = (ec & 0xFFFF).to_i64()
+        for pgi in (bc >> 8)..(ec >> 8) + 1 {
+            if o.chars.pages[pgi] == 0 { continue }
+            for k in 0u64..256 {
+                let c = (pgi << 8) + k
+                if c < bc || c > ec { continue }
+                let wd_id = o.chars.get(c).wd
+                if wd_id == 0 { continue }
+                let tw = (scale_fix(o.widths.value(wd_id), o.design_units).to_i32())
+                    .wrapping_add(((c + 4).to_i32()).wrapping_mul(4194304i32))
+                    .to_i64()
+                c0 = (((c0 + c0 + tw) % 255).to_u16()).to_i64()
+                c1 = (((c1 + c1 + tw) % 253).to_u16()).to_i64()
+                c2 = (((c2 + c2 + tw) % 251).to_u16()).to_i64()
+                c3 = (((c3 + c3 + tw) % 247).to_u16()).to_i64()
+            }
+        }
+        o.header[0] = (c0 & 255).to_u8()
+        o.header[1] = (c1 & 255).to_u8()
+        o.header[2] = (c2 & 255).to_u8()
+        o.header[3] = (c3 & 255).to_u8()
+    }
+    o.header[4] = ((o.design_size >> 24) & 255).to_u8()
+    o.header[5] = ((o.design_size >> 16) & 255).to_u8()
+    o.header[6] = ((o.design_size >> 8) & 255).to_u8()
+    o.header[7] = (o.design_size & 255).to_u8()
+    if !o.seven_unsafe && o.ofm_level == -1 { o.header[68] = 128 }
+    o.ofm.push_bytes(o.header)
+
+    // OFM level 1 extra tables (note: outputnewinformationofm runs for all levels, but nki..nkp <= 0 unless tables exist)
+    for i in 0..nki_u { push_u32(mut o.ofm, o.ivalues.lens[i].to_u64()) }
+    for i in 0..nkf_u { push_u32(mut o.ofm, o.fvalues.lens[i].to_u64()) }
+    for i in 0..nkm_u { push_u32(mut o.ofm, o.mvalues.lens[i].to_u64()) }
+    for i in 0..nkr_u { push_u32(mut o.ofm, o.rules.lens[i].to_u64()) }
+    for i in 0..nkg_u { push_u32(mut o.ofm, o.glues.lens[i].to_u64()) }
+    for i in 0..nkp_u { push_u32(mut o.ofm, o.penalties.lens[i].to_u64()) }
+    for i in 0..nki_u { for j in 0..o.ivalues.lens[i].to_u64() { push_i32(mut o.ofm, o.ivalues.vals[i * STRIDE + j]) } }
+    for i in 0..nkf_u { for j in 0..o.fvalues.lens[i].to_u64() { o.out_scaled(o.fvalues.vals[i * STRIDE + j]) } }
+    for i in 0..nkm_u { for j in 0..o.mvalues.lens[i].to_u64() { o.out_scaled(o.mvalues.vals[i * STRIDE + j]) } }
+    for i in 0..nkr_u {
+        for j in 0..o.rules.lens[i].to_u64() {
+            let base = o.rules.at(i, j, 3)
+            o.out_scaled(o.rules.vals[base]); o.out_scaled(o.rules.vals[base + 1]); o.out_scaled(o.rules.vals[base + 2])
+        }
+    }
+    for i in 0..nkg_u {
+        for j in 0..o.glues.lens[i].to_u64() {
+            let base = o.glues.at(i, j, 8)
+            o.ofm.push((o.glues.vals[base + 3] * 16 + o.glues.vals[base + 4]).to_u8())
+            o.ofm.push((o.glues.vals[base + 5] * 16 + o.glues.vals[base + 6]).to_u8())
+            push_u16(mut o.ofm, o.glues.vals[base + 7].to_u64())
+            o.out_scaled(o.glues.vals[base]); o.out_scaled(o.glues.vals[base + 1]); o.out_scaled(o.glues.vals[base + 2])
+        }
+    }
+    for i in 0..nkp_u { for j in 0..o.penalties.lens[i].to_u64() { push_i32(mut o.ofm, o.penalties.vals[i * STRIDE + j]) } }
+
+    // Character info
+    if o.ofm_level == -1 {
+        let c = bc
+        while c <= ec {
+            let rec = o.chars.get(c)
+            o.ofm.push(o.widths.index(rec.wd).to_u8())
+            o.ofm.push((o.heights.index(rec.ht) * 16 + o.depths.index(rec.dp)).to_u8())
+            o.ofm.push((o.italics.index(rec.ic) * 4 + rec.tag.to_u16()).to_u8())
+            o.ofm.push((rec.rem & 255).to_u8())
+            c += 1
+        }
+    } else if o.ofm_level == 0 {
+        let c = bc
+        while c <= ec {
+            let rec = o.chars.get(c)
+            push_u16(mut o.ofm, o.widths.index(rec.wd).to_u64())
+            o.ofm.push(o.heights.index(rec.ht).to_u8())
+            o.ofm.push(o.depths.index(rec.dp).to_u8())
+            o.ofm.push(o.italics.index(rec.ic).to_u8())
+            o.ofm.push(rec.tag)
+            push_u16(mut o.ofm, rec.rem.to_u64())
+            c += 1
+        }
+    } else {
+        for r in runs {
+            let rec = o.chars.get(r.0)
+            push_u16(mut o.ofm, o.widths.index(rec.wd).to_u64())
+            o.ofm.push(o.heights.index(rec.ht).to_u8())
+            o.ofm.push(o.depths.index(rec.dp).to_u8())
+            o.ofm.push(o.italics.index(rec.ic).to_u8())
+            o.ofm.push(if rec.ext_tag { 5 } else { rec.tag })
+            push_u16(mut o.ofm, rec.rem.to_u64())
+            push_u16(mut o.ofm, r.1)
+            for t in 0..npc_val { push_u16(mut o.ofm, rec.table[t].to_u64()) }
+            for _ in 0..extra_bytes { o.ofm.push(0) }
+        }
+    }
+
+    // Dimension tables: widths, heights, depths, italics
+    push_u32(mut o.ofm, 0)
+    for i in 0..o.widths.kept.len() { o.out_scaled(o.widths.kept[i]) }
+    push_u32(mut o.ofm, 0)
+    for i in 0..o.heights.kept.len() { o.out_scaled(o.heights.kept[i]) }
+    push_u32(mut o.ofm, 0)
+    for i in 0..o.depths.kept.len() { o.out_scaled(o.depths.kept[i]) }
+    push_u32(mut o.ofm, 0)
+    for i in 0..o.italics.kept.len() { o.out_scaled(o.italics.kept[i]) }
+
+    // Lig/kern table
+    if o.ofm_level == -1 {
+        if extra_loc {
+            o.ofm.push(255); o.ofm.push(o.bchar.to_u8()); o.ofm.push(0); o.ofm.push(0)
+        } else {
+            let lidx = lp
+            for _ in 0..lk_offset {
+                let t = labels[lidx].0.to_u64()
+                if o.bchar < 256 { o.ofm.push(255); o.ofm.push(o.bchar.to_u8()) }
+                else { o.ofm.push(254); o.ofm.push(0) }
+                push_u16(mut o.ofm, t + lk_offset)
+                while labels[lidx].0 >= t.to_i64() { lidx -= 1 }
+            }
+        }
+        for i in 0..nl {
+            let s = o.lig_kern[i]
+            o.ofm.push(s.b0.to_u8()); o.ofm.push(s.b1.to_u8()); o.ofm.push(s.b2.to_u8()); o.ofm.push(s.b3.to_u8())
+        }
+    } else {
+        if extra_loc {
+            push_u16(mut o.ofm, 255); push_u16(mut o.ofm, o.bchar); push_u16(mut o.ofm, 0); push_u16(mut o.ofm, 0)
+        } else {
+            let lidx = lp
+            for _ in 0..lk_offset {
+                let t = labels[lidx].0.to_u64()
+                if o.bchar < XMAX_CHAR { push_u16(mut o.ofm, 255); push_u16(mut o.ofm, o.bchar) }
+                else { push_u16(mut o.ofm, 254); push_u16(mut o.ofm, 0) }
+                // Match ovp2ovf.c line 7944-7947 exactly.
+                let v = t + lk_offset
+                push_u16(mut o.ofm, v / 256)
+                push_u16(mut o.ofm, v % 256)
+                while labels[lidx].0 >= t.to_i64() { lidx -= 1 }
+            }
+        }
+        for i in 0..nl {
+            let s = o.lig_kern[i]
+            push_u16(mut o.ofm, s.b0.to_u64())
+            push_u16(mut o.ofm, s.b1.to_u64())
+            push_u16(mut o.ofm, s.b2.to_u64())
+            push_u16(mut o.ofm, s.b3.to_u64())
+        }
+    }
+
+    // Kerns
+    for i in 0..nk { o.out_scaled(o.kerns[i]) }
+
+    // Extensible recipes
+    if o.ofm_level == -1 {
+        for i in 0..ne {
+            let ex = o.exten[i]
+            o.ofm.push(ex[0].to_u8()); o.ofm.push(ex[1].to_u8()); o.ofm.push(ex[2].to_u8()); o.ofm.push(ex[3].to_u8())
+        }
+    } else {
+        for i in 0..ne {
+            let ex = o.exten[i]
+            push_u16(mut o.ofm, ex[0].to_u64())
+            push_u16(mut o.ofm, ex[1].to_u64())
+            push_u16(mut o.ofm, ex[2].to_u64())
+            push_u16(mut o.ofm, ex[3].to_u64())
+        }
+    }
+
+    // Parameters
+    for i in 0..np {
+        if i == 0 { push_i32(mut o.ofm, o.params[0]) }
+        else { o.out_scaled(o.params[i]) }
+    }
+
+    // Write OVF file
+    o.ovf.push(247)
+    o.ovf.push(202)
+    o.ovf.push(o.vtitle_len)
+    for k in 0..o.vtitle_len.to_u64() { o.ovf.push(o.vf_buf[o.vtitle_start.to_u64() + k]) }
+    for k in 0u64..8 { o.ovf.push(o.header[k]) }
+    let vcount: u64 = o.vtitle_len.to_u64() + 11
+    for fi in 0..o.fonts.len() {
+        let f = o.fonts[fi]
+        vf_push_cmd(mut o.ovf, 243, fi.to_i64())
+        o.ovf.push_bytes(f.checksum)
+        push_i32(mut o.ovf, f.at)
+        push_i32(mut o.ovf, f.dsize)
+        o.ovf.push(f.area_len)
+        o.ovf.push(f.name_len)
+        for k in 0..f.area_len.to_u64() { o.ovf.push(o.vf_buf[f.area_start.to_u64() + k]) }
+        if f.name_start == NO_PACKET {
+            o.ovf.push_str("NULL")
+        } else {
+            for k in 0..f.name_len.to_u64() { o.ovf.push(o.vf_buf[f.name_start.to_u64() + k]) }
+        }
+        vcount += 12 + f.area_len.to_u64() + f.name_len.to_u64()
+    }
+    for pgi in (bc >> 8)..(ec >> 8) + 1 {
+        if o.chars.pages[pgi] == 0 { continue }
+        for k in 0u64..256 {
+            let c = (pgi << 8) + k
+            if c < bc || c > ec { continue }
+            let rec = o.chars.get(c)
+            if rec.wd == 0 { continue }
+            let x = scale_fix(o.widths.value(rec.wd), o.design_units)
+            let plen = rec.pkt_len.to_u64()
+            if plen > 241 || x < 0 || x >= 16777216 || c > 255 {
+                o.ovf.push(242)
+                push_u32(mut o.ovf, plen)
+                push_u32(mut o.ovf, c)
+                push_i32(mut o.ovf, x)
+                vcount += 13 + plen
+            } else {
+                o.ovf.push(plen.to_u8())
+                o.ovf.push(c.to_u8())
+                let xu = x.to_u64()
+                o.ovf.push(((xu >> 16) & 255).to_u8())
+                o.ovf.push(((xu >> 8) & 255).to_u8())
+                o.ovf.push((xu & 255).to_u8())
+                vcount += 5 + plen
+            }
+            if rec.pkt_start == NO_PACKET {
+                vf_push_cmd(mut o.ovf, 128, c.to_i64())
+            } else {
+                let ps = rec.pkt_start.to_u64()
+                o.ovf.push_bytes(o.vf_buf[ps..ps + plen])
+            }
+        }
+    }
+    loop {
+        o.ovf.push(248)
+        vcount += 1
+        if vcount % 4 == 0 { break }
+    }
+}

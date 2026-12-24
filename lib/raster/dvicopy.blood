@@ -1,0 +1,1981 @@
+/// DVIcopy: copy a DVI file while expanding all virtual font (VF) references.
+namespace raster
+
+const COPY_UNDEF_FONT: u64 = 999999999
+const COPY_NO_PACKET: u64 = 999999999
+const WIDTH_DIMEN: i64 = -2147483648
+const MAX_RECURSION: u64 = 10
+
+/// Page selection range (start page spec + optional max page count).
+@derive(Copy) pub struct CopySelect {
+    pub count: [i64; 10] = [0; 10]
+    pub there: [bool; 10] = [false; 10]
+    pub vals: u64 = 0
+    pub max_pages: i64 = 0
+}
+
+pub struct DviCopyOpts {
+    pub out_mag: i64 = 0
+    pub selects: Vec<CopySelect> = []
+    pub num_select: u64 = 0
+    pub selected: bool = true
+    pub random_reading: bool = true
+}
+
+pub struct DviCopyResult {
+    pub dvi: Vec<u8>
+    pub term: Vec<u8>
+    pub err: Vec<u8>
+    pub ok: bool
+}
+
+struct CopyFont {
+    check: i64
+    scaled: i64
+    design: i64
+    name_pckt: u64
+    bc: u8 = 1
+    ec: u8 = 0
+    char_base: i64 = 0
+    ftype: u8 = 0 // 0=unloaded, 1=tfm, 2=vf, 3=output
+    out_num: u64 = COPY_UNDEF_FONT
+}
+
+@derive(Copy) struct CopyStack {
+    h: i64 = 0
+    v: i64 = 0
+    w: i64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    z: i64 = 0
+}
+
+@derive(Copy) struct VfFrame {
+    mw: bool = false
+    mx: bool = false
+    my: bool = false
+    mz: bool = false
+    push_loc: u64 = 0
+    last_loc: u64 = 0
+    last_end: u64 = 0
+    push_num: u8 = 0
+    last_kind: u8 = 4
+}
+
+@derive(Copy) struct RecurFrame {
+    fnt: u64 = 0
+    ext: i64 = 0
+    res: u8 = 0
+    pckt: u64 = 0
+    loc: u64 = 0
+}
+
+struct DviCopy {
+    r: Reader
+    out: Vec<u8>
+    term: Vec<u8>
+    err: Vec<u8>
+    random_reading: bool
+    history: u8 = 0
+
+    // Packet byte arena (packet 0 is empty at bytemem[0..0]).
+    bytemem: Vec<u8>
+    pckt_start: Vec<u64>
+    pckt_hash: Vec<u64>
+    pckt_link: Vec<u64>
+
+    // Interned widths table (0 = missing/invalid, 1 = 0 width).
+    widths: Vec<i64>
+    width_hash: Vec<u64>
+    width_link: Vec<u64>
+
+    // Per-character tables indexed by `fnt.char_base + res`.
+    char_widths: Vec<u64>
+    char_packets: Vec<u64>
+
+    // Fonts.
+    fonts: Vec<CopyFont>
+    dvi_efnts: Vec<i64>
+    dvi_ifnts: Vec<u64>
+    out_fnts: Vec<u64>
+    out_fnt: u64 = COPY_UNDEF_FONT
+
+    // Current DVI / packet decoding registers.
+    cur_fnt: u64 = COPY_UNDEF_FONT
+    cur_ext: i64 = 0
+    cur_res: u8 = 0
+    cur_type: u8 = 0
+    cur_pckt: u64 = 0
+    cur_loc: u64 = 0
+    cur_limit: u64 = 0
+    cur_cmd: u8 = 0
+    cur_parm: i64 = 0
+    cur_class: u8 = 0
+    cur_cp: u64 = 0
+    cur_wp: u64 = 0
+    cur_upd: bool = false
+    cur_vdimen: i64 = 0
+    cur_hdimen: i64 = 0
+
+    // Packet builder state.
+    pckt_ext: i64 = 0
+    pckt_res: u8 = 0
+    pckt_dup: bool = false
+    pckt_prev: u64 = 0
+    pckt_mmsg: u8 = 0
+    pckt_smsg: u8 = 0
+    pckt_dmsg: u8 = 0
+
+    // VF reader state.
+    vf_loc: i64 = 0
+
+    // Selection and typesetting state.
+    dvi_num: i64 = 0
+    dvi_den: i64 = 0
+    dvi_mag: i64 = 0
+    out_mag: i64 = 0
+    tfm_conv: f64 = 0.0
+    selects: Vec<CopySelect>
+    num_select: u64 = 0
+    cur_select: u64 = 0
+    selected: bool = true
+    typesetting: bool = false
+    all_done: bool = false
+    count: [i64; 10] = [0; 10]
+
+    // Output DVI metrics & stack.
+    stack: Vec<CopyStack>
+    cur_stack: CopyStack = CopyStack {}
+    out_back: i64 = -1
+    out_max_v: i64 = 0
+    out_max_h: i64 = 0
+    out_stack: u64 = 0
+    out_pages: u64 = 0
+
+    // VF recursion tracking.
+    frames: Vec<RecurFrame>
+    n_recur: u64 = 0
+
+    // Opcode tables.
+    dvi_par: [u8; 256] = [0; 256]
+    dvi_cl: [u8; 256] = [0; 256]
+}
+
+pub fn dvicopy(move data: Vec<u8>, move opts: DviCopyOpts, mut k: kpath.Kpse) -> DviCopyResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let out_cap = data.len() * 2 + 4096
+    let d = DviCopy {
+        r: Reader.new(move data),
+        out: Vec.with_capacity(out_cap),
+        term: Vec.with_capacity(4096),
+        err: [],
+        random_reading: opts.random_reading,
+        bytemem: Vec.with_capacity(65536),
+        pckt_start: Vec.with_capacity(4096),
+        pckt_hash: Vec.filled(4096, 0),
+        pckt_link: Vec.with_capacity(4096),
+        widths: Vec.with_capacity(2048),
+        width_hash: Vec.filled(4096, 0),
+        width_link: Vec.with_capacity(2048),
+        char_widths: Vec.with_capacity(16384),
+        char_packets: Vec.with_capacity(16384),
+        fonts: Vec.with_capacity(64),
+        dvi_efnts: Vec.with_capacity(64),
+        dvi_ifnts: Vec.with_capacity(64),
+        out_fnts: Vec.with_capacity(64),
+        out_mag: opts.out_mag,
+        selects: opts.selects,
+        num_select: opts.num_select,
+        selected: opts.selected,
+        stack: Vec.with_capacity(64),
+        frames: Vec.filled(MAX_RECURSION + 1, RecurFrame {}),
+    }
+    d.init()
+    let ok = true
+    d.do_dvi(mut k) catch { Stop.Bad => { ok = false } }
+    d.finish()
+    DviCopyResult { dvi: d.out, term: d.term, err: d.err, ok: ok && d.history < 3 }
+}
+
+fn DviCopy.init(mut d: DviCopy) {
+    d.term.push_str("This is DVIcopy, Version 1.6 (TeX Live 2026)\n")
+    d.term.push_str("Copyright (C) 1990,2009 Peter Breitenlohner\n")
+    d.term.push_str("Distributed under terms of GNU General Public License\n")
+
+    // Packet 0 is empty (start 0, end 0); next packet starts at index 1.
+    d.pckt_start.push(0)
+    d.pckt_start.push(0)
+    d.pckt_link.push(0)
+
+    // Width 0 = invalid sentinel, width 1 = 0.
+    d.widths.push(0)
+    d.widths.push(0)
+    d.width_link.push(0)
+    d.width_link.push(0)
+    d.width_hash[0] = 1
+
+    if d.selects.is_empty() { d.selects.push(CopySelect {}) }
+
+    // Fill opcode parameter and class lookup tables.
+    let i: u64 = 0
+    while i <= 136 { d.dvi_par[i] = 0; d.dvi_cl[i] = 0; i += 1 }
+    i = 138
+    while i < 256 { d.dvi_par[i] = 1; i += 1 }
+    d.dvi_par[132] = 11; d.dvi_par[137] = 11
+    d.dvi_par[143] = 2; d.dvi_par[144] = 4; d.dvi_par[145] = 6; d.dvi_par[146] = 8
+    i = 171
+    while i <= 234 { d.dvi_par[i] = 12; i += 1 }
+    d.dvi_par[235] = 3; d.dvi_par[236] = 5; d.dvi_par[237] = 7; d.dvi_par[238] = 9
+    d.dvi_par[239] = 3; d.dvi_par[240] = 5; d.dvi_par[241] = 7; d.dvi_par[242] = 10
+    i = 0
+    while i <= 3 {
+        d.dvi_par[i + 148] = d.dvi_par[i + 143]
+        d.dvi_par[i + 153] = d.dvi_par[i + 143]
+        d.dvi_par[i + 157] = d.dvi_par[i + 143]
+        d.dvi_par[i + 162] = d.dvi_par[i + 143]
+        d.dvi_par[i + 167] = d.dvi_par[i + 143]
+        d.dvi_par[i + 243] = d.dvi_par[i + 235]
+        i += 1
+    }
+
+    d.dvi_cl[132] = 1; d.dvi_cl[137] = 1
+    d.dvi_cl[138] = 17; d.dvi_cl[139] = 17; d.dvi_cl[140] = 17
+    d.dvi_cl[141] = 3; d.dvi_cl[142] = 4
+    d.dvi_cl[147] = 5; d.dvi_cl[152] = 6; d.dvi_cl[161] = 10; d.dvi_cl[166] = 11
+    i = 0
+    while i <= 3 {
+        d.dvi_cl[i + 143] = 7; d.dvi_cl[i + 148] = 8; d.dvi_cl[i + 153] = 9
+        d.dvi_cl[i + 157] = 12; d.dvi_cl[i + 162] = 13; d.dvi_cl[i + 167] = 14
+        d.dvi_cl[i + 239] = 2; d.dvi_cl[i + 243] = 16
+        i += 1
+    }
+    i = 171
+    while i <= 238 { d.dvi_cl[i] = 15; i += 1 }
+    i = 247
+    while i < 256 { d.dvi_cl[i] = 17; i += 1 }
+}
+
+fn DviCopy.print_packet(mut d: DviCopy, p: u64) {
+    let k = d.pckt_start[p]
+    let end = d.pckt_start[p + 1]
+    while k < end {
+        d.term.push(xchr(d.bytemem[k]))
+        k += 1
+    }
+}
+
+fn DviCopy.print_font(mut d: DviCopy, f: u64) {
+    d.term.push_str(" = ")
+    let p = d.fonts[f].name_pckt
+    let k = d.pckt_start[p] + 1
+    let end = d.pckt_start[p + 1]
+    while k < end {
+        d.term.push(xchr(d.bytemem[k]))
+        k += 1
+    }
+    let m = zround((d.fonts[f].scaled.to_f64() / d.fonts[f].design.to_f64()) * d.out_mag.to_f64())
+    if m != 1000 {
+        d.term.push_str(" scaled ")
+        d.term.push_i64(m)
+    }
+}
+
+fn DviCopy.jump_out(mut d: DviCopy) -> Stop {
+    d.history = 3
+    Stop.Bad
+}
+
+fn DviCopy.bad_dvi(mut d: DviCopy) -> Stop {
+    d.term.push_str("\nBad DVI file: loc=")
+    d.term.push_i64(d.r.loc)
+    d.term.push_str("!\n Use DVItype with output level")
+    d.term.push_str(if d.random_reading { "=4" } else { "<4" })
+    d.err.push_str(" to diagnose the problem.\n")
+    d.jump_out()
+}
+
+fn DviCopy.bad_font(mut d: DviCopy) -> Stop {
+    d.term.push('\n')
+    let ft = d.fonts[d.cur_fnt].ftype
+    if ft == 1 {
+        d.term.push_str("Bad TFM file")
+        d.print_font(d.cur_fnt)
+        d.term.push_str("!\n")
+        d.err.push_str(" Use TFtoPL/PLtoTF to diagnose and correct the problem.\n")
+    } else if ft == 2 {
+        d.term.push_str("Bad VF file")
+        d.print_font(d.cur_fnt)
+        d.term.push_str(" loc=")
+        d.term.push_i64(d.vf_loc)
+        d.term.push('\n')
+        d.err.push_str(" Use VFtoVP/VPtoVF to diagnose and correct the problem.\n")
+    } else {
+        d.err.push_str(" internal error.\n")
+    }
+    d.jump_out()
+}
+
+// --- Packet arena and width interning ---
+
+fn DviCopy.pckt_ptr(d: DviCopy) -> u64 { d.pckt_start.len() - 1 }
+
+fn DviCopy.make_packet(mut d: DviCopy) -> u64 {
+    let pp = d.pckt_ptr()
+    let s = d.pckt_start[pp]
+    let end = d.bytemem.len()
+    let l = end - s
+    if l == 0 { return 0 }
+    let h: u64 = d.bytemem[s].to_u64()
+    let i = s + 1
+    while i < end {
+        h = (h * 33 + d.bytemem[i].to_u64()) & 4095
+        i += 1
+    }
+    let p = d.pckt_hash[h]
+    while p != 0 {
+        let ps = d.pckt_start[p]
+        if d.pckt_start[p + 1] - ps == l {
+            let eq = true
+            let j: u64 = 0
+            while j < l {
+                if d.bytemem[s + j] != d.bytemem[ps + j] { eq = false; break }
+                j += 1
+            }
+            if eq {
+                d.bytemem.truncate(s)
+                return p
+            }
+        }
+        p = d.pckt_link[p]
+    }
+    d.pckt_link.push(d.pckt_hash[h])
+    d.pckt_hash[h] = pp
+    d.pckt_start.push(end)
+    pp
+}
+
+fn DviCopy.new_packet(mut d: DviCopy) -> u64 {
+    let pp = d.pckt_ptr()
+    d.pckt_link.push(0)
+    d.pckt_start.push(d.bytemem.len())
+    pp
+}
+
+fn DviCopy.flush_packet(mut d: DviCopy) {
+    let _ = d.pckt_start.pop() catch { _ => 0 }
+    let _ = d.pckt_link.pop() catch { _ => 0 }
+    let pp = d.pckt_ptr()
+    d.bytemem.truncate(d.pckt_start[pp])
+}
+
+fn DviCopy.make_width(mut d: DviCopy, w: i64) -> u64 {
+    let h = ((w.to_u64() ^ (w.to_u64() >> 12)) * 2654435761) & 4095
+    let p = d.width_hash[h]
+    while p != 0 {
+        if d.widths[p] == w { return p }
+        p = d.width_link[p]
+    }
+    let id = d.widths.len()
+    d.widths.push(w)
+    d.width_link.push(d.width_hash[h])
+    d.width_hash[h] = id
+    id
+}
+
+// --- Packet bytecode readers & writers ---
+
+fn DviCopy.pckt_u8(mut d: DviCopy) -> u8 {
+    let b = d.bytemem[d.cur_loc]
+    d.cur_loc += 1
+    b
+}
+
+fn DviCopy.pckt_i8(mut d: DviCopy) -> i64 {
+    let a = d.pckt_u8().to_i64()
+    if a < 128 { a } else { a - 256 }
+}
+
+fn DviCopy.pckt_u16(mut d: DviCopy) -> i64 {
+    let a = d.pckt_u8().to_i64()
+    let b = d.pckt_u8().to_i64()
+    a * 256 + b
+}
+
+fn DviCopy.pckt_i16(mut d: DviCopy) -> i64 {
+    let a = d.pckt_u8().to_i64()
+    let b = d.pckt_u8().to_i64()
+    if a < 128 { a * 256 + b } else { (a - 256) * 256 + b }
+}
+
+fn DviCopy.pckt_u24(mut d: DviCopy) -> i64 {
+    let a = d.pckt_u8().to_i64()
+    let b = d.pckt_u8().to_i64()
+    let c = d.pckt_u8().to_i64()
+    (a * 256 + b) * 256 + c
+}
+
+fn DviCopy.pckt_i24(mut d: DviCopy) -> i64 {
+    let a = d.pckt_u8().to_i64()
+    let b = d.pckt_u8().to_i64()
+    let c = d.pckt_u8().to_i64()
+    if a < 128 { (a * 256 + b) * 256 + c } else { ((a - 256) * 256 + b) * 256 + c }
+}
+
+fn DviCopy.pckt_i32(mut d: DviCopy) -> i64 {
+    let a = d.pckt_u8().to_i64()
+    let b = d.pckt_u8().to_i64()
+    let c = d.pckt_u8().to_i64()
+    let e = d.pckt_u8().to_i64()
+    if a < 128 { ((a * 256 + b) * 256 + c) * 256 + e } else { (((a - 256) * 256 + b) * 256 + c) * 256 + e }
+}
+
+/// Shared DVI compact encoding into any `Vec<u8>` (used for both `bytemem` and `out`).
+fn emit_dvi_char(mut buf: Vec<u8>, upd: bool, ext_in: i64, res: u8) {
+    let ext = ext_in
+    if !upd || res > 127 || ext != 0 {
+        let o: u8 = if upd { 128 } else { 133 }
+        if ext < 0 { ext += 16777216 }
+        if ext == 0 {
+            buf.push(o)
+        } else if ext < 256 {
+            buf.push(o + 1)
+            buf.push(ext.to_u8())
+        } else if ext < 65536 {
+            buf.push(o + 2)
+            buf.push((ext / 256).to_u8())
+            buf.push((ext % 256).to_u8())
+        } else {
+            buf.push(o + 3)
+            buf.push((ext / 65536).to_u8())
+            buf.push(((ext / 256) % 256).to_u8())
+            buf.push((ext % 256).to_u8())
+        }
+    }
+    buf.push(res)
+}
+
+fn emit_dvi_unsigned(mut buf: Vec<u8>, o: u8, x: i64) {
+    if x >= 0 && x < 256 {
+        if o == 235 && x < 64 {
+            buf.push((x + 171).to_u8())
+        } else {
+            buf.push(o)
+            buf.push(x.to_u8())
+        }
+    } else if x >= 0 && x < 65536 {
+        buf.push(o + 1)
+        push_u16_be(mut buf, x)
+    } else if x >= 0 && x < 16777216 {
+        buf.push(o + 2)
+        push_u24_be(mut buf, x)
+    } else {
+        buf.push(o + 3)
+        push_i32_be(mut buf, x)
+    }
+}
+
+fn emit_dvi_signed(mut buf: Vec<u8>, o: u8, x: i64) {
+    let xx = if x >= 0 { x } else { -(x + 1) }
+    if xx < 128 {
+        buf.push(o)
+        buf.push((if x < 0 { x + 256 } else { x }).to_u8())
+    } else if xx < 32768 {
+        buf.push(o + 1)
+        push_u16_be(mut buf, x)
+    } else if xx < 8388608 {
+        buf.push(o + 2)
+        push_u24_be(mut buf, if x < 0 { x + 16777216 } else { x })
+    } else {
+        buf.push(o + 3)
+        push_i32_be(mut buf, x)
+    }
+}
+
+fn DviCopy.font_query_name(d: DviCopy, f: u64) -> str {
+    let p = d.fonts[f].name_pckt
+    let k = d.pckt_start[p] + 1
+    let end = d.pckt_start[p + 1]
+    let out: Vec<u8> = Vec.with_capacity(end - k)
+    while k < end { out.push(xchr(d.bytemem[k])); k += 1 }
+    std.text.from_utf8_lossy(out)
+}
+
+// --- Packet lookup & storage for VF characters ---
+
+fn DviCopy.find_packet(mut d: DviCopy) -> bool {
+    let idx = (d.fonts[d.cur_fnt].char_base + d.cur_res.to_i64()).to_u64()
+    let q = d.char_packets[idx]
+    if q == COPY_NO_PACKET {
+        if d.pckt_mmsg < 10 {
+            d.term.push_str("---missing character packet for character ")
+            d.term.push_u64(d.cur_res.to_u64())
+            d.term.push_str(" font ")
+            d.term.push_u64(d.cur_fnt)
+            d.term.push('\n')
+            d.pckt_mmsg += 1
+            d.history = 2
+            if d.pckt_mmsg == 10 { d.term.push_str("---further messages suppressed.\n") }
+        }
+        return false
+    }
+    let p: u64 = 0
+    let e: i64 = 0
+    let f: u8 = 0
+    while true {
+        p = q
+        q = COPY_NO_PACKET
+        d.cur_loc = d.pckt_start[p]
+        d.cur_limit = d.pckt_start[p + 1]
+        if p == 0 {
+            e = 0
+            f = 0
+        } else {
+            f = d.pckt_u8()
+            e = match f / 64 {
+                0 => 0
+                1 => d.pckt_u8().to_i64()
+                2 => d.pckt_u16()
+                _ => d.pckt_i24()
+            }
+            if f % 64 >= 32 { q = d.pckt_u16().to_u64() }
+            f = f % 32
+        }
+        if e == d.cur_ext || q == COPY_NO_PACKET { break }
+    }
+    if e != d.cur_ext {
+        if d.pckt_smsg < 10 {
+            d.term.push_str("---substituted character packet with extension ")
+            d.term.push_i64(e)
+            d.term.push_str(" instead of ")
+            d.term.push_i64(d.cur_ext)
+            d.term.push_str(" for character ")
+            d.term.push_u64(d.cur_res.to_u64())
+            d.term.push_str(" font ")
+            d.term.push_u64(d.cur_fnt)
+            d.term.push('\n')
+            d.pckt_smsg += 1
+            d.history = 2
+            if d.pckt_smsg == 10 { d.term.push_str("---further messages suppressed.\n") }
+        }
+        d.cur_ext = e
+    }
+    d.cur_pckt = p
+    d.cur_type = f
+    true
+}
+
+fn DviCopy.start_packet(mut d: DviCopy, t: u8) {
+    let idx = (d.fonts[d.cur_fnt].char_base + d.cur_res.to_i64()).to_u64()
+    let q = d.char_packets[idx]
+    d.pckt_dup = false
+    if q != COPY_NO_PACKET {
+        let scan = q
+        while scan != COPY_NO_PACKET {
+            let p = scan
+            scan = COPY_NO_PACKET
+            let loc = d.pckt_start[p]
+            let e: i64 = 0
+            if p != 0 {
+                let f = d.bytemem[loc]; loc += 1
+                e = match f / 64 {
+                    0 => 0
+                    1 => { let v = d.bytemem[loc].to_i64(); loc += 1; v }
+                    2 => { let v = d.bytemem[loc].to_i64() * 256 + d.bytemem[loc + 1].to_i64(); loc += 2; v }
+                    _ => {
+                        let a = d.bytemem[loc].to_i64()
+                        let b = d.bytemem[loc + 1].to_i64()
+                        let c = d.bytemem[loc + 2].to_i64()
+                        loc += 3
+                        if a < 128 { (a * 256 + b) * 256 + c } else { ((a - 256) * 256 + b) * 256 + c }
+                    }
+                }
+                if f % 64 >= 32 {
+                    scan = (d.bytemem[loc].to_u64() * 256 + d.bytemem[loc + 1].to_u64())
+                }
+            }
+            if e == d.cur_ext {
+                d.pckt_dup = true
+                d.pckt_prev = p
+                break
+            }
+        }
+    }
+    d.pckt_ext = d.cur_ext
+    d.pckt_res = d.cur_res
+    let f: u8 = if q == COPY_NO_PACKET { t } else { t + 32 }
+    let e = d.cur_ext
+    if e < 0 { e += 16777216 }
+    if e == 0 {
+        d.bytemem.push(f)
+    } else if e < 256 {
+        d.bytemem.push(f + 64)
+        d.bytemem.push(e.to_u8())
+    } else if e < 65536 {
+        d.bytemem.push(f + 128)
+        d.bytemem.push((e / 256).to_u8())
+        d.bytemem.push((e % 256).to_u8())
+    } else {
+        d.bytemem.push(f + 192)
+        d.bytemem.push((e / 65536).to_u8())
+        d.bytemem.push(((e / 256) % 256).to_u8())
+        d.bytemem.push((e % 256).to_u8())
+    }
+    if q != COPY_NO_PACKET {
+        d.bytemem.push((q / 256).to_u8())
+        d.bytemem.push((q % 256).to_u8())
+    }
+}
+
+fn DviCopy.build_packet(mut d: DviCopy) {
+    if d.pckt_dup {
+        let pp = d.pckt_ptr()
+        let l = d.pckt_start[pp]
+        let prev_s = d.pckt_start[d.pckt_prev]
+        let prev_e = d.pckt_start[d.pckt_prev + 1]
+        let same = (d.bytemem.len() - l) == (prev_e - prev_s)
+        if same {
+            let i: u64 = 0
+            while i < prev_e - prev_s {
+                if d.bytemem[l + i] != d.bytemem[prev_s + i] { same = false; break }
+                i += 1
+            }
+        }
+        if !same && d.pckt_dmsg < 10 {
+            d.term.push_str("---duplicate packet for character ")
+            d.term.push_u64(d.pckt_res.to_u64())
+            if d.pckt_ext != 0 {
+                d.term.push('.')
+                d.term.push_i64(d.pckt_ext)
+            }
+            d.term.push_str(" font ")
+            d.term.push_u64(d.cur_fnt)
+            d.term.push('\n')
+            d.pckt_dmsg += 1
+            d.history = 2
+            if d.pckt_dmsg == 10 { d.term.push_str("---further messages suppressed.\n") }
+        }
+        d.bytemem.truncate(l)
+    } else {
+        let p = d.make_packet()
+        let idx = (d.fonts[d.cur_fnt].char_base + d.pckt_res.to_i64()).to_u64()
+        d.char_packets[idx] = p
+    }
+}
+
+// --- TFM loading & metric checks ---
+
+fn DviCopy.check_checksum(mut d: DviCopy, c: i64, update: bool) {
+    if c != d.fonts[d.cur_fnt].check && c != 0 {
+        if d.fonts[d.cur_fnt].check != 0 {
+            d.term.push_str("\n---beware: check sums do not agree!   (")
+            d.term.push_i64(c)
+            d.term.push_str(" vs. ")
+            d.term.push_i64(d.fonts[d.cur_fnt].check)
+            d.term.push_str(")\n")
+            if d.history == 0 { d.history = 1 }
+        }
+        if update { d.fonts[d.cur_fnt].check = c }
+    }
+}
+
+fn DviCopy.check_design_size(mut d: DviCopy, ds: i64) {
+    if (ds - d.fonts[d.cur_fnt].design).abs() > 2 {
+        d.term.push_str("\n---beware: design sizes do not agree!   (")
+        d.term.push_i64(ds)
+        d.term.push_str(" vs. ")
+        d.term.push_i64(d.fonts[d.cur_fnt].design)
+        d.term.push_str(")\n")
+        d.history = 2
+    }
+}
+
+fn DviCopy.check_width(mut d: DviCopy, w: i64) -> u64 fails { Stop } {
+    let f = d.fonts[d.cur_fnt]
+    let wp: u64 = if d.cur_res >= f.bc && d.cur_res <= f.ec {
+        d.char_widths[(f.char_base + d.cur_res.to_i64()).to_u64()]
+    } else {
+        0
+    }
+    if wp == 0 {
+        d.term.push_str("\nBad char ")
+        d.term.push_u64(d.cur_res.to_u64())
+        if d.cur_ext != 0 {
+            d.term.push('.')
+            d.term.push_i64(d.cur_ext)
+        }
+        d.term.push_str(" font ")
+        d.term.push_u64(d.cur_fnt)
+        d.print_font(d.cur_fnt)
+        d.err.push_str(" (compare TFM file).\n")
+        fail d.jump_out()
+    }
+    if w != d.widths[wp] {
+        d.term.push_str("\n---beware: char widths do not agree!   (")
+        d.term.push_i64(w)
+        d.term.push_str(" vs. ")
+        d.term.push_i64(d.widths[wp])
+        d.term.push_str(")\n")
+        d.history = 2
+    }
+    wp
+}
+
+fn DviCopy.load_font(mut d: DviCopy, mut k: kpath.Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    d.term.push_str("TFM: font ")
+    d.term.push_u64(d.cur_fnt)
+    d.print_font(d.cur_fnt)
+    d.fonts[d.cur_fnt].ftype = 1
+
+    let qname = d.font_query_name(d.cur_fnt)
+    let path = k.find(qname, .Tfm, false)
+    if path is .None {
+        d.err.push_str(" ---not loaded, TFM file can't be opened!.\n")
+        fail d.jump_out()
+    }
+    let .Some(found) = path else { fail d.jump_out() }
+    let tb = std.sys.Fs.read(found) catch {
+        _ => {
+            d.err.push_str(" ---not loaded, TFM file can't be opened!.\n")
+            fail d.jump_out()
+        }
+    }
+    let pos: u64 = 0
+    let tlen = tb.len()
+    // Helper check matching dvicopy's readtfmword (`if eof(tfmfile) badfont()` after 4 bytes).
+    if pos + 4 >= tlen { fail d.bad_font() }
+    let q0 = metric.read_quad(tb, pos); pos += 4
+    if q0.b2 > 127 { fail d.bad_font() }
+    let lh = q0.b2.to_i64() * 256 + q0.b3.to_i64()
+
+    if pos + 4 >= tlen { fail d.bad_font() }
+    let q1 = metric.read_quad(tb, pos); pos += 4
+    if q1.b0 > 127 || q1.b2 > 127 { fail d.bad_font() }
+    let bc = q1.b0.to_i64() * 256 + q1.b1.to_i64()
+    let ec = q1.b2.to_i64() * 256 + q1.b3.to_i64()
+    if ec < bc { bc = 1; ec = 0 } else if ec > 255 { fail d.bad_font() }
+
+    if pos + 4 >= tlen { fail d.bad_font() }
+    let q2 = metric.read_quad(tb, pos); pos += 4
+    if q2.b0 > 127 { fail d.bad_font() }
+    let nw = q2.b0.to_i64() * 256 + q2.b1.to_i64()
+    if nw == 0 || nw > 256 { fail d.bad_font() }
+
+    // Skip 3 subfile size words + read lh header words.
+    let l: i64 = -2
+    while l <= lh {
+        if pos + 4 >= tlen { fail d.bad_font() }
+        let q = metric.read_quad(tb, pos); pos += 4
+        if l == 1 {
+            let b0 = q.b0.to_i64()
+            let hi = if b0 < 128 { b0 } else { b0 - 256 }
+            let cs = ((hi * 256 + q.b1.to_i64()) * 256 + q.b2.to_i64()) * 256 + q.b3.to_i64()
+            d.check_checksum(cs, true)
+        } else if l == 2 {
+            if q.b0 > 127 { fail d.bad_font() }
+            let raw = ((q.b0.to_i64() * 256 + q.b1.to_i64()) * 256 + q.b2.to_i64()) * 256 + q.b3.to_i64()
+            d.check_design_size(zround(d.tfm_conv * raw.to_f64()))
+        }
+        l += 1
+    }
+
+    if pos + 4 >= tlen { fail d.bad_font() }
+    let cq = metric.read_quad(tb, pos); pos += 4
+    while cq.b0 == 0 && bc <= ec {
+        bc += 1
+        if pos + 4 >= tlen { fail d.bad_font() }
+        cq = metric.read_quad(tb, pos); pos += 4
+    }
+
+    let start_nchars = d.char_widths.len()
+    d.fonts[d.cur_fnt].bc = bc.to_u8()
+    d.fonts[d.cur_fnt].char_base = start_nchars.to_i64() - bc
+
+    l = bc
+    while l <= ec {
+        d.char_widths.push(cq.b0.to_u64())
+        d.char_packets.push(COPY_NO_PACKET)
+        if pos + 4 >= tlen { fail d.bad_font() }
+        cq = metric.read_quad(tb, pos); pos += 4
+        l += 1
+    }
+    while ec >= bc && d.char_widths[d.char_widths.len() - 1] == 0 {
+        let _ = d.char_widths.pop() catch { _ => 0 }
+        let _ = d.char_packets.pop() catch { _ => 0 }
+        ec -= 1
+    }
+    d.fonts[d.cur_fnt].ec = ec.to_u8()
+
+    // `cq` now holds width[0], which must be 0.
+    if cq.b0 != 0 || cq.b1 != 0 || cq.b2 != 0 || cq.b3 != 0 { fail d.bad_font() }
+    let z = d.fonts[d.cur_fnt].scaled
+    if z >= 134217728 {
+        d.err.push_str(" Character size is too large!.\n")
+        fail d.jump_out()
+    }
+    let sc = metric.scale_params(z)
+    let w_table: Vec<u64> = Vec.with_capacity(nw.to_u64())
+    w_table.push(0)
+    let wi: i64 = 1
+    while wi < nw {
+        if pos + 4 > tlen { fail d.bad_font() }
+        let wq = metric.read_quad(tb, pos); pos += 4
+        let sw = metric.scale_fix(wq.b0, wq.b1, wq.b2, wq.b3, sc)
+        if sw is .None { fail d.bad_font() }
+        let .Some(wv) = sw else { fail d.bad_font() }
+        w_table.push(d.make_width(wv))
+        wi += 1
+    }
+
+    let pi = start_nchars
+    while pi < d.char_widths.len() {
+        let widx = d.char_widths[pi]
+        d.char_widths[pi] = if widx < w_table.len() { w_table[widx] } else { 0 }
+        pi += 1
+    }
+    d.term.push_str(".\n")
+}
+
+fn DviCopy.define_font(mut d: DviCopy, check: i64, scaled: i64, design: i64, name_pckt: u64, load: bool, mut k: kpath.Kpse) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    let save_fnt = d.cur_fnt
+    let found = d.fonts.len()
+    let i: u64 = 0
+    while i < d.fonts.len() {
+        if d.fonts[i].name_pckt == name_pckt && d.fonts[i].scaled == scaled { found = i; break }
+        i += 1
+    }
+    d.cur_fnt = found
+    if found < d.fonts.len() {
+        d.print_font(found)
+        d.check_checksum(check, true)
+        d.check_design_size(design)
+    } else {
+        d.fonts.push(CopyFont { check, scaled, design, name_pckt })
+        d.print_font(found)
+    }
+    d.term.push_str(".\n")
+    if load && d.fonts[found].ftype == 0 {
+        d.load_font(mut k)?
+    }
+    d.cur_fnt = save_fnt
+    found
+}
+
+// --- Strict DVI input readers ---
+
+fn DviCopy.dvi_u8(mut d: DviCopy) -> u8 fails { Stop } {
+    if d.r.eof() { fail d.bad_dvi() }
+    d.r.raw_u8()
+}
+
+fn DviCopy.dvi_i8(mut d: DviCopy) -> i64 fails { Stop } {
+    let a = d.dvi_u8()?.to_i64()
+    if a < 128 { a } else { a - 256 }
+}
+
+fn DviCopy.dvi_u16(mut d: DviCopy) -> i64 fails { Stop } {
+    let a = d.dvi_u8()?.to_i64()
+    let b = d.dvi_u8()?.to_i64()
+    a * 256 + b
+}
+
+fn DviCopy.dvi_i16(mut d: DviCopy) -> i64 fails { Stop } {
+    let a = d.dvi_u8()?.to_i64()
+    let b = d.dvi_u8()?.to_i64()
+    if a < 128 { a * 256 + b } else { (a - 256) * 256 + b }
+}
+
+fn DviCopy.dvi_u24(mut d: DviCopy) -> i64 fails { Stop } {
+    let a = d.dvi_u8()?.to_i64()
+    let b = d.dvi_u8()?.to_i64()
+    let c = d.dvi_u8()?.to_i64()
+    (a * 256 + b) * 256 + c
+}
+
+fn DviCopy.dvi_i24(mut d: DviCopy) -> i64 fails { Stop } {
+    let a = d.dvi_u8()?.to_i64()
+    let b = d.dvi_u8()?.to_i64()
+    let c = d.dvi_u8()?.to_i64()
+    if a < 128 { (a * 256 + b) * 256 + c } else { ((a - 256) * 256 + b) * 256 + c }
+}
+
+fn DviCopy.dvi_i32(mut d: DviCopy) -> i64 fails { Stop } {
+    let a = d.dvi_u8()?.to_i64()
+    let b = d.dvi_u8()?.to_i64()
+    let c = d.dvi_u8()?.to_i64()
+    let e = d.dvi_u8()?.to_i64()
+    if a < 128 { ((a * 256 + b) * 256 + c) * 256 + e } else { (((a - 256) * 256 + b) * 256 + c) * 256 + e }
+}
+
+fn DviCopy.dvi_u32(mut d: DviCopy) -> i64 fails { Stop } {
+    let x = d.dvi_i32()?
+    if x < 0 { fail d.bad_dvi() }
+    x
+}
+
+fn DviCopy.dvi_p32(mut d: DviCopy) -> i64 fails { Stop } {
+    let x = d.dvi_i32()?
+    if x <= 0 { fail d.bad_dvi() }
+    x
+}
+
+fn DviCopy.dvi_ptr(mut d: DviCopy) -> i64 fails { Stop } {
+    let x = d.dvi_i32()?
+    if x <= 0 && x != -1 { fail d.bad_dvi() }
+    x
+}
+
+fn DviCopy.dvi_first_par(mut d: DviCopy) fails { Stop } {
+    while true {
+        d.cur_cmd = d.dvi_u8()?
+        if d.cur_cmd != DVI_NOP { break }
+    }
+    let pk = d.dvi_par[d.cur_cmd.to_u64()]
+    match pk {
+        0 => {
+            d.cur_ext = 0
+            if d.cur_cmd < 128 {
+                d.cur_res = d.cur_cmd
+                d.cur_upd = true
+            } else {
+                d.cur_res = d.dvi_u8()?
+                d.cur_upd = d.cur_cmd < 133
+                let rem = d.cur_cmd - (if d.cur_upd { 128 } else { 133 })
+                while rem > 0 {
+                    if rem == 3 && d.cur_res > 127 { d.cur_ext = -1 }
+                    d.cur_ext = d.cur_ext * 256 + d.cur_res.to_i64()
+                    d.cur_res = d.dvi_u8()?
+                    rem -= 1
+                }
+            }
+        }
+        1 => {}
+        2 => { d.cur_parm = d.dvi_i8()? }
+        3 => { d.cur_parm = d.dvi_u8()?.to_i64() }
+        4 => { d.cur_parm = d.dvi_i16()? }
+        5 => { d.cur_parm = d.dvi_u16()? }
+        6 => { d.cur_parm = d.dvi_i24()? }
+        7 => { d.cur_parm = d.dvi_u24()? }
+        8 | 9 => { d.cur_parm = d.dvi_i32()? }
+        10 => { d.cur_parm = d.dvi_u32()? }
+        11 => {
+            d.cur_vdimen = d.dvi_i32()?
+            d.cur_hdimen = d.dvi_i32()?
+            d.cur_upd = d.cur_cmd == DVI_SET_RULE
+        }
+        12 => { d.cur_parm = (d.cur_cmd - 171).to_i64() }
+        _ => fail d.bad_dvi()
+    }
+    d.cur_class = d.dvi_cl[d.cur_cmd.to_u64()]
+}
+
+fn DviCopy.dvi_font(mut d: DviCopy, mut k: kpath.Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    let i: u64 = 0
+    while i < d.dvi_efnts.len() {
+        if d.dvi_efnts[i] == d.cur_parm {
+            d.cur_fnt = d.dvi_ifnts[i]
+            if d.fonts[d.cur_fnt].ftype == 0 { d.load_font(mut k)? }
+            return
+        }
+        i += 1
+    }
+    fail d.bad_dvi()
+}
+
+fn DviCopy.dvi_do_font(mut d: DviCopy, second: bool, mut k: kpath.Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    d.term.push_str("DVI: font ")
+    d.term.push_i64(d.cur_parm)
+    let found = d.dvi_efnts.len()
+    let i: u64 = 0
+    while i < d.dvi_efnts.len() {
+        if d.dvi_efnts[i] == d.cur_parm { found = i; break }
+        i += 1
+    }
+    if (found == d.dvi_efnts.len()) == second { fail d.bad_dvi() }
+    let cs = d.dvi_i32()?
+    let sc = d.dvi_p32()?
+    let ds = d.dvi_p32()?
+    let a = d.dvi_u8()?
+    let n = d.dvi_u8()?
+    d.bytemem.push(a)
+    let rem = a.to_u64() + n.to_u64()
+    while rem > 0 { d.bytemem.push(d.dvi_u8()?); rem -= 1 }
+    let np = d.make_packet()
+    let ifnt = d.define_font(cs, sc, ds, np, false, mut k)?
+    if !second {
+        d.dvi_efnts.push(d.cur_parm)
+        d.dvi_ifnts.push(ifnt)
+    } else if d.dvi_ifnts[found] != ifnt {
+        fail d.bad_dvi()
+    }
+}
+
+// --- VF file loading & packet compilation ---
+
+fn DviCopy.vf_u8(mut d: DviCopy, mut vr: Reader) -> u8 fails { Stop } {
+    if vr.eof() { d.vf_loc = vr.loc; fail d.bad_font() }
+    let b = vr.raw_u8()
+    d.vf_loc = vr.loc
+    b
+}
+
+fn DviCopy.vf_u16(mut d: DviCopy, mut vr: Reader) -> i64 fails { Stop } {
+    let a = d.vf_u8(mut vr)?.to_i64()
+    let b = d.vf_u8(mut vr)?.to_i64()
+    a * 256 + b
+}
+
+fn DviCopy.vf_i24(mut d: DviCopy, mut vr: Reader) -> i64 fails { Stop } {
+    let a = d.vf_u8(mut vr)?.to_i64()
+    let b = d.vf_u8(mut vr)?.to_i64()
+    let c = d.vf_u8(mut vr)?.to_i64()
+    if a < 128 { (a * 256 + b) * 256 + c } else { ((a - 256) * 256 + b) * 256 + c }
+}
+
+fn DviCopy.vf_u24(mut d: DviCopy, mut vr: Reader) -> i64 fails { Stop } {
+    let a = d.vf_u8(mut vr)?.to_i64()
+    let b = d.vf_u8(mut vr)?.to_i64()
+    let c = d.vf_u8(mut vr)?.to_i64()
+    (a * 256 + b) * 256 + c
+}
+
+fn DviCopy.vf_i32(mut d: DviCopy, mut vr: Reader) -> i64 fails { Stop } {
+    let a = d.vf_u8(mut vr)?.to_i64()
+    let b = d.vf_u8(mut vr)?.to_i64()
+    let c = d.vf_u8(mut vr)?.to_i64()
+    let e = d.vf_u8(mut vr)?.to_i64()
+    if a < 128 { ((a * 256 + b) * 256 + c) * 256 + e } else { (((a - 256) * 256 + b) * 256 + c) * 256 + e }
+}
+
+fn DviCopy.vf_u32(mut d: DviCopy, mut vr: Reader) -> i64 fails { Stop } {
+    let x = d.vf_i32(mut vr)?
+    if x < 0 { fail d.bad_font() }
+    x
+}
+
+fn DviCopy.vf_p32(mut d: DviCopy, mut vr: Reader) -> i64 fails { Stop } {
+    let x = d.vf_i32(mut vr)?
+    if x <= 0 { fail d.bad_font() }
+    x
+}
+
+fn vf_scale_signed(b1: u8, b2: u8, b3: u8, sc: metric.Scale) -> i64 {
+    let x = (((((b3.to_i64() * sc.z) / 256) + (b2.to_i64() * sc.z)) / 256) + (b1.to_i64() * sc.z)) / sc.beta
+    if b1 > 127 { x - sc.alpha } else { x }
+}
+
+fn DviCopy.vf_fix1(mut d: DviCopy, mut vr: Reader, sc: metric.Scale) -> i64 fails { Stop } {
+    let b3 = d.vf_u8(mut vr)?
+    let b1: u8 = if b3 > 127 { 255 } else { 0 }
+    vf_scale_signed(b1, b1, b3, sc)
+}
+
+fn DviCopy.vf_fix2(mut d: DviCopy, mut vr: Reader, sc: metric.Scale) -> i64 fails { Stop } {
+    let b2 = d.vf_u8(mut vr)?
+    let b3 = d.vf_u8(mut vr)?
+    let b1: u8 = if b2 > 127 { 255 } else { 0 }
+    vf_scale_signed(b1, b2, b3, sc)
+}
+
+fn DviCopy.vf_fix3(mut d: DviCopy, mut vr: Reader, sc: metric.Scale) -> i64 fails { Stop } {
+    let b1 = d.vf_u8(mut vr)?
+    let b2 = d.vf_u8(mut vr)?
+    let b3 = d.vf_u8(mut vr)?
+    vf_scale_signed(b1, b2, b3, sc)
+}
+
+fn DviCopy.vf_fix3u(mut d: DviCopy, mut vr: Reader, sc: metric.Scale) -> i64 fails { Stop } {
+    let b1 = d.vf_u8(mut vr)?
+    let b2 = d.vf_u8(mut vr)?
+    let b3 = d.vf_u8(mut vr)?
+    (((((b3.to_i64() * sc.z) / 256) + (b2.to_i64() * sc.z)) / 256) + (b1.to_i64() * sc.z)) / sc.beta
+}
+
+fn DviCopy.vf_fix4(mut d: DviCopy, mut vr: Reader, sc: metric.Scale) -> i64 fails { Stop } {
+    let b0 = d.vf_u8(mut vr)?
+    let b1 = d.vf_u8(mut vr)?
+    let b2 = d.vf_u8(mut vr)?
+    let b3 = d.vf_u8(mut vr)?
+    let sw = metric.scale_fix(b0, b1, b2, b3, sc)
+    if sw is .None { fail d.bad_font() }
+    let .Some(v) = sw else { fail d.bad_font() }
+    v
+}
+
+fn DviCopy.vf_fixp(mut d: DviCopy, mut vr: Reader, sc: metric.Scale) -> i64 fails { Stop } {
+    let b0 = d.vf_u8(mut vr)?
+    let b1 = d.vf_u8(mut vr)?
+    let b2 = d.vf_u8(mut vr)?
+    let b3 = d.vf_u8(mut vr)?
+    if b0 > 0 { fail d.bad_font() }
+    (((((b3.to_i64() * sc.z) / 256) + (b2.to_i64() * sc.z)) / 256) + (b1.to_i64() * sc.z)) / sc.beta
+}
+
+fn DviCopy.vf_first_par(mut d: DviCopy, mut vr: Reader, sc: metric.Scale, vf_cur_fnt: u64) fails { Stop } {
+    d.cur_cmd = d.vf_u8(mut vr)?
+    let pk = d.dvi_par[d.cur_cmd.to_u64()]
+    match pk {
+        0 => {
+            d.cur_ext = 0
+            if d.cur_cmd < 128 {
+                d.cur_res = d.cur_cmd
+                d.cur_upd = true
+            } else {
+                d.cur_res = d.vf_u8(mut vr)?
+                d.cur_upd = d.cur_cmd < 133
+                let rem = d.cur_cmd - (if d.cur_upd { 128 } else { 133 })
+                while rem > 0 {
+                    if rem == 3 && d.cur_res > 127 { d.cur_ext = -1 }
+                    d.cur_ext = d.cur_ext * 256 + d.cur_res.to_i64()
+                    d.cur_res = d.vf_u8(mut vr)?
+                    rem -= 1
+                }
+            }
+            d.cur_wp = 0
+            if vf_cur_fnt < d.fonts.len() {
+                let f = d.fonts[vf_cur_fnt]
+                if d.cur_res >= f.bc && d.cur_res <= f.ec {
+                    d.cur_cp = (f.char_base + d.cur_res.to_i64()).to_u64()
+                    d.cur_wp = d.char_widths[d.cur_cp]
+                }
+            }
+            if d.cur_wp == 0 { fail d.bad_font() }
+        }
+        1 => {}
+        2 => { d.cur_parm = d.vf_fix1(mut vr, sc)? }
+        3 => { d.cur_parm = d.vf_u8(mut vr)?.to_i64() }
+        4 => { d.cur_parm = d.vf_fix2(mut vr, sc)? }
+        5 => { d.cur_parm = d.vf_u16(mut vr)? }
+        6 => { d.cur_parm = d.vf_fix3(mut vr, sc)? }
+        7 => { d.cur_parm = d.vf_u24(mut vr)? }
+        8 => { d.cur_parm = d.vf_fix4(mut vr, sc)? }
+        9 => { d.cur_parm = d.vf_i32(mut vr)? }
+        10 => { d.cur_parm = d.vf_u32(mut vr)? }
+        11 => {
+            d.cur_vdimen = d.vf_fix4(mut vr, sc)?
+            d.cur_hdimen = d.vf_fix4(mut vr, sc)?
+            d.cur_upd = d.cur_cmd == DVI_SET_RULE
+        }
+        12 => { d.cur_parm = (d.cur_cmd - 171).to_i64() }
+        _ => fail d.bad_font()
+    }
+    d.cur_class = d.dvi_cl[d.cur_cmd.to_u64()]
+}
+
+fn DviCopy.do_vf(mut d: DviCopy, mut k: kpath.Kpse) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    let qname = d.font_query_name(d.cur_fnt)
+    let path = k.find(qname, .Vf, false)
+    if path is .None { return false }
+    let .Some(found) = path else { return false }
+    let vb = std.sys.Fs.read(found) catch { _ => return false }
+    let vr = Reader.new(move vb)
+    d.vf_loc = 0
+
+    let save_ext = d.cur_ext
+    let save_res = d.cur_res
+    let save_cp = d.cur_cp
+    let save_wp = d.cur_wp
+    let save_upd = d.cur_upd
+    d.fonts[d.cur_fnt].ftype = 2
+
+    if d.vf_u8(mut vr)? != 247 { fail d.bad_font() }
+    if d.vf_u8(mut vr)? != 202 { fail d.bad_font() }
+    let clen = d.vf_u8(mut vr)?
+    let ci: u8 = 0
+    while ci < clen { d.bytemem.push(d.vf_u8(mut vr)?); ci += 1 }
+    d.term.push_str("VF file: '")
+    let cp = d.new_packet()
+    d.print_packet(cp)
+    d.term.push_str("',")
+    d.flush_packet()
+
+    d.check_checksum(d.vf_i32(mut vr)?, false)
+    d.check_design_size(zround(d.tfm_conv * d.vf_p32(mut vr)?.to_f64()))
+
+    let z = d.fonts[d.cur_fnt].scaled
+    if z >= 134217728 {
+        d.err.push_str(" Character size is too large!.\n")
+        fail d.jump_out()
+    }
+    let sc = metric.scale_params(z)
+    d.term.push_str("\n   for font ")
+    d.term.push_u64(d.cur_fnt)
+    d.print_font(d.cur_fnt)
+    d.term.push_str(".\n")
+
+    let vf_efnts: Vec<i64> = []
+    let vf_ifnts: Vec<u64> = []
+    d.cur_cmd = d.vf_u8(mut vr)?
+    while d.cur_cmd >= 243 && d.cur_cmd <= 246 {
+        d.cur_parm = match d.cur_cmd - 243 {
+            0 => d.vf_u8(mut vr)?.to_i64()
+            1 => d.vf_u16(mut vr)?
+            2 => d.vf_u24(mut vr)?
+            _ => d.vf_i32(mut vr)?
+        }
+        d.term.push_str("VF: font ")
+        d.term.push_i64(d.cur_parm)
+        let dup_i: u64 = 0
+        while dup_i < vf_efnts.len() {
+            if vf_efnts[dup_i] == d.cur_parm { fail d.bad_font() }
+            dup_i += 1
+        }
+        let cs = d.vf_i32(mut vr)?
+        let fsc = d.vf_fixp(mut vr, sc)?
+        let fds = zround(d.tfm_conv * d.vf_p32(mut vr)?.to_f64())
+        let a = d.vf_u8(mut vr)?
+        let n = d.vf_u8(mut vr)?
+        d.bytemem.push(a)
+        let rem = a.to_u64() + n.to_u64()
+        while rem > 0 { d.bytemem.push(d.vf_u8(mut vr)?); rem -= 1 }
+        let np = d.make_packet()
+        let ifnt = d.define_font(cs, fsc, fds, np, true, mut k)?
+        vf_efnts.push(d.cur_parm)
+        vf_ifnts.push(ifnt)
+        d.cur_cmd = d.vf_u8(mut vr)?
+    }
+    d.fonts[d.cur_fnt].out_num = if vf_ifnts.is_empty() { COPY_UNDEF_FONT } else { vf_ifnts[0] }
+
+    let vf_stack: Vec<VfFrame> = Vec.filled(102, VfFrame {})
+    while d.cur_cmd <= 242 {
+        let vf_limit: i64 = 0
+        let vf_wp: u64 = 0
+        if d.cur_cmd < 242 {
+            vf_limit = d.cur_cmd.to_i64()
+            d.cur_ext = 0
+            d.cur_res = d.vf_u8(mut vr)?
+            vf_wp = d.check_width(d.vf_fix3u(mut vr, sc)?)?
+        } else {
+            vf_limit = d.vf_u32(mut vr)?
+            d.cur_ext = d.vf_i24(mut vr)?
+            d.cur_res = d.vf_u8(mut vr)?
+            vf_wp = d.check_width(d.vf_fix4(mut vr, sc)?)?
+        }
+        vf_limit += d.vf_loc
+        d.start_packet(1)
+        let start_b = d.bytemem.len()
+        vf_stack[0] = VfFrame { push_loc: start_b, last_end: start_b, last_kind: 4 }
+        let vf_ptr: u64 = 0
+        let vf_cur_fnt = d.fonts[d.cur_fnt].out_num
+        let vf_fnt = vf_cur_fnt
+        let last_pop = false
+        d.cur_class = 3
+
+        while true {
+            let reenter = false
+            match d.cur_class {
+                0 | 1 | 2 => {
+                    let move_zero = if vf_ptr == 0 || d.bytemem.len() > vf_stack[vf_ptr].push_loc {
+                        false
+                    } else if d.cur_class == 0 {
+                        !d.cur_upd || vf_cur_fnt != vf_fnt
+                    } else if d.cur_class == 1 {
+                        !d.cur_upd
+                    } else {
+                        true
+                    }
+                    if move_zero {
+                        d.bytemem.truncate(d.bytemem.len() - 1)
+                        vf_ptr -= 1
+                    }
+                    if d.cur_class == 0 {
+                        if vf_cur_fnt != vf_fnt {
+                            vf_stack[vf_ptr].last_kind = 4
+                            emit_dvi_unsigned(mut d.bytemem, 235, vf_cur_fnt.to_i64())
+                            vf_fnt = vf_cur_fnt
+                        }
+                        if !move_zero || !d.cur_upd {
+                            vf_stack[vf_ptr].last_kind = if d.cur_upd { 0 } else { 3 }
+                            vf_stack[vf_ptr].last_loc = d.bytemem.len()
+                            emit_dvi_char(mut d.bytemem, d.cur_upd, d.cur_ext, d.cur_res)
+                        }
+                    } else if d.cur_class == 1 {
+                        vf_stack[vf_ptr].last_kind = if d.cur_upd { 1 } else { 4 }
+                        vf_stack[vf_ptr].last_loc = d.bytemem.len()
+                        d.bytemem.push(if d.cur_upd { DVI_SET_RULE } else { DVI_PUT_RULE })
+                        push_i32_be(mut d.bytemem, d.cur_vdimen)
+                        push_i32_be(mut d.bytemem, d.cur_hdimen)
+                    } else {
+                        vf_stack[vf_ptr].last_kind = 4
+                        emit_dvi_unsigned(mut d.bytemem, 239, d.cur_parm)
+                        let rem = d.cur_parm
+                        while rem > 0 { d.bytemem.push(d.vf_u8(mut vr)?); rem -= 1 }
+                    }
+                    vf_stack[vf_ptr].last_end = d.bytemem.len()
+                    if move_zero {
+                        vf_ptr += 1
+                        d.bytemem.push(DVI_PUSH)
+                        let bp = d.bytemem.len()
+                        vf_stack[vf_ptr].push_loc = bp
+                        vf_stack[vf_ptr].last_end = bp
+                        if d.cur_class == 0 && d.cur_upd { reenter = true }
+                    }
+                }
+                3 => {
+                    if vf_ptr > 0 && vf_stack[vf_ptr].push_loc == d.bytemem.len() {
+                        vf_stack[vf_ptr].push_num += 1
+                    } else {
+                        vf_ptr += 1
+                        while vf_ptr >= vf_stack.len() { vf_stack.push(VfFrame {}) }
+                        d.bytemem.push(DVI_PUSH)
+                        let bp = d.bytemem.len()
+                        let prev = vf_stack[vf_ptr - 1]
+                        vf_stack[vf_ptr] = VfFrame {
+                            mw: prev.mw, mx: prev.mx, my: prev.my, mz: prev.mz,
+                            push_loc: bp, last_end: bp, last_kind: 4, push_num: 0,
+                        }
+                    }
+                }
+                4 => {
+                    if vf_ptr < 1 { fail d.bad_font() }
+                    d.bytemem.truncate(vf_stack[vf_ptr].last_end)
+                    if vf_stack[vf_ptr].last_kind <= 1 && vf_stack[vf_ptr].last_loc == vf_stack[vf_ptr].push_loc {
+                        d.cur_class = vf_stack[vf_ptr].last_kind
+                        d.cur_upd = false
+                        d.bytemem.truncate(vf_stack[vf_ptr].push_loc)
+                    }
+                    if d.bytemem.len() == vf_stack[vf_ptr].push_loc {
+                        if vf_stack[vf_ptr].push_num > 0 {
+                            vf_stack[vf_ptr].push_num -= 1
+                            let prev = vf_stack[vf_ptr - 1]
+                            vf_stack[vf_ptr].mw = prev.mw; vf_stack[vf_ptr].mx = prev.mx
+                            vf_stack[vf_ptr].my = prev.my; vf_stack[vf_ptr].mz = prev.mz
+                        } else {
+                            d.bytemem.truncate(d.bytemem.len() - 1)
+                            vf_ptr -= 1
+                        }
+                        if d.cur_class != 4 { reenter = true }
+                    } else {
+                        if vf_stack[vf_ptr].last_kind == 2 {
+                            let new_len = d.bytemem.len() - 2
+                            let k_mv = vf_stack[vf_ptr].last_loc + 1
+                            while k_mv <= new_len {
+                                d.bytemem[k_mv - 1] = d.bytemem[k_mv]
+                                k_mv += 1
+                            }
+                            d.bytemem.truncate(new_len)
+                            vf_stack[vf_ptr].last_kind = 4
+                            vf_stack[vf_ptr].last_end = new_len
+                        }
+                        d.bytemem.push(DVI_POP)
+                        let child_push_loc = vf_stack[vf_ptr].push_loc
+                        let child_push_num = vf_stack[vf_ptr].push_num
+                        vf_ptr -= 1
+                        vf_stack[vf_ptr].last_kind = 2
+                        vf_stack[vf_ptr].last_loc = child_push_loc - 1
+                        vf_stack[vf_ptr].last_end = d.bytemem.len()
+                        if child_push_num > 0 {
+                            vf_ptr += 1
+                            d.bytemem.push(DVI_PUSH)
+                            let bp = d.bytemem.len()
+                            let prev = vf_stack[vf_ptr - 1]
+                            vf_stack[vf_ptr] = VfFrame {
+                                mw: prev.mw, mx: prev.mx, my: prev.my, mz: prev.mz,
+                                push_loc: bp, last_end: bp, last_kind: 4, push_num: child_push_num - 1,
+                            }
+                        }
+                    }
+                }
+                5 => { if vf_stack[vf_ptr].mw { d.bytemem.push(d.cur_cmd) } }
+                6 => { if vf_stack[vf_ptr].mx { d.bytemem.push(d.cur_cmd) } }
+                7 => { emit_dvi_signed(mut d.bytemem, 143, d.cur_parm) }
+                8 => { emit_dvi_signed(mut d.bytemem, 148, d.cur_parm); vf_stack[vf_ptr].mw = true }
+                9 => { emit_dvi_signed(mut d.bytemem, 153, d.cur_parm); vf_stack[vf_ptr].mx = true }
+                10 => { if vf_stack[vf_ptr].my { d.bytemem.push(d.cur_cmd) } }
+                11 => { if vf_stack[vf_ptr].mz { d.bytemem.push(d.cur_cmd) } }
+                12 => { emit_dvi_signed(mut d.bytemem, 157, d.cur_parm) }
+                13 => { emit_dvi_signed(mut d.bytemem, 162, d.cur_parm); vf_stack[vf_ptr].my = true }
+                14 => { emit_dvi_signed(mut d.bytemem, 167, d.cur_parm); vf_stack[vf_ptr].mz = true }
+                15 => {
+                    let fi: u64 = 0
+                    let found_vf = false
+                    while fi < vf_efnts.len() {
+                        if vf_efnts[fi] == d.cur_parm { vf_cur_fnt = vf_ifnts[fi]; found_vf = true; break }
+                        fi += 1
+                    }
+                    if !found_vf { fail d.bad_font() }
+                }
+                16 => fail d.bad_font()
+                17 => { if d.cur_cmd != DVI_NOP { fail d.bad_font() } }
+                _ => fail d.bad_font()
+            }
+            if reenter { continue }
+            if d.vf_loc < vf_limit {
+                d.vf_first_par(mut vr, sc, vf_cur_fnt)?
+            } else if last_pop {
+                break
+            } else {
+                d.cur_class = 4
+                last_pop = true
+            }
+        }
+
+        if vf_ptr != 0 || d.vf_loc != vf_limit { fail d.bad_font() }
+        let pstart = d.pckt_start[d.pckt_ptr()]
+        if vf_stack[0].last_kind == 3 && d.cur_wp == vf_wp {
+            d.bytemem[pstart] = d.bytemem[pstart] - 1
+            if d.bytemem[pstart] == 0 && vf_stack[0].push_loc == vf_stack[0].last_loc && d.cur_ext == 0 && d.cur_res == d.pckt_res {
+                d.bytemem.truncate(pstart)
+            }
+        }
+        d.build_packet()
+        d.cur_cmd = d.vf_u8(mut vr)?
+    }
+    if d.cur_cmd != 248 { fail d.bad_font() }
+
+    d.cur_ext = save_ext
+    d.cur_res = save_res
+    d.cur_cp = save_cp
+    d.cur_wp = save_wp
+    d.cur_upd = save_upd
+    true
+}
+
+// --- Output DVI generation & VF packet expansion ---
+
+fn DviCopy.out_fnt_def(mut d: DviCopy, f: u64) {
+    let fnt = d.fonts[f]
+    emit_dvi_unsigned(mut d.out, 243, fnt.out_num.to_i64())
+    push_i32_be(mut d.out, fnt.check)
+    push_i32_be(mut d.out, fnt.scaled)
+    push_i32_be(mut d.out, fnt.design)
+    let p = fnt.name_pckt
+    let k = d.pckt_start[p]
+    let l = d.pckt_start[p + 1] - 1
+    let a = d.bytemem[k]
+    d.out.push(a)
+    d.out.push((l - k - a.to_u64()).to_u8())
+    let i = k + 1
+    while i <= l { d.out.push(d.bytemem[i]); i += 1 }
+}
+
+fn DviCopy.start_match(d: DviCopy) -> bool {
+    let sel = d.selects[d.cur_select]
+    let i: u64 = 0
+    while i <= sel.vals {
+        if sel.there[i] && sel.count[i] != d.count[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn DviCopy.do_pre(mut d: DviCopy, comment: [u8]) {
+    d.all_done = false
+    d.cur_select = 0
+    if d.num_select == 0 { d.selects[0].max_pages = 0 }
+    d.out.push(DVI_PRE)
+    d.out.push(DVI_ID)
+    push_i32_be(mut d.out, d.dvi_num)
+    push_i32_be(mut d.out, d.dvi_den)
+    push_i32_be(mut d.out, d.out_mag)
+
+    let prefix: [u8] = "DVIcopy 1.6 output from "
+    let start: u64 = 0
+    while start < comment.len && comment[start] == 32 { start += 1 }
+    if start == comment.len {
+        let short_pfx: [u8] = "DVIcopy 1.6 output"
+        d.out.push(short_pfx.len.to_u8())
+        d.out.push_bytes(short_pfx)
+    } else {
+        if comment.len - start >= 24 {
+            let eq = true
+            let i: u64 = 0
+            while i < 24 { if comment[start + i] != prefix[i] { eq = false; break }; i += 1 }
+            if eq { start += 24 }
+        }
+        let rest_len = comment.len - start
+        if rest_len > 231 { rest_len = 231 }
+        d.out.push((24 + rest_len).to_u8())
+        d.out.push_bytes(prefix)
+        d.out.push_bytes(comment[start..start + rest_len])
+    }
+}
+
+fn DviCopy.do_bop(mut d: DviCopy) {
+    if !d.selected { d.selected = d.start_match() }
+    d.typesetting = d.selected
+    d.term.push_str(if d.typesetting { "DVI: processing page " } else { "DVI: skipping page " })
+    d.term.push_i64(d.count[0])
+    let j: u64 = 9
+    while j > 0 && d.count[j] == 0 { j -= 1 }
+    let i: u64 = 1
+    while i <= j {
+        d.term.push('.')
+        d.term.push_i64(d.count[i])
+        i += 1
+    }
+    d.term.push_str(".\n")
+    if d.typesetting {
+        d.stack.clear()
+        d.cur_stack = CopyStack {}
+        d.cur_fnt = COPY_UNDEF_FONT
+        let bop_loc = d.out.len().to_i64()
+        d.out.push(DVI_BOP)
+        d.out_pages += 1
+        i = 0
+        while i < 10 { push_i32_be(mut d.out, d.count[i]); i += 1 }
+        push_i32_be(mut d.out, d.out_back)
+        d.out_back = bop_loc
+        d.out_fnt = COPY_UNDEF_FONT
+    }
+}
+
+fn DviCopy.do_eop(mut d: DviCopy) fails { Stop } {
+    if !d.stack.is_empty() { fail d.bad_dvi() }
+    d.out.push(DVI_EOP)
+    if d.selects[d.cur_select].max_pages > 0 {
+        d.selects[d.cur_select].max_pages -= 1
+        if d.selects[d.cur_select].max_pages == 0 {
+            d.selected = false
+            d.cur_select += 1
+            if d.cur_select == d.num_select { d.all_done = true }
+        }
+    }
+    d.typesetting = false
+}
+
+fn DviCopy.do_push(mut d: DviCopy) {
+    d.stack.push(d.cur_stack)
+    if d.stack.len() > d.out_stack { d.out_stack = d.stack.len() }
+    d.out.push(DVI_PUSH)
+}
+
+fn DviCopy.do_pop(mut d: DviCopy) fails { Stop } {
+    if d.stack.is_empty() { fail d.bad_dvi() }
+    d.cur_stack = d.stack.pop() catch { _ => CopyStack {} }
+    d.out.push(DVI_POP)
+}
+
+fn DviCopy.do_right(mut d: DviCopy) {
+    if d.cur_class == 8 { d.cur_stack.w = d.cur_parm }
+    else if d.cur_class == 9 { d.cur_stack.x = d.cur_parm }
+    else if d.cur_class == 5 { d.cur_parm = d.cur_stack.w }
+    else if d.cur_class == 6 { d.cur_parm = d.cur_stack.x }
+
+    if d.cur_class < 7 {
+        d.out.push(d.cur_cmd)
+    } else {
+        let base_op: u8 = if d.cur_class == 7 { 143 } else if d.cur_class == 8 { 148 } else { 153 }
+        emit_dvi_signed(mut d.out, base_op, d.cur_parm)
+    }
+    d.cur_stack.h += d.cur_parm
+    let ah = d.cur_stack.h.abs()
+    if ah > d.out_max_h { d.out_max_h = ah }
+}
+
+fn DviCopy.do_down(mut d: DviCopy) {
+    if d.cur_class == 13 { d.cur_stack.y = d.cur_parm }
+    else if d.cur_class == 14 { d.cur_stack.z = d.cur_parm }
+    else if d.cur_class == 10 { d.cur_parm = d.cur_stack.y }
+    else if d.cur_class == 11 { d.cur_parm = d.cur_stack.z }
+
+    if d.cur_class < 12 {
+        d.out.push(d.cur_cmd)
+    } else {
+        let base_op: u8 = if d.cur_class == 12 { 157 } else if d.cur_class == 13 { 162 } else { 167 }
+        emit_dvi_signed(mut d.out, base_op, d.cur_parm)
+    }
+    d.cur_stack.v += d.cur_parm
+    let av = d.cur_stack.v.abs()
+    if av > d.out_max_v { d.out_max_v = av }
+}
+
+fn DviCopy.do_width(mut d: DviCopy) {
+    d.out.push(DVI_SET_RULE)
+    push_i32_be(mut d.out, WIDTH_DIMEN)
+    push_i32_be(mut d.out, d.cur_hdimen)
+    d.cur_stack.h += d.cur_hdimen
+    let ah = d.cur_stack.h.abs()
+    if ah > d.out_max_h { d.out_max_h = ah }
+}
+
+fn DviCopy.do_rule(mut d: DviCopy) {
+    d.out.push(if d.cur_upd { DVI_SET_RULE } else { DVI_PUT_RULE })
+    push_i32_be(mut d.out, d.cur_vdimen)
+    push_i32_be(mut d.out, d.cur_hdimen)
+    if d.cur_upd {
+        d.cur_stack.h += d.cur_hdimen
+        let ah = d.cur_stack.h.abs()
+        if ah > d.out_max_h { d.out_max_h = ah }
+    }
+}
+
+fn DviCopy.do_char(mut d: DviCopy) {
+    if d.cur_fnt != d.out_fnt {
+        emit_dvi_unsigned(mut d.out, 235, d.fonts[d.cur_fnt].out_num.to_i64())
+        d.out_fnt = d.cur_fnt
+    }
+    emit_dvi_char(mut d.out, d.cur_upd, d.cur_ext, d.cur_res)
+    if d.cur_upd {
+        d.cur_stack.h += d.widths[d.cur_wp]
+        let ah = d.cur_stack.h.abs()
+        if ah > d.out_max_h { d.out_max_h = ah }
+    }
+}
+
+fn DviCopy.do_font(mut d: DviCopy, mut k: kpath.Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    if d.do_vf(mut k)? { return }
+    d.term.push_str("OUT: font ")
+    d.term.push_u64(d.cur_fnt)
+    d.print_font(d.cur_fnt)
+    d.term.push_str(".\n")
+    d.fonts[d.cur_fnt].ftype = 3
+    let out_id = d.out_fnts.len()
+    d.fonts[d.cur_fnt].out_num = out_id
+    d.out_fnts.push(d.cur_fnt)
+    d.out_fnt_def(d.cur_fnt)
+}
+
+fn DviCopy.pckt_first_par(mut d: DviCopy) {
+    d.cur_cmd = d.pckt_u8()
+    let pk = d.dvi_par[d.cur_cmd.to_u64()]
+    match pk {
+        0 => {
+            d.cur_ext = 0
+            if d.cur_cmd < 128 {
+                d.cur_res = d.cur_cmd
+                d.cur_upd = true
+            } else {
+                d.cur_res = d.pckt_u8()
+                d.cur_upd = d.cur_cmd < 133
+                let rem = d.cur_cmd - (if d.cur_upd { 128 } else { 133 })
+                while rem > 0 {
+                    if rem == 3 && d.cur_res > 127 { d.cur_ext = -1 }
+                    d.cur_ext = d.cur_ext * 256 + d.cur_res.to_i64()
+                    d.cur_res = d.pckt_u8()
+                    rem -= 1
+                }
+            }
+        }
+        1 => {}
+        2 => { d.cur_parm = d.pckt_i8() }
+        3 => { d.cur_parm = d.pckt_u8().to_i64() }
+        4 => { d.cur_parm = d.pckt_i16() }
+        5 => { d.cur_parm = d.pckt_u16() }
+        6 => { d.cur_parm = d.pckt_i24() }
+        7 => { d.cur_parm = d.pckt_u24() }
+        8 | 9 | 10 => { d.cur_parm = d.pckt_i32() }
+        11 => {
+            d.cur_vdimen = d.pckt_i32()
+            d.cur_hdimen = d.pckt_i32()
+            d.cur_upd = d.cur_cmd == DVI_SET_RULE
+        }
+        12 => { d.cur_parm = (d.cur_cmd - 171).to_i64() }
+        _ => {}
+    }
+    d.cur_class = d.dvi_cl[d.cur_cmd.to_u64()]
+}
+
+fn DviCopy.do_vf_packet(mut d: DviCopy, mut k: kpath.Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    let save_upd = d.cur_upd
+    let save_wp = d.cur_wp
+    let nr = d.n_recur
+    d.frames[nr].fnt = d.cur_fnt
+    d.frames[nr].ext = d.cur_ext
+    d.frames[nr].res = d.cur_res
+    if !d.find_packet() {
+        if save_upd {
+            d.cur_hdimen = d.widths[save_wp]
+            d.do_width()
+        }
+        d.cur_fnt = d.frames[nr].fnt
+        return
+    }
+    let f = d.cur_type
+    d.frames[nr].pckt = d.cur_pckt
+    let save_limit = d.cur_limit
+    d.cur_fnt = d.fonts[d.cur_fnt].out_num
+
+    let skip_first_read = false
+    if d.cur_pckt == 0 {
+        d.cur_class = 0
+        skip_first_read = true
+    } else if d.cur_loc >= d.cur_limit {
+        if save_upd {
+            d.cur_hdimen = d.widths[save_wp]
+            d.do_width()
+        }
+        d.cur_fnt = d.frames[nr].fnt
+        return
+    }
+
+    while true {
+        if skip_first_read {
+            skip_first_read = false
+        } else {
+            d.pckt_first_par()
+        }
+        match d.cur_class {
+            0 => {
+                if d.fonts[d.cur_fnt].ftype <= 1 { d.do_font(mut k)? }
+                d.cur_cp = (d.fonts[d.cur_fnt].char_base + d.cur_res.to_i64()).to_u64()
+                d.cur_wp = d.char_widths[d.cur_cp]
+                if d.cur_loc == d.cur_limit && f == 0 && save_upd {
+                    save_upd = false
+                    d.cur_upd = true
+                }
+                if d.fonts[d.cur_fnt].ftype == 2 {
+                    d.frames[nr].loc = d.cur_loc
+                    if d.cur_loc < d.cur_limit && d.bytemem[d.cur_loc] == DVI_POP {
+                        d.cur_upd = false
+                    }
+                    if d.n_recur == MAX_RECURSION {
+                        d.term.push_str(" !Infinite VF recursion?\n")
+                        let rk: i64 = MAX_RECURSION.to_i64()
+                        while rk >= 0 {
+                            let rf = d.frames[rk.to_u64()]
+                            d.term.push_str("level=")
+                            d.term.push_i64(rk)
+                            d.term.push_str(" font")
+                            d.print_font(rf.fnt)
+                            d.term.push_str(" char=")
+                            d.term.push_u64(rf.res.to_u64())
+                            if rf.ext != 0 {
+                                d.term.push('.')
+                                d.term.push_i64(rf.ext)
+                            }
+                            d.term.push('\n')
+                            rk -= 1
+                        }
+                        d.term.push_str(" !Sorry, DVIcopy capacity exceeded [recursion=10].\n")
+                        fail d.jump_out()
+                    }
+                    d.n_recur += 1
+                    d.do_vf_packet(mut k)?
+                    d.n_recur -= 1
+                    d.cur_loc = d.frames[nr].loc
+                    d.cur_limit = save_limit
+                } else {
+                    d.do_char()
+                }
+            }
+            1 => d.do_rule()
+            2 => {
+                emit_dvi_unsigned(mut d.out, 239, d.cur_parm)
+                let rem = d.cur_parm
+                while rem > 0 { d.out.push(d.pckt_u8()); rem -= 1 }
+            }
+            3 => d.do_push()
+            4 => d.do_pop()?
+            5 | 6 | 7 | 8 | 9 => d.do_right()
+            10 | 11 | 12 | 13 | 14 => d.do_down()
+            15 => { d.cur_fnt = d.cur_parm.to_u64() }
+            _ => fail d.jump_out()
+        }
+        if d.cur_loc >= d.cur_limit { break }
+    }
+
+    if save_upd {
+        d.cur_hdimen = d.widths[save_wp]
+        d.do_width()
+    }
+    d.cur_fnt = d.frames[nr].fnt
+}
+
+fn DviCopy.do_dvi(mut d: DviCopy, mut k: kpath.Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+    if d.dvi_u8()? != DVI_PRE { fail d.bad_dvi() }
+    if d.dvi_u8()? != DVI_ID { fail d.bad_dvi() }
+    d.dvi_num = d.dvi_p32()?
+    d.dvi_den = d.dvi_p32()?
+    d.dvi_mag = d.dvi_p32()?
+    d.tfm_conv = (25400000.0 / d.dvi_num.to_f64()) * (d.dvi_den.to_f64() / 473628672.0) / 16.0
+
+    let clen = d.dvi_u8()?.to_u64()
+    let comment: Vec<u8> = Vec.with_capacity(clen)
+    let ci: u64 = 0
+    while ci < clen { comment.push(d.dvi_u8()?); ci += 1 }
+    d.term.push_str("DVI file: '")
+    ci = 0
+    while ci < clen { d.term.push(xchr(comment[ci])); ci += 1 }
+    d.term.push_str("',\n   num=")
+    d.term.push_i64(d.dvi_num)
+    d.term.push_str(", den=")
+    d.term.push_i64(d.dvi_den)
+    d.term.push_str(", mag=")
+    d.term.push_i64(d.dvi_mag)
+    if d.out_mag <= 0 {
+        d.out_mag = d.dvi_mag
+    } else {
+        d.term.push_str(" => ")
+        d.term.push_i64(d.out_mag)
+    }
+    d.term.push_str(".\n")
+    d.do_pre(comment)
+
+    if d.random_reading {
+        let dvi_start = d.r.loc
+        let pos = d.r.len().to_i64() - 5
+        let tb: u8 = 0
+        while true {
+            if pos < 49 { fail d.bad_dvi() }
+            d.r.seek(pos.to_u64())
+            tb = d.dvi_u8()?
+            pos -= 1
+            if tb != DVI_FILLER { break }
+        }
+        if tb != DVI_ID { fail d.bad_dvi() }
+        d.r.seek((pos - 4).to_u64())
+        if d.dvi_u8()? != DVI_POST_POST { fail d.bad_dvi() }
+        let dvi_bop_post = d.dvi_ptr()?
+        if dvi_bop_post < 15 || dvi_bop_post > d.r.loc - 34 { fail d.bad_dvi() }
+        d.r.seek(dvi_bop_post.to_u64())
+        if d.dvi_u8()? != DVI_POST { fail d.bad_dvi() }
+        let dvi_back = d.dvi_ptr()?
+        if d.dvi_num != d.dvi_p32()? { fail d.bad_dvi() }
+        if d.dvi_den != d.dvi_p32()? { fail d.bad_dvi() }
+        if d.dvi_mag != d.dvi_p32()? { fail d.bad_dvi() }
+        let _ = d.dvi_i32()?
+        let _ = d.dvi_i32()?
+        let _ = d.dvi_u16()? // max stack
+        let _ = d.dvi_u16()? // total pages
+
+        d.dvi_first_par()?
+        while d.cur_class == 16 {
+            d.dvi_do_font(false, mut k)?
+            d.dvi_first_par()?
+        }
+        if d.cur_cmd != DVI_POST_POST { fail d.bad_dvi() }
+        if !d.selected {
+            dvi_start = dvi_bop_post
+            while dvi_back != -1 {
+                if dvi_back < 15 || dvi_back > dvi_bop_post - 46 { fail d.bad_dvi() }
+                dvi_bop_post = dvi_back
+                d.r.seek(dvi_back.to_u64())
+                if d.dvi_u8()? != DVI_BOP { fail d.bad_dvi() }
+                let i: u64 = 0
+                while i < 10 { d.count[i] = d.dvi_i32()?; i += 1 }
+                if d.start_match() { dvi_start = dvi_bop_post }
+                dvi_back = d.dvi_ptr()?
+            }
+        }
+        d.r.seek(dvi_start.to_u64())
+    }
+
+    while true {
+        d.dvi_first_par()?
+        while d.cur_class == 16 {
+            d.dvi_do_font(d.random_reading, mut k)?
+            d.dvi_first_par()?
+        }
+        if d.cur_cmd == DVI_BOP {
+            let i: u64 = 0
+            while i < 10 { d.count[i] = d.dvi_i32()?; i += 1 }
+            let _ = d.dvi_ptr()?
+            d.do_bop()
+            d.dvi_first_par()?
+            if d.typesetting {
+                while true {
+                    match d.cur_class {
+                        0 => {
+                            if d.cur_fnt < d.fonts.len() && d.fonts[d.cur_fnt].ftype <= 1 {
+                                d.do_font(mut k)?
+                            }
+                            d.cur_wp = 0
+                            if d.cur_fnt < d.fonts.len() {
+                                let f = d.fonts[d.cur_fnt]
+                                if d.cur_res >= f.bc && d.cur_res <= f.ec {
+                                    d.cur_cp = (f.char_base + d.cur_res.to_i64()).to_u64()
+                                    d.cur_wp = d.char_widths[d.cur_cp]
+                                }
+                            }
+                            if d.cur_wp == 0 { fail d.bad_dvi() }
+                            if d.fonts[d.cur_fnt].ftype == 2 {
+                                d.do_vf_packet(mut k)?
+                            } else {
+                                d.do_char()
+                            }
+                        }
+                        1 => {
+                            if d.cur_upd && d.cur_vdimen == WIDTH_DIMEN { d.do_width() }
+                            else { d.do_rule() }
+                        }
+                        2 => {
+                            emit_dvi_unsigned(mut d.out, 239, d.cur_parm)
+                            let rem = d.cur_parm
+                            while rem > 0 { d.out.push(d.dvi_u8()?); rem -= 1 }
+                        }
+                        3 => d.do_push()
+                        4 => d.do_pop()?
+                        5 | 6 | 7 | 8 | 9 => d.do_right()
+                        10 | 11 | 12 | 13 | 14 => d.do_down()
+                        15 => d.dvi_font(mut k)?
+                        16 => d.dvi_do_font(d.random_reading, mut k)?
+                        17 => break
+                        _ => fail d.bad_dvi()
+                    }
+                    d.dvi_first_par()?
+                }
+            } else {
+                while true {
+                    match d.cur_class {
+                        2 => {
+                            let rem = d.cur_parm
+                            while rem > 0 { let _ = d.dvi_u8()?; rem -= 1 }
+                        }
+                        16 => d.dvi_do_font(d.random_reading, mut k)?
+                        17 => break
+                        _ => {}
+                    }
+                    d.dvi_first_par()?
+                }
+            }
+            if d.cur_cmd != DVI_EOP { fail d.bad_dvi() }
+            if d.selected {
+                d.do_eop()?
+                if d.all_done { return }
+            }
+        }
+        if d.cur_cmd != DVI_EOP { break }
+    }
+    if d.cur_cmd != DVI_POST { fail d.bad_dvi() }
+}
+
+fn DviCopy.finish(mut d: DviCopy) {
+    if d.history < 3 {
+        if d.typesetting {
+            while !d.stack.is_empty() {
+                let _ = d.stack.pop() catch { _ => CopyStack {} }
+                d.out.push(DVI_POP)
+            }
+            d.out.push(DVI_EOP)
+        }
+        if !d.out.is_empty() {
+            let post_loc = d.out.len().to_i64()
+            d.out.push(DVI_POST)
+            push_i32_be(mut d.out, d.out_back)
+            d.out_back = post_loc
+            push_i32_be(mut d.out, d.dvi_num)
+            push_i32_be(mut d.out, d.dvi_den)
+            push_i32_be(mut d.out, d.out_mag)
+            push_i32_be(mut d.out, d.out_max_v)
+            push_i32_be(mut d.out, d.out_max_h)
+            push_u16_be(mut d.out, d.out_stack.to_i64())
+            push_u16_be(mut d.out, d.out_pages.to_i64())
+            let fi = d.out_fnts.len()
+            while fi > 0 {
+                fi -= 1
+                d.out_fnt_def(d.out_fnts[fi])
+            }
+            d.out.push(DVI_POST_POST)
+            push_i32_be(mut d.out, d.out_back)
+            d.out.push(DVI_ID)
+            let pad = 7 - ((d.out.len() - 1) % 4)
+            let pi: u64 = 0
+            while pi < pad { d.out.push(DVI_FILLER); pi += 1 }
+            d.term.push_str("OUT file: ")
+            d.term.push_u64(d.out.len())
+            d.term.push_str(" bytes, ")
+            d.term.push_u64(d.out_pages)
+            d.term.push_str(" page")
+            if d.out_pages != 1 { d.term.push('s') }
+        } else {
+            d.term.push_str("OUT file: no output")
+        }
+        d.term.push_str(" written.\n")
+        if d.out_pages == 0 && d.history == 0 { d.history = 1 }
+    }
+    match d.history {
+        0 => d.term.push_str("(No errors were found.)\n")
+        1 => d.term.push_str("(Did you see the warning message above?)\n")
+        2 => d.term.push_str("(Pardon me, but I think I spotted something wrong.)\n")
+        _ => d.term.push_str("(That was a fatal error, my friend.)\n")
+    }
+}

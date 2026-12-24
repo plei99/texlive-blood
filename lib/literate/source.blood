@@ -1,0 +1,340 @@
+/// Line reader and WEB/MF change-file (`@x`/`@y`/`@z`) stream shared by TANGLE, WEAVE and MFT.
+namespace literate
+
+/// Reads lines from an in-memory file with Pascal `input_ln` / web2c `eoln`/`readln` semantics.
+pub struct LineFile {
+    data: Vec<u8>
+    pos: u64 = 0
+    /// Replacement byte for 0 and 127 (`' '` for WEB, `127` for MFT).
+    nul_to: u8 = ' '
+}
+
+pub fn LineFile.new(move data: Vec<u8>, nul_to: u8 = ' ') -> LineFile { LineFile { data, nul_to } }
+
+pub fn LineFile.empty() -> LineFile { LineFile { data: [] } }
+
+/// Reads the next line into `dst` (with 2 extra scratch slots at the end for sentinels),
+/// mapping 0 and 127 to `nul_to` and stripping trailing spaces (not tabs). Returns `Some(limit)`.
+pub fn LineFile.read_line(mut f: LineFile, mut dst: Vec<u8>) -> Option<u64> {
+    let n = f.data.len()
+    if f.pos >= n { return .None }
+    let start = f.pos
+    let end = std.bytes.find_byte2(f.data, start, n, '\n', '\r')
+    f.pos = if end < n {
+        if f.data[end] == '\r' && end + 1 < n && f.data[end + 1] == '\n' { end + 2 } else { end + 1 }
+    } else {
+        n
+    }
+    let len = end - start
+    dst.clear()
+    dst.reserve(len + 4)
+    let final_limit: u64 = 0
+    for i in 0..len {
+        let raw = f.data[start + i]
+        let c = if raw == 0 || raw == 127 { f.nul_to } else { raw }
+        dst.push(c)
+        if c != ' ' { final_limit = i + 1 }
+    }
+    dst.truncate(final_limit)
+    // Reserve two sentinel bytes (`dst[limit]` and `dst[limit + 1]`).
+    dst.push(' ')
+    dst.push(' ')
+    .Some(final_limit)
+}
+
+/// Rewinds the line reader to the start (used by WEAVE between passes).
+pub fn LineFile.reset(mut f: LineFile) { f.pos = 0 }
+
+/// Merged main + change-file input stream.
+pub struct Source {
+    pub main: LineFile
+    pub change: LineFile
+    pub buf: Vec<u8>
+    pub limit: u64 = 0
+    pub loc: u64 = 1
+    pub line: i64 = 0
+    pub other_line: i64 = 0
+    pub changing: bool = false
+    pub ended: bool = false
+    pub change_buf: Vec<u8>
+    pub change_limit: u64 = 0
+    /// True during WEAVE phase 1 when change-file diagnostics are suppressed.
+    pub silent: bool = false
+    /// File kind name in `"! <kind> file ended during a change"` (`"WEB"` or `"MF"`).
+    pub kind: str = "WEB"
+    /// True during TANGLE's initial `prime_change` before `phase_one = true`.
+    pub pre_phase_one: bool = false
+    /// MFT uses `127` for NUL/DEL and omits the trailing space / tab-expansion in error context.
+    pub mft_errors: bool = false
+    /// WEAVE change-tracking hooks.
+    pub track_changes: bool = false
+    pub change_pending: bool = false
+    pub changed_module: bool = false
+}
+
+pub fn Source.new(move main: Vec<u8>, move change: Vec<u8>, kind: str = "WEB", track_changes: bool = false, nul_to: u8 = ' ') -> Source {
+    Source {
+        main: LineFile.new(move main, nul_to),
+        change: LineFile.new(move change, nul_to),
+        buf: [' ', ' '],
+        change_buf: [],
+        kind: kind.clone(),
+        track_changes,
+    }
+}
+
+pub fn Source.reset(mut s: Source, mut tell: Tell) {
+    s.main.reset()
+    s.change.reset()
+    s.line = 0
+    s.other_line = 0
+    s.changing = true
+    s.prime_change(mut tell)
+    s.swap_changing()
+    s.limit = 0
+    s.loc = 1
+    s.buf = [' ', ' ']
+    s.ended = false
+    s.change_pending = false
+    s.changed_module = false
+}
+
+fn Source.swap_changing(mut s: Source) {
+    s.changing = !s.changing
+    let tmp = s.other_line
+    s.other_line = s.line
+    s.line = tmp
+}
+
+fn Source.err(s: Source, mut tell: Tell, msg: str) {
+    if s.silent { return }
+    tell.say("\n")
+    tell.say(msg)
+    if s.pre_phase_one {
+        tell.say(". (l.")
+        tell.say_i64(s.line)
+        tell.say(")\n... ")
+        tell.mark_error()
+    } else if s.mft_errors {
+        if s.changing { tell.say(". (change file l.") } else { tell.say(". (l.") }
+        tell.say_i64(s.line)
+        tell.say(")\n")
+        let l = if s.loc >= s.limit { s.limit } else { s.loc }
+        for k in 0..l { tell.say_byte(s.buf[k]) }
+        tell.say_byte('\n')
+        for _ in 0..l { tell.say_byte(' ') }
+        for k in l..s.limit { tell.say_byte(s.buf[k]) }
+        tell.mark_error()
+    } else {
+        tell.error_line(s.changing, s.line, s.buf, s.loc, s.limit)
+    }
+}
+
+fn Source.lines_match(s: Source) -> bool {
+    if s.change_limit != s.limit { return false }
+    for k in 0..s.limit { if s.change_buf[k] != s.buf[k] { return false } }
+    true
+}
+
+fn Source.copy_to_change(mut s: Source) {
+    s.change_buf.clear()
+    s.change_buf.push_bytes(s.buf[0..s.limit])
+    s.change_limit = s.limit
+}
+
+fn Source.input_from_main(mut s: Source) -> bool {
+    match s.main.read_line(mut s.buf) {
+        .Some(lim) => { s.limit = lim; true }
+        .None => { s.limit = 0; false }
+    }
+}
+
+fn Source.input_from_change(mut s: Source) -> bool {
+    match s.change.read_line(mut s.buf) {
+        .Some(lim) => { s.limit = lim; true }
+        .None => { s.limit = 0; false }
+    }
+}
+
+/// Scans the change file up to the next `@x` and loads the first non-blank match line.
+pub fn Source.prime_change(mut s: Source, mut tell: Tell) {
+    s.change_limit = 0
+    loop {
+        s.line += 1
+        if !s.input_from_change() { return }
+        if s.limit < 2 || s.buf[0] != '@' { continue }
+        if s.buf[1] >= 'X' && s.buf[1] <= 'Z' { s.buf[1] += 32 }
+        if s.buf[1] == 'x' { break }
+        if s.buf[1] == 'y' || s.buf[1] == 'z' {
+            s.loc = 2
+            s.err(mut tell, "! Where is the matching @x?")
+        }
+    }
+    loop {
+        s.line += 1
+        if !s.input_from_change() {
+            s.err(mut tell, "! Change file ended after @x")
+            return
+        }
+        if s.limit > 0 { break }
+    }
+    s.copy_to_change()
+}
+
+fn Source.starts_new_module(s: Source) -> bool {
+    let i: u64 = 0
+    while i < s.limit && (s.buf[i] == ' ' || s.buf[i] == '\t') { i += 1 }
+    if i >= s.limit || s.buf[i] != '@' { return false }
+    let next = s.buf[i + 1]
+    next == '*' || next == ' ' || next == '\t'
+}
+
+fn Source.check_change(mut s: Source, mut tell: Tell) {
+    if !s.lines_match() { return }
+    if s.track_changes {
+        s.change_pending = false
+        if !s.changed_module {
+            if s.starts_new_module() { s.change_pending = true }
+            else { s.changed_module = true }
+        }
+    }
+    let n: i64 = 0
+    loop {
+        s.swap_changing()
+        s.line += 1
+        if !s.input_from_change() {
+            s.err(mut tell, "! Change file ended before @y")
+            s.change_limit = 0
+            s.swap_changing()
+            return
+        }
+        if s.limit > 1 && s.buf[0] == '@' {
+            if s.buf[1] >= 'X' && s.buf[1] <= 'Z' { s.buf[1] += 32 }
+            if s.buf[1] == 'x' || s.buf[1] == 'z' {
+                s.loc = 2
+                s.err(mut tell, "! Where is the matching @y?")
+            } else if s.buf[1] == 'y' {
+                if n > 0 {
+                    s.loc = 2
+                    if !s.silent {
+                        tell.say("\n! Hmm... ")
+                        tell.say_i64(n)
+                        tell.say(" of the preceding lines failed to match")
+                        if s.mft_errors {
+                            if s.changing { tell.say(". (change file l.") } else { tell.say(". (l.") }
+                            tell.say_i64(s.line)
+                            tell.say(")\n")
+                            let l = if s.loc >= s.limit { s.limit } else { s.loc }
+                            for k in 0..l { tell.say_byte(s.buf[k]) }
+                            tell.say_byte('\n')
+                            for _ in 0..l { tell.say_byte(' ') }
+                            for k in l..s.limit { tell.say_byte(s.buf[k]) }
+                            tell.mark_error()
+                        } else {
+                            tell.error_line(s.changing, s.line, s.buf, s.loc, s.limit)
+                        }
+                    }
+                }
+                return
+            }
+        }
+        s.copy_to_change()
+        s.swap_changing()
+        s.line += 1
+        if !s.input_from_main() {
+            if !s.silent {
+                tell.say("\n! ")
+                tell.say(s.kind)
+                tell.say(" file ended during a change")
+                if s.mft_errors {
+                    if s.changing { tell.say(". (change file l.") } else { tell.say(". (l.") }
+                    tell.say_i64(s.line)
+                    tell.say(")\n")
+                    let l = if s.loc >= s.limit { s.limit } else { s.loc }
+                    for k in 0..l { tell.say_byte(s.buf[k]) }
+                    tell.say_byte('\n')
+                    for _ in 0..l { tell.say_byte(' ') }
+                    for k in l..s.limit { tell.say_byte(s.buf[k]) }
+                    tell.mark_error()
+                } else {
+                    tell.error_line(s.changing, s.line, s.buf, s.loc, s.limit)
+                }
+            }
+            s.ended = true
+            return
+        }
+        if !s.lines_match() { n += 1 }
+    }
+}
+
+/// Reads the next merged input line into `s.buf[0..s.limit]` and resets `s.loc = 0`.
+pub fn Source.get_line(mut s: Source, mut tell: Tell) {
+    loop {
+        if s.changing {
+            s.line += 1
+            if !s.input_from_change() {
+                s.err(mut tell, "! Change file ended without @z")
+                s.buf = ['@', 'z', ' ', ' ']
+                s.limit = 2
+            }
+            if s.track_changes {
+                if s.limit > 0 {
+                    if s.change_pending {
+                        if s.starts_new_module() { s.change_pending = false }
+                        if s.change_pending {
+                            s.changed_module = true
+                            s.change_pending = false
+                        }
+                    }
+                    s.buf[s.limit] = ' '
+                    if s.buf[0] == '@' {
+                        if s.buf[1] >= 'X' && s.buf[1] <= 'Z' { s.buf[1] += 32 }
+                        if s.buf[1] == 'x' || s.buf[1] == 'y' {
+                            s.loc = 2
+                            s.err(mut tell, "! Where is the matching @z?")
+                        } else if s.buf[1] == 'z' {
+                            s.prime_change(mut tell)
+                            s.swap_changing()
+                        }
+                    }
+                }
+            } else if s.limit > 1 && s.buf[0] == '@' {
+                if s.buf[1] >= 'X' && s.buf[1] <= 'Z' { s.buf[1] += 32 }
+                if s.buf[1] == 'x' || s.buf[1] == 'y' {
+                    s.loc = 2
+                    s.err(mut tell, "! Where is the matching @z?")
+                } else if s.buf[1] == 'z' {
+                    s.prime_change(mut tell)
+                    s.swap_changing()
+                }
+            }
+        }
+        if !s.changing {
+            s.line += 1
+            if !s.input_from_main() { s.ended = true }
+            else if s.change_limit > 0 { s.check_change(mut tell) }
+            if s.changing { continue }
+        }
+        s.loc = 0
+        if s.buf.len() <= s.limit + 1 {
+            s.buf.push(' ')
+            s.buf.push(' ')
+        }
+        s.buf[s.limit] = ' '
+        return
+    }
+}
+
+/// Checks for any unmatched change-file entry left at EOF.
+pub fn Source.check_eof_change(mut s: Source, mut tell: Tell) {
+    if s.change_limit == 0 { return }
+    s.buf.clear()
+    s.buf.push_bytes(s.change_buf[0..s.change_limit])
+    s.buf.push(' ')
+    s.buf.push(' ')
+    s.limit = s.change_limit
+    s.changing = true
+    s.line = s.other_line
+    s.loc = s.change_limit
+    s.err(mut tell, "! Change file entry did not match")
+}

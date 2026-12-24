@@ -1,0 +1,1586 @@
+/// Knuth's TANGLE (Version 4.6): tangles WEB + change file into Pascal and optional string pool.
+namespace literate
+
+@derive(Copy)
+pub struct TangleOpts {
+    pub force_upper: bool = false
+    pub force_lower: bool = false
+    pub allow_underlines: bool = false
+    pub strict: bool = false
+    pub unambig_len: u64 = 32
+}
+
+pub struct TangleResult {
+    pub pascal: Vec<u8>
+    pub pool: Option<Vec<u8>>
+    pub tell: Tell
+    pub exit: u8
+}
+
+const LINE_LENGTH: u64 = 72
+const OUT_BUF_SIZE: u64 = 144
+const MAX_ID_LENGTH: u64 = 50
+const LONGEST_NAME: u64 = 400
+const HASH_SIZE: u64 = 8501
+const TEXT_END: u32 = 0xFFFF_FFFFu32
+const NUMERIC_BIAS: i64 = 1073741824
+
+/// Tag bytes in `tok_mem` (>= 128 followed by 3-byte u24 index).
+const TOK_ID: u8 = 128
+const TOK_MOD: u8 = 129
+const TOK_MOD_NUM: u8 = 130
+
+/// `ilk` values for identifiers (`0..4`). For module names, `left`/`right` hold BST links instead.
+const ILK_NORMAL: u8 = 0
+const ILK_NUMERIC: u8 = 1
+const ILK_SIMPLE: u8 = 2
+const ILK_PARAM_PAREN: u8 = 3
+const ILK_PARAM_BRACK: u8 = 4
+
+@derive(Copy)
+struct Name {
+    start: u32 = 0
+    len: u32 = 0
+    /// Hash chain for identifiers, or left child for module BST.
+    link: u32 = 0
+    /// Right child for module BST (unused for identifiers).
+    right: u32 = 0
+    ilk: u8 = 0
+    /// For normal ids: chop-hash chain. For numeric: value + NUMERIC_BIAS. For macro/module: text index.
+    equiv: i64 = 0
+}
+
+@derive(Copy)
+struct Text {
+    start: u32 = 0
+    end: u32 = 0
+    /// 0 for macros, TEXT_END for last chunk of a module, else next text index.
+    link: u32 = 0
+}
+
+@derive(Copy)
+struct OutputState {
+    byte: u32 = 0
+    end: u32 = 0
+    name: u32 = 0
+    repl: u32 = 0
+    mod_num: i64 = 0
+}
+
+struct Tangle {
+    opts: TangleOpts
+    src: Source
+    tell: Tell
+    pascal: Vec<u8>
+    pool: Vec<u8>
+    has_pool: bool = false
+    phase_one: bool = true
+
+    byte_mem: Vec<u8>
+    names: Vec<Name>
+    hash: Vec<u32>
+    chop_hash: Vec<u32>
+    mod_root: u32 = 0
+
+    tok_mem: Vec<u8>
+    texts: Vec<Text>
+    last_unnamed: u32 = 0
+
+    string_ptr: i64 = 256
+    pool_checksum: i64 = 271828
+
+    // Scanner state
+    id_first: u64 = 0
+    id_loc: u64 = 0
+    double_chars: u64 = 0
+    mod_text: Vec<u8>
+    cur_module: u32 = 0
+    scanning_hex: bool = false
+    next_control: u8 = 0
+    cur_repl_text: u32 = 0
+    module_count: i64 = 0
+
+    // Output state
+    stack: Vec<OutputState>
+    cur: OutputState = OutputState {}
+    brace_level: u64 = 0
+    cur_val: i64 = 0
+    out_buf: Vec<u8>
+    out_ptr: u64 = 0
+    break_ptr: u64 = 0
+    semi_ptr: u64 = 0
+    out_state: u8 = 0
+    out_val: i64 = 0
+    out_app: i64 = 0
+    out_sign: u8 = 0
+    last_sign: i64 = 1
+    out_contrib: Vec<u8>
+    out_line: i64 = 1
+}
+
+pub fn tangle(move web: Vec<u8>, move change: Vec<u8>, opts: TangleOpts) -> TangleResult {
+    let t = Tangle {
+        opts,
+        src: Source.new(move web, move change, "WEB", false),
+        tell: Tell.new(),
+        pascal: [],
+        pool: [],
+        byte_mem: [],
+        names: [Name {}],
+        hash: Vec.filled(HASH_SIZE, 0u32),
+        chop_hash: Vec.filled(HASH_SIZE, 0u32),
+        tok_mem: [],
+        texts: [Text {}],
+        mod_text: Vec.zeroed_u8(LONGEST_NAME + 2),
+        stack: [],
+        out_buf: Vec.zeroed_u8(OUT_BUF_SIZE + 2),
+        out_contrib: Vec.zeroed_u8(LINE_LENGTH + 2),
+    }
+    t.mod_text[0] = ' '
+    t.run()
+    let exit = t.tell.finish()
+    let pool = if t.has_pool { Option.Some(move t.pool) } else { Option<Vec<u8>>.None }
+    TangleResult { pascal: move t.pascal, pool: move pool, tell: move t.tell, exit }
+}
+
+fn Tangle.error(mut t: Tangle) {
+    if t.phase_one {
+        t.tell.error_line(t.src.changing, t.src.line, t.src.buf, t.src.loc, t.src.limit)
+    } else {
+        t.tell.say(". (l.")
+        t.tell.say_i64(t.out_line)
+        t.tell.say(")\n")
+        for j in 0..t.out_ptr { t.tell.say_byte(xchr(t.out_buf[j])) }
+        t.tell.say("... ")
+        t.tell.mark_error()
+    }
+}
+
+fn Tangle.err_msg(mut t: Tangle, msg: str) {
+    t.tell.say("\n")
+    t.tell.say(msg)
+    t.error()
+}
+
+fn Tangle.print_id(mut t: Tangle, p: u32) {
+    let idx = p.to_u64()
+    if idx >= t.names.len() {
+        t.tell.say("IMPOSSIBLE")
+        return
+    }
+    let s = t.names[idx].start.to_u64()
+    let e = s + t.names[idx].len.to_u64()
+    for k in s..e { t.tell.say_byte(xchr(t.byte_mem[k])) }
+}
+
+fn Tangle.chop_bytes(t: Tangle, bytes: [u8], mut out: Vec<u8>) -> u64 {
+    out.clear()
+    let h: u64 = 0
+    let keep_u = t.opts.allow_underlines && !t.opts.strict
+    let to_upper = t.opts.strict || t.opts.force_upper
+    let to_lower = !t.opts.strict && t.opts.force_lower
+    let i: u64 = 0
+    while i < bytes.len && out.len() < t.opts.unambig_len {
+        let c = bytes[i]
+        i += 1
+        if c == '_' && !keep_u { continue }
+        let d = if to_upper && c >= 'a' && c <= 'z' { c - 32 }
+            else if to_lower && c >= 'A' && c <= 'Z' { c + 32 }
+            else { c }
+        out.push(d)
+        h = (h + h + d.to_u64()) % HASH_SIZE
+    }
+    h
+}
+
+fn Tangle.id_lookup(mut t: Tangle, ilk_arg: u8) -> u32 {
+    let l = t.id_loc - t.id_first
+    let h = t.src.buf[t.id_first].to_u64()
+    for i in t.id_first + 1..t.id_loc {
+        h = (h + h + t.src.buf[i].to_u64()) % HASH_SIZE
+    }
+    let p = t.hash[h]
+    let found = false
+    while p != 0 {
+        let n = t.names[p.to_u64()]
+        if n.len.to_u64() == l {
+            let s = n.start.to_u64()
+            let eq = true
+            for k in 0..l {
+                if t.src.buf[t.id_first + k] != t.byte_mem[s + k] { eq = false; break }
+            }
+            if eq { found = true; break }
+        }
+        p = n.link
+    }
+    if !found {
+        p = t.names.len().to_u32()
+        t.names.push(Name { link: t.hash[h] })
+        t.hash[h] = p
+    }
+
+    let is_new = !found
+    if is_new || ilk_arg != 0 {
+        let chopped: Vec<u8> = []
+        let ch: u64 = 0
+        let need_chop = (!is_new && ilk_arg != 0 && t.names[p.to_u64()].ilk == 0)
+            || (is_new && ilk_arg == 0 && t.src.buf[t.id_first] != '"')
+        if need_chop {
+            ch = t.chop_bytes(t.src.buf[t.id_first..t.id_loc], mut chopped)
+        }
+        if !is_new {
+            if t.names[p.to_u64()].ilk == 0 {
+                if ilk_arg == ILK_NUMERIC {
+                    t.err_msg("! This identifier has already appeared")
+                }
+                let q = t.chop_hash[ch]
+                if q == p {
+                    t.chop_hash[ch] = t.names[p.to_u64()].equiv.to_u32()
+                } else {
+                    while q != 0 && t.names[q.to_u64()].equiv.to_u32() != p {
+                        q = t.names[q.to_u64()].equiv.to_u32()
+                    }
+                    if q != 0 { t.names[q.to_u64()].equiv = t.names[p.to_u64()].equiv }
+                }
+            } else {
+                t.err_msg("! This identifier was defined before")
+            }
+            t.names[p.to_u64()].ilk = ilk_arg
+        } else {
+            if ilk_arg == 0 && t.src.buf[t.id_first] != '"' {
+                let other: Vec<u8> = []
+                let q = t.chop_hash[ch]
+                while q != 0 {
+                    let qn = t.names[q.to_u64()]
+                    let qs = qn.start.to_u64()
+                    let qe = qs + qn.len.to_u64()
+                    let _ = t.chop_bytes(t.byte_mem[qs..qe], mut other)
+                    if other.len() == chopped.len() {
+                        let same = true
+                        for k in 0..other.len() { if other[k] != chopped[k] { same = false; break } }
+                        if same {
+                            t.tell.say("\n! Identifier conflict with ")
+                            for k in qs..qe { t.tell.say_byte(xchr(t.byte_mem[k])) }
+                            t.error()
+                            break
+                        }
+                    }
+                    q = qn.equiv.to_u32()
+                }
+                t.names[p.to_u64()].equiv = t.chop_hash[ch].to_i64()
+                t.chop_hash[ch] = p
+            }
+            let start = t.byte_mem.len().to_u32()
+            t.byte_mem.push_bytes(t.src.buf[t.id_first..t.id_loc])
+            t.names[p.to_u64()].start = start
+            t.names[p.to_u64()].len = l.to_u32()
+            if t.src.buf[t.id_first] != '"' {
+                t.names[p.to_u64()].ilk = ilk_arg
+            } else {
+                t.names[p.to_u64()].ilk = ILK_NUMERIC
+                if l - t.double_chars == 2 {
+                    t.names[p.to_u64()].equiv = t.src.buf[t.id_first + 1].to_i64() + NUMERIC_BIAS
+                } else {
+                    t.has_pool = true
+                    t.names[p.to_u64()].equiv = t.string_ptr + NUMERIC_BIAS
+                    let slen = l - t.double_chars - 1
+                    if slen > 99 {
+                        t.err_msg("! Preprocessed string is too long")
+                    }
+                    t.string_ptr += 1
+                    t.pool.push(xchr((48 + slen / 10).to_u8()))
+                    t.pool.push(xchr((48 + slen % 10).to_u8()))
+                    t.pool_checksum = t.pool_checksum + t.pool_checksum + slen.to_i64()
+                    while t.pool_checksum > 536870839 { t.pool_checksum -= 536870839 }
+                    let i = t.id_first + 1
+                    while i < t.id_loc {
+                        let ch_b = t.src.buf[i]
+                        t.pool.push(xchr(ch_b))
+                        t.pool_checksum = t.pool_checksum + t.pool_checksum + ch_b.to_i64()
+                        while t.pool_checksum > 536870839 { t.pool_checksum -= 536870839 }
+                        if ch_b == '"' || ch_b == '@' { i += 2 } else { i += 1 }
+                    }
+                    t.pool.push('\n')
+                }
+            }
+        }
+    }
+    p
+}
+
+/// Compares `mod_text[1..=l]` against stored module name `p`:
+/// 0 = less, 1 = equal, 2 = greater, 3 = mod_text is prefix of p, 4 = p is prefix of mod_text.
+fn Tangle.cmp_mod(t: Tangle, p: u32, l: u64) -> u8 {
+    let n = t.names[p.to_u64()]
+    let s = n.start.to_u64()
+    let e = s + n.len.to_u64()
+    let k = s
+    let j: u64 = 1
+    while k < e && j <= l && t.mod_text[j] == t.byte_mem[k] {
+        k += 1
+        j += 1
+    }
+    if k == e {
+        if j > l { 1 } else { 4 }
+    } else if j > l {
+        3
+    } else if t.mod_text[j] < t.byte_mem[k] {
+        0
+    } else {
+        2
+    }
+}
+
+fn Tangle.mod_lookup(mut t: Tangle, l: u64) -> u32 {
+    let c: u8 = 2
+    let q: u32 = 0
+    let p = t.mod_root
+    while p != 0 {
+        c = t.cmp_mod(p, l)
+        q = p
+        if c == 0 { p = t.names[q.to_u64()].link }
+        else if c == 2 { p = t.names[q.to_u64()].right }
+        else { break }
+    }
+    if p == 0 {
+        let start = t.byte_mem.len().to_u32()
+        for j in 1..l + 1 { t.byte_mem.push(t.mod_text[j]) }
+        p = t.names.len().to_u32()
+        t.names.push(Name { start, len: l.to_u32() })
+        if q == 0 { t.mod_root = p }
+        else if c == 0 { t.names[q.to_u64()].link = p }
+        else { t.names[q.to_u64()].right = p }
+        c = 1
+    }
+    if c != 1 {
+        t.err_msg("! Incompatible section names")
+        return 0
+    }
+    p
+}
+
+fn Tangle.prefix_lookup(mut t: Tangle, l: u64) -> u32 {
+    let q: u32 = 0
+    let p = t.mod_root
+    let count: u64 = 0
+    let r: u32 = 0
+    while p != 0 {
+        let c = t.cmp_mod(p, l)
+        if c == 0 {
+            p = t.names[p.to_u64()].link
+        } else if c == 2 {
+            p = t.names[p.to_u64()].right
+        } else {
+            r = p
+            count += 1
+            q = t.names[p.to_u64()].right
+            p = t.names[p.to_u64()].link
+        }
+        if p == 0 {
+            p = q
+            q = 0
+        }
+    }
+    if count == 0 {
+        t.err_msg("! Name does not match")
+    } else if count > 1 {
+        t.err_msg("! Ambiguous prefix")
+    }
+    r
+}
+
+@inline fn Tangle.push_tok_ref(mut t: Tangle, tag: u8, val: u32) {
+    t.tok_mem.push(tag)
+    t.tok_mem.push(((val >> 16) & 0xFF).to_u8())
+    t.tok_mem.push(((val >> 8) & 0xFF).to_u8())
+    t.tok_mem.push((val & 0xFF).to_u8())
+}
+
+@inline fn Tangle.read_u24(t: Tangle, at: u64) -> u32 {
+    (t.tok_mem[at].to_u32() << 16) | (t.tok_mem[at + 1].to_u32() << 8) | t.tok_mem[at + 2].to_u32()
+}
+
+fn Tangle.push_level(mut t: Tangle, p: u32) {
+    t.stack.push(t.cur)
+    let repl = t.names[p.to_u64()].equiv.to_u32()
+    let tx = t.texts[repl.to_u64()]
+    t.cur = OutputState { byte: tx.start, end: tx.end, name: p, repl, mod_num: 0 }
+}
+
+fn Tangle.pop_level(mut t: Tangle) {
+    let link = t.texts[t.cur.repl.to_u64()].link
+    if link == 0 {
+        let ilk = t.names[t.cur.name.to_u64()].ilk
+        if ilk == ILK_PARAM_PAREN || ilk == ILK_PARAM_BRACK {
+            if t.names.len() > 1 { t.names.truncate(t.names.len() - 1) }
+            if t.texts.len() > 1 {
+                let last_start = t.texts[t.texts.len() - 1].start.to_u64()
+                t.tok_mem.truncate(last_start)
+                t.texts.truncate(t.texts.len() - 1)
+            }
+        }
+    } else if link != TEXT_END {
+        let tx = t.texts[link.to_u64()]
+        t.cur.repl = link
+        t.cur.byte = tx.start
+        t.cur.end = tx.end
+        return
+    }
+    if t.stack.len() > 0 {
+        t.cur = t.stack[t.stack.len() - 1]
+        t.stack.truncate(t.stack.len() - 1)
+    }
+}
+
+fn Tangle.get_output(mut t: Tangle) -> u8 {
+    loop {
+        if t.stack.is_empty() { return 0 }
+        if t.cur.byte == t.cur.end {
+            t.cur_val = -t.cur.mod_num
+            t.pop_level()
+            if t.cur_val == 0 { continue }
+            return 129
+        }
+        let a = t.tok_mem[t.cur.byte.to_u64()]
+        t.cur.byte += 1
+        if a < 128 {
+            if a == 0 {
+                t.push_level((t.names.len() - 1).to_u32())
+                continue
+            }
+            return a
+        }
+        let idx = t.read_u24(t.cur.byte.to_u64())
+        t.cur.byte += 3
+        if a == TOK_ID {
+            let ilk = t.names[idx.to_u64()].ilk
+            if ilk == ILK_NORMAL {
+                t.cur_val = idx.to_i64()
+                return 130
+            } else if ilk == ILK_NUMERIC {
+                t.cur_val = t.names[idx.to_u64()].equiv - NUMERIC_BIAS
+                return 128
+            } else if ilk == ILK_SIMPLE {
+                t.push_level(idx)
+                continue
+            } else if ilk == ILK_PARAM_PAREN || ilk == ILK_PARAM_BRACK {
+                while t.cur.byte == t.cur.end && !t.stack.is_empty() { t.pop_level() }
+                let open: u8 = if ilk == ILK_PARAM_PAREN { '(' } else { '[' }
+                let close: u8 = if ilk == ILK_PARAM_PAREN { ')' } else { ']' }
+                if t.stack.is_empty() || t.tok_mem[t.cur.byte.to_u64()] != open {
+                    t.tell.say("\n! No parameter given for ")
+                    t.print_id(idx)
+                    t.error()
+                    continue
+                }
+                let bal: u64 = 1
+                t.cur.byte += 1
+                let param_start = t.tok_mem.len().to_u32()
+                loop {
+                    let b = t.tok_mem[t.cur.byte.to_u64()]
+                    t.cur.byte += 1
+                    if b == 0 {
+                        t.push_tok_ref(TOK_ID, (t.names.len() - 1).to_u32())
+                    } else if b >= 128 {
+                        t.tok_mem.push(b)
+                        t.tok_mem.push(t.tok_mem[t.cur.byte.to_u64()])
+                        t.tok_mem.push(t.tok_mem[t.cur.byte.to_u64() + 1])
+                        t.tok_mem.push(t.tok_mem[t.cur.byte.to_u64() + 2])
+                        t.cur.byte += 3
+                    } else if b == open {
+                        bal += 1
+                        t.tok_mem.push(b)
+                    } else if b == close {
+                        bal -= 1
+                        if bal == 0 { break }
+                        t.tok_mem.push(b)
+                    } else if b == '\'' {
+                        let ch = b
+                        loop {
+                            t.tok_mem.push(ch)
+                            ch = t.tok_mem[t.cur.byte.to_u64()]
+                            t.cur.byte += 1
+                            if ch == '\'' { break }
+                        }
+                        t.tok_mem.push(ch)
+                    } else {
+                        t.tok_mem.push(b)
+                    }
+                }
+                let param_end = t.tok_mem.len().to_u32()
+                let t_idx = t.texts.len().to_u32()
+                t.texts.push(Text { start: param_start, end: param_end, link: 0 })
+                t.names.push(Name { ilk: ILK_SIMPLE, equiv: t_idx.to_i64() })
+                t.push_level(idx)
+                continue
+            } else {
+                t.tell.say("\n")
+                t.tell.err_str("! This can't happen (output)")
+                t.error()
+                t.tell.history = .Fatal
+                return 0
+            }
+        } else if a == TOK_MOD {
+            if t.names[idx.to_u64()].equiv != 0 {
+                t.push_level(idx)
+            } else if idx != 0 {
+                t.tell.say("\n! Not present: <")
+                t.print_id(idx)
+                t.tell.say_byte('>')
+                t.error()
+            }
+            continue
+        } else {
+            // TOK_MOD_NUM
+            t.cur_val = idx.to_i64()
+            t.cur.mod_num = t.cur_val
+            return 129
+        }
+    }
+}
+
+fn Tangle.flush_buffer(mut t: Tangle) {
+    let b = t.break_ptr
+    if t.semi_ptr != 0 && t.out_ptr - t.semi_ptr <= LINE_LENGTH {
+        t.break_ptr = t.semi_ptr
+    }
+    for k in 0..t.break_ptr { t.pascal.push(xchr(t.out_buf[k])) }
+    t.pascal.push('\n')
+    t.out_line += 1
+    if t.out_line % 100 == 0 {
+        t.tell.say_byte('.')
+        if t.out_line % 500 == 0 { t.tell.say_i64(t.out_line) }
+    }
+    if t.break_ptr < t.out_ptr {
+        if t.out_buf[t.break_ptr] == ' ' {
+            t.break_ptr += 1
+            if t.break_ptr > b { b = t.break_ptr }
+        }
+        for k in t.break_ptr..t.out_ptr {
+            t.out_buf[k - t.break_ptr] = t.out_buf[k]
+        }
+    }
+    t.out_ptr -= t.break_ptr
+    t.break_ptr = b - t.break_ptr
+    t.semi_ptr = 0
+    if t.out_ptr > LINE_LENGTH {
+        t.err_msg("! Long line must be truncated")
+        t.out_ptr = LINE_LENGTH
+    }
+}
+
+fn Tangle.app_val(mut t: Tangle, v_in: i64) {
+    let v = v_in
+    let k = OUT_BUF_SIZE
+    loop {
+        t.out_buf[k] = (v % 10).to_u8()
+        v /= 10
+        k -= 1
+        if v == 0 { break }
+    }
+    loop {
+        k += 1
+        t.out_buf[t.out_ptr] = t.out_buf[k] + '0'
+        t.out_ptr += 1
+        if k == OUT_BUF_SIZE { break }
+    }
+}
+
+fn is_div_or_mod(a: u8, b: u8, c: u8) -> bool {
+    (a == 'D' && b == 'I' && c == 'V')
+        || (a == 'd' && b == 'i' && c == 'v')
+        || (a == 'M' && b == 'O' && c == 'D')
+        || (a == 'm' && b == 'o' && c == 'd')
+}
+
+fn Tangle.send_out(mut t: Tangle, kind: u8, v: u64) {
+    loop {
+        if t.out_state == 1 {
+            if kind != 3 {
+                t.break_ptr = t.out_ptr
+                if kind == 2 {
+                    t.out_buf[t.out_ptr] = ' '
+                    t.out_ptr += 1
+                }
+            }
+            break
+        } else if t.out_state == 2 {
+            t.out_buf[t.out_ptr] = (44 - t.out_app).to_u8()
+            t.out_ptr += 1
+            if t.out_ptr > LINE_LENGTH { t.flush_buffer() }
+            t.break_ptr = t.out_ptr
+            break
+        } else if t.out_state == 3 || t.out_state == 4 {
+            if t.out_val < 0 || (t.out_val == 0 && t.last_sign < 0) {
+                t.out_buf[t.out_ptr] = '-'
+                t.out_ptr += 1
+            } else if t.out_sign > 0 {
+                t.out_buf[t.out_ptr] = t.out_sign
+                t.out_ptr += 1
+            }
+            let av = if t.out_val < 0 { -t.out_val } else { t.out_val }
+            t.app_val(av)
+            if t.out_ptr > LINE_LENGTH { t.flush_buffer() }
+            t.out_state -= 2
+            continue
+        } else if t.out_state == 5 {
+            let bind_tight = kind == 3
+                || (kind == 2 && v == 3 && is_div_or_mod(t.out_contrib[1], t.out_contrib[2], t.out_contrib[3]))
+                || (kind == 0 && (v == '*' || v == '/'))
+            if bind_tight {
+                if t.out_val < 0 || (t.out_val == 0 && t.last_sign < 0) {
+                    t.out_buf[t.out_ptr] = '-'
+                    t.out_ptr += 1
+                } else if t.out_sign > 0 {
+                    t.out_buf[t.out_ptr] = t.out_sign
+                    t.out_ptr += 1
+                }
+                let av = if t.out_val < 0 { -t.out_val } else { t.out_val }
+                t.app_val(av)
+                if t.out_ptr > LINE_LENGTH { t.flush_buffer() }
+                t.out_sign = '+'
+                t.out_val = t.out_app
+            } else {
+                t.out_val += t.out_app
+            }
+            t.out_state = 3
+            continue
+        } else if t.out_state == 0 {
+            if kind != 3 { t.break_ptr = t.out_ptr }
+            break
+        } else {
+            break
+        }
+    }
+    if kind != 0 {
+        for k in 1..v + 1 {
+            t.out_buf[t.out_ptr] = t.out_contrib[k]
+            t.out_ptr += 1
+        }
+    } else {
+        t.out_buf[t.out_ptr] = v.to_u8()
+        t.out_ptr += 1
+    }
+    if t.out_ptr > LINE_LENGTH { t.flush_buffer() }
+    if kind == 0 && (v == ';' || v == '}') {
+        t.semi_ptr = t.out_ptr
+        t.break_ptr = t.out_ptr
+    }
+    t.out_state = if kind >= 2 { 1 } else { 0 }
+}
+
+fn Tangle.send_sign(mut t: Tangle, v: i64) {
+    if t.out_state == 2 || t.out_state == 4 {
+        t.out_app *= v
+    } else if t.out_state == 3 {
+        t.out_app = v
+        t.out_state = 4
+    } else if t.out_state == 5 {
+        t.out_val += t.out_app
+        t.out_app = v
+        t.out_state = 4
+    } else {
+        t.break_ptr = t.out_ptr
+        t.out_app = v
+        t.out_state = 2
+    }
+    t.last_sign = t.out_app
+}
+
+fn Tangle.send_val_direct(mut t: Tangle, v: i64) {
+    if v >= 0 {
+        if t.out_state == 1 {
+            t.break_ptr = t.out_ptr
+            t.out_buf[t.out_ptr] = ' '
+            t.out_ptr += 1
+        }
+        t.app_val(v)
+        if t.out_ptr > LINE_LENGTH { t.flush_buffer() }
+        t.out_state = 1
+    } else {
+        t.out_buf[t.out_ptr] = '('
+        t.out_ptr += 1
+        t.out_buf[t.out_ptr] = '-'
+        t.out_ptr += 1
+        t.app_val(-v)
+        t.out_buf[t.out_ptr] = ')'
+        t.out_ptr += 1
+        if t.out_ptr > LINE_LENGTH { t.flush_buffer() }
+        t.out_state = 0
+    }
+}
+
+fn Tangle.send_val(mut t: Tangle, v: i64) {
+    if t.out_state == 1 {
+        if t.out_ptr == t.break_ptr + 3 || (t.out_ptr == t.break_ptr + 4 && t.out_buf[t.break_ptr] == ' ') {
+            if is_div_or_mod(t.out_buf[t.out_ptr - 3], t.out_buf[t.out_ptr - 2], t.out_buf[t.out_ptr - 1]) {
+                t.send_val_direct(v)
+                return
+            }
+        }
+        t.out_sign = ' '
+        t.out_state = 3
+        t.out_val = v
+        t.break_ptr = t.out_ptr
+        t.last_sign = 1
+    } else if t.out_state == 0 {
+        if t.out_ptr == t.break_ptr + 1 && (t.out_buf[t.break_ptr] == '*' || t.out_buf[t.break_ptr] == '/') {
+            t.send_val_direct(v)
+            return
+        }
+        t.out_sign = 0
+        t.out_state = 3
+        t.out_val = v
+        t.break_ptr = t.out_ptr
+        t.last_sign = 1
+    } else if t.out_state == 2 {
+        t.out_sign = '+'
+        t.out_state = 3
+        t.out_val = t.out_app * v
+    } else if t.out_state == 3 {
+        t.out_state = 5
+        t.out_app = v
+        t.err_msg("! Two numbers occurred without a sign between them")
+    } else if t.out_state == 4 {
+        t.out_state = 5
+        t.out_app *= v
+    } else if t.out_state == 5 {
+        t.out_val += t.out_app
+        t.out_app = v
+        t.err_msg("! Two numbers occurred without a sign between them")
+    } else {
+        t.send_val_direct(v)
+    }
+}
+
+fn Tangle.send_frac(mut t: Tangle, mut k: u64, mut cur_char: u8) -> u8 {
+    loop {
+        if k < LINE_LENGTH { k += 1 }
+        t.out_contrib[k] = cur_char
+        cur_char = t.get_output()
+        if t.out_contrib[k] == 'E' && (cur_char == '+' || cur_char == '-') {
+            if k < LINE_LENGTH { k += 1 }
+            t.out_contrib[k] = cur_char
+            cur_char = t.get_output()
+        } else if cur_char == 'e' {
+            cur_char = 'E'
+        }
+        if cur_char != 'E' && (cur_char < '0' || cur_char > '9') { break }
+    }
+    if k == LINE_LENGTH {
+        t.err_msg("! Fraction too long")
+    }
+    t.send_out(3, k)
+    cur_char
+}
+
+fn Tangle.send_the_output(mut t: Tangle) {
+    while !t.stack.is_empty() {
+        let cur_char = t.get_output()
+        loop {
+            if cur_char == 0 { break }
+            if cur_char >= 'A' && cur_char <= 'Z' {
+                t.out_contrib[1] = if t.opts.force_lower { cur_char + 32 } else { cur_char }
+                t.send_out(2, 1)
+                break
+            }
+            if cur_char >= 'a' && cur_char <= 'z' {
+                t.out_contrib[1] = if t.opts.force_upper { cur_char - 32 } else { cur_char }
+                t.send_out(2, 1)
+                break
+            }
+            if cur_char == 130 {
+                let k: u64 = 0
+                let n = t.names[t.cur_val.to_u64()]
+                let j = n.start.to_u64()
+                let end = j + n.len.to_u64()
+                while k < MAX_ID_LENGTH && j < end {
+                    let c = t.byte_mem[j]
+                    j += 1
+                    if t.opts.force_upper && c >= 'a' && c <= 'z' {
+                        k += 1; t.out_contrib[k] = c - 32
+                    } else if t.opts.force_lower && c >= 'A' && c <= 'Z' {
+                        k += 1; t.out_contrib[k] = c + 32
+                    } else if !t.opts.allow_underlines && c == '_' {
+                        // drop underline
+                    } else {
+                        k += 1; t.out_contrib[k] = c
+                    }
+                }
+                t.send_out(2, k)
+                break
+            }
+            if cur_char >= '0' && cur_char <= '9' {
+                let n: i64 = 0
+                loop {
+                    let d = (cur_char - '0').to_i64()
+                    if n >= 214748364 { t.err_msg("! Constant too big") }
+                    else { n = 10 * n + d }
+                    cur_char = t.get_output()
+                    if cur_char < '0' || cur_char > '9' { break }
+                }
+                t.send_val(n)
+                if cur_char == 'e' { cur_char = 'E' }
+                if cur_char == 'E' {
+                    let k: u64 = 0
+                    cur_char = t.send_frac(mut k, mut cur_char)
+                }
+                continue
+            }
+            if cur_char == 125 {
+                t.send_val(t.pool_checksum)
+                break
+            }
+            if cur_char == 12 {
+                let n: i64 = 0
+                cur_char = '0'
+                loop {
+                    let d = (cur_char - '0').to_i64()
+                    if n >= 268435456 { t.err_msg("! Constant too big") }
+                    else { n = 8 * n + d }
+                    cur_char = t.get_output()
+                    if cur_char < '0' || cur_char > '7' { break }
+                }
+                t.send_val(n)
+                continue
+            }
+            if cur_char == 13 {
+                let n: i64 = 0
+                cur_char = '0'
+                loop {
+                    let d = if cur_char >= 'A' { (cur_char - 55).to_i64() } else { (cur_char - '0').to_i64() }
+                    if n >= 134217728 { t.err_msg("! Constant too big") }
+                    else { n = 16 * n + d }
+                    cur_char = t.get_output()
+                    if cur_char > 'F' || cur_char < '0' || (cur_char > '9' && cur_char < 'A') { break }
+                }
+                t.send_val(n)
+                continue
+            }
+            if cur_char == 128 {
+                t.send_val(t.cur_val)
+                break
+            }
+            if cur_char == '.' {
+                let k: u64 = 1
+                t.out_contrib[1] = '.'
+                cur_char = t.get_output()
+                if cur_char == '.' {
+                    t.out_contrib[2] = '.'
+                    t.send_out(1, 2)
+                    break
+                } else if cur_char >= '0' && cur_char <= '9' {
+                    cur_char = t.send_frac(mut k, mut cur_char)
+                    continue
+                } else {
+                    t.send_out(0, '.')
+                    continue
+                }
+            }
+            if cur_char == '+' || cur_char == '-' {
+                t.send_sign(44 - cur_char.to_i64())
+                break
+            }
+            if cur_char == 4 {
+                t.out_contrib[1] = 'a'; t.out_contrib[2] = 'n'; t.out_contrib[3] = 'd'
+                t.send_out(2, 3); break
+            }
+            if cur_char == 5 {
+                t.out_contrib[1] = 'n'; t.out_contrib[2] = 'o'; t.out_contrib[3] = 't'
+                t.send_out(2, 3); break
+            }
+            if cur_char == 6 {
+                t.out_contrib[1] = 'i'; t.out_contrib[2] = 'n'
+                t.send_out(2, 2); break
+            }
+            if cur_char == 31 {
+                t.out_contrib[1] = 'o'; t.out_contrib[2] = 'r'
+                t.send_out(2, 2); break
+            }
+            if cur_char == 24 { t.out_contrib[1] = ':'; t.out_contrib[2] = '='; t.send_out(1, 2); break }
+            if cur_char == 26 { t.out_contrib[1] = '<'; t.out_contrib[2] = '>'; t.send_out(1, 2); break }
+            if cur_char == 28 { t.out_contrib[1] = '<'; t.out_contrib[2] = '='; t.send_out(1, 2); break }
+            if cur_char == 29 { t.out_contrib[1] = '>'; t.out_contrib[2] = '='; t.send_out(1, 2); break }
+            if cur_char == 30 { t.out_contrib[1] = '='; t.out_contrib[2] = '='; t.send_out(1, 2); break }
+            if cur_char == 32 { t.out_contrib[1] = '.'; t.out_contrib[2] = '.'; t.send_out(1, 2); break }
+            if cur_char == '\'' {
+                let k: u64 = 1
+                t.out_contrib[1] = '\''
+                loop {
+                    if k < LINE_LENGTH { k += 1 }
+                    t.out_contrib[k] = t.get_output()
+                    if t.out_contrib[k] == '\'' || t.stack.is_empty() { break }
+                }
+                if k == LINE_LENGTH { t.err_msg("! String too long") }
+                t.send_out(1, k)
+                cur_char = t.get_output()
+                if cur_char == '\'' { t.out_state = 6 }
+                continue
+            }
+            if (cur_char >= 33 && cur_char <= 38) || (cur_char >= 40 && cur_char <= 42)
+                || cur_char == 44 || cur_char == 47 || (cur_char >= 58 && cur_char <= 64)
+                || (cur_char >= 91 && cur_char <= 96) || cur_char == 123 || cur_char == 124 {
+                t.send_out(0, cur_char.to_u64())
+                break
+            }
+            if cur_char == 9 {
+                t.send_out(0, if t.brace_level == 0 { '{' } else { '[' })
+                t.brace_level += 1
+                break
+            }
+            if cur_char == 10 {
+                if t.brace_level > 0 {
+                    t.brace_level -= 1
+                    t.send_out(0, if t.brace_level == 0 { '}' } else { ']' })
+                } else {
+                    t.err_msg("! Extra @}")
+                }
+                break
+            }
+            if cur_char == 129 {
+                let k: u64 = 2
+                t.out_contrib[1] = if t.brace_level == 0 { '{' } else { '[' }
+                if t.cur_val < 0 {
+                    t.out_contrib[k] = ':'
+                    t.cur_val = -t.cur_val
+                    k += 1
+                }
+                let n: i64 = 10
+                while t.cur_val >= n { n *= 10 }
+                loop {
+                    n /= 10
+                    t.out_contrib[k] = (48 + t.cur_val / n).to_u8()
+                    t.cur_val %= n
+                    k += 1
+                    if n == 1 { break }
+                }
+                if t.out_contrib[2] != ':' {
+                    t.out_contrib[k] = ':'
+                    k += 1
+                }
+                t.out_contrib[k] = if t.brace_level == 0 { '}' } else { ']' }
+                t.send_out(1, k)
+                break
+            }
+            if cur_char == 127 {
+                t.send_out(3, 0)
+                t.out_state = 6
+                break
+            }
+            if cur_char == 2 {
+                let k: u64 = 0
+                loop {
+                    if k < LINE_LENGTH { k += 1 }
+                    t.out_contrib[k] = t.get_output()
+                    if t.out_contrib[k] == 2 || t.stack.is_empty() { break }
+                }
+                if k == LINE_LENGTH { t.err_msg("! Verbatim string too long") }
+                t.send_out(1, k - 1)
+                break
+            }
+            if cur_char == 3 {
+                t.send_out(1, 0)
+                while t.out_ptr > 0 {
+                    if t.out_ptr <= LINE_LENGTH { t.break_ptr = t.out_ptr }
+                    t.flush_buffer()
+                }
+                t.out_state = 0
+                break
+            }
+            t.tell.say("\n! Can't output ASCII code ")
+            t.tell.say_i64(cur_char.to_i64())
+            t.error()
+            break
+        }
+    }
+}
+
+fn Tangle.control_code(mut t: Tangle, c: u8) -> u8 {
+    match c {
+        '@' => 64
+        '\'' => 12
+        '"' => 13
+        '$' => 125
+        ' ' | '\t' => 136
+        '*' => {
+            t.tell.say_byte('*')
+            t.tell.say_i64(t.module_count + 1)
+            136
+        }
+        'D' | 'd' => 133
+        'F' | 'f' => 132
+        '{' => 9
+        '}' => 10
+        'P' | 'p' => 134
+        'T' | 't' | '^' | '.' | ':' => 131
+        '&' => 127
+        '<' => 135
+        '=' => 2
+        '\\' => 3
+        _ => 0
+    }
+}
+
+fn Tangle.skip_ahead(mut t: Tangle) -> u8 {
+    loop {
+        if t.src.loc > t.src.limit {
+            t.src.get_line(mut t.tell)
+            if t.src.ended { return 136 }
+        }
+        t.src.buf[t.src.limit + 1] = '@'
+        while t.src.buf[t.src.loc] != '@' { t.src.loc += 1 }
+        if t.src.loc <= t.src.limit {
+            t.src.loc += 2
+            let ch = t.src.buf[t.src.loc - 1]
+            let c = t.control_code(ch)
+            if c != 0 || ch == '>' { return c }
+        }
+    }
+}
+
+fn Tangle.skip_comment(mut t: Tangle) {
+    let bal: u64 = 0
+    loop {
+        if t.src.loc > t.src.limit {
+            t.src.get_line(mut t.tell)
+            if t.src.ended {
+                t.err_msg("! Input ended in mid-comment")
+                return
+            }
+        }
+        let c = t.src.buf[t.src.loc]
+        t.src.loc += 1
+        if c == '@' {
+            let next = t.src.buf[t.src.loc]
+            if next != ' ' && next != '\t' && next != '*' {
+                t.src.loc += 1
+            } else {
+                t.err_msg("! Section ended in mid-comment")
+                t.src.loc -= 1
+                return
+            }
+        } else if c == '\\' && t.src.buf[t.src.loc] != '@' {
+            t.src.loc += 1
+        } else if c == '{' {
+            bal += 1
+        } else if c == '}' {
+            if bal == 0 { return }
+            bal -= 1
+        }
+    }
+}
+
+@inline fn is_ident_char(d: u8) -> bool {
+    (d >= '0' && d <= '9') || (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z') || d == '_'
+}
+
+fn Tangle.get_next(mut t: Tangle) -> u8 {
+    loop {
+        if t.src.loc > t.src.limit {
+            t.src.get_line(mut t.tell)
+            if t.src.ended { return 136 }
+        }
+        let c = t.src.buf[t.src.loc]
+        t.src.loc += 1
+        if t.scanning_hex {
+            if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') { return c }
+            t.scanning_hex = false
+        }
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+            if (c == 'e' || c == 'E') && t.src.loc > 1 {
+                let prev = t.src.buf[t.src.loc - 2]
+                if prev >= '0' && prev <= '9' { return 'E' }
+            }
+            t.src.loc -= 1
+            t.id_first = t.src.loc
+            loop {
+                t.src.loc += 1
+                if !is_ident_char(t.src.buf[t.src.loc]) { break }
+            }
+            if t.src.loc > t.id_first + 1 {
+                t.id_loc = t.src.loc
+                return 130
+            }
+            return c
+        }
+        if c == '"' {
+            t.double_chars = 0
+            t.id_first = t.src.loc - 1
+            loop {
+                let d = t.src.buf[t.src.loc]
+                t.src.loc += 1
+                if d == '"' || d == '@' {
+                    if t.src.buf[t.src.loc] == d {
+                        t.src.loc += 1
+                        t.double_chars += 1
+                        continue
+                    } else if d == '@' {
+                        t.err_msg("! Double @ sign missing")
+                    }
+                } else if t.src.loc > t.src.limit {
+                    t.err_msg("! String constant didn't end")
+                    break
+                }
+                if d == '"' { break }
+            }
+            t.id_loc = t.src.loc - 1
+            return 130
+        }
+        if c == '@' {
+            let cc = t.control_code(t.src.buf[t.src.loc])
+            t.src.loc += 1
+            if cc == 0 { continue }
+            if cc == 13 { t.scanning_hex = true; return 13 }
+            if cc == 135 {
+                let k: u64 = 0
+                loop {
+                    if t.src.loc > t.src.limit {
+                        t.src.get_line(mut t.tell)
+                        if t.src.ended {
+                            t.err_msg("! Input ended in section name")
+                            break
+                        }
+                    }
+                    let d = t.src.buf[t.src.loc]
+                    if d == '@' {
+                        let d2 = t.src.buf[t.src.loc + 1]
+                        if d2 == '>' { t.src.loc += 2; break }
+                        if d2 == ' ' || d2 == '\t' || d2 == '*' {
+                            t.err_msg("! Section name didn't end")
+                            break
+                        }
+                        if k < LONGEST_NAME - 1 { k += 1 }
+                        t.mod_text[k] = '@'
+                        t.src.loc += 1
+                        d = d2
+                    }
+                    t.src.loc += 1
+                    if k < LONGEST_NAME - 1 { k += 1 }
+                    if d == ' ' || d == '\t' {
+                        d = ' '
+                        if t.mod_text[k - 1] == ' ' { k -= 1 }
+                    }
+                    t.mod_text[k] = d
+                }
+                if k >= LONGEST_NAME - 2 {
+                    t.tell.say("\n! Section name too long: ")
+                    for j in 1..26 { t.tell.say_byte(xchr(t.mod_text[j])) }
+                    t.tell.say("...")
+                    t.tell.warn()
+                }
+                if k > 0 && t.mod_text[k] == ' ' { k -= 1 }
+                if k > 3 && t.mod_text[k] == '.' && t.mod_text[k - 1] == '.' && t.mod_text[k - 2] == '.' {
+                    t.cur_module = t.prefix_lookup(k - 3)
+                } else {
+                    t.cur_module = t.mod_lookup(k)
+                }
+                return 135
+            }
+            if cc == 131 {
+                loop {
+                    let s = t.skip_ahead()
+                    if s != 64 { break }
+                }
+                if t.src.buf[t.src.loc - 1] != '>' {
+                    t.err_msg("! Improper @ within control text")
+                }
+                continue
+            }
+            return cc
+        }
+        if c == '.' && t.src.loc <= t.src.limit {
+            if t.src.buf[t.src.loc] == '.' { t.src.loc += 1; return 32 }
+            if t.src.buf[t.src.loc] == ')' { t.src.loc += 1; return 93 }
+            return c
+        }
+        if c == ':' && t.src.loc <= t.src.limit && t.src.buf[t.src.loc] == '=' { t.src.loc += 1; return 24 }
+        if c == '=' && t.src.loc <= t.src.limit && t.src.buf[t.src.loc] == '=' { t.src.loc += 1; return 30 }
+        if c == '>' && t.src.loc <= t.src.limit && t.src.buf[t.src.loc] == '=' { t.src.loc += 1; return 29 }
+        if c == '<' && t.src.loc <= t.src.limit {
+            if t.src.buf[t.src.loc] == '=' { t.src.loc += 1; return 28 }
+            if t.src.buf[t.src.loc] == '>' { t.src.loc += 1; return 26 }
+            return c
+        }
+        if c == '(' && t.src.loc <= t.src.limit {
+            if t.src.buf[t.src.loc] == '*' { t.src.loc += 1; return 9 }
+            if t.src.buf[t.src.loc] == '.' { t.src.loc += 1; return 91 }
+            return c
+        }
+        if c == '*' && t.src.loc <= t.src.limit && t.src.buf[t.src.loc] == ')' { t.src.loc += 1; return 10 }
+        if c == ' ' || c == '\t' { continue }
+        if c == '{' { t.skip_comment(); continue }
+        if c == '}' { t.err_msg("! Extra }"); continue }
+        if c >= 128 { continue }
+        return c
+    }
+}
+
+fn Tangle.scan_numeric(mut t: Tangle, p: u32) {
+    let acc: i64 = 0
+    let sign: i64 = 1
+    t.next_control = t.get_next()
+    loop {
+        if t.next_control >= '0' && t.next_control <= '9' {
+            let val: i64 = 0
+            loop {
+                if val >= 214748364 { t.err_msg("! Constant too big") }
+                else { val = 10 * val + (t.next_control - '0').to_i64() }
+                t.next_control = t.get_next()
+                if t.next_control < '0' || t.next_control > '9' { break }
+            }
+            acc += sign * val
+            sign = 1
+            continue
+        }
+        if t.next_control == 12 {
+            let val: i64 = 0
+            t.next_control = '0'
+            loop {
+                if val >= 268435456 { t.err_msg("! Constant too big") }
+                else { val = 8 * val + (t.next_control - '0').to_i64() }
+                t.next_control = t.get_next()
+                if t.next_control < '0' || t.next_control > '7' { break }
+            }
+            acc += sign * val
+            sign = 1
+            continue
+        }
+        if t.next_control == 13 {
+            let val: i64 = 0
+            t.next_control = '0'
+            loop {
+                let d = if t.next_control >= 'A' { (t.next_control - 55).to_i64() } else { (t.next_control - '0').to_i64() }
+                if val >= 134217728 { t.err_msg("! Constant too big") }
+                else { val = 16 * val + d }
+                t.next_control = t.get_next()
+                if t.next_control > 'F' || t.next_control < '0' || (t.next_control > '9' && t.next_control < 'A') { break }
+            }
+            acc += sign * val
+            sign = 1
+            continue
+        }
+        if t.next_control == 130 {
+            let q = t.id_lookup(0)
+            if t.names[q.to_u64()].ilk != ILK_NUMERIC {
+                t.next_control = '*'
+                continue
+            }
+            acc += sign * (t.names[q.to_u64()].equiv - NUMERIC_BIAS)
+            sign = 1
+            t.next_control = t.get_next()
+            continue
+        }
+        if t.next_control == '+' {
+            t.next_control = t.get_next()
+            continue
+        }
+        if t.next_control == '-' {
+            sign = -sign
+            t.next_control = t.get_next()
+            continue
+        }
+        if t.next_control == 132 || t.next_control == 133 || t.next_control == 134
+            || t.next_control == 135 || t.next_control == 136 {
+            break
+        }
+        if t.next_control == ';' {
+            t.err_msg("! Omit semicolon in numeric definition")
+            t.next_control = t.get_next()
+            continue
+        }
+        t.err_msg("! Improper numeric definition will be flushed")
+        loop {
+            t.next_control = t.skip_ahead()
+            if t.next_control >= 132 { break }
+        }
+        if t.next_control == 135 {
+            t.src.loc -= 2
+            t.next_control = t.get_next()
+        }
+        acc = 0
+        break
+    }
+    let abs_acc = if acc < 0 { -acc } else { acc }
+    if abs_acc >= NUMERIC_BIAS {
+        t.tell.say("\n! Value too big: ")
+        t.tell.say_i64(acc)
+        t.error()
+        acc = 0
+    }
+    t.names[p.to_u64()].equiv = acc + NUMERIC_BIAS
+}
+
+fn Tangle.scan_repl(mut t: Tangle, kind: u8, start_at: u32) {
+    let bal: u64 = 0
+    let a: u8 = 0
+    loop {
+        a = t.get_next()
+        if a == '(' {
+            if kind == ILK_PARAM_PAREN { bal += 1 }
+            t.tok_mem.push(a)
+        } else if a == ')' {
+            if kind == ILK_PARAM_PAREN {
+                if bal == 0 { t.err_msg("! Extra )") } else { bal -= 1 }
+            }
+            t.tok_mem.push(a)
+        } else if a == '[' {
+            if kind == ILK_PARAM_BRACK { bal += 1 }
+            t.tok_mem.push(a)
+        } else if a == ']' {
+            if kind == ILK_PARAM_BRACK {
+                if bal == 0 { t.err_msg("! Extra ]") } else { bal -= 1 }
+            }
+            t.tok_mem.push(a)
+        } else if a == '\'' {
+            let b: u8 = '\''
+            loop {
+                t.tok_mem.push(b)
+                if b == '@' {
+                    if t.src.buf[t.src.loc] == '@' { t.src.loc += 1 }
+                    else { t.err_msg("! You should double @ signs in strings") }
+                }
+                if t.src.loc == t.src.limit {
+                    t.err_msg("! String didn't end")
+                    t.src.buf[t.src.loc] = '\''
+                    t.src.buf[t.src.loc + 1] = 0
+                }
+                b = t.src.buf[t.src.loc]
+                t.src.loc += 1
+                if b == '\'' {
+                    if t.src.buf[t.src.loc] != '\'' { break }
+                    t.src.loc += 1
+                    t.tok_mem.push('\'')
+                }
+            }
+            t.tok_mem.push('\'')
+        } else if a == '#' && (kind == ILK_PARAM_PAREN || kind == ILK_PARAM_BRACK) {
+            t.tok_mem.push(0)
+        } else if a == 130 {
+            let id = t.id_lookup(0)
+            t.push_tok_ref(TOK_ID, id)
+        } else if a == 135 {
+            if kind != 135 { break }
+            t.push_tok_ref(TOK_MOD, t.cur_module)
+        } else if a == 2 {
+            t.tok_mem.push(2)
+            t.src.buf[t.src.limit + 1] = '@'
+            loop {
+                if t.src.buf[t.src.loc] == '@' {
+                    if t.src.loc < t.src.limit && t.src.buf[t.src.loc + 1] == '@' {
+                        t.tok_mem.push('@')
+                        t.src.loc += 2
+                        continue
+                    }
+                    break
+                }
+                t.tok_mem.push(t.src.buf[t.src.loc])
+                t.src.loc += 1
+            }
+            if t.src.loc >= t.src.limit {
+                t.err_msg("! Verbatim string didn't end")
+            } else if t.src.buf[t.src.loc + 1] != '>' {
+                t.err_msg("! You should double @ signs in verbatim strings")
+            }
+            t.src.loc += 2
+            t.tok_mem.push(2)
+        } else if a == 132 || a == 133 || a == 134 {
+            if kind != 135 { break }
+            t.tell.say("\n! @")
+            t.tell.say_byte(xchr(t.src.buf[t.src.loc - 1]))
+            t.tell.say(" is ignored in Pascal text")
+            t.error()
+        } else if a == 136 {
+            break
+        } else {
+            t.tok_mem.push(a)
+        }
+    }
+    t.next_control = a
+    if bal > 0 {
+        let ch: u8 = if kind == ILK_PARAM_PAREN { ')' } else { ']' }
+        if bal == 1 {
+            t.tell.say("\n! Missing ")
+            t.tell.say_byte(ch)
+            t.error()
+        } else {
+            t.tell.say("\n! Missing ")
+            t.tell.say_i64(bal.to_i64())
+            t.tell.say(" ")
+            t.tell.say_byte(ch)
+            t.tell.say("'s")
+            t.error()
+        }
+        for _ in 0..bal { t.tok_mem.push(ch) }
+    }
+    let end_at = t.tok_mem.len().to_u32()
+    t.cur_repl_text = t.texts.len().to_u32()
+    t.texts.push(Text { start: start_at, end: end_at, link: 0 })
+}
+
+fn Tangle.define_macro(mut t: Tangle, kind: u8) {
+    let p = t.id_lookup(kind)
+    let start_at = t.tok_mem.len().to_u32()
+    t.scan_repl(kind, start_at)
+    t.names[p.to_u64()].equiv = t.cur_repl_text.to_i64()
+    t.texts[t.cur_repl_text.to_u64()].link = 0
+}
+
+fn Tangle.scan_module(mut t: Tangle) {
+    t.module_count += 1
+    t.next_control = 0
+    loop {
+        while t.next_control <= 132 {
+            t.next_control = t.skip_ahead()
+            if t.next_control == 135 {
+                t.src.loc -= 2
+                t.next_control = t.get_next()
+            }
+        }
+        if t.next_control != 133 { break }
+        t.next_control = t.get_next()
+        if t.next_control != 130 || t.src.buf[t.id_first] == '"' {
+            t.err_msg("! Definition flushed, must start with identifier of length > 1")
+            continue
+        }
+        t.next_control = t.get_next()
+        if t.next_control == '=' {
+            let p = t.id_lookup(ILK_NUMERIC)
+            t.scan_numeric(p)
+            continue
+        }
+        if t.next_control == 30 {
+            t.define_macro(ILK_SIMPLE)
+            continue
+        }
+        if t.next_control == '(' {
+            t.next_control = t.get_next()
+            if t.next_control == '#' {
+                t.next_control = t.get_next()
+                if t.next_control == ')' {
+                    t.next_control = t.get_next()
+                    if t.next_control == '=' {
+                        t.err_msg("! Use == for macros")
+                        t.next_control = 30
+                    }
+                    if t.next_control == 30 {
+                        t.define_macro(ILK_PARAM_PAREN)
+                        continue
+                    }
+                }
+            }
+        } else if t.next_control == '[' {
+            t.next_control = t.get_next()
+            if t.next_control == '#' {
+                t.next_control = t.get_next()
+                if t.next_control == ']' {
+                    t.next_control = t.get_next()
+                    if t.next_control == '=' {
+                        t.err_msg("! Use == for macros")
+                        t.next_control = 30
+                    }
+                    if t.next_control == 30 {
+                        t.define_macro(ILK_PARAM_BRACK)
+                        continue
+                    }
+                }
+            }
+        }
+        t.err_msg("! Definition flushed since it starts badly")
+    }
+    let p: u32 = 0
+    if t.next_control == 134 {
+        p = 0
+    } else if t.next_control == 135 {
+        p = t.cur_module
+        loop {
+            t.next_control = t.get_next()
+            if t.next_control != '+' { break }
+        }
+        if t.next_control != '=' && t.next_control != 30 {
+            t.err_msg("! Pascal text flushed, = sign is missing")
+            loop {
+                t.next_control = t.skip_ahead()
+                if t.next_control == 136 { break }
+            }
+            return
+        }
+    } else {
+        return
+    }
+    let start_at = t.tok_mem.len().to_u32()
+    t.push_tok_ref(TOK_MOD_NUM, t.module_count.to_u32())
+    t.scan_repl(135, start_at)
+    if p == 0 {
+        t.texts[t.last_unnamed.to_u64()].link = t.cur_repl_text
+        t.last_unnamed = t.cur_repl_text
+    } else if t.names[p.to_u64()].equiv == 0 {
+        t.names[p.to_u64()].equiv = t.cur_repl_text.to_i64()
+    } else {
+        let q = t.names[p.to_u64()].equiv.to_u32()
+        while t.texts[q.to_u64()].link != TEXT_END { q = t.texts[q.to_u64()].link }
+        t.texts[q.to_u64()].link = t.cur_repl_text
+    }
+    t.texts[t.cur_repl_text.to_u64()].link = TEXT_END
+}
+
+fn Tangle.run(mut t: Tangle) {
+    t.src.pre_phase_one = true
+    t.src.reset(mut t.tell)
+    t.src.pre_phase_one = false
+    t.tell.say("This is TANGLE, Version 4.6 (TeX Live 2026)\n")
+    t.phase_one = true
+    t.module_count = 0
+    loop {
+        t.next_control = t.skip_ahead()
+        if t.next_control == 136 { break }
+    }
+    while !t.src.ended { t.scan_module() }
+    t.src.check_eof_change(mut t.tell)
+    t.phase_one = false
+
+    let root_text = t.texts[0].link
+    if root_text == 0 {
+        t.tell.say("\n! No output was specified.")
+        t.tell.warn()
+    } else {
+        t.tell.say("\nWriting the output file")
+        let tx = t.texts[root_text.to_u64()]
+        t.stack.push(OutputState {})
+        t.cur = OutputState { byte: tx.start, end: tx.end, name: 0, repl: root_text, mod_num: 0 }
+        t.brace_level = 0
+        t.out_state = 0
+        t.out_ptr = 0
+        t.break_ptr = 0
+        t.semi_ptr = 0
+        t.out_buf[0] = 0
+        t.out_line = 1
+        t.send_the_output()
+        t.break_ptr = t.out_ptr
+        t.semi_ptr = 0
+        t.flush_buffer()
+        if t.brace_level != 0 {
+            t.tell.say("\n! Program ended at brace level ")
+            t.tell.say_i64(t.brace_level.to_i64())
+            t.error()
+        }
+        t.tell.say("\nDone.")
+    }
+    if t.string_ptr > 256 {
+        t.tell.say("\n")
+        t.tell.say_i64(t.string_ptr - 256)
+        t.tell.say(" strings written to string pool file.")
+        t.pool.push('*')
+        let cs = t.pool_checksum
+        let digs = Vec.zeroed_u8(9)
+        for i in 0..9 {
+            digs[i] = (cs % 10).to_u8()
+            cs /= 10
+        }
+        let i: u64 = 9
+        while i > 0 {
+            i -= 1
+            t.pool.push(xchr(48 + digs[i]))
+        }
+        t.pool.push('\n')
+    }
+}
