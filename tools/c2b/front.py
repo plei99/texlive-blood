@@ -470,7 +470,7 @@ def add_record(u, n):
             if c['kind'] == 'PackedAttr':
                 rec['packed'] = True
             elif c['kind'] == 'AlignedAttr' and c.get('inner'):
-                rec['align'] = const_int(c['inner'][0])
+                rec['align'] = const_int(c['inner'][0]) if 'kind' in c['inner'][0] else 16      # bare `aligned`
             elif c['kind'] == 'MaxFieldAlignmentAttr':
                 rec['packed'] = True
             elif c['kind'] == 'FieldDecl':

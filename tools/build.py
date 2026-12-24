@@ -101,7 +101,7 @@ def compile_one(n):
     log = os.path.join(ROOT, 'build', 'log', n + '.txt')
     opt = OPTS.get(n, [])
     try:
-        p = subprocess.run([BLOOD, 'build', ns(n) + '.main', '-o', out] + opt, cwd=stage(n), stdout=subprocess.PIPE,
+        p = subprocess.run([BLOOD, 'build', ns(n) + '.main', '--lto', 'thin', '-o', out] + opt, cwd=stage(n), stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=1500)
         rc, txt = p.returncode, p.stdout.decode(errors='replace')
     except subprocess.TimeoutExpired:

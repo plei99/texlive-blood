@@ -7,6 +7,7 @@ tools/refbuild/cclog.
 """
 import concurrent.futures as cf
 import hashlib
+import itertools
 import json
 import os
 import pickle
@@ -38,13 +39,15 @@ class Log:
     def __init__(self):
         self.objs = {}      # absolute object path -> (cwd, args, source)
         self.links = {}     # absolute program path -> (cwd, args)
-        with open(os.path.join(ROOT, 'vendor', 'cclog', 'log.tsv'), errors='surrogateescape') as f:
-            for ln in f:
+        for log in ('log.tsv', 'jitless.tsv'):
+            with open(os.path.join(ROOT, 'vendor', 'cclog', log), errors='surrogateescape') as f:
+                lines = f.readlines()
+            for ln in lines:
                 if 'conftest' in ln or ln.count('\t') < 2:
                     continue
                 cwd, cc, *args = ln.rstrip('\n').split('\t')
                 out = args[args.index('-o') + 1] if '-o' in args else None
-                srcs = [a for a in args if re.search(r'\.(c|cc|cpp|cxx|C|mm|m)$', a) and not a.startswith('-')]
+                srcs = [a for a in args if re.search(r'\.(c|cc|cpp|cxx|C|mm|m|ll)$', a) and not a.startswith('-')]
                 if '-c' in args and srcs:
                     src = srcs[-1]
                     if out is None:
@@ -137,8 +140,8 @@ THROWS = ('libs/teckit/', 'texk/dvisvgm/', 'texk/lcdf-typetools/', 'texk/xdvipsk
 SWAP = {'direct_machine.cpp': 'call_machine.cpp'}
 
 
-# C sources that pass Core Graphics structs by value, which only the IR route lowers.
-C_AS_IR = ('xetexdir/XeTeX_mac.c', 'xetexdir/XeTeX_ext.c')
+# C sources that pass structs by value to foreign functions, which only the IR route lowers.
+C_AS_IR = ('xetexdir/XeTeX_mac.c', 'xetexdir/XeTeX_ext.c', 'vm/ffi.c')
 
 
 def is_ast(src):
@@ -516,6 +519,8 @@ class Package:
     def indirect(self, ret, ps):
         sig = ['v' if ret[0] in ('void', 'rec') else ret[1] if ret[0] == 'struct' else bt(ret)] + [bt(p) for p in ps]
         op = '_'.join(sig)
+        if len(op) > 100:                   # u64_i64x8_f64x8
+            op = '_'.join(k if n == 1 else '%sx%d' % (k, n) for k, n in ((k, len(list(g))) for k, g in itertools.groupby(sig)))
         self.ind_used[op] = sig
         return op
 
@@ -1156,7 +1161,7 @@ def main(argv):
                 pickle.dump({'ns': ns, 'funcs': {}, 'vars': spec['vars'], 'addr': {}, 'syms': True, 'libc': {}, 'ind': {}, 'deps': [], 'noreturn': set(), 'structs': {}}, f)
             return 0
         deps = [iface(d) for d in spec.get('deps', [])]
-        objs = LOG.archive(os.path.join(REF, spec['archive']), spec.get('exclude', ()))
+        objs = LOG.archive(os.path.join(REF, spec.get('source', spec['archive'])), spec.get('exclude', ()))
         _, errs = build(ns, 'lib', objs, deps, os.path.join(ROOT, 'pkg', ns), spec.get('exclude', ()))
     else:
         ns, prog = argv[1], os.path.join(REF, argv[2])

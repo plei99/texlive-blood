@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 
+LJ = 'texlive-*/libs/luajit/LuaJIT-src/src/'
 PATCHES = [
     # Blood has no 128-bit integers; cairo carries its own two-word implementation.
     ('build-ref/libs/cairo/config.h', '#define HAVE___UINT128_T 1', '/* two-word fallback */'),
@@ -26,6 +27,30 @@ PATCHES = [
     ('texlive-*/texk/dvisvgm/dvisvgm-src/libs/xxHash/xxhash.h', '__asm__("" : "+r" (var))', '((void)0)'),
     ('texlive-*/texk/dvisvgm/dvisvgm-src/libs/xxHash/xxhash.h',
      '__asm__("umaddl %x0, %w1, %w2, %x3" : "=r" (ret) : "r" (lhs), "r" (rhs), "r" (acc));', 'ret = (xxh_u64)(xxh_u32)lhs * (xxh_u32)rhs + acc;'),
+    # LuaJIT with its assembly VM lifted by tools/luajit: code addresses are integers from lj_vm_ids.h,
+    # and callbacks are ready-made functions instead of machine code written at run time.
+    (LJ + 'lj_vm.h', 'LJ_ASMF char lj_vm_asm_begin[];\n', 'LJ_ASMF char lj_vm_asm_begin[];\n#include "lj_vm_ids.h"\n'),
+    (LJ + 'lj_dispatch.c', '&lj_vm_IITERN', 'lj_vm_IITERN'),
+    (LJ + 'lj_ccall.h', 'LJ_ASMF void LJ_FASTCALL lj_vm_ffi_call(CCallState *cc);', '#include "lj_vm_glue.h"'),
+    (LJ + 'lj_ccall.c',
+     '    ct = (CType *)((intptr_t)ct-(intptr_t)cts->tab);\n    cts->cb.slot = ~0u;\n    lj_vm_ffi_call(&cc);',
+     '    CType *ctr = ctype_rawchild(cts, ct);\n'
+     '    int kind = ctype_isstruct(ctr->info) && cc.retref ? 2 : ctype_isfp(ctr->info) || ctype_iscomplex(ctr->info) ||\n'
+     '      (ctype_isstruct(ctr->info) && ccall_classify_struct(cts, ctr) > 1);\n'
+     '    CTSize rsize = ctr->size;\n'
+     '    if (kind == 2 && rsize > 4096) lj_err_caller(L, LJ_ERR_FFI_NYICALL);\n'
+     '    ct = (CType *)((intptr_t)ct-(intptr_t)cts->tab);\n    cts->cb.slot = ~0u;\n    lj_vm_ffi_call_kind(&cc, kind, rsize);'),
+    (LJ + 'lj_ccallback.c', '#if LJ_OS_NOJIT\n\n/* Callbacks disabled. */', '#if 1\n'),
+    (LJ + 'lj_ccallback.c', '#define CALLBACK_OFS2SLOT(ofs)\t(0*(ofs))\n#define CALLBACK_MAX_SLOT\t0\n\n#elif LJ_TARGET_X86ORX64',
+     '#define CALLBACK_OFS2SLOT(ofs)\t(0*(ofs))\n#define CALLBACK_MAX_SLOT\tVM_CALLBACKS\n\n#elif LJ_TARGET_X86ORX64'),
+    (LJ + 'lj_ccallback.c', '#if LJ_OS_NOJIT\n/* Disabled callback support. */', '#if 1'),
+    (LJ + 'lj_ccallback.c', '  uintptr_t ofs = (uintptr_t)((uint8_t *)p -(uint8_t *)cts->cb.mcode);\n  if (ofs <',
+     '  uintptr_t ofs = CALLBACK_MCODE_SIZE;\n  if (1) return lj_vm_callback_slot(cts, p);\n  if (ofs <'),
+    (LJ + 'lj_ccallback.c', 'return callback_slot2ptr(cts, slot);',
+     'return lj_vm_callback_ptr(cts, slot, ct);'),
+    (LJ + 'lj_ccallback.c', '  if (CALLBACK_MAX_SLOT == 0)\n',
+     '  cts->cb.mcode = cts;\n  if (lj_vm_callback_claim(cts)) return;\n  else\n'),
+    (LJ + 'lj_ccallback.c', '  if (p == NULL) return;\n', '  if (p != NULL) lj_vm_callback_release(cts);\n  if (1) return;\n'),
 ]
 
 

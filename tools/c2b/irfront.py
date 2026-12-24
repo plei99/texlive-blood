@@ -693,9 +693,14 @@ def parse_inst(ln, u):
 
 
 def parse_ir_unit(cwd, args, src, out, overlay):
-    r = subprocess.run(['clang' if src.endswith('.c') else 'clang++'] + args + IR_FLAGS + overlay + [src, '-o', out], cwd=cwd, stderr=subprocess.PIPE)
+    if src.endswith('.ll'):                     # LuaJIT's lifted VM
+        cmd = ['clang', '-O1', '-Xclang', '-disable-llvm-passes', '-S', '-emit-llvm', '-Wno-override-module', src, '-o', out]
+    else:
+        cmd = ['clang' if src.endswith('.c') else 'clang++'] + args + IR_FLAGS + overlay + [src, '-o', out]
+    r = subprocess.run(cmd, cwd=cwd, stderr=subprocess.PIPE)
     if r.returncode:
         raise Err('clang failed on %s:\n%s' % (src, r.stderr.decode()[-2000:]))
     u = IRUnit(os.path.normpath(os.path.join(cwd, src)))
     u.exceptions = '-fno-exceptions' not in args
+    u.registers = src.endswith('.ll')           # allocas stand for machine registers
     return parse_ir(out, u)

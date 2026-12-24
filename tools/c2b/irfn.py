@@ -168,6 +168,7 @@ class IrFn(Fn):
         self.pending = {}           # folded loads that a later write would invalidate
         self.dry = False
         self.eh = unit.exceptions
+        self.regs, self.reg_word, self.held = {}, None, []      # allocas kept as variables; folded values that mention them
 
     # ---- values -------------------------------------------------------------------------------
     def leaves(self, t):
@@ -210,13 +211,13 @@ class IrFn(Fn):
         return x if x.lit is not None or SIMPLE.match(x.s) else self.let(hint, x)
 
     def let(self, hint, x):
-        if self.big:
+        if self.big and not self.regs:
             h = self.slot(x.t)
             self.line('%s = %s' % (h.s, x.s))
             return h
         n = self.fresh(hint)
         self.line('let %s: %s = %s' % (n, bt(x.t), x.s))
-        self.lets += 1
+        self.lets += not self.regs           # those sit in the scopes of single handlers
         self.near.add(n)
         return X(n, 100, x.t)
 
@@ -236,6 +237,13 @@ class IrFn(Fn):
             else:
                 self.vals[name] = [self.atom(y, self.pretty(name)) for y in x]
             return
+        if self.reg_word and x.lit is None and self.reg_word.search(x.s):
+            if name in self.cross or name in self.phi_used:
+                h = self.hoist_value(name, [x.t])[0]
+                self.line('%s = %s' % (h.s, x.s))
+                self.vals[name] = h
+                return
+            self.held.append(name)
         simple = x.lit is not None or (SIMPLE.match(x.s) and not load)
         away = name in self.cross and x.lit is None and not self.near.isdisjoint(re.findall(r'[A-Za-z_]\w*', x.s))
         if (simple or isinstance(x, XP) and SIMPLE.match(x.base.s) and not load) and not away:
@@ -280,6 +288,37 @@ class IrFn(Fn):
             if name not in self.consumed:
                 self.vals[name] = self.let(self.pretty(name), x)
         self.pending.clear()
+
+    def find_registers(self):
+        cand = {d['def']: d for b in self.order for d in self.blocks[b] if d['op'] == 'alloca' and not self.agg(d['elem'])}
+        for b in self.order:
+            for d in self.blocks[b]:
+                for o in self.operands({k: v for k, v in d.items() if k != 'p'} if d['op'] in ('load', 'store') else d):
+                    cand.pop(o, None)
+        for name, d in cand.items():
+            n = self.fresh(self.pretty(name))
+            t = vt(d['elem'])
+            self.regs[name] = X(n, 100, t)
+            self.hoisted.append((n, t))
+        if self.regs:
+            self.reg_word = re.compile(r'(?<![\w.])(%s)(?!\w)' % '|'.join(x.s for x in self.regs.values()))
+
+    def set_register(self, h, x):
+        """Assign to a variable after saving every folded value that still needs the old one."""
+        word = re.compile(r'(?<![\w.])%s(?!\w)' % h.s)
+        keep = []
+        for name in self.held:
+            y = self.vals[name]
+            if self.left[name] <= 0:
+                continue
+            if word.search(y.s):
+                self.vals[name] = self.let(self.pretty(name), y)
+                self.pending.pop(name, None)
+            else:
+                keep.append(name)
+        self.held = keep
+        if x.s != h.s:
+            self.line('%s = %s' % (h.s, x.bare() if x.t != I1 else x.s))
 
     # ---- analysis -----------------------------------------------------------------------------
     @staticmethod
@@ -497,9 +536,14 @@ class IrFn(Fn):
         for s in pre:
             self.line(s)
         head = len(self.out)
+        if getattr(self.u, 'registers', False):
+            self.find_registers()
+        self.left = dict(self.uses)
         for b in self.order:                 # frame slots first: phi copies may mention them
             for d in self.blocks[b]:
-                if d['op'] == 'alloca' and d['def'] not in self.dead and self.fixed_alloca(d):
+                if d['def'] in self.regs:
+                    self.vals[d['def']] = None
+                elif d['op'] == 'alloca' and d['def'] not in self.dead and self.fixed_alloca(d):
                     size, al = self.ty.size_align(d['elem'])
                     n = d['n'][1][1] if d['n'] else 1
                     self.vals[d['def']] = XP(X('fp_', 100, PTR), self.reserve(size * n, min(max(al, d['align']), 16)))
@@ -723,6 +767,7 @@ class IrFn(Fn):
         if not self.dry:
             self.last_ops = self.operands(d)
             self.consumed = set(self.last_ops)
+            self.held = []
             if op != 'invoke':
                 self.pending.clear()            # whatever was folded has its only use right here
         if op == 'br':
@@ -849,6 +894,18 @@ class IrFn(Fn):
             return
         self.last_ops = self.operands(d)
         self.consumed = set(self.last_ops)
+        if self.regs:
+            for o in self.last_ops:
+                self.left[o] = self.left.get(o, 0) - 1
+            if op == 'alloca' and name in self.regs:
+                return
+            r = self.regs.get(d['p'][1]) if op in ('load', 'store') else None
+            if r is not None:
+                if op == 'load':
+                    self.bind(name, r)
+                else:
+                    self.set_register(r, self.val(d['ty'], d['v']))
+                return
         if op == 'store':
             a = self.val(('ptr',), d['p'])
             v = self.val(d['ty'], d['v'])
