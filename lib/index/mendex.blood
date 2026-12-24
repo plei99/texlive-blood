@@ -1,0 +1,2044 @@
+/// Complete hand-written `mendex` (Japanese index processor, version 3.10 [5-Dec-2025]).
+/// Shares `Style`, `Arena`, `Span`, and `qqsort` with `makeindex`, and fixes upstream's O(N^2)
+/// entry deduplication loop with a hash index over `(words, idx[0..words])`.
+namespace index
+
+pub const MX_VERSION: str = "version 3.10 [5-Dec-2025]"
+pub const MX_TL_VERSION: str = "TeX Live 2026"
+pub const MX_BUG_ADDRESS: str = "issue@texjp.org"
+
+/// Command-line options for `mendex`.
+pub struct MendexOpts {
+    pub invoked_as_makeindex: bool = false
+    pub prange: bool = true
+    pub fsti: bool = false
+    pub lorder: bool = false
+    pub bcomp: bool = false
+    pub force: bool = false
+    pub fpage: i32 = 0
+    pub startpagenum: i32 = -1
+    pub gflg: bool = false
+    pub verb: bool = true
+    pub debug: bool = false
+    pub infile_enc_auto: i32 = 2 // 0 = off, 1 = on, 2 = read kpathsea guess_input_kanji_encoding
+    pub styfiles: Vec<str> = []
+    pub idxfiles: Vec<str> = []
+    pub dicfile: Option<str> = .None
+    pub indfile: Option<str> = .None
+    pub logfile: Option<str> = .None
+}
+
+@derive(Copy)
+struct MxPage {
+    page: Span
+    enc: Span
+    attr: [i8; 10]
+}
+
+struct MxEntry {
+    words: u8
+    org: [Span; 3]
+    has_org: [bool; 3]
+    dic: [Span; 3]
+    idx: [Span; 3]
+    pages: Vec<MxPage>
+    lnum: i32
+}
+
+@derive(Copy)
+struct DictPair {
+    word: Span
+    reading: Span
+}
+
+/// Dictionary table indexed by lead byte for fast longest/reverse-lex matching.
+struct DictTable {
+    pairs: Vec<DictPair>
+    /// Start index in `pairs` for each first byte `0..256` (after reverse-lex sort).
+    bucket_start: [u32; 256]
+    bucket_end: [u32; 256]
+}
+
+fn DictTable.new() -> DictTable {
+    DictTable { pairs: [], bucket_start: [0; 256], bucket_end: [0; 256] }
+}
+
+struct MxState {
+    opts: MendexOpts
+    style: Style
+    coder: kanji.Coder
+    term_enc: kanji.Enc
+    auto_guess: bool
+    fd_num: i32
+    log_to_stderr: bool = false
+    logfile_name: str = ""
+    log_buf: Vec<u8>
+    err_buf: Vec<u8>
+    arena: Arena
+    entries: Vec<MxEntry>
+    /// Maps `[words, idx[0], 0, idx[1], 0, ...]` -> list of entry indices in insertion order.
+    dedup: Map<Vec<u8>, Vec<u32>>
+    dict: DictTable
+    envdic: DictTable
+    pattr: [i8; 10]
+    pattr_prev: [u8; 10]
+    acc: i32 = 0
+    reject: i32 = 0
+    warn: i32 = 0
+    scount: i32 = 0
+    sym_ord: i32 = 0
+    num_ord: i32 = 0
+    alpha_ord: i32 = 0
+    kana_ord: i32 = 0
+    atama: Vec<u8>
+}
+
+fn MxState.verb_msg(mut s: MxState, msg: str) {
+    if s.opts.verb { s.err_buf.push_str(msg) }
+    if !s.log_to_stderr { s.log_buf.push_str(msg) }
+}
+
+fn MxState.verb_bytes(mut s: MxState, b: [u8]) {
+    if s.opts.verb { s.err_buf.push_bytes(b) }
+    if !s.log_to_stderr { s.log_buf.push_bytes(b) }
+}
+
+fn MxState.warn_msg(mut s: MxState, msg: str) {
+    s.warn += 1
+    s.err_buf.push_str(msg)
+    if !s.log_to_stderr { s.log_buf.push_str(msg) }
+}
+
+fn MxState.err_both(mut s: MxState, msg: str) {
+    s.err_buf.push_str(msg)
+    if !s.log_to_stderr { s.log_buf.push_str(msg) }
+}
+
+fn MxState.err_both_bytes(mut s: MxState, b: [u8]) {
+    s.err_buf.push_bytes(b)
+    if !s.log_to_stderr { s.log_buf.push_bytes(b) }
+}
+
+fn MxState.flush_logs(mut s: MxState) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.err_buf.len() > 0 {
+        let encoded = s.coder.encode(s.err_buf, s.term_enc)
+        std.sys.Stdio.write_err_bytes(encoded) catch { _ => {} }
+    }
+    if !s.log_to_stderr {
+        let fd = std.sys.Fs.open(s.logfile_name, .Truncate) catch { _ => return }
+        if s.log_buf.len() > 0 {
+            let encoded = s.coder.encode(s.log_buf, s.coder.file)
+            std.sys.Fs.write_all(fd, encoded) catch { _ => {} }
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Replaces last `.ext` in `path` with `ext`, matching `mendex` `main.c` / `pageread.c`.
+fn replace_last_dot(path: str, ext: str) -> str {
+    let b: [u8] = path
+    if std.bytes.rfind_byte(b, '.') is .Some(dot) {
+        return "${path[..dot]}$ext"
+    }
+    "$path$ext"
+}
+
+fn get_term_enc(coder: kanji.Coder) -> kanji.Enc needs { std.sys.Env } {
+    let lang = std.sys.Env.var("LC_ALL")
+        ?? (std.sys.Env.var("LC_MESSAGES")
+        ?? (std.sys.Env.var("LANG")
+        ?? (std.sys.Env.var("LANGUAGE") ?? "")))
+    if lang.is_empty() { return coder.file }
+    coder.terminal(lang)
+}
+
+/// Runs `mendex` end-to-end.
+pub fn run_mendex(mut k: kpath.Kpse, move opts_in: MendexOpts, move coder_in: kanji.Coder) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let opts = opts_in
+    let coder = coder_in
+    let term_enc = get_term_enc(coder)
+
+    // Determine infile_enc_auto from CLI or kpathsea `guess_input_kanji_encoding`.
+    let auto_guess = false
+    if opts.infile_enc_auto == 1 {
+        auto_guess = true
+    } else if opts.infile_enc_auto == 2 {
+        if k.value("guess_input_kanji_encoding") is .Some(v) {
+            if v.starts_with("1") || v.starts_with("y") || v.starts_with("t") { auto_guess = true }
+        }
+    }
+
+    let idxcount = opts.idxfiles.len().to_i32() + (if opts.fsti { 1i32 } else { 0 })
+    if idxcount == 0 {
+        opts.fsti = true
+        idxcount = 1
+    }
+
+    if opts.styfiles.is_empty() {
+        if k.value("INDEXDEFAULTSTYLE") is .Some(v) {
+            if !v.is_empty() { opts.styfiles.push(v) }
+        }
+    }
+
+    let nfiles = opts.idxfiles.len()
+    if opts.indfile is .None && nfiles > 0 {
+        opts.indfile = .Some(replace_last_dot(opts.idxfiles[0], ".ind"))
+    }
+    if opts.logfile is .None && nfiles > 0 {
+        opts.logfile = .Some(replace_last_dot(opts.idxfiles[0], ".ilg"))
+    }
+
+    let log_to_stderr = true
+    let logfile_name = "stderr"
+    if opts.logfile is .Some(lf) {
+        if k.may_write(lf, false, false) {
+            let opened: Option<bool> = try {
+                let fd = std.sys.Fs.open(lf, .Truncate)?
+                std.sys.Fs.close_quiet(move fd)
+                .Some(true)
+            } catch { _ => .None }
+            if opened is .Some(_) {
+                log_to_stderr = false
+                logfile_name = lf.clone()
+            }
+        }
+    }
+
+    // Build kpathsea dictionary search path (`INDEXDICTIONARY`, default ".").
+    let dict_path = k.expand_path("$${INDEXDICTIONARY}")
+    let raw_dict_val = k.value("INDEXDICTIONARY") ?? ""
+    let dict_search = if !raw_dict_val.is_empty() { k.expand(raw_dict_val) } else if !dict_path.is_empty() { dict_path } else { "." }
+
+    let st = MxState {
+        opts,
+        style: Style.new(),
+        coder,
+        term_enc,
+        auto_guess,
+        fd_num: if log_to_stderr { 3 } else { 4 },
+        log_to_stderr,
+        logfile_name,
+        log_buf: Vec.with_capacity(4096),
+        err_buf: Vec.with_capacity(1024),
+        arena: Arena.new(65536),
+        entries: Vec.with_capacity(256),
+        dedup: Map.new(),
+        dict: DictTable.new(),
+        envdic: DictTable.new(),
+        pattr: [0; 10],
+        pattr_prev: [0; 10],
+        atama: [],
+    }
+
+    // Banner (get_enc_string resolves file encoding, triggering PTEX_KANJI_ENC warning if invalid)
+    st.coder.need_file()
+    let enc_lbl = st.coder.label()
+    if st.opts.invoked_as_makeindex {
+        st.verb_msg("This is Not `MAKEINDEX', But `MENDEX' $MX_VERSION ($enc_lbl) ($MX_TL_VERSION).\n")
+    } else {
+        st.verb_msg("This is mendex $MX_VERSION ($enc_lbl) ($MX_TL_VERSION).\n")
+    }
+
+    // Style files
+    let sty_list = st.opts.styfiles.clone()
+    for sf in sty_list {
+        let found = k.find(sf, .Ist, true) ?? sf.clone()
+        let raw_opt: Option<Vec<u8>> = if may_read_name(mut k, found) {
+            try { .Some(std.sys.Fs.read(found)?) } catch { _ => .None }
+        } else { .None }
+        let .Some(raw) = raw_opt else {
+            st.flush_logs()
+            std.sys.Stdio.eprintln("$found does not exist.")
+            return 255
+        }
+        st.verb_msg("Scanning style file $found.")
+        let dec = decode_mendex_file(mut st.coder, raw, st.auto_guess, st.term_enc, st.fd_num, mut st.err_buf)
+        scan_mendex_style(mut st.style, st.coder, dec, mut st.log_buf, mut st.err_buf, st.opts.verb)
+        st.verb_msg("...done.\n")
+    }
+
+    // Dictionary files
+    if !st.read_dictionaries(mut k, dict_search) {
+        st.flush_logs()
+        return 255
+    }
+
+    // Initialize `atama` heading table
+    st.init_atama()
+
+    // Read idx files + optional stdin
+    let ecount: i32 = 0
+    let fi: u64 = 0
+    while fi < st.opts.idxfiles.len() {
+        let fname = st.opts.idxfiles[fi].clone()
+        match st.read_idx_file(mut k, .Some(fname), fi) {
+            .Ok(ec) => ecount += ec
+            .Err(code) => { st.flush_logs(); return code }
+        }
+        fi += 1
+    }
+    if st.opts.fsti {
+        match st.read_idx_file(mut k, .None, 0) {
+            .Ok(ec) => ecount += ec
+            .Err(code) => { st.flush_logs(); return code }
+        }
+    }
+
+    st.verb_msg("${st.acc} entries accepted, ${st.reject} rejected.\n")
+
+    let lines_cnt = st.entries.len().to_i32()
+    if ecount != 0 {
+        st.verb_msg("$ecount errors, written in ${st.logfile_name}.\n")
+        lines_cnt = 0
+    }
+    if lines_cnt == 0 {
+        st.verb_msg("Nothing written in output file.\n")
+        st.flush_logs()
+        return 255
+    }
+
+    // Sort index entries
+    st.verb_msg("Sorting index.")
+    st.scount = 0
+    let order = st.wsort()
+    st.verb_msg("...done(${st.scount} comparisons).\n")
+
+    // Sort pages per entry
+    st.verb_msg("Sorting pages.")
+    st.scount = 0
+    st.pagesort(order)
+    st.verb_msg("...done(${st.scount} comparisons).\n")
+
+    // Determine starting page number if -p any/odd/even
+    let startpage = st.opts.startpagenum
+    if st.opts.fpage > 1 && !st.opts.idxfiles.is_empty() {
+        let cc = match read_lastpage(mut k, st.opts.idxfiles[0]) {
+            .Ok(v) => v
+            .Err(msg) => {
+                st.flush_logs()
+                std.sys.Stdio.eprintln(msg)
+                return 255
+            }
+        }
+        if st.opts.fpage == 2 { startpage = cc + 1 }
+        else if st.opts.fpage == 3 { startpage = if (cc + 1) % 2 == 0 { cc + 2 } else { cc + 1 } }
+        else if st.opts.fpage == 4 { startpage = if (cc + 1) % 2 == 1 { cc + 2 } else { cc + 1 } }
+    }
+
+    // Write output .ind file
+    st.verb_msg("Making index file.")
+    let out_buf: Vec<u8> = Vec.with_capacity(order.len() * 48 + 256)
+    st.indwrite(order, startpage, mut out_buf)
+    st.verb_msg("...done.\n")
+
+    let wrote_file = false
+    let out_name = "stdout"
+    if st.opts.indfile is .Some(indf) {
+        out_name = indf.clone()
+        if k.may_write(indf, false, false) {
+            let enc_out = st.coder.encode(out_buf, st.coder.file)
+            let ok: Option<bool> = try {
+                let fd = std.sys.Fs.open(indf, .Truncate)?
+                std.sys.Fs.write_all(fd, enc_out) catch { _ => {} }
+                std.sys.Fs.close_quiet(move fd)
+                .Some(true)
+            } catch { _ => .None }
+            if ok is .Some(_) { wrote_file = true }
+        }
+    }
+    if !wrote_file {
+        let enc_out = st.coder.encode(out_buf, st.term_enc)
+        std.sys.Stdio.write_out(enc_out) catch { _ => {} }
+        if st.opts.idxfiles.is_empty() { out_name = "stdout" }
+    }
+
+    st.verb_msg("${st.warn} warnings, written in ${st.logfile_name}.\n")
+    st.verb_msg("Output written in $out_name.\n")
+    st.flush_logs()
+    0
+}
+
+fn MxState.init_atama(mut s: MxState) {
+    s.atama.clear()
+    let hi: u8 = if s.style.letter_head == 2 { 0xA4 } else { 0xA5 }
+    if s.opts.gflg {
+        for lo in AKASATANA_LO { s.atama.push(hi); s.atama.push(lo) }
+    } else {
+        for lo in AIUEO_LO { s.atama.push(hi); s.atama.push(lo) }
+    }
+}
+
+// =========================================================================
+// Dictionary reader and kana conversion (`convert.c`)
+// =========================================================================
+
+fn find_dict_file(mut k: kpath.Kpse, path_var: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let hits = k.search_path(path_var, name, true, false)
+    if !hits.is_empty() { return hits[0].clone() }
+    let b: [u8] = name
+    let has_dot = match std.bytes.rfind_byte(b, '.') {
+        .Some(dot) => std.bytes.find_byte(b, dot + 1, b.len, '/') >= b.len
+        .None => false
+    }
+    if !has_dot {
+        let hits2 = k.search_path(path_var, "$name.dict", true, false)
+        if !hits2.is_empty() { return hits2[0].clone() }
+    }
+    name.clone()
+}
+
+fn MxState.read_dictionaries(mut s: MxState, mut k: kpath.Kpse, dict_search: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if s.opts.dicfile is .Some(df) {
+        let found = find_dict_file(mut k, dict_search, df)
+        let raw_opt: Option<Vec<u8>> = if may_read_name(mut k, found) {
+            try { .Some(std.sys.Fs.read(found)?) } catch { _ => .None }
+        } else { .None }
+        if raw_opt is .Some(raw) {
+            s.verb_msg("Scanning dictionary file $found.")
+            // Upstream opens dictionary twice (line count, then value read), emitting guessed-enc twice.
+            let dec = decode_mendex_file(mut s.coder, raw, s.auto_guess, s.term_enc, s.fd_num, mut s.err_buf)
+            if s.auto_guess {
+                let (g_enc, lbl, show) = guess_file_encoding(mut s.coder, raw, s.term_enc)
+                if show { s.err_buf.push_str("(guessed encoding #${s.fd_num}: $lbl = ${enc_word(g_enc)})") }
+            }
+            let tbl = s.parse_dict_bytes(dec)
+            s.dict = move tbl
+            s.verb_msg("...done.\n")
+        } else {
+            s.warn_msg("Warning: Couldn't find dictionary file $found.\n")
+        }
+    }
+
+    if k.value("INDEXDEFAULTDICTIONARY") is .Some(envf) {
+        if !envf.is_empty() {
+            let found = find_dict_file(mut k, dict_search, envf)
+            let raw_opt: Option<Vec<u8>> = if may_read_name(mut k, found) {
+                try { .Some(std.sys.Fs.read(found)?) } catch { _ => .None }
+            } else { .None }
+            if raw_opt is .Some(raw) {
+                s.verb_msg("Scanning environment dictionary file $found.")
+                let dec = decode_mendex_file(mut s.coder, raw, s.auto_guess, s.term_enc, s.fd_num, mut s.err_buf)
+                if s.auto_guess {
+                    let (g_enc, lbl, show) = guess_file_encoding(mut s.coder, raw, s.term_enc)
+                    if show { s.err_buf.push_str("(guessed encoding #${s.fd_num}: $lbl = ${enc_word(g_enc)})") }
+                }
+                let tbl = s.parse_dict_bytes(dec)
+                s.envdic = move tbl
+                s.verb_msg("...done.\n")
+            } else {
+                s.warn_msg("Warning: Couldn't find environment dictionary file $found.\n")
+            }
+        }
+    }
+    true
+}
+
+struct DictSorter {
+    arena: Arena
+    pairs: Vec<DictPair>
+}
+
+impl SortCmp for DictSorter {
+    @overflow(wrap)
+    fn cmp(mut s: DictSorter, ai: u32, bi: u32) -> i32 {
+        let a = s.arena.slice(s.pairs[ai.to_u64()].word)
+        let b = s.arena.slice(s.pairs[bi.to_u64()].word)
+        let i: u64 = 0
+        while i < 256 {
+            let ea = i >= a.len
+            let eb = i >= b.len
+            if ea && eb { return 0 }
+            if ea { return 1 }
+            if eb { return -1 }
+            if a[i] < b[i] { return 1 }
+            if a[i] > b[i] { return -1 }
+            i += 1
+        }
+        0
+    }
+}
+
+fn MxState.parse_dict_bytes(mut s: MxState, dec: [u8]) -> DictTable {
+    let lines = split_mendex_lines(dec, true)
+    let raw_pairs: Vec<DictPair> = []
+    let conv_buf: Vec<u8> = Vec.with_capacity(256)
+
+    for (ls, le, _) in lines {
+        let line = dec[ls..le]
+        if line.len == 0 { continue }
+        let j: u64 = 0
+        while j < line.len && (line[j] == ' ' || line[j] == '\t') { j += 1 }
+        let w0 = j
+        while j < line.len && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' && line[j] != '\n' { j += 1 }
+        if j == w0 { continue }
+        let word_slice = line[w0..j]
+        while j < line.len && (line[j] == ' ' || line[j] == '\t') { j += 1 }
+        let r0 = j
+        while j < line.len && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' && line[j] != '\n' { j += 1 }
+        if j == r0 { continue }
+        let read_slice = line[r0..j]
+
+        conv_buf.clear()
+        let _ = s.convert_kana(read_slice, mut conv_buf, false)
+        let wsp = s.arena.push_slice(word_slice)
+        let rsp = s.arena.push_slice(conv_buf)
+        raw_pairs.push(DictPair { word: wsp, reading: rsp })
+    }
+
+    let n = raw_pairs.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n { order.push(i.to_u32()); i += 1 }
+
+    let dsort = DictSorter { arena: move s.arena, pairs: move raw_pairs }
+    qqsort(mut order.slice_mut(0, n), mut dsort)
+    s.arena = move dsort.arena
+    let unsorted = move dsort.pairs
+
+    let tbl = DictTable.new()
+    tbl.pairs.reserve(n)
+    for idx in order { tbl.pairs.push(unsorted[idx.to_u64()]) }
+
+    // Build first-byte bucket ranges on the reverse-lex sorted table.
+    let p: u64 = 0
+    while p < tbl.pairs.len() {
+        let b0 = s.arena.bytes[tbl.pairs[p].word.start.to_u64()].to_u64()
+        let start = p
+        while p < tbl.pairs.len() && s.arena.bytes[tbl.pairs[p].word.start.to_u64()].to_u64() == b0 { p += 1 }
+        tbl.bucket_start[b0] = start.to_u32()
+        tbl.bucket_end[b0] = p.to_u32()
+    }
+    tbl
+}
+
+/// Converts internal string `src` into canonical EUC hiragana/uppercase sort key in `dst`.
+/// Returns `true` on success, `false` on error (error already written to log/stderr).
+fn MxState.convert_kana(mut s: MxState, src: [u8], mut dst: Vec<u8>, force_euc_input: bool) -> bool {
+    dst.clear()
+    let i: u64 = 0
+    let is_uptex = !force_euc_input && s.coder.inner == .Uptex
+
+    while i < src.len {
+        let b0 = src[i]
+        if b0 < 0x80 {
+            if b0 >= 'a' && b0 <= 'z' {
+                dst.push(b0 - 32)
+            } else if s.opts.lorder && (b0 == ' ' || b0 == '\t') {
+                // skip whitespace in letter ordering
+            } else {
+                dst.push(b0)
+            }
+            i += 1
+            continue
+        }
+
+        let wclen: u64 = 0
+        let ehi: u8 = 0
+        let elo: u8 = 0
+        if is_uptex {
+            let ml = multibyte_len(s.coder, b0)
+            if ml < 0 {
+                s.verb_msg("\nWarning: Illegal lead byte 0x${hex_byte(b0)} in UTF-8.")
+                i += 1
+                continue
+            }
+            wclen = ml.to_u64()
+            let u = s.coder.char_at(src, i, src.len)
+            let jis = s.coder.to_jis(u)
+            let chr: u32 = if jis == 0 { 0xFFFF } else { jis | 0x8080 }
+            ehi = ((chr >> 8) & 0xFF).to_u8()
+            elo = (chr & 0xFF).to_u8()
+        } else {
+            wclen = 2
+            ehi = b0
+            elo = if i + 1 < src.len { src[i + 1] } else { 0 }
+        }
+
+        if is_euc_katakana(ehi, elo) {
+            let idx = (elo - 0xA1).to_u64()
+            dst.push(0xA4)
+            dst.push(KANA_MAP_LO[idx])
+            i += wclen
+        } else if is_euc_hiragana(ehi, elo) {
+            let idx = (elo - 0xA1).to_u64()
+            dst.push(0xA4)
+            dst.push(KANA_MAP_LO[idx])
+            i += wclen
+        } else if is_euc_onbiki(ehi, elo) {
+            let v: u8 = if dst.len() >= 2 && dst[dst.len() - 2] == 0xA4 {
+                onbiki_vowel(dst[dst.len() - 1])
+            } else { 0 }
+            if v != 0 {
+                dst.push(0xA4)
+                dst.push(v)
+                i += wclen
+            } else {
+                s.err_both("\nError: ")
+                s.err_both_bytes(src)
+                s.err_both(" is Illegal line ")
+                return false
+            }
+        } else if is_euc_alnum_sym(ehi, elo) {
+            let ascii = fullwidth_to_ascii(ehi, elo)
+            if ascii != 0 {
+                dst.push(ascii)
+            } else {
+                dst.push(ehi)
+                dst.push(elo)
+            }
+            i += wclen
+        } else {
+            // Look up in user dictionary, then environment dictionary.
+            let matched = false
+            let b0u = b0.to_u64()
+            let ds = s.dict.bucket_start[b0u].to_u64()
+            let de = s.dict.bucket_end[b0u].to_u64()
+            let k = ds
+            while k < de {
+                let w = s.arena.slice(s.dict.pairs[k].word)
+                if starts_at(src, i, w) {
+                    dst.push_bytes(s.arena.slice(s.dict.pairs[k].reading))
+                    i += w.len
+                    matched = true
+                    break
+                }
+                k += 1
+            }
+            if !matched {
+                let es = s.envdic.bucket_start[b0u].to_u64()
+                let ee = s.envdic.bucket_end[b0u].to_u64()
+                let m = es
+                while m < ee {
+                    let w = s.arena.slice(s.envdic.pairs[m].word)
+                    if starts_at(src, i, w) {
+                        dst.push_bytes(s.arena.slice(s.envdic.pairs[m].reading))
+                        i += w.len
+                        matched = true
+                        break
+                    }
+                    m += 1
+                }
+            }
+            if !matched {
+                if s.opts.force {
+                    dst.push(ehi)
+                    dst.push(elo)
+                    i += wclen
+                } else {
+                    s.err_both("\nError: ")
+                    s.err_both_bytes(src[i..])
+                    s.err_both(" is no entry in dictionary file ")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// =========================================================================
+// Index input reader (`fread.c`) with O(1) hash deduplication
+// =========================================================================
+
+fn MxState.copy_mb(mut s: MxState, src: [u8], mut j: u64, mut dst: Vec<u8>) {
+    let b = src[j]
+    if b < 0x80 {
+        dst.push(b)
+        return
+    }
+    let ml = multibyte_len(s.coder, b)
+    let len: u64 = if ml < 0 {
+        s.verb_msg("\nWarning: Illegal input of lead byte 0x${hex_byte(b)} in UTF-8.")
+        1
+    } else { ml.to_u64() }
+    let k: u64 = 0
+    while k < len && j < src.len {
+        dst.push(src[j])
+        j += 1
+        k += 1
+    }
+    if j > 0 { j -= 1 }
+}
+
+fn MxState.getestr(mut s: MxState, buf: [u8], start: u64, mut out: Vec<u8>) -> i64 {
+    out.clear()
+    let i: u64 = 0
+    let nest: i32 = 0
+    let escape = s.style.escape
+    let quote = s.style.quote
+    let aopen = s.style.arg_open
+    let aclose = s.style.arg_close
+    let level = s.style.level
+    let actual = s.style.actual
+    let encap = s.style.encap
+    let n = buf.len - start
+
+    while i < n {
+        let esc = false
+        let quo = false
+        let c = buf[start + i]
+        if c == escape {
+            out.push(c)
+            i += 1
+            esc = true
+            if i >= n { return -1 }
+        } else if c == quote {
+            i += 1
+            quo = true
+            if i >= n { return -1 }
+        }
+        let cur = buf[start + i]
+        if !quo {
+            if nest == 0 && !esc && cur == aclose {
+                return i.to_i64()
+            }
+            if !esc && cur == aopen {
+                nest += 1
+            } else if !esc && cur == aclose {
+                nest -= 1
+            } else if cur == level || cur == actual || cur == encap {
+                let ch = std.text.from_utf8_lossy([cur])
+                let msg = "\nError: Extra `$ch' at position $i in encap string."
+                if !s.log_to_stderr { s.log_buf.push_str(msg) }
+                else { s.err_buf.push_str(msg) }
+                return -1
+            }
+        }
+        let abs = start + i
+        s.copy_mb(buf, mut abs, mut out)
+        i = abs - start + 1
+    }
+    -1
+}
+
+fn MxState.read_idx_file(mut s: MxState, mut k: kpath.Kpse, name_opt: Option<str>, file_slot: u64) -> Result<i32, u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let pacc = s.acc
+    let preject = s.reject
+    let eflg: i32 = 0
+    let display_name = "(null)"
+    let decoded: Vec<u8> = []
+
+    match name_opt {
+        .None => {
+            s.verb_msg("Scanning input file stdin.")
+            let raw = read_stdin()
+            decoded = s.coder.decode(raw, s.coder.file)
+        }
+        .Some(fname) => {
+            let actual_fn = fname.clone()
+            let raw_opt: Option<Vec<u8>> = if may_read_name(mut k, actual_fn) {
+                try { .Some(std.sys.Fs.read(actual_fn)?) } catch { _ => .None }
+            } else { .None }
+            if raw_opt is .None {
+                let alt = "$fname.idx"
+                raw_opt = if may_read_name(mut k, alt) {
+                    try { .Some(std.sys.Fs.read(alt)?) } catch { _ => .None }
+                } else { .None }
+                if raw_opt is .Some(_) {
+                    actual_fn = alt.clone()
+                    s.opts.idxfiles[file_slot] = alt
+                } else {
+                    s.warn_msg("Warning: Couldn't find input file $fname.\n")
+                    return .Ok(1)
+                }
+            }
+            display_name = actual_fn.clone()
+            s.verb_msg("Scanning input file $actual_fn.")
+            let .Some(raw) = raw_opt else { return .Ok(1) }
+            decoded = decode_mendex_file(mut s.coder, raw, s.auto_guess, s.term_enc, s.fd_num, mut s.err_buf)
+        }
+    }
+
+    let lines = split_mendex_lines(decoded, false)
+    let kw = s.style.keyword.clone()
+    let aopen = s.style.arg_open
+    let aclose = s.style.arg_close
+    let level = s.style.level
+    let actual = s.style.actual
+    let encap = s.style.encap
+    let quote = s.style.quote
+    let escape = s.style.escape
+    let bcomp = s.opts.bcomp
+
+    let wbuff: Vec<u8> = Vec.with_capacity(256)
+    let estr: Vec<u8> = Vec.with_capacity(64)
+    let table: Vec<u8> = Vec.with_capacity(256)
+    let dedup_key: Vec<u8> = Vec.with_capacity(256)
+
+    let lnum: i32 = 0
+    for (ls, le, has_nl) in lines {
+        if !has_nl { break }
+        lnum += 1
+        let buff = decoded[ls..le]
+        let blen = buff.len
+
+        // Scan for keyword followed by arg_open
+        let j: u64 = 0
+        let bflg = false
+        let cc = false
+        let found_open = false
+        while j < blen {
+            if buff[j] != ' ' && buff[j] != '\n' { cc = true }
+            if !bflg {
+                if starts_at(buff, j, kw) {
+                    j += kw.len()
+                    bflg = true
+                    if j >= blen { break }
+                }
+            }
+            if bflg {
+                if buff[j] == aopen {
+                    j += 1
+                    found_open = true
+                    break
+                }
+            }
+            j += 1
+        }
+        if !found_open {
+            if cc { s.reject += 1 }
+            continue
+        }
+
+        let indent: u64 = 0
+        let wflg = false
+        let nest: i32 = 0
+        let esc = false
+        let quo = false
+        let idx_bufs: [Vec<u8>; 3] = [[], [], []]
+        let org_bufs: [Vec<u8>; 3] = [[], [], []]
+        let has_org: [bool; 3] = [false, false, false]
+        wbuff.clear()
+        estr.clear()
+
+        let skip_line = false
+        loop {
+            if j >= blen || buff[j] == '\n' {
+                s.verb_msg("\nWarning: Incomplete first argument in $display_name, line $lnum.")
+                s.warn += 1
+                skip_line = true
+                break
+            }
+            let c = buff[j]
+            if c == quote && !esc && !quo {
+                quo = true
+                j += 1
+                continue
+            }
+            if esc && c == escape {
+                esc = false
+            } else if !quo && c == escape {
+                esc = true
+            }
+
+            if !quo {
+                if !esc && c == aopen {
+                    nest += 1
+                    wbuff.push(c)
+                    j += 1
+                    continue
+                } else if !esc && c == aclose && nest > 0 {
+                    nest -= 1
+                    wbuff.push(c)
+                    j += 1
+                    continue
+                }
+                if nest == 0 {
+                    if c == level {
+                        esc = false
+                        if indent >= 2 {
+                            let ch = std.text.from_utf8_lossy([level])
+                            s.err_both("\nError: Extra `$ch' in $display_name, line $lnum.")
+                            eflg += 1
+                            s.reject += 1
+                            skip_line = true
+                            break
+                        }
+                        idx_bufs[indent].clear()
+                        idx_bufs[indent].push_bytes(wbuff)
+                        if !wflg { has_org[indent] = false }
+                        indent += 1
+                        wflg = false
+                        wbuff.clear()
+                        j += 1
+                        continue
+                    } else if c == actual {
+                        esc = false
+                        if wflg {
+                            let ch = std.text.from_utf8_lossy([actual])
+                            s.err_both("\nError: Extra `$ch' in $display_name, line $lnum.")
+                            eflg += 1
+                            s.reject += 1
+                            skip_line = true
+                            break
+                        }
+                        org_bufs[indent].clear()
+                        org_bufs[indent].push_bytes(wbuff)
+                        has_org[indent] = true
+                        wflg = true
+                        wbuff.clear()
+                        j += 1
+                        continue
+                    } else if (!esc && c == aclose) || c == encap {
+                        esc = false
+                        if c == encap {
+                            j += 1
+                            let elen = s.getestr(buff, j, mut estr)
+                            if elen < 0 {
+                                s.err_both("\nError: Bad encap string in $display_name, line $lnum.")
+                                eflg += 1
+                                s.reject += 1
+                                skip_line = true
+                                break
+                            }
+                            j += elen.to_u64()
+                        } else {
+                            estr.clear()
+                        }
+                        idx_bufs[indent].clear()
+                        idx_bufs[indent].push_bytes(wbuff)
+                        if idx_bufs[indent].is_empty() {
+                            if wflg {
+                                idx_bufs[indent].push_bytes(org_bufs[indent])
+                            } else if indent > 0 {
+                                indent -= 1
+                            } else {
+                                s.verb_msg("\nWarning: Illegal null field in $display_name, line $lnum.")
+                                s.warn += 1
+                                skip_line = true
+                                break
+                            }
+                        }
+                        if !wflg { has_org[indent] = false }
+                        break
+                    }
+                }
+                if bcomp {
+                    if c == ' ' || c == '\t' {
+                        esc = false
+                        if wbuff.is_empty() {
+                            j += 1
+                            continue
+                        } else if j + 1 < blen && (buff[j + 1] == ' ' || buff[j + 1] == '\t' || buff[j + 1] == encap || buff[j + 1] == aclose || buff[j + 1] == actual || buff[j + 1] == level) {
+                            j += 1
+                            continue
+                        } else if c == '\t' {
+                            wbuff.push(' ')
+                            j += 1
+                            continue
+                        }
+                    }
+                }
+            } else {
+                quo = false
+            }
+
+            if c != escape { esc = false }
+            s.copy_mb(buff, mut j, mut wbuff)
+            j += 1
+        }
+        if skip_line { continue }
+
+        // Check for illegal null fields
+        let bad_null = false
+        let k_i: u64 = 0
+        while k_i <= indent {
+            if (idx_bufs[k_i].is_empty() && !has_org[k_i]) || (has_org[k_i] && org_bufs[k_i].is_empty()) {
+                s.err_both("\nError: Illegal null field in $display_name, line $lnum.")
+                eflg += 1
+                s.reject += 1
+                bad_null = true
+                break
+            }
+            k_i += 1
+        }
+        if bad_null { continue }
+
+        let words = (indent + 1).to_u8()
+
+        // Convert sort keys to canonical EUC kana/uppercase
+        let dic_bufs: [Vec<u8>; 3] = [[], [], []]
+        let conv_err = false
+        let m_i: u64 = 0
+        while m_i < words.to_u64() {
+            let ok = if !has_org[m_i] {
+                s.convert_kana(idx_bufs[m_i], mut dic_bufs[m_i], false)
+            } else {
+                s.convert_kana(org_bufs[m_i], mut dic_bufs[m_i], false)
+            }
+            if !ok {
+                s.err_both("in $display_name, line $lnum.")
+                eflg += 1
+                s.reject += 1
+                conv_err = true
+                break
+            }
+            m_i += 1
+        }
+        if conv_err { continue }
+        s.acc += 1
+
+        // Look up existing entries with identical `(words, idx[0..words])` via hash map (O(1) vs upstream O(N)!).
+        dedup_key.clear()
+        dedup_key.push(words)
+        let d_i: u64 = 0
+        while d_i < words.to_u64() {
+            dedup_key.push_bytes(idx_bufs[d_i])
+            dedup_key.push(0)
+            d_i += 1
+        }
+
+        let matched_idx: Option<u64> = .None
+        if s.dedup.index_of_slice_opt(dedup_key) is .Some(slot) {
+            let bucket = s.dedup.values_view()[slot].clone()
+            let bi: u64 = 0
+            while bi < bucket.len() {
+                let cand = bucket[bi].to_u64()
+                let same_dic = true
+                let mm: u64 = 0
+                while mm < words.to_u64() {
+                    if !slices_eq(dic_bufs[mm], s.arena.slice(s.entries[cand].dic[mm])) {
+                        let tmp1: [u8] = if has_org[mm] { org_bufs[mm] } else { idx_bufs[mm] }
+                        let tmp2: [u8] = if s.entries[cand].has_org[mm] {
+                            s.arena.slice(s.entries[cand].org[mm])
+                        } else {
+                            s.arena.slice(s.entries[cand].idx[mm])
+                        }
+                        s.verb_msg("\nWarning: Sort key \"")
+                        s.verb_bytes(tmp1)
+                        s.verb_msg("\" is different from previous key \"")
+                        s.verb_bytes(tmp2)
+                        s.verb_msg("\" for same index \"")
+                        s.verb_bytes(idx_bufs[mm])
+                        s.verb_msg("\" in $display_name, line $lnum.")
+                        s.warn += 1
+                        same_dic = false
+                        break
+                    }
+                    mm += 1
+                }
+                if same_dic {
+                    matched_idx = .Some(cand)
+                    break
+                }
+                bi += 1
+            }
+        }
+
+        // Parse second argument (page number)
+        while j < blen && buff[j] != aopen && buff[j] != '\n' { j += 1 }
+        if j >= blen || buff[j] == '\n' {
+            s.verb_msg("\nWarning: Missing second argument in $display_name, line $lnum.")
+            s.acc -= 1
+            s.reject += 1
+            s.warn += 1
+            continue
+        }
+        j += 1
+        table.clear()
+        let pnest: i32 = 0
+        let page_ok = false
+        while j < blen && buff[j] != '\n' {
+            let c = buff[j]
+            if c == aopen {
+                pnest += 1
+            } else if c == aclose {
+                if pnest == 0 {
+                    page_ok = true
+                    break
+                }
+                pnest -= 1
+            }
+            s.copy_mb(buff, mut j, mut table)
+            j += 1
+        }
+        if !page_ok {
+            s.verb_msg("\nWarning: Incomplete second argument in $display_name, line $lnum.")
+            if matched_idx is .None {
+                s.acc -= 1
+                s.reject += 1
+            }
+            s.warn += 1
+            continue
+        }
+
+        if matched_idx is .Some(l) {
+            // Deduplicate identical (page, enc) on existing entry
+            let dup = false
+            let pi: u64 = 0
+            while pi < s.entries[l].pages.len() {
+                if slices_eq(s.arena.slice(s.entries[l].pages[pi].page), table) && slices_eq(s.arena.slice(s.entries[l].pages[pi].enc), estr) {
+                    dup = true
+                    break
+                }
+                pi += 1
+            }
+            if !dup {
+                let psp = s.arena.push_slice(table)
+                let esp = s.arena.push_slice(estr)
+                let attr = match s.chkpageattr(table) {
+                    .Ok(a) => a
+                    .Err(code) => return .Err(code)
+                }
+                s.entries[l].pages.push(MxPage { page: psp, enc: esp, attr })
+            }
+        } else {
+            let psp = s.arena.push_slice(table)
+            let esp = s.arena.push_slice(estr)
+            let attr = match s.chkpageattr(table) {
+                .Ok(a) => a
+                .Err(code) => return .Err(code)
+            }
+            let entry = MxEntry {
+                words,
+                org: [EMPTY_SPAN; 3],
+                has_org,
+                dic: [EMPTY_SPAN; 3],
+                idx: [EMPTY_SPAN; 3],
+                pages: [MxPage { page: psp, enc: esp, attr }],
+                lnum,
+            }
+            let w_i: u64 = 0
+            while w_i < words.to_u64() {
+                entry.idx[w_i] = s.arena.push_slice(idx_bufs[w_i])
+                entry.dic[w_i] = s.arena.push_slice(dic_bufs[w_i])
+                if has_org[w_i] { entry.org[w_i] = s.arena.push_slice(org_bufs[w_i]) }
+                w_i += 1
+            }
+            let new_id = s.entries.len().to_u32()
+            s.entries.push(entry)
+            if s.dedup.index_of_slice_opt(dedup_key) is .Some(slot) {
+                s.dedup.push_at(slot, new_id)
+            } else {
+                let key_owned: Vec<u8> = Vec.with_capacity(dedup_key.len())
+                key_owned.push_bytes(dedup_key)
+                s.dedup.insert(move key_owned, [new_id])
+            }
+        }
+    }
+
+    s.verb_msg("...done (${s.acc - pacc} entries accepted, ${s.reject - preject} rejected).\n")
+    .Ok(eflg)
+}
+
+fn find_subslice(haystack: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len == 0 { return .Some(from) }
+    if from + needle.len > haystack.len { return .None }
+    let i = from
+    let end = haystack.len - needle.len
+    while i <= end {
+        if haystack[i] == needle[0] && starts_at(haystack, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn MxState.chkpageattr(mut s: MxState, page: [u8]) -> Result<[i8; 10], u8> {
+    let attr: [i8; 10] = [-1; 10]
+    let prec: [u8] = s.style.page_precedence
+    let comp: [u8] = s.style.page_compositor
+    let pplen = prec.len.to_i32()
+    let pclen = comp.len
+    let cc: u64 = 0
+    let i: u64 = 0
+
+    while i < page.len {
+        if pclen == 0 || starts_at(page, i, comp) {
+            attr[cc] = s.pattr[cc]
+            cc += 1
+            if pclen > 0 { i += pclen } else { i += 1 }
+            if cc >= PAGEFIELD_MAX {
+                if pclen > 0 {
+                    let ps = std.text.from_utf8_lossy(page)
+                    s.verb_msg("\nToo many fields of page number \"$ps\".\n")
+                } else {
+                    s.verb_msg("\nIllegular page_comositor specification.\n")
+                }
+                return .Err(253)
+            }
+            continue
+        }
+        let c0 = page[i]
+        if !(is_digit(c0) || is_upper(c0) || is_lower(c0)) {
+            let j = cc
+            while j < PAGEFIELD_MAX { attr[j] = -1; j += 1 }
+            return .Ok(attr)
+        }
+        let seg_end = find_subslice(page, i, comp) ?? page.len
+        let seg_len = seg_end - i
+        if seg_len > 15 {
+            let ps = std.text.from_utf8_lossy(page[i..])
+            s.verb_msg("\nToo long page number string \"$ps\".\n")
+            return .Err(253)
+        }
+        let cnt: i32 = 0
+        loop {
+            cnt += 1
+            if cnt > pplen {
+                let ps = std.text.from_utf8_lossy(page[i..])
+                let prs = std.text.from_utf8_lossy(prec)
+                s.verb_msg("\nFailed to find page type for page \"$ps\" in page_precedence specification ($prs).\n")
+                return .Err(253)
+            }
+            let pt = prec[s.pattr[cc].to_u64()]
+            let ok = match pt {
+                'r' => is_roman_lower(c0) && !(contains_byte("lcdm", c0) && contains_byte(prec, 'a') && seg_len == 1 && s.pattr_prev[cc] != 'r')
+                'R' => is_roman_upper(c0) && !(contains_byte("LCDM", c0) && contains_byte(prec, 'A') && seg_len == 1 && s.pattr_prev[cc] != 'R')
+                'n' => is_digit(c0)
+                'a' => is_lower(c0) && seg_len == 1 && !(contains_byte("ivx", c0) && contains_byte(prec, 'r') && s.pattr_prev[cc] != 'a')
+                'A' => is_upper(c0) && seg_len == 1 && !(contains_byte("IVX", c0) && contains_byte(prec, 'R') && s.pattr_prev[cc] != 'A')
+                _ => {
+                    let ch = std.text.from_utf8_lossy([pt])
+                    let prs = std.text.from_utf8_lossy(prec)
+                    s.verb_msg("\nUnknown page type '$ch' in page_precedence specification ($prs).\n")
+                    return .Err(253)
+                }
+            }
+            if ok {
+                s.pattr_prev[cc] = pt
+                break
+            }
+            if s.pattr[cc].to_i32() < pplen - 1 { s.pattr[cc] += 1 } else { s.pattr[cc] = 0 }
+            let j = cc + 1
+            while j < PAGEFIELD_MAX { s.pattr[j] = 0; j += 1 }
+        }
+        i += 1
+    }
+    attr[cc] = s.pattr[cc]
+    let j = cc + 1
+    while j < PAGEFIELD_MAX { attr[j] = -1; j += 1 }
+    .Ok(attr)
+}
+
+// =========================================================================
+// Word sorting (`wsort`) and page sorting (`pagesort`) (`sort.c`)
+// =========================================================================
+
+struct MxWordSorter {
+    arena: Arena
+    entries: Vec<MxEntry>
+    priority: i32
+    sym: i32
+    number: i32
+    alpha: i32
+    kana: i32
+    scount: i32 = 0
+}
+
+@inline
+fn MxWordSorter.ordering(s: MxWordSorter, b: [u8]) -> i32 {
+    let c = b[0]
+    if c < 0x80 {
+        if is_upper(c) || is_lower(c) { s.alpha }
+        else if is_digit(c) { s.number }
+        else { s.sym }
+    } else {
+        if is_japanese_euc(b) { s.kana } else { s.sym }
+    }
+}
+
+impl SortCmp for MxWordSorter {
+    @overflow(wrap)
+    fn cmp(mut s: MxWordSorter, ai: u32, bi: u32) -> i32 {
+        s.scount += 1
+        let a = ai.to_u64()
+        let b = bi.to_u64()
+        let wa = s.entries[a].words.to_u64()
+        let wb = s.entries[b].words.to_u64()
+
+        let j: u64 = 0
+        while j < 3 {
+            if wa == j && wb != j { return -1 }
+            if wa != j && wb == j { return 1 }
+            if wa == j && wb == j { return 0 }
+
+            let d1 = s.arena.slice(s.entries[a].dic[j])
+            let d2 = s.arena.slice(s.entries[b].dic[j])
+            let prechar = false
+            let i: u64 = 0
+            loop {
+                let e1 = i >= d1.len
+                let e2 = i >= d2.len
+                if e1 && e2 { break }
+                if e1 { return -1 }
+                if e2 { return 1 }
+
+                let s1 = d1[i..]
+                let s2 = d2[i..]
+                if s.priority != 0 && i > 0 {
+                    let j1 = is_japanese_euc(s1)
+                    let j2 = is_japanese_euc(s2)
+                    if !prechar {
+                        if j1 && !j2 { return -1 }
+                        if j2 && !j1 { return 1 }
+                    } else {
+                        if j1 && !j2 { return 1 }
+                        if j2 && !j1 { return -1 }
+                    }
+                }
+
+                let o1 = s.ordering(s1)
+                let o2 = s.ordering(s2)
+                if o1 < o2 { return -1 }
+                if o1 > o2 { return 1 }
+
+                let n1 = is_digit(s1[0])
+                let n2 = is_digit(s2[0])
+                if !n1 && n2 { return -1 }
+                if !n2 && n1 { return 1 }
+
+                if d1[i] < d2[i] { return -1 }
+                if d1[i] > d2[i] { return 1 }
+
+                if d1[i] >= 0x80 && d2[i] >= 0x80 {
+                    prechar = true
+                    i += 1
+                    let c1: u8 = if i < d1.len { d1[i] } else { 0 }
+                    let c2: u8 = if i < d2.len { d2[i] } else { 0 }
+                    if c1 < c2 { return -1 }
+                    if c1 > c2 { return 1 }
+                } else {
+                    prechar = false
+                }
+                i += 1
+            }
+
+            // Compare raw `idx` bytes
+            let x1 = s.arena.slice(s.entries[a].idx[j])
+            let x2 = s.arena.slice(s.entries[b].idx[j])
+            let xc = cmp_bytes(x1, x2)
+            if xc != 0 { return xc }
+            j += 1
+        }
+        0
+    }
+}
+
+fn MxState.wsort(mut s: MxState) -> Vec<u32> {
+    let sym: i32 = 0
+    let number: i32 = 0
+    let alpha: i32 = 0
+    let kana: i32 = 0
+    let ord: i32 = 1
+    let co: [u8] = s.style.character_order
+    for c in co {
+        match c {
+            'S' | 's' => { sym = ord; ord += 1 }
+            'N' | 'n' => { number = ord; ord += 1 }
+            'E' | 'e' => { alpha = ord; ord += 1 }
+            'J' | 'j' => { kana = ord; ord += 1 }
+            _ => {
+                let ch = std.text.from_utf8_lossy([c])
+                s.verb_msg("\nWarning: Illegal input for character_order ($ch).")
+            }
+        }
+    }
+    if sym == 0 { sym = ord; ord += 1 }
+    if number == 0 { number = ord; ord += 1 }
+    if alpha == 0 { alpha = ord; ord += 1 }
+    if kana == 0 { kana = ord; ord += 1 }
+    s.sym_ord = sym
+    s.num_ord = number
+    s.alpha_ord = alpha
+    s.kana_ord = kana
+
+    let n = s.entries.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n { order.push(i.to_u32()); i += 1 }
+
+    let ws = MxWordSorter {
+        arena: move s.arena,
+        entries: move s.entries,
+        priority: s.style.priority,
+        sym,
+        number,
+        alpha,
+        kana,
+    }
+    qqsort(mut order.slice_mut(0, n), mut ws)
+    s.arena = move ws.arena
+    s.entries = move ws.entries
+    s.scount = ws.scount
+    order
+}
+
+/// Converts a single page segment according to `page_precedence[attr]` (`pnumconv` in `convert.c`).
+fn pnumconv(page: [u8], attr: i8, prec: [u8]) -> i32 {
+    if attr < 0 { return 0 }
+    let ai = attr.to_u64()
+    if ai >= prec.len || page.len == 0 { return 0 }
+    match prec[ai] {
+        'a' => (page[0].wrapping_sub('a').to_i8().to_i32() + 1)
+        'A' => (page[0].wrapping_sub('A').to_i8().to_i32() + 1)
+        'n' => c_atoi(page)
+        'r' | 'R' => {
+            let cc: i32 = 0
+            let i: u64 = 0
+            while i < page.len {
+                let c = page[i]
+                let prev: u8 = if i > 0 { page[i - 1] } else { 0 }
+                match c {
+                    'i' | 'I' => { if i == 0 { cc = 1 } else { cc += 1 } }
+                    'v' | 'V' => {
+                        if i == 0 { cc = 5 }
+                        else if prev == 'i' || prev == 'I' { cc += 3 }
+                        else if contains_byte("xXlLcCdDmM", prev) { cc += 5 }
+                    }
+                    'x' | 'X' => {
+                        if i == 0 { cc = 10 }
+                        else if prev == 'i' || prev == 'I' { cc += 8 }
+                        else if contains_byte("xXlLcCdDmM", prev) { cc += 10 }
+                    }
+                    'l' | 'L' => {
+                        if i == 0 { cc = 50 }
+                        else if prev == 'x' || prev == 'X' { cc += 30 }
+                        else if contains_byte("cCdDmM", prev) { cc += 50 }
+                    }
+                    'c' | 'C' => {
+                        if i == 0 { cc = 100 }
+                        else if prev == 'x' || prev == 'X' { cc += 80 }
+                        else if contains_byte("cCdDmM", prev) { cc += 100 }
+                    }
+                    'd' | 'D' => {
+                        if i == 0 { cc = 500 }
+                        else if prev == 'c' || prev == 'C' { cc += 300 }
+                        else if prev == 'm' || prev == 'M' { cc += 500 }
+                    }
+                    'm' | 'M' => {
+                        if i == 0 { cc = 1000 }
+                        else if prev == 'c' || prev == 'C' { cc += 800 }
+                        else if prev == 'm' || prev == 'M' { cc += 1000 }
+                    }
+                    _ => {}
+                }
+                i += 1
+            }
+            cc
+        }
+        _ => 0
+    }
+}
+
+struct MxPageSorter {
+    arena: Arena
+    pages: Vec<MxPage>
+    comp: Vec<u8>
+    prec: Vec<u8>
+    scount: i32 = 0
+}
+
+impl SortCmp for MxPageSorter {
+    @overflow(wrap)
+    fn cmp(mut s: MxPageSorter, ai: u32, bi: u32) -> i32 {
+        s.scount += 1
+        let p1 = s.pages[ai.to_u64()]
+        let p2 = s.pages[bi.to_u64()]
+        let s1 = s.arena.slice(p1.page)
+        let s2 = s.arena.slice(p2.page)
+        let e1 = s.arena.slice(p1.enc)
+        let e2 = s.arena.slice(p2.enc)
+        let e1_0: u8 = if e1.len > 0 { e1[0] } else { 0 }
+        let e2_0: u8 = if e2.len > 0 { e2[0] } else { 0 }
+
+        let cc: u64 = 0
+        let i: u64 = 0
+        while i < PAGEFIELD_MAX {
+            if p1.attr[i] < 0 && p2.attr[i] < 0 { return 0 }
+            if p1.attr[i] < 0 && p2.attr[i] >= 0 { return -1 }
+            if p2.attr[i] < 0 && p1.attr[i] >= 0 { return 1 }
+
+            if p1.attr[i] > p2.attr[i] { return 1 }
+            if p1.attr[i] < p2.attr[i] { return -1 }
+
+            let end1: Option<u64> = if cc <= s1.len { find_subslice(s1, cc, s.comp) } else { .None }
+            let seg1 = if cc <= s1.len { s1[cc..(end1 ?? s1.len)] } else { s1[s1.len..] }
+            let num1 = pnumconv(seg1, p1.attr[i], s.prec)
+
+            let end2: Option<u64> = if cc <= s2.len { find_subslice(s2, cc, s.comp) } else { .None }
+            let seg2 = if cc <= s2.len { s2[cc..(end2 ?? s2.len)] } else { s2[s2.len..] }
+            let num2 = pnumconv(seg2, p2.attr[i], s.prec)
+
+            if num1 > num2 { return 1 }
+            if num1 < num2 { return -1 }
+
+            if e1_0 == '(' || e2_0 == ')' { return -1 }
+            if e1_0 == ')' || e2_0 == '(' { return 1 }
+
+            if end2 is .Some(pos2) {
+                cc = pos2 + s.comp.len()
+            } else {
+                return 0
+            }
+            i += 1
+        }
+        0
+    }
+}
+
+fn MxState.pagesort(mut s: MxState, order: Vec<u32>) {
+    let ps = MxPageSorter {
+        arena: move s.arena,
+        pages: [],
+        comp: s.style.page_compositor.clone(),
+        prec: s.style.page_precedence.clone(),
+    }
+    let idx_buf: Vec<u32> = []
+    for ei in order {
+        let u = ei.to_u64()
+        let n = s.entries[u].pages.len()
+        if n <= 1 { continue }
+        ps.pages = s.entries[u].pages.clone()
+        idx_buf.clear()
+        let k: u64 = 0
+        while k < n { idx_buf.push(k.to_u32()); k += 1 }
+        qqsort(mut idx_buf.slice_mut(0, n), mut ps)
+        let sorted: Vec<MxPage> = Vec.with_capacity(n)
+        for pi in idx_buf { sorted.push(ps.pages[pi.to_u64()]) }
+        s.entries[u].pages = move sorted
+    }
+    s.arena = move ps.arena
+    s.scount = ps.scount
+}
+
+// =========================================================================
+// Last page reader from TeX `.log` (`pageread.c`)
+// =========================================================================
+
+fn read_lastpage(mut k: kpath.Kpse, first_idx: str) -> Result<i32, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let logf = replace_last_dot(first_idx, ".log")
+    let raw_opt: Option<Vec<u8>> = if may_read_name(mut k, logf) {
+        try { .Some(std.sys.Fs.read(logf)?) } catch { _ => .None }
+    } else { .None }
+    let .Some(raw) = raw_opt else { return .Err("No log file, $logf.") }
+    let d = normalize_crlf(raw)
+    let num: i32 = -1
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '[' {
+            i += 1
+            let start = i
+            if i < d.len() && d[i] == '-' { i += 1 }
+            while i < d.len() && is_digit(d[i]) { i += 1 }
+            if i > start { num = c_atoi(d[start..i]) }
+        } else {
+            i += 1
+        }
+    }
+    .Ok(num)
+}
+
+// =========================================================================
+// Output generator (`fwrite.c`)
+// =========================================================================
+
+fn pnumconv2(page: [u8], attr: [i8; 10], comp: [u8], prec: [u8]) -> i32 {
+    let pclen = comp.len
+    let j: u64 = 0
+    let k: u64 = 0
+    let cc: u64 = 0
+    while j < page.len {
+        if pclen > 0 && starts_at(page, j, comp) {
+            j += pclen
+            k = j
+            cc += 1
+            continue
+        }
+        j += 1
+    }
+    pnumconv(page[k..], attr[cc], prec)
+}
+
+fn chkcontinue(arena: Arena, pages: Vec<MxPage>, num: u64, comp: [u8], prec: [u8]) -> bool {
+    let p1 = pages[num]
+    let p2 = pages[num + 1]
+    let s1 = arena.slice(p1.page)
+    let s2 = arena.slice(p2.page)
+    let cc: u64 = 0
+    let i: u64 = 0
+    while i < PAGEFIELD_MAX {
+        if p1.attr[i] < 0 && p2.attr[i] < 0 { return true }
+        if p1.attr[i] != p2.attr[i] { return false }
+
+        let end1: Option<u64> = if cc <= s1.len { find_subslice(s1, cc, comp) } else { .None }
+        let seg1 = if cc <= s1.len { s1[cc..(end1 ?? s1.len)] } else { s1[s1.len..] }
+        let k1: u64 = if end1 is .Some(e) { e - cc } else { 0 }
+        let num1 = pnumconv(seg1, p1.attr[i], prec)
+
+        let end2: Option<u64> = if cc <= s2.len { find_subslice(s2, cc, comp) } else { .None }
+        let seg2 = if cc <= s2.len { s2[cc..(end2 ?? s2.len)] } else { s2[s2.len..] }
+        let k2: u64 = if end2 is .Some(e) { e - cc } else { 0 }
+        let num2 = pnumconv(seg2, p2.attr[i], prec)
+
+        if k1 > 0 || k2 > 0 {
+            if k1 != k2 || !slices_eq(seg1, seg2) { return false }
+            cc += k1 + comp.len
+            i += 1
+            continue
+        }
+        return num1 == num2 || num1 + 1 == num2
+    }
+    true
+}
+
+fn MxState.push_euc_char(mut s: MxState, mut out: Vec<u8>, a: u8, b: u8) {
+    if s.coder.inner == .Uptex {
+        let chr = (a.to_u32() << 8) | b.to_u32()
+        let u = if chr == 0xFFFF { 0xFFFD } else { s.coder.from_jis(chr & 0x7F7F) }
+        kanji.push_utf8(mut out, u)
+    } else {
+        out.push(a)
+        out.push(b)
+    }
+}
+
+fn MxState.indwrite(mut s: MxState, order: Vec<u32>, pagenum: i32, mut out: Vec<u8>) {
+    let datama: Vec<u8> = []
+    let atama_copy = s.atama.clone()
+    let _ = s.convert_kana(atama_copy, mut datama, true)
+    let datama_chars = datama.len() / 2
+
+    out.push_bytes(s.style.preamble)
+    if s.opts.fpage > 0 {
+        out.push_bytes(s.style.setpage_prefix)
+        push_i64(mut out, pagenum.to_i64())
+        out.push_bytes(s.style.setpage_suffix)
+    }
+
+    let symhead = s.style.symhead.clone()
+    if symhead.is_empty() {
+        if s.style.headings_flag > 0 { symhead = s.style.symhead_positive.clone() }
+        else if s.style.headings_flag < 0 { symhead = s.style.symhead_negative.clone() }
+    }
+    let numhead: Vec<u8> = if s.style.headings_flag > 0 {
+        s.style.numhead_positive.clone()
+    } else if s.style.headings_flag < 0 {
+        s.style.numhead_negative.clone()
+    } else { [] }
+
+    let lbuff: Vec<u8> = Vec.with_capacity(512)
+    let line_len: i32 = 0
+    let hpoint: u64 = 0
+
+    let i: u64 = 0
+    while i < order.len() {
+        let ei = order[i].to_u64()
+        let init = s.arena.slice(s.entries[ei].dic[0])
+        let init0: u8 = if init.len > 0 { init[0] } else { 0 }
+        let init1: u8 = if init.len > 1 { init[1] } else { 0 }
+        let is_alpha = is_upper(init0) || is_lower(init0)
+        let is_jp = is_japanese_euc(init)
+        let is_num = is_digit(init0)
+
+        if i == 0 {
+            if is_alpha {
+                if s.style.headings_flag > 0 {
+                    out.push_bytes(s.style.heading_prefix)
+                    out.push(init0)
+                    out.push_bytes(s.style.heading_suffix)
+                } else if s.style.headings_flag < 0 {
+                    out.push_bytes(s.style.heading_prefix)
+                    out.push(init0.wrapping_add(32))
+                    out.push_bytes(s.style.heading_suffix)
+                }
+                lbuff.clear()
+                lbuff.push_bytes(s.style.item_r[0])
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[0]))
+            } else if is_jp {
+                if s.style.headings_flag != 0 {
+                    out.push_bytes(s.style.heading_prefix)
+                    let j = hpoint
+                    while j < datama_chars {
+                        if init1 < datama[j * 2 + 1] {
+                            if j > 0 { s.push_euc_char(mut out, s.atama[(j - 1) * 2], s.atama[(j - 1) * 2 + 1]) }
+                            hpoint = j
+                            break
+                        }
+                        j += 1
+                    }
+                    if j == datama_chars && j > 0 {
+                        s.push_euc_char(mut out, s.atama[(j - 1) * 2], s.atama[(j - 1) * 2 + 1])
+                    }
+                    out.push_bytes(s.style.heading_suffix)
+                }
+                lbuff.clear()
+                lbuff.push_bytes(s.style.item_r[0])
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[0]))
+                hpoint = 0
+                while hpoint < datama_chars {
+                    if init1 < datama[hpoint * 2 + 1] { break }
+                    hpoint += 1
+                }
+            } else {
+                if s.style.headings_flag != 0 && s.style.symbol_flag == 2 && is_num {
+                    out.push_bytes(s.style.heading_prefix)
+                    out.push_bytes(numhead)
+                    out.push_bytes(s.style.heading_suffix)
+                }
+                if s.style.headings_flag != 0 && (s.style.symbol_flag == 1 || (s.style.symbol_flag == 2 && !is_num)) {
+                    out.push_bytes(s.style.heading_prefix)
+                    out.push_bytes(symhead)
+                    out.push_bytes(s.style.heading_suffix)
+                }
+                lbuff.clear()
+                lbuff.push_bytes(s.style.item_r[0])
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[0]))
+            }
+
+            let w = s.entries[ei].words
+            if w == 1 {
+                lbuff.push_bytes(s.style.delim_p[0])
+            } else if w == 2 {
+                lbuff.push_bytes(s.style.item_x[1])
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[1]))
+                lbuff.push_bytes(s.style.delim_p[1])
+            } else if w == 3 {
+                lbuff.push_bytes(s.style.item_x[1])
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[1]))
+                lbuff.push_bytes(s.style.item_x[2])
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[2]))
+                lbuff.push_bytes(s.style.delim_p[2])
+            }
+            s.printpage(ei, mut lbuff, mut line_len, mut out)
+        } else {
+            let pei = order[i - 1].to_u64()
+            let init_prev = s.arena.slice(s.entries[pei].dic[0])
+            let p0: u8 = if init_prev.len > 0 { init_prev[0] } else { 0 }
+            let prev_alpha = is_upper(p0) || is_lower(p0)
+            let prev_jp = is_japanese_euc(init_prev)
+            let prev_num = is_digit(p0)
+
+            if is_alpha {
+                if init0 != p0 {
+                    out.push_bytes(s.style.group_skip)
+                    if s.style.headings_flag > 0 {
+                        out.push_bytes(s.style.heading_prefix)
+                        out.push(init0)
+                        out.push_bytes(s.style.heading_suffix)
+                    } else if s.style.headings_flag < 0 {
+                        out.push_bytes(s.style.heading_prefix)
+                        out.push(init0.wrapping_add(32))
+                        out.push_bytes(s.style.heading_suffix)
+                    }
+                }
+            } else if is_jp {
+                let j = hpoint
+                while j < datama_chars {
+                    if init0 <= datama[j * 2] && init1 < datama[j * 2 + 1] { break }
+                    j += 1
+                }
+                if j != hpoint || j == 0 {
+                    hpoint = j
+                    out.push_bytes(s.style.group_skip)
+                    if s.style.headings_flag != 0 {
+                        out.push_bytes(s.style.heading_prefix)
+                        if j > 0 { s.push_euc_char(mut out, s.atama[(j - 1) * 2], s.atama[(j - 1) * 2 + 1]) }
+                        out.push_bytes(s.style.heading_suffix)
+                    }
+                }
+            } else {
+                if prev_alpha || prev_jp || (!prev_num && is_num) || (prev_num && !is_num) {
+                    if prev_alpha || prev_jp || s.style.symbol_flag == 2 {
+                        out.push_bytes(s.style.group_skip)
+                    }
+                    if s.style.headings_flag != 0 && s.style.symbol_flag == 2 && is_num {
+                        out.push_bytes(s.style.heading_prefix)
+                        out.push_bytes(numhead)
+                        out.push_bytes(s.style.heading_suffix)
+                    }
+                    if s.style.headings_flag != 0 && ((s.style.symbol_flag == 1 && (prev_alpha || prev_jp)) || (s.style.symbol_flag == 2 && !is_num)) {
+                        out.push_bytes(s.style.heading_prefix)
+                        out.push_bytes(symhead)
+                        out.push_bytes(s.style.heading_suffix)
+                    }
+                }
+            }
+
+            let w = s.entries[ei].words
+            let pw = s.entries[pei].words
+            if w == 1 {
+                lbuff.push_bytes(s.style.item_r[0])
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[0]))
+                lbuff.push_bytes(s.style.delim_p[0])
+            } else if w == 2 {
+                if !s.arena.eq(s.entries[pei].idx[0], s.entries[ei].idx[0]) || !s.arena.eq(s.entries[pei].dic[0], s.entries[ei].dic[0]) {
+                    lbuff.push_bytes(s.style.item_r[0])
+                    lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[0]))
+                    lbuff.push_bytes(s.style.item_x[1])
+                } else if pw == 1 {
+                    lbuff.push_bytes(s.style.item_u[1])
+                } else {
+                    lbuff.push_bytes(s.style.item_r[1])
+                }
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[1]))
+                lbuff.push_bytes(s.style.delim_p[1])
+            } else if w == 3 {
+                if !s.arena.eq(s.entries[pei].idx[0], s.entries[ei].idx[0]) || !s.arena.eq(s.entries[pei].dic[0], s.entries[ei].dic[0]) {
+                    lbuff.push_bytes(s.style.item_r[0])
+                    lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[0]))
+                    lbuff.push_bytes(s.style.item_x[1])
+                    lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[1]))
+                    lbuff.push_bytes(s.style.item_x[2])
+                } else if pw == 1 {
+                    lbuff.push_bytes(s.style.item_u[1])
+                    lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[1]))
+                    lbuff.push_bytes(s.style.item_x[2])
+                } else if !s.arena.eq(s.entries[pei].idx[1], s.entries[ei].idx[1]) || !s.arena.eq(s.entries[pei].dic[1], s.entries[ei].dic[1]) {
+                    lbuff.push_bytes(s.style.item_r[1])
+                    lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[1]))
+                    if pw == 2 { lbuff.push_bytes(s.style.item_u[2]) } else { lbuff.push_bytes(s.style.item_x[2]) }
+                } else {
+                    if pw == 2 { lbuff.push_bytes(s.style.item_u[2]) } else { lbuff.push_bytes(s.style.item_r[2]) }
+                }
+                lbuff.push_bytes(s.arena.slice(s.entries[ei].idx[2]))
+                lbuff.push_bytes(s.style.delim_p[2])
+            }
+            s.printpage(ei, mut lbuff, mut line_len, mut out)
+        }
+        i += 1
+    }
+    out.push_bytes(s.style.postamble)
+}
+
+fn crcheck(mut lbuff: Vec<u8>, mut out: Vec<u8>) {
+    if std.bytes.rfind_byte(lbuff, '\n') is .Some(pos) {
+        out.push_bytes(lbuff[..pos + 1])
+        let rem: Vec<u8> = Vec.with_capacity(lbuff.len() - pos - 1)
+        rem.push_bytes(lbuff[pos + 1..])
+        lbuff = move rem
+    }
+}
+
+fn MxState.linecheck(s: MxState, mut lbuff: Vec<u8>, mut tmpbuff: Vec<u8>, mut line_len: i32, mut out: Vec<u8>, force_same: bool) {
+    if line_len + tmpbuff.len().to_i32() > s.style.line_max && !force_same {
+        lbuff.push('\n')
+        out.push_bytes(lbuff)
+        lbuff.clear()
+        lbuff.push_bytes(s.style.indent_space)
+        lbuff.push_bytes(tmpbuff)
+        line_len = s.style.indent_length + tmpbuff.len().to_i32()
+        tmpbuff.clear()
+    } else {
+        lbuff.push_bytes(tmpbuff)
+        line_len += tmpbuff.len().to_i32()
+        tmpbuff.clear()
+    }
+}
+
+fn MxState.unmatched_warn(mut s: MxState, ei: u64, op_ch: u8, opening: bool, only_first: bool) {
+    let kind = if opening { "opening" } else { "closing" }
+    let ch = std.text.from_utf8_lossy([op_ch])
+    let msg: Vec<u8> = []
+    msg.push_str("Warning: Unmatched range $kind operator '$ch',")
+    if only_first {
+        msg.push_bytes(s.arena.slice(s.entries[ei].idx[0]))
+        msg.push('.')
+    } else {
+        let w = s.entries[ei].words.to_u64()
+        let k: u64 = 0
+        while k < w {
+            msg.push_bytes(s.arena.slice(s.entries[ei].idx[k]))
+            msg.push('.')
+            k += 1
+        }
+    }
+    msg.push('\n')
+    s.warn += 1
+    s.err_buf.push_bytes(msg)
+    if !s.log_to_stderr { s.log_buf.push_bytes(msg) }
+}
+
+fn MxState.printpage(mut s: MxState, ei: u64, mut lbuff: Vec<u8>, mut line_len: i32, mut out: Vec<u8>) {
+    crcheck(mut lbuff, mut out)
+    line_len = lbuff.len().to_i32()
+
+    let buff: Vec<u8> = []
+    let tmpbuff: Vec<u8> = []
+    let ropen = s.style.range_open
+    let rclose = s.style.range_close
+    let last_idx = s.entries[ei].pages.len() - 1
+
+    let j: u64 = 0
+    let jumped_print = false
+    while j < last_idx {
+        let cc = s.range_check(ei, j, mut lbuff, mut line_len, mut out)
+        if cc > j {
+            let epage = pnumconv2(s.arena.slice(s.entries[ei].pages[cc].page), s.entries[ei].pages[cc].attr, s.style.page_compositor, s.style.page_precedence)
+            let bpage = pnumconv2(s.arena.slice(s.entries[ei].pages[j].page), s.entries[ei].pages[j].attr, s.style.page_compositor, s.style.page_precedence)
+            let es = s.entries[ei].pages[j].enc
+            if es.len > 0 {
+                let c0 = s.arena.bytes[es.start.to_u64()]
+                if c0 == ropen || c0 == rclose {
+                    s.entries[ei].pages[j].enc = Span { start: es.start + 1, len: es.len - 1 }
+                }
+            }
+            let enc_sp = s.entries[ei].pages[j].enc
+            buff.clear()
+            if !enc_sp.is_empty() {
+                buff.push_bytes(s.style.encap_prefix)
+                buff.push_bytes(s.arena.slice(enc_sp))
+                buff.push_bytes(s.style.encap_infix)
+            }
+            buff.push_bytes(s.arena.slice(s.entries[ei].pages[j].page))
+            if !s.style.suffix_3p.is_empty() && epage - bpage == 2 {
+                buff.push_bytes(s.style.suffix_3p)
+            } else if !s.style.suffix_mp.is_empty() && epage - bpage >= 2 {
+                buff.push_bytes(s.style.suffix_mp)
+            } else if !s.style.suffix_2p.is_empty() && epage - bpage == 1 {
+                buff.push_bytes(s.style.suffix_2p)
+            } else if epage - bpage == 0 {
+                // single page range
+            } else {
+                buff.push_bytes(s.style.delim_r)
+                buff.push_bytes(s.arena.slice(s.entries[ei].pages[cc].page))
+            }
+            tmpbuff.push_bytes(buff)
+            buff.clear()
+            if !enc_sp.is_empty() {
+                tmpbuff.push_bytes(s.style.encap_suffix)
+            }
+            s.linecheck(mut lbuff, mut tmpbuff, mut line_len, mut out, false)
+            j = cc
+            if j == last_idx {
+                jumped_print = true
+                break
+            } else {
+                tmpbuff.push_bytes(s.style.delim_n)
+                s.linecheck(mut lbuff, mut tmpbuff, mut line_len, mut out, true)
+            }
+        } else if !s.entries[ei].pages[j].enc.is_empty() {
+            let es = s.entries[ei].pages[j].enc
+            if s.arena.bytes[es.start.to_u64()] == rclose {
+                s.unmatched_warn(ei, rclose, false, false)
+                s.entries[ei].pages[j].enc = Span { start: es.start + 1, len: es.len - 1 }
+            }
+            let enc_sp = s.entries[ei].pages[j].enc
+            if !enc_sp.is_empty() {
+                tmpbuff.push_bytes(s.style.encap_prefix)
+                tmpbuff.push_bytes(s.arena.slice(enc_sp))
+                tmpbuff.push_bytes(s.style.encap_infix)
+                tmpbuff.push_bytes(s.arena.slice(s.entries[ei].pages[j].page))
+                tmpbuff.push_bytes(s.style.encap_suffix)
+                tmpbuff.push_bytes(s.style.delim_n)
+                s.linecheck(mut lbuff, mut tmpbuff, mut line_len, mut out, false)
+            } else {
+                tmpbuff.push_bytes(s.arena.slice(s.entries[ei].pages[j].page))
+                tmpbuff.push_bytes(s.style.delim_n)
+                s.linecheck(mut lbuff, mut tmpbuff, mut line_len, mut out, false)
+            }
+        } else {
+            tmpbuff.push_bytes(s.arena.slice(s.entries[ei].pages[j].page))
+            tmpbuff.push_bytes(s.style.delim_n)
+            s.linecheck(mut lbuff, mut tmpbuff, mut line_len, mut out, false)
+        }
+        j += 1
+    }
+
+    if !jumped_print {
+        let es = s.entries[ei].pages[j].enc
+        if !es.is_empty() {
+            let c0 = s.arena.bytes[es.start.to_u64()]
+            if c0 == ropen {
+                s.unmatched_warn(ei, ropen, true, false)
+                s.entries[ei].pages[j].enc = Span { start: es.start + 1, len: es.len - 1 }
+            } else if c0 == rclose {
+                s.unmatched_warn(ei, rclose, false, false)
+                s.entries[ei].pages[j].enc = Span { start: es.start + 1, len: es.len - 1 }
+            }
+        }
+        let enc_sp = s.entries[ei].pages[j].enc
+        if !enc_sp.is_empty() {
+            tmpbuff.push_bytes(s.style.encap_prefix)
+            tmpbuff.push_bytes(s.arena.slice(enc_sp))
+            tmpbuff.push_bytes(s.style.encap_infix)
+            tmpbuff.push_bytes(s.arena.slice(s.entries[ei].pages[j].page))
+            tmpbuff.push_bytes(s.style.encap_suffix)
+        } else {
+            tmpbuff.push_bytes(s.arena.slice(s.entries[ei].pages[j].page))
+        }
+        s.linecheck(mut lbuff, mut tmpbuff, mut line_len, mut out, false)
+    }
+
+    out.push_bytes(lbuff)
+    out.push_bytes(s.style.delim_t)
+    lbuff.clear()
+}
+
+fn MxState.range_check(mut s: MxState, ei: u64, count: u64, mut lbuff: Vec<u8>, mut line_len: i32, mut out: Vec<u8>) -> u64 {
+    let npages = s.entries[ei].pages.len()
+    let ropen = s.style.range_open
+    let rclose = s.style.range_close
+    let forced = false
+    let tmpbuff: Vec<u8> = []
+
+    let i = count
+    while i < npages {
+        let es = s.entries[ei].pages[i].enc
+        if !es.is_empty() && s.arena.bytes[es.start.to_u64()] == rclose {
+            s.unmatched_warn(ei, rclose, false, true)
+            s.entries[ei].pages[i].enc = Span { start: es.start + 1, len: es.len - 1 }
+        }
+        let es2 = s.entries[ei].pages[i].enc
+        if !es2.is_empty() && s.arena.bytes[es2.start.to_u64()] == ropen {
+            let start = i
+            s.entries[ei].pages[i].enc = Span { start: es2.start + 1, len: es2.len - 1 }
+            let start_enc = s.entries[ei].pages[start].enc
+            let j = i
+            let closed = false
+            while j < npages {
+                let je = s.entries[ei].pages[j].enc
+                if !s.arena.eq(start_enc, je) {
+                    if !je.is_empty() && s.arena.bytes[je.start.to_u64()] == rclose {
+                        s.entries[ei].pages[j].enc = EMPTY_SPAN
+                        forced = true
+                        closed = true
+                        break
+                    } else if j != i && !je.is_empty() && s.arena.bytes[je.start.to_u64()] == ropen {
+                        s.unmatched_warn(ei, ropen, true, false)
+                        s.entries[ei].pages[j].enc = Span { start: je.start + 1, len: je.len - 1 }
+                    }
+                    let je_now = s.entries[ei].pages[j].enc
+                    if !je_now.is_empty() {
+                        tmpbuff.clear()
+                        tmpbuff.push_bytes(s.style.encap_prefix)
+                        tmpbuff.push_bytes(s.arena.slice(je_now))
+                        tmpbuff.push_bytes(s.style.encap_infix)
+                        tmpbuff.push_bytes(s.arena.slice(s.entries[ei].pages[j].page))
+                        tmpbuff.push_bytes(s.style.encap_suffix)
+                        tmpbuff.push_bytes(s.style.delim_n)
+                        s.linecheck(mut lbuff, mut tmpbuff, mut line_len, mut out, false)
+                    }
+                }
+                j += 1
+            }
+            if !closed {
+                s.unmatched_warn(ei, ropen, true, false)
+            }
+            i = j
+            continue
+        } else if s.opts.prange && i + 1 < npages {
+            let cont = chkcontinue(s.arena, s.entries[ei].pages, i, s.style.page_compositor, s.style.page_precedence)
+            let next_e = s.entries[ei].pages[i + 1].enc
+            let next_open = !next_e.is_empty() && s.arena.bytes[next_e.start.to_u64()] == ropen
+            if cont && (s.arena.eq(s.entries[ei].pages[i].enc, next_e) || next_open) {
+                i += 1
+                continue
+            } else {
+                i += 1
+                break
+            }
+        } else {
+            i += 1
+            break
+        }
+    }
+
+    let end_i = i - 1
+    let cc1 = pnumconv2(s.arena.slice(s.entries[ei].pages[end_i].page), s.entries[ei].pages[end_i].attr, s.style.page_compositor, s.style.page_precedence)
+    let cc2 = pnumconv2(s.arena.slice(s.entries[ei].pages[count].page), s.entries[ei].pages[count].attr, s.style.page_compositor, s.style.page_precedence)
+    if cc1 >= cc2 + 2 || (cc1 >= cc2 + 1 && !s.style.suffix_2p.is_empty()) || forced {
+        end_i
+    } else {
+        count
+    }
+}

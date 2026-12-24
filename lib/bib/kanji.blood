@@ -1,0 +1,467 @@
+/// Japanese encoding support for `upbibtex` and `pbibtex` (runtime-selected via `Job.coder`).
+namespace bib
+
+struct JpMode {
+    active: bool = false
+    coder: kanji.Coder
+    term_enc: kanji.Enc = .Utf8
+    auto_guess: bool = false
+    open_fds: u64 = 7 // bits 0, 1, 2 reserved for stdin, stdout, stderr
+    err: Vec<u8> = []
+}
+
+fn JpMode.off() -> JpMode {
+    JpMode { active: false, coder: kanji.Coder { up: false, file: .Utf8, inner: .Euc } }
+}
+
+fn JpMode.alloc_fd(mut jp: JpMode) -> u32 {
+    let fd: u32 = 3
+    while fd < 64 && ((jp.open_fds >> fd.to_u64()) & 1) != 0 { fd += 1 }
+    if fd < 64 { jp.open_fds |= 1u64 << fd.to_u64() }
+    fd
+}
+
+fn JpMode.free_fd(mut jp: JpMode, fd: u32) {
+    if fd >= 3 && fd < 64 { jp.open_fds &= 0xFFFFFFFFFFFFFFFFu64 ^ (1u64 << fd.to_u64()) }
+}
+
+fn jp_enc_word(e: kanji.Enc) -> str {
+    match e { .Jis => "jis", .Euc => "euc", .Sjis => "sjis", .Utf8 => "utf8", .Uptex => "uptex", .Unknown => "unknown" }
+}
+
+/// Fast check whether `raw` is already clean UTF-8 needing no ESC, BOM, combining-voice, or
+/// invalid-sequence rewriting when decoding UTF-8 into `.Uptex` internal encoding.
+@overflow(wrap)
+fn is_clean_utf8(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b < 0x80 {
+            if b == 0x1B { return false }
+            i += 1
+            continue
+        }
+        let n = kanji.utf8_len(b)
+        if n < 2 || i + n > raw.len { return false }
+        if n == 2 {
+            if (raw[i + 1] & 0xC0) != 0x80 { return false }
+        } else if n == 3 {
+            let b1 = raw[i + 1]
+            let b2 = raw[i + 2]
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+            if b == 0xEF && b1 == 0xBB && b2 == 0xBF { return false } // BOM / U+FEFF
+            if b == 0xE3 && b1 == 0x82 && (b2 == 0x99 || b2 == 0x9A) { return false } // combining voice mark
+        } else {
+            if (raw[i + 1] & 0xC0) != 0x80 || (raw[i + 2] & 0xC0) != 0x80 || (raw[i + 3] & 0xC0) != 0x80 { return false }
+            let u = ((b.to_u32() & 0x07) << 18) | ((raw[i + 1].to_u32() & 0x3F) << 12) | ((raw[i + 2].to_u32() & 0x3F) << 6) | (raw[i + 3].to_u32() & 0x3F)
+            if u >= 0x10FFFF { return false }
+        }
+        i += n
+    }
+    true
+}
+
+/// Decodes a file buffer into `jp.coder.inner`, optionally auto-guessing and logging to `jp.err`.
+fn JpMode.decode_file(mut jp: JpMode, move raw: Vec<u8>, fd: u32) -> Vec<u8> {
+    let enc = jp.coder.file
+    if jp.auto_guess {
+        let (g_enc, lbl, show) = jp_guess_enc(mut jp.coder, raw, jp.term_enc)
+        enc = g_enc
+        if show {
+            jp.err.push_str("(guessed encoding #$fd: $lbl = ${jp_enc_word(enc)})")
+        }
+    }
+    if enc == .Utf8 && jp.coder.inner == .Uptex && is_clean_utf8(raw) {
+        return raw
+    }
+    jp.coder.decode(raw, enc)
+}
+
+/// Encodes internal text to `to`, taking a zero-copy fast path for clean UTF-8 in `.Uptex` mode.
+fn JpMode.encode_fast(mut jp: JpMode, text: [u8], to: kanji.Enc) -> Vec<u8> {
+    if jp.coder.inner == .Uptex && to == .Utf8 {
+        // Check that all bytes are clean UTF-8 (no U+FFFF/U+10FFFF that push_utf8 turns into 0)
+        let ok = true
+        let i: u64 = 0
+        while i < text.len {
+            let b = text[i]
+            if b < 0x80 { i += 1; continue }
+            let n = kanji.utf8_len(b)
+            if n < 2 || i + n > text.len { ok = false; break }
+            if n == 3 && b == 0xEF && text[i + 1] == 0xBF && text[i + 2] == 0xBF { ok = false; break }
+            if n == 4 {
+                let u = ((b.to_u32() & 0x07) << 18) | ((text[i + 1].to_u32() & 0x3F) << 12) | ((text[i + 2].to_u32() & 0x3F) << 6) | (text[i + 3].to_u32() & 0x3F)
+                if u >= 0x10FFFF { ok = false; break }
+            }
+            let k: u64 = 1
+            while k < n { if (text[i + k] & 0xC0) != 0x80 { ok = false; break }; k += 1 }
+            if !ok { break }
+            i += n
+        }
+        if ok {
+            let out: Vec<u8> = Vec.with_capacity(text.len)
+            out.push_bytes(text)
+            return out
+        }
+    }
+    jp.coder.encode(text, to)
+}
+
+fn jp_term_enc(coder: kanji.Coder) -> kanji.Enc needs { std.sys.Env } {
+    let lang = std.sys.Env.var("LC_ALL")
+        ?? (std.sys.Env.var("LC_MESSAGES")
+        ?? (std.sys.Env.var("LANG")
+        ?? (std.sys.Env.var("LANGUAGE") ?? "")))
+    if lang.is_empty() { return coder.file }
+    coder.terminal(lang)
+}
+
+/// `multibytelen` from ptexenc: returns -1 on invalid UTF-8 lead bytes in upTeX mode.
+@inline fn jp_mb_len_raw(inner: kanji.Enc, b: u8) -> i32 {
+    if b < 0x80 { return 1 }
+    if inner == .Uptex {
+        if b < 0xC2 { return -1 }
+        if b < 0xE0 { return 2 }
+        if b < 0xF0 { return 3 }
+        if b < 0xF5 { return 4 }
+        return -1
+    }
+    2
+}
+
+/// Positive step length for scanning multibyte strings (at least 1).
+@inline fn jp_mb_step(inner: kanji.Enc, b: u8) -> u64 {
+    let n = jp_mb_len_raw(inner, b)
+    if n > 0 { n.to_u64() } else { 1 }
+}
+
+/// Builds `lex_class`, `ends_name`, and `char_width` tables for upTeX or EUC internal mode.
+fn jp_tables(inner: kanji.Enc) -> ([Class; 256], [bool; 256], [i64; 256]) {
+    let lex: [Class; 256] = [.Other; 256]
+    for i in 0u64..32 { lex[i] = .Illegal }
+    lex[127] = .Illegal
+    lex[9] = .White
+    lex[10] = .White
+    lex[13] = .White
+    lex[32] = .White
+    lex[45] = .Sep
+    lex[126] = .Sep
+    for i in 48u64..58 { lex[i] = .Digit }
+    for i in 65u64..91 { lex[i] = .Letter }
+    for i in 97u64..123 { lex[i] = .Letter }
+
+    let ends = ENDS_NAME
+    ends[27] = false // ESC is legal id char in JBibTeX
+
+    let w: [i64; 256] = [0; 256]
+    for i in 32u64..127 { w[i] = WIDTHS[i - 32].to_i64() }
+
+    if inner == .Uptex {
+        for i in 0x80u64..=0xBF { lex[i] = .Letter; w[i] = 257 }
+        lex[0xC0] = .Illegal; lex[0xC1] = .Illegal
+        ends[0xC0] = true; ends[0xC1] = true
+        for i in 0xC2u64..=0xDF { lex[i] = .Letter; w[i] = 771 }
+        for i in 0xE0u64..=0xEF { lex[i] = .Letter; w[i] = 514 }
+        for i in 0xF0u64..=0xF4 { lex[i] = .Letter; w[i] = 257 }
+        for i in 0xF5u64..=0xFF { lex[i] = .Illegal; ends[i] = true }
+    } else {
+        for i in 0x80u64..=0xA0 { lex[i] = .Illegal; ends[i] = true }
+        for i in 0xA1u64..=0xFE { lex[i] = .Letter; w[i] = 514 }
+        lex[0xFF] = .Illegal; ends[0xFF] = true
+        lex[0x1B] = .Letter
+        lex[0x8F] = .Letter; w[0x8F] = 0
+    }
+    (lex, ends, w)
+}
+
+/// Lowercases `t[from..to]`, including 2-byte UTF-8 Latin/Greek/Cyrillic letters in upTeX mode.
+fn jp_lower(mut t: Vec<u8>, from: u64, to: u64, inner: kanji.Enc) {
+    let i = from
+    while i < to {
+        let c = t[i]
+        if c >= 'A' && c <= 'Z' {
+            t[i] = c + 32
+        } else if inner == .Uptex && c >= 0xC3 && c <= 0xD4 && i + 1 < to {
+            let b1 = t[i + 1]
+            if (b1 & 0xC0) == 0x80 {
+                let ch = ((c.to_u32() & 0x1F) << 6) | (b1.to_u32() & 0x3F)
+                let out_ch: u32 = 0
+                if ((ch >= 0xC0 && ch <= 0xDE && ch != 0xD7) ||
+                    (ch >= 0x391 && ch <= 0x3AA && ch != 0x3A2) ||
+                    (ch >= 0x410 && ch <= 0x42F)) {
+                    out_ch = ch + 32
+                } else if ((ch >= 0x100 && ch <= 0x137 && (ch & 1) == 0) ||
+                           (ch >= 0x139 && ch <= 0x148 && (ch & 1) == 1) ||
+                           (ch >= 0x14A && ch <= 0x177 && (ch & 1) == 0) ||
+                           (ch >= 0x179 && ch <= 0x17E && (ch & 1) == 1) ||
+                           (ch >= 0x370 && ch <= 0x373 && (ch & 1) == 0) ||
+                           ch == 0x376 ||
+                           (ch >= 0x3D8 && ch <= 0x3EF && (ch & 1) == 0) ||
+                           ch == 0x3F7 || ch == 0x3FA ||
+                           (ch >= 0x460 && ch <= 0x481 && (ch & 1) == 0) ||
+                           (ch >= 0x48A && ch <= 0x4BF && (ch & 1) == 0) ||
+                           (ch >= 0x4C1 && ch <= 0x4CE && (ch & 1) == 1) ||
+                           (ch >= 0x4D0 && ch <= 0x52F && (ch & 1) == 0)) {
+                    out_ch = ch + 1
+                } else if ch == 0x178 {
+                    out_ch = 0xFF
+                } else if ch >= 0x400 && ch <= 0x40F {
+                    out_ch = ch + 0x50
+                } else if ch == 0x4C0 {
+                    out_ch = 0x4CF
+                }
+                if out_ch != 0 {
+                    t[i] = (0xC0 | (out_ch >> 6)).to_u8()
+                    t[i + 1] = (0x80 | (out_ch & 0x3F)).to_u8()
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Uppercases `t[from..to]`, including 2-byte UTF-8 Latin/Greek/Cyrillic letters in upTeX mode.
+fn jp_upper(mut t: Vec<u8>, from: u64, to: u64, inner: kanji.Enc) {
+    let i = from
+    while i < to {
+        let c = t[i]
+        if c >= 'a' && c <= 'z' {
+            t[i] = c - 32
+        } else if inner == .Uptex && c >= 0xC3 && c <= 0xD4 && i + 1 < to {
+            let b1 = t[i + 1]
+            if (b1 & 0xC0) == 0x80 {
+                let ch = ((c.to_u32() & 0x1F) << 6) | (b1.to_u32() & 0x3F)
+                if ch == 0xDF {
+                    t[i] = 'S'
+                    t[i + 1] = 'S'
+                } else {
+                    let out_ch: u32 = 0
+                    if ((ch >= 0xE0 && ch <= 0xFE && ch != 0xF7) ||
+                        (ch >= 0x3B1 && ch <= 0x3CA && ch != 0x3C2) ||
+                        (ch >= 0x430 && ch <= 0x44F)) {
+                        out_ch = ch - 32
+                    } else if ((ch >= 0x100 && ch <= 0x137 && (ch & 1) == 1) ||
+                               (ch >= 0x139 && ch <= 0x148 && (ch & 1) == 0) ||
+                               (ch >= 0x14A && ch <= 0x177 && (ch & 1) == 1) ||
+                               (ch >= 0x179 && ch <= 0x17E && (ch & 1) == 0) ||
+                               (ch >= 0x370 && ch <= 0x373 && (ch & 1) == 1) ||
+                               ch == 0x377 ||
+                               (ch >= 0x3D8 && ch <= 0x3EF && (ch & 1) == 1) ||
+                               ch == 0x3F8 || ch == 0x3FB ||
+                               (ch >= 0x460 && ch <= 0x481 && (ch & 1) == 1) ||
+                               (ch >= 0x48A && ch <= 0x4BF && (ch & 1) == 1) ||
+                               (ch >= 0x4C1 && ch <= 0x4CE && (ch & 1) == 0) ||
+                               (ch >= 0x4D0 && ch <= 0x52F && (ch & 1) == 1)) {
+                        out_ch = ch - 1
+                    } else if ch == 0xFF {
+                        out_ch = 0x178
+                    } else if ch >= 0x450 && ch <= 0x45F {
+                        out_ch = ch - 0x50
+                    } else if ch == 0x4CF {
+                        out_ch = 0x4C0
+                    }
+                    if out_ch != 0 {
+                        t[i] = (0xC0 | (out_ch >> 6)).to_u8()
+                        t[i + 1] = (0x80 | (out_ch & 0x3F)).to_u8()
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Exact `is_char_kanji_upbibtex` predicate from `upbibtex.ch` (in sync with upTeX-1.35 `kcatcodekey`).
+fn is_char_kanji_upbibtex(coder: kanji.Coder, c: u32) -> bool {
+    if coder.inner != .Uptex {
+        return coder.is_kanji(c)
+    }
+    // Hangul Jamo (0x25)
+    if c >= 0x1100 && c < 0x1200 { return true }
+    // CJK Radicals Supplement (0x68), Kangxi Radicals (0x69)
+    if c >= 0x2E80 && c < 0x2FF0 { return true }
+    // Hiragana (0x6C, excluding 0x3099/0x309A which map to 0x1F9) and Katakana (0x6D)
+    if c >= 0x3040 && c < 0x3100 { return c != 0x3099 && c != 0x309A }
+    // Bopomofo (0x6E), Hangul Compat Jamo (0x6F), Kanbun..CJK Strokes (0x70..0x72), Katakana Phonetic Ext (0x73)
+    if c >= 0x3100 && c < 0x3200 { return true }
+    // CJK Unified Ideographs Extension A (0x76)
+    if c >= 0x3400 && c < 0x4DC0 { return true }
+    // CJK Unified Ideographs (0x78)
+    if c >= 0x4E00 && c < 0xA000 { return true }
+    // Hangul Jamo Extended-A (0x88)
+    if c >= 0xA960 && c < 0xA980 { return true }
+    // Hangul Syllables (0x93), Hangul Jamo Extended-B (0x94)
+    if c >= 0xAC00 && c < 0xD800 { return true }
+    // CJK Compatibility Ideographs (0x99)
+    if c >= 0xF900 && c < 0xFB00 { return true }
+    // Fullwidth digit/latin (0x1FE) and Halfwidth katakana (0x1FF)
+    if (c >= 0xFF10 && c <= 0xFF19) || (c >= 0xFF21 && c <= 0xFF3A) || (c >= 0xFF41 && c <= 0xFF5A) { return true }
+    if (c >= 0xFF66 && c <= 0xFF6F) || (c >= 0xFF71 && c <= 0xFF9D) { return true }
+    // Kana Extended-B .. Small Kana Extension (0x11A..0x11D)
+    if c >= 0x1AFF0 && c < 0x1B170 { return true }
+    // CJK Unified Ideographs Extension B .. J (0x14C..0x156)
+    if c >= 0x20000 && c < 0x33480 { return true }
+    false
+}
+
+/// Checks if the character ending at `t[i]` is a Japanese sentence-ending punctuation mark (`add.period$`).
+fn jp_ends_sentence(coder: kanji.Coder, t: [u8], i: u64) -> bool {
+    if coder.inner == .Euc {
+        if i >= 1 {
+            let k = coder.char_at(t, i - 1, i + 1)
+            if k == 0xA1A3 || k == 0xA1A5 || k == 0xA1A9 || k == 0xA1AA {
+                if i < 2 || t[i - 2] != 0x8F { return true }
+            }
+        }
+        return false
+    }
+    if coder.inner == .Uptex && i >= 2 {
+        let k = coder.char_at(t, i - 2, i + 1)
+        return match k {
+            0x3002 | 0xFF0E | 0xFF1F | 0xFF01 | 0x2047 | 0x203C | 0x203D | 0x2048 | 0x2049 => true
+            _ => false
+        }
+    }
+    false
+}
+
+/// Exact port of `ptenc_guess_enc` for `upbibtex`/`pbibtex`.
+fn jp_guess_enc(mut coder: kanji.Coder, data: [u8], term_enc: kanji.Enc) -> (kanji.Enc, str, bool) {
+    if data.len >= 4 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF && data[3] >= 0x01 && data[3] <= 0x7E {
+        return (.Utf8, "", false)
+    }
+    let is_ascii = true
+    let lbyte: i32 = 0
+    let maybe_sjis = true
+    let maybe_euc = true
+    let maybe_utf8 = true
+    let maybe_iso = true
+    let pos_db: i32 = 0
+    let pos_utf8: i32 = 0
+    let len_utf8: i32 = 0
+    let ch_sjis: i32 = 0
+    let ch_euc: i32 = 0
+    let ch_utf8: i32 = 0
+    let ch_iso: i32 = 0
+    let cdb0: u8 = 0
+    let cu80: u8 = 0
+    let idx: u64 = 0
+    let early = ""
+    let hit_eof = false
+
+    loop {
+        let cm = (if maybe_sjis { 1i32 } else { 0 }) + (if maybe_euc { 1i32 } else { 0 }) + (if maybe_utf8 { 1i32 } else { 0 }) + (if maybe_iso { 1i32 } else { 0 })
+        if idx >= data.len { hit_eof = true; break }
+        let k0 = data[idx]
+        if !(cm > 1 || pos_db != 0 || pos_utf8 != 0 || lbyte < 320 || k0 == '\r') { break }
+        idx += 1
+        let ni = (if maybe_sjis { 1i32 } else { 0 }) + (if maybe_euc { 1i32 } else { 0 }) + (if maybe_utf8 { 1i32 } else { 0 })
+        if maybe_iso && ni == 1 && pos_db == 0 && pos_utf8 == 0 && ch_iso >= 2000 && k0 != '\r' { break }
+        lbyte += 1
+        if k0 == 0x1B {
+            if idx >= data.len { hit_eof = true; break }
+            let k1 = data[idx]; idx += 1
+            if k1 == '$' {
+                if idx >= data.len { hit_eof = true; break }
+                let k2 = data[idx]; idx += 1
+                if k2 == '@' || k2 == 'B' { early = "ISO-2022-JP"; break }
+                if k2 > 0x7F { early = "BINARY"; break }
+                continue
+            }
+            if k1 > 0x7F { early = "BINARY"; break }
+            continue
+        }
+        if k0 == 0 { early = "BINARY"; break }
+        if k0 < 0x80 {
+            if pos_utf8 > 0 { maybe_utf8 = false; pos_utf8 = 0 }
+            if pos_db == 1 {
+                maybe_euc = false; pos_db = 0
+                if maybe_sjis && jp_sjis_ok(mut coder, (cdb0.to_u32() << 8) | k0.to_u32()) { ch_sjis += 1; continue }
+                maybe_sjis = false
+            }
+            if is_ascii && lbyte > 10000 { early = "ASCII"; break }
+            continue
+        }
+        if k0 < 0xA0 { maybe_iso = false } else { ch_iso += 1 }
+        is_ascii = false
+        if pos_db == 0 {
+            cdb0 = k0; pos_db = 1
+        } else if pos_db == 1 && (maybe_sjis || maybe_euc) {
+            let pair = (cdb0.to_u32() << 8) | k0.to_u32()
+            if maybe_sjis { if jp_sjis_ok(mut coder, pair) { ch_sjis += 1 } else { maybe_sjis = false } }
+            if maybe_euc { if jp_euc_ok(mut coder, pair) { ch_euc += 1 } else { maybe_euc = false } }
+            pos_db = 0
+        }
+        if pos_utf8 == 0 {
+            let ul = kanji.utf8_len(k0).to_i32()
+            if ul < 2 { maybe_utf8 = false; pos_utf8 = 0; continue }
+            len_utf8 = ul; cu80 = k0; pos_utf8 = 1
+        } else if pos_utf8 > 0 && maybe_utf8 {
+            if k0 > 0xBF { maybe_utf8 = false; pos_utf8 = 0; continue }
+            if pos_utf8 == 1 && ((cu80 == 0xE0 && k0 < 0xA0) || (cu80 == 0xED && k0 > 0x9F) || (cu80 == 0xF0 && k0 < 0x90) || (cu80 == 0xF4 && k0 > 0x8F)) {
+                maybe_utf8 = false; pos_utf8 = 0; continue
+            }
+            pos_utf8 += 1
+            if pos_utf8 == len_utf8 { ch_utf8 += 1; len_utf8 = 0; pos_utf8 = 0; cu80 = 0 }
+        }
+    }
+
+    if !early.is_empty() {
+        let enc: kanji.Enc = match early { "ISO-2022-JP" | "BINARY" => .Jis, _ => coder.file }
+        return (enc, early, true)
+    }
+    if hit_eof {
+        if pos_db != 0 { maybe_sjis = false; maybe_euc = false }
+        if pos_utf8 != 0 { maybe_utf8 = false }
+    }
+    if maybe_iso && ((maybe_sjis && ch_sjis >= 16 && ch_sjis * 13 <= ch_iso * 10) ||
+                     (maybe_euc && ch_euc >= 8 && ch_euc * 2 == ch_iso) ||
+                     (maybe_utf8 && ch_utf8 >= 8 && ch_utf8 * 2 <= ch_iso)) {
+        maybe_iso = false
+    }
+    if is_ascii { return (coder.file, "ASCII", true) }
+    let total = (if maybe_sjis { 1i32 } else { 0 }) + (if maybe_euc { 1i32 } else { 0 }) + (if maybe_utf8 { 1i32 } else { 0 }) + (if maybe_iso { 1i32 } else { 0 })
+    if total > 1 {
+        let ge: kanji.Enc = .Unknown
+        let lbl = "AMBIGUOUS("
+        let first = true
+        if maybe_sjis { lbl.push("s"); first = false; if coder.file == .Sjis { ge = .Sjis } }
+        if maybe_euc { lbl.push(if first { "e" } else { ",e" }); first = false; if coder.file == .Euc { ge = .Euc } }
+        if maybe_utf8 { lbl.push(if first { "u" } else { ",u" }); first = false; if coder.file == .Utf8 { ge = .Utf8 } }
+        if maybe_iso { lbl.push(",i") }
+        lbl.push(")")
+        let ni = (if maybe_sjis { 1i32 } else { 0 }) + (if maybe_euc { 1i32 } else { 0 }) + (if maybe_utf8 { 1i32 } else { 0 })
+        if maybe_iso && ni == 1 {
+            if maybe_sjis { ge = .Sjis }
+            if maybe_euc { ge = .Euc }
+            if maybe_utf8 { ge = .Utf8 }
+        }
+        if ge == .Unknown { ge = term_enc }
+        return (ge, lbl, true)
+    }
+    if maybe_sjis { return (.Sjis, "Shift_JIS", true) }
+    if maybe_euc { return (.Euc, "EUC-JP", true) }
+    if maybe_utf8 { return (.Utf8, "UTF-8", true) }
+    if maybe_iso { return (.Jis, "ISO-8859", true) }
+    (.Jis, "BINARY", true)
+}
+
+fn jp_sjis_ok(mut coder: kanji.Coder, pair: u32) -> bool {
+    let hi = pair >> 8; let lo = pair & 0xFF
+    if !kanji.sjis_lead(hi) || !kanji.sjis_tail(lo) { return false }
+    let row = (hi - (if hi >= 0xA0 { 0xC1 } else { 0x81 })) * 2 + 0x21
+    let jis = if lo >= 0x9F { ((row + 1) << 8) | (lo - 0x7E) } else { (row << 8) | (lo - (if lo <= 0x7E { 0x1F } else { 0x20 })) }
+    let saved = coder.inner; coder.inner = .Uptex
+    let u = coder.from_jis(jis)
+    coder.inner = saved
+    u != 0
+}
+
+fn jp_euc_ok(mut coder: kanji.Coder, pair: u32) -> bool {
+    let hi = pair >> 8; let lo = pair & 0xFF
+    if !kanji.euc_byte(hi) || !kanji.euc_byte(lo) { return false }
+    let saved = coder.inner; coder.inner = .Uptex
+    let u = coder.from_jis(pair & 0x7F7F)
+    coder.inner = saved
+    u != 0
+}

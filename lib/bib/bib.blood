@@ -30,6 +30,11 @@ struct Run {
     tell: Tell
     pool: Pool
     sizes: Sizes
+    /// Japanese encoding state (`jp.active == false` for plain `bibtex`).
+    jp: JpMode
+    lex: [Class; 256]
+    ends_name: [bool; 256]
+    widths: [i64; 256]
     /// How many entries must refer to one before it is included by itself.
     min_refs: i64
 
@@ -38,6 +43,8 @@ struct Run {
     aux_names: Vec<u32>
     bib_names: Vec<u32>
     bibs: Vec<Vec<u8>>
+    bib_fds: Vec<u32>
+    style_fd: u32 = 0
     /// The database being read, and whether that is at a command.
     bib: u64 = 0
     lines: Lines
@@ -83,7 +90,7 @@ struct Run {
     /// The citation the command runs for.
     entry: Option<u64> = .None
     level: i64 = 0
-    counts: [i64; 37]
+    counts: [i64; 38]
     /// The string being worked on.
     ex: Vec<u8>
     names: NameParts
@@ -99,36 +106,94 @@ pub struct Job {
     pub file: str
     pub terse: bool = false
     pub min_refs: i64 = 2
+    /// Set for `upbibtex`/`pbibtex`; leave `.None` for standard 8-bit `bibtex`.
+    pub coder: Option<kanji.Coder> = .None
+    /// 0 = off, 1 = on, 2 = read `guess_input_kanji_encoding` from kpathsea.
+    pub guess_enc: i32 = 2
 }
 
-/// Runs BibTeX and returns its exit status.
+fn default_widths() -> [i64; 256] {
+    let w: [i64; 256] = [0; 256]
+    for i in 32u64..127 { w[i] = WIDTHS[i - 32].to_i64() }
+    w
+}
+
+/// Runs BibTeX (or upBibTeX/pBibTeX when `job.coder` is `.Some`) and returns its exit status.
 pub fn run(mut k: kpath.Kpse, job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let text_limit = at_least(mut k, "ent_str_size", 100)
     let global_limit = at_least(mut k, "glob_str_size", 1000)
     let max_strings = at_least(mut k, "max_strings", 4000)
     let max_line = at_least(mut k, "max_print_line", 60)
     let base = if job.file.ends_with(".aux") { job.file[..job.file.len() - 4].clone() } else { job.file.clone() }
-    let .Some(top) = open_plain("$base.aux") else { return no_file("$base.aux") }
+
+    let jp = JpMode.off()
+    let lex = CLASS
+    let ends_name = ENDS_NAME
+    let widths = default_widths()
+    if job.coder is .Some(c_in) {
+        let c = c_in.clone()
+        c.need_file()
+        let term_enc = jp_term_enc(c)
+        let auto_guess = false
+        if job.guess_enc == 1 { auto_guess = true }
+        else if job.guess_enc == 2 {
+            if k.value("guess_input_kanji_encoding") is .Some(v) {
+                if v.starts_with("1") || v.starts_with("y") || v.starts_with("t") { auto_guess = true }
+            }
+        }
+        let (jlex, jends, jw) = jp_tables(c.inner)
+        lex = jlex
+        ends_name = jends
+        widths = jw
+        jp = JpMode { active: true, coder: move c, term_enc, auto_guess }
+    }
+
+    let .Some(top_raw) = open_plain("$base.aux") else { return no_file("$base.aux") }
+    let top_fd: u32 = if jp.active { jp.alloc_fd() } else { 0 }
     let .Some(log_path) = create(mut k, "$base.blg") else { return no_file("$base.blg") }
+    if jp.active { let _ = jp.alloc_fd() }
     let .Some(bbl_path) = create(mut k, "$base.bbl") else { return no_file("$base.bbl") }
+    if jp.active { let _ = jp.alloc_fd() }
+    let top = if jp.active { jp.decode_file(move top_raw, top_fd) } else { move top_raw }
+
     let hash_size = std.num.max(max_strings, 5000)
+    let is_jp = jp.active
     let r = Run {
-        tell: Tell { out: [], log: [], log_path }
+        tell: Tell { out: [], log: [], log_path, jp: is_jp }
         pool: Pool.new(max_strings, hash_size)
         sizes: Sizes {}
+        jp: move jp
+        lex, ends_name, widths
         min_refs: job.min_refs
         src: Source { text: [] }
-        aux_names: [], bib_names: [], bibs: [], lines: Lines { long: [] }
+        aux_names: [], bib_names: [], bibs: [], bib_fds: [], lines: Lines { long: [] }
         cites: [], wanted: [], fields: [], ints: [], texts: [], text_bytes: [], globals: [], order: [], preambles: []
-        code: [], stack: [], counts: [0; 37], ex: [], line: [], bbl: []
+        code: [], stack: [], counts: [0; 38], ex: [], line: [], bbl: []
         names: NameParts { text: [], tokens: [], seps: [] }
         max_line, text_limit, global_limit
     }
-    r.go(mut k, move top, base, job.terse, hash_size) catch { _ => {} }
-    append(bbl_path, r.bbl)
+    r.go(mut k, move top, top_fd, base, job.terse, hash_size) catch { _ => {} }
+    if r.jp.active {
+        let enc_bbl = r.jp.encode_fast(r.bbl, r.jp.coder.file)
+        append(bbl_path, enc_bbl)
+    } else {
+        append(bbl_path, r.bbl)
+    }
     r.finish()
-    r.tell.flush()
+    r.flush_all()
     match r.tell.history { .Failed => 2, .Fatal => 3, _ => 0 }
+}
+
+fn Run.flush_all(mut r: Run) needs { std.sys.Fs, std.sys.Stdio } {
+    if r.jp.active {
+        if !r.jp.err.is_empty() {
+            std.sys.Stdio.write_err_bytes(r.jp.err) catch { _ => {} }
+            r.jp.err.clear()
+        }
+        r.tell.flush_encoded(mut r.jp.coder, r.jp.term_enc)
+    } else {
+        r.tell.flush()
+    }
 }
 
 fn at_least(mut k: kpath.Kpse, name: str, least: u64) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
@@ -166,19 +231,27 @@ fn emptied(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-fn Run.go(mut r: Run, mut k: kpath.Kpse, move top: Vec<u8>, base: str, terse: bool, hash_size: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
+fn Run.go(mut r: Run, mut k: kpath.Kpse, move top: Vec<u8>, top_fd: u32, base: str, terse: bool, hash_size: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Stop } {
     r.predefine()?
     let _ = r.pool.add(mut r.tell, base, .Text)?
     r.aux_names.push(r.pool.text(r.pool.add(mut r.tell, "$base.aux", .AuxFile)?.0))
-    r.progress(terse, BANNER)
+    if r.jp.active {
+        r.progress(terse, "This is upBibTeX, Version 0.99e-j0.36-u2.02 (${r.jp.coder.label()}) (TeX Live 2026)\n")
+    } else {
+        r.progress(terse, BANNER)
+    }
     r.tell.note("Capacity: max_strings=${r.pool.max_strings}, hash_size=$hash_size, hash_prime=${prime_from(hash_size / 20 * 17)}\n")
     r.progress(terse, "The top-level auxiliary file: $base.aux\n")
-    r.read_aux(mut k, move top, base, terse)?
+    r.read_aux(mut k, move top, top_fd, base, terse)?
     if r.style == 0 { return }
+    if r.jp.active {
+        let raw_style = std.mem.replace(mut r.src.text, [])
+        r.src.text = r.jp.decode_file(move raw_style, r.style_fd)
+    }
     loop {
         if !r.next_word() { break }
         r.style_command(terse) catch { Stop.Skip => {}, Stop.Done => break, _ => ? }
-        if r.tell.log.len() > HELD { r.tell.flush() }
+        if r.tell.log.len() > HELD { r.flush_all() }
     }
 }
 
@@ -201,10 +274,11 @@ fn Run.finish(mut r: Run) {
     let t = "            "
     let n = r.cited
     r.tell.note("You've used $n ${if n == 1 { "entry" } else { "entries" }},\n$t${r.code.len()} wiz_defined-function locations,\n")
+    let n_bi: u64 = if r.jp.active { 38 } else { 37 }
     let calls: i64 = 0
-    for c in r.counts { calls += c }
+    for i in 0u64..n_bi { calls += r.counts[i] }
     r.tell.note("$t${r.pool.next} strings with ${r.pool.end} characters,\nand the built_in function-call counts, $calls in all, are:\n")
-    for i in 0u64..37 { r.tell.note("${BUILT_INS[i].0} -- ${r.counts[i]}\n") }
+    for i in 0u64..n_bi { r.tell.note("${BUILT_INS[i].0} -- ${r.counts[i]}\n") }
     let n = r.tell.count
     match r.tell.history {
         .Clean => {}
@@ -217,3 +291,13 @@ fn Run.finish(mut r: Run) {
 fn Run.say_string(mut r: Run, s: u32) { r.tell.say(r.pool.view(s)) }
 
 fn Run.say_word(mut r: Run) { r.tell.say(r.src.word()) }
+
+@inline fn Run.jp_inner(r: Run) -> Option<kanji.Enc> {
+    if r.jp.active { .Some(r.jp.coder.inner) } else { .None }
+}
+
+@inline fn Run.is_letter(r: Run, c: u8) -> bool { r.lex[c.to_u64()] is .Letter }
+
+fn Run.lower_buf(r: Run, mut buf: Vec<u8>, from: u64, to: u64) {
+    if r.jp.active { jp_lower(mut buf, from, to, r.jp.coder.inner) } else { lower(mut buf, from, to) }
+}
