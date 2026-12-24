@@ -1,0 +1,429 @@
+namespace dvipdf
+
+@derive(Copy) enum Step { Move(Point), Line(Point), Curve(Point, Point, Point), Early(Point, Point), Late(Point, Point), Close }
+
+/// How a path is painted or used for clipping: the operator without its rule.
+@derive(Copy, Eq) pub enum Fill { Nonzero, EvenOdd }
+
+/// What `q` saves and `Q` brings back.
+struct State {
+    at: Point = Point {},
+    matrix: Matrix = Matrix {},
+    width: f64 = 1.0,
+    cap: i64 = 0,
+    join: i64 = 0,
+    miter: f64 = 10.0,
+    path: Vec<Step> = [],
+    /// The extended graphics state in force, if one was ever set.
+    look: Option<pdfobj.Dict> = .None,
+}
+
+/// An extended graphics state that a special pushed, and all that holds with it.
+struct Look { own: pdfobj.Dict, all: pdfobj.Dict }
+
+/// The content that is being written, for a page or a form, and the resources it uses.
+pub struct Canvas { pub ink: Vec<u8> = [], pub uses: pdfobj.Obj = pdfobj.Obj { at: 0 } }
+
+@derive(Copy, Eq) enum Mode { Graphics, Text, Chars }
+
+/// Writes page content.
+pub struct Device {
+    pub page: Canvas = Canvas {},
+    /// Number of the current page, for messages.
+    pub number: u64 = 1,
+    pub states: Vec<State> = [State {}],
+    looks: Vec<Look> = [],
+    look_count: u64 = 0,
+    /// Stroke and fill colors.
+    colors: Vec<(Color, Color)>,
+    pub colored: bool = true,
+    pub upright: bool = true,
+    /// Points in one DVI unit.
+    pub unit: f64,
+    pub places: u64,
+    least: i64,
+    mode: Mode = .Graphics,
+    text: TextState = TextState {},
+    pub fonts: Vec<DevFont> = [],
+}
+
+/// A finer number of decimals, as far as they go.
+fn finer(places: u64, more: u64) -> u64 { if places + more > 8 { 8 } else { places + more } }
+
+pub fn Device.new(unit: f64, places: i64, plain: bool) -> Device needs { pdfobj.Tell } {
+    if places < 0 || places > 8 { pdfobj.Tell.warn("Number of decimal digits out of range [0-8].") }
+    let places = if places < 0 { 0u64 } else if places > 8 { 8 } else { places.to_u64() }
+    let ten: f64 = 1.0
+    for _ in 0..places { ten *= 10.0 }
+    Device { unit, places, least: std.f64.floor(1.0 / (ten * unit) + 0.5).to_i64().abs(), colored: !plain, colors: [(Color {}, Color {})] }
+}
+
+pub fn Device.put(mut d: Device, s: str) { d.page.ink.push_str(s) }
+fn Device.num(mut d: Device, x: f64) { d.page.ink.push(' '); pdfobj.push_number(mut d.page.ink, x, d.places) }
+fn Device.point(mut d: Device, p: Point) { d.num(p.x); d.num(p.y) }
+
+fn Device.matrix(mut d: Device, m: Matrix) {
+    let turn = finer(d.places, 2)
+    let shift = if d.places < 2 { 2 } else { d.places }
+    for x in [m.a, m.b, m.c, m.d] { d.page.ink.push(' '); pdfobj.push_number(mut d.page.ink, x, turn) }
+    for x in [m.e, m.f] { d.page.ink.push(' '); pdfobj.push_number(mut d.page.ink, x, shift) }
+}
+
+fn Device.top(d: Device) -> u64 { d.states.len() - 1 }
+pub fn Device.at(d: Device) -> Point { d.states[d.top()].at }
+pub fn Device.ctm(d: Device) -> Matrix { d.states[d.top()].matrix }
+pub fn Device.depth(d: Device) -> u64 { d.states.len() - 1 }
+
+/// Puts a resource into the current page or form.
+pub fn Device.use(mut d: Device, mut out: pdfobj.Out, kind: [u8], name: [u8], move v: pdfobj.Value) needs { pdfobj.Tell } {
+    let page = d.page.uses
+    if out.value(page).get(kind) is .None { out.put(page, kind, .Dict(pdfobj.Dict {})) }
+    // the user can give a reference here
+    let far: Option<pdfobj.Obj> = if out.value(page).get(kind) is .Some(w) { out.target(w) } else { .None }
+    let had: Option<pdfobj.Value> = if far is .Some(x) { pdfobj.own(out.value(x).get(name)) } else if out.value(page).get(kind) is .Some(w) { pdfobj.own(w.get(name)) } else { .None }
+    if had is .Some(old) {
+        if !out.alike(old, v) {
+            pdfobj.Tell.warn("Possibly two different resource using the same name... (page: ${d.number}, category: ${text_of(kind)}, name: ${text_of(name)}).")
+            pdfobj.Tell.warn("Ignoring...")
+        }
+        return
+    }
+    if far is .Some(x) { out.put(x, name, v) } else { out.put_under(page, kind, name, v) }
+}
+
+pub fn Device.save(mut d: Device) {
+    let s = d.states[d.top()].clone()
+    d.states.push(s)
+    d.put(" q")
+}
+
+pub fn Device.restore(mut d: Device) -> bool needs { pdfobj.Tell } {
+    if !d.leave() { return false }
+    d.put(" Q")
+    d.forget_fonts(false)
+    true
+}
+
+/// Starts a fresh state that nothing in the content shows.
+fn Device.enter(mut d: Device) { d.states.push(State {}) }
+
+fn Device.leave(mut d: Device) -> bool needs { pdfobj.Tell } {
+    if d.states.len() <= 1 { pdfobj.Tell.warn("Too many grestores."); return false }
+    d.states.truncate(d.states.len() - 1)
+    true
+}
+
+pub fn Device.restore_to(mut d: Device, depth: u64) needs { pdfobj.Tell } {
+    if d.states.len() > depth + 1 { pdfobj.Tell.warn("Closing pending transformations at end of page/XObject.") }
+    while d.states.len() > depth + 1 { d.put(" Q"); d.states.truncate(d.states.len() - 1) }
+    d.forget_fonts(false)
+}
+
+/// Whether the matrix can be undone; says so if it can't.
+fn usable(m: Matrix) -> bool needs { pdfobj.Tell } {
+    if m.det().abs() >= TINY { return true }
+    pdfobj.Tell.warn("Transformation matrix not invertible.")
+    pdfobj.Tell.warn("--- M = [${show(m.a)} ${show(m.b)} ${show(m.c)} ${show(m.d)} ${show(m.e)} ${show(m.f)}]")
+    false
+}
+
+pub fn Device.concat(mut d: Device, m: Matrix) -> bool needs { pdfobj.Tell } {
+    if !usable(m) { return false }
+    let t = d.top()
+    if (m.a - 1.0).abs() > TINY || m.b.abs() > TINY || m.c.abs() > TINY || (m.d - 1.0).abs() > TINY || m.e.abs() > TINY || m.f.abs() > TINY {
+        d.matrix(m)
+        d.put(" cm")
+        d.states[t].matrix = d.states[t].matrix.after(m)
+    }
+    let back = m.inverse() ?? return true
+    for i in 0..d.states[t].path.len() {
+        d.states[t].path[i] = match d.states[t].path[i] {
+            .Move(p) => .Move(back.apply(p)),
+            .Line(p) => .Line(back.apply(p)),
+            .Curve(p, q, r) => .Curve(back.apply(p), back.apply(q), back.apply(r)),
+            .Early(p, q) => .Early(back.apply(p), back.apply(q)),
+            .Late(p, q) => .Late(back.apply(p), back.apply(q)),
+            .Close => .Close,
+        }
+    }
+    d.states[t].at = back.apply(d.states[t].at)
+    true
+}
+
+pub fn Device.set_width(mut d: Device, x: f64) { let t = d.top(); if d.states[t].width != x { d.num(x); d.put(" w"); d.states[t].width = x } }
+pub fn Device.set_miter(mut d: Device, x: f64) { let t = d.top(); if d.states[t].miter != x { d.num(x); d.put(" M"); d.states[t].miter = x } }
+pub fn Device.set_cap(mut d: Device, n: i64) { let t = d.top(); if d.states[t].cap != n { d.put(" $n J"); d.states[t].cap = n } }
+pub fn Device.set_join(mut d: Device, n: i64) { let t = d.top(); if d.states[t].join != n { d.put(" $n j"); d.states[t].join = n } }
+
+pub fn Device.set_dash(mut d: Device, pattern: [f64], offset: f64) {
+    d.put(" [")
+    for x in pattern { d.num(x) }
+    d.put("] ")
+    pdfobj.push_number(mut d.page.ink, offset, d.places)
+    d.put(" d")
+}
+
+pub fn Device.move_to(mut d: Device, x: f64, y: f64) {
+    let t = d.top()
+    let p = Point { x, y }
+    let n = d.states[t].path.len()
+    if n > 0 && d.states[t].path[n - 1] is .Move(_) { d.states[t].path[n - 1] = .Move(p) } else { d.states[t].path.push(.Move(p)) }
+    d.states[t].at = p
+}
+
+/// Makes the path end at the current point, before something is added there.
+fn Device.join_path(mut d: Device) {
+    let t = d.top()
+    let at = d.states[t].at
+    let n = d.states[t].path.len()
+    if n == 0 { d.states[t].path.push(.Move(at)); return }
+    let end: Option<Point> = match d.states[t].path[n - 1] {
+        .Move(_) => { d.states[t].path[n - 1] = .Move(at); return }
+        .Line(p) => .Some(p),
+        .Curve(_, _, p) => .Some(p),
+        .Early(_, p) => .Some(p),
+        .Late(_, p) => .Some(p),
+        .Close => .None,
+    }
+    if end is .Some(p) && near(p, at) { return }
+    d.states[t].path.push(.Move(at))
+}
+
+pub fn Device.line_to(mut d: Device, x: f64, y: f64) {
+    d.join_path()
+    let t = d.top()
+    d.states[t].path.push(.Line(Point { x, y }))
+    d.states[t].at = Point { x, y }
+}
+
+pub fn Device.curve_to(mut d: Device, p: Point, q: Point, r: Point) {
+    d.join_path()
+    let t = d.top()
+    let step = if near(d.states[t].at, p) { Step.Early(q, r) } else if near(q, r) { Step.Late(p, q) } else { Step.Curve(p, q, r) }
+    d.states[t].path.push(step)
+    d.states[t].at = if step is .Late(_, _) { q } else { r }
+}
+
+pub fn Device.close_path(mut d: Device) -> bool {
+    let t = d.top()
+    let i = d.states[t].path.len()
+    while i > 0 {
+        i -= 1
+        if d.states[t].path[i] is .Move(p) {
+            d.states[t].at = p
+            d.states[t].path.push(.Close)
+            return true
+        }
+    }
+    false
+}
+
+pub fn Device.new_path(mut d: Device) {
+    let t = d.top()
+    d.states[t].path.clear()
+    d.put(" n")
+}
+
+/// Adds part of an ellipse around `mid` that is turned by `tilt`; all angles are in degrees.
+pub fn Device.arc(mut d: Device, mid: Point, rx: f64, ry: f64, from: f64, to: f64, up: bool, tilt: f64) -> bool {
+    if rx.abs() < TINY || ry.abs() < TINY { return false }
+    let from = from
+    let to = to
+    if up { while to < from { from -= 360.0 } } else { while to > from { to -= 360.0 } }
+    let sweep = to - from
+    let count: u64 = 1
+    while sweep.abs() > 90.0 * count.to_f64() { count += 1 }
+    sweep /= count.to_f64()
+    if sweep.abs() < TINY { return false }
+    let radian = 3.14159265358979323846264338327950288 / 180.0
+    from *= radian
+    sweep *= radian
+    let tilt = tilt * radian
+    let turn = Matrix { a: std.f64.cos(tilt), c: -std.f64.sin(tilt) }
+    turn.b = -turn.c
+    turn.d = turn.a
+    let b = 4.0 * (1.0 - std.f64.cos(0.5 * sweep)) / (3.0 * std.f64.sin(0.5 * sweep))
+    let bx = rx * b
+    let by = ry * b
+    let start = add(turn.apply(Point { x: rx * std.f64.cos(from), y: ry * std.f64.sin(from) }), mid)
+    let t = d.top()
+    if d.states[t].path.is_empty() { d.move_to(start.x, start.y) } else if !near(d.states[t].at, start) { d.line_to(start.x, start.y) }
+    for i in 0..count {
+        let q = from + i.to_f64() * sweep
+        let e0 = Point { x: std.f64.cos(q), y: std.f64.sin(q) }
+        let e1 = Point { x: std.f64.cos(q + sweep), y: std.f64.sin(q + sweep) }
+        let p0 = add(turn.apply(Point { x: rx * e0.x, y: ry * e0.y }), mid)
+        let p3 = add(turn.apply(Point { x: rx * e1.x, y: ry * e1.y }), mid)
+        let p1 = add(turn.apply(Point { x: -bx * e0.y, y: by * e0.x }), p0)
+        let p2 = add(turn.apply(Point { x: bx * e1.y, y: -by * e1.x }), p3)
+        d.states[t].at = p0
+        d.curve_to(p1, p2, p3)
+        d.states[t].at = p3
+    }
+    true
+}
+
+fn add(p: Point, q: Point) -> Point { Point { x: p.x + q.x, y: p.y + q.y } }
+
+/// A path that is a rectangle, as its corner and size.
+fn rectangle(path: Vec<Step>, any_way: bool) -> Option<(Point, Point)> {
+    if path.len() != 5 || !(path[4] is .Close) { return .None }
+    let .Move(p) = path[0] else { return .None }
+    let .Line(q) = path[1] else { return .None }
+    let .Line(r) = path[2] else { return .None }
+    let .Line(s) = path[3] else { return .None }
+    let flat = q.y - p.y == 0.0 && r.x - q.x == 0.0 && s.y - r.y == 0.0
+    let fits = if flat { q.x - p.x == r.x - s.x } else { any_way && q.x - p.x == 0.0 && r.y - q.y == 0.0 && s.x - r.x == 0.0 && q.y - p.y == r.y - s.y }
+    if fits { .Some((p, Point { x: r.x - p.x, y: r.y - p.y })) } else { .None }
+}
+
+fn Device.trace(mut d: Device, op: str, rule: Fill, any_way: bool) {
+    let t = d.top()
+    if d.states[t].path.is_empty() { return }
+    d.graphics_mode()
+    if rectangle(d.states[t].path, any_way) is .Some((p, size)) {
+        d.point(p)
+        d.point(size)
+        d.put(" re")
+    } else {
+        for i in 0..d.states[t].path.len() {
+            match d.states[t].path[i] {
+                .Move(p) => { d.point(p); d.put(" m") }
+                .Line(p) => { d.point(p); d.put(" l") }
+                .Curve(p, q, r) => { d.point(p); d.point(q); d.point(r); d.put(" c") }
+                .Early(p, q) => { d.point(p); d.point(q); d.put(" v") }
+                .Late(p, q) => { d.point(p); d.point(q); d.put(" y") }
+                .Close => d.put(" h"),
+            }
+        }
+    }
+    d.put(" ")
+    d.put(op)
+    if rule == .EvenOdd { d.put("*") }
+}
+
+pub fn Device.clip(mut d: Device, rule: Fill) { d.trace("W", rule, false) }
+
+/// Paints the path with `op` and starts over.
+pub fn Device.paint(mut d: Device, op: str, rule: Fill) {
+    d.trace(op, rule, true)
+    let t = d.top()
+    d.states[t].path.clear()
+}
+
+pub fn Device.rect_clip(mut d: Device, x: f64, y: f64, w: f64, h: f64) {
+    d.graphics_mode()
+    d.new_path()
+    d.box(x, y, w, h, "W")
+    d.new_path()
+}
+
+pub fn Device.rect_fill(mut d: Device, x: f64, y: f64, w: f64, h: f64) needs { pdfobj.Tell } {
+    d.graphics_mode()
+    d.save()
+    d.new_path()
+    d.box(x, y, w, h, "f")
+    let _ = d.restore()
+}
+
+fn Device.box(mut d: Device, x: f64, y: f64, w: f64, h: f64, op: str) {
+    d.point(Point { x, y })
+    d.num(x + w - x)
+    d.num(y + h - y)
+    d.put(" re ")
+    d.put(op)
+}
+
+pub fn Device.set_color(mut d: Device, mut out: pdfobj.Out, c: Color, fill: bool) needs { pdfobj.Tell } {
+    if !d.colored { return }
+    d.graphics_mode()
+    c.push(mut d.page.ink, fill)
+    if c.space is .Some(n) { let r = out.refer(n.obj); d.use(mut out, b"ColorSpace", "XC${n.number}", r) }
+    if c.pattern is .Some(n) { let r = out.refer(n.obj); d.use(mut out, b"Pattern", "XP${n.number}", r) }
+}
+
+/// Writes the colors in force again.
+pub fn Device.show_color(mut d: Device, mut out: pdfobj.Out) needs { pdfobj.Tell } {
+    let (line, area) = d.color()
+    d.set_color(mut out, line, false)
+    d.set_color(mut out, area, true)
+}
+
+/// The colors for lines and for areas.
+pub fn Device.color(d: Device) -> (Color, Color) { d.colors[d.colors.len() - 1].clone() }
+
+pub fn Device.change_color(mut d: Device, mut out: pdfobj.Out, line: Color, area: Color) needs { pdfobj.Tell } {
+    let i = d.colors.len() - 1
+    d.colors[i] = (line.clone(), area.clone())
+    d.show_color(mut out)
+}
+
+pub fn Device.push_color(mut d: Device, mut out: pdfobj.Out, line: Color, area: Color) needs { pdfobj.Tell } {
+    if d.colors.len() > 127 { pdfobj.Tell.warn("Color stack overflow. Just ignore."); return }
+    d.colors.push((line.clone(), area.clone()))
+    d.show_color(mut out)
+}
+
+pub fn Device.pop_color(mut d: Device, mut out: pdfobj.Out) needs { pdfobj.Tell } {
+    if d.colors.len() <= 1 { pdfobj.Tell.warn("Color stack underflow. Just ignore."); return }
+    d.colors.truncate(d.colors.len() - 1)
+    d.show_color(mut out)
+}
+
+pub fn Device.clear_colors(mut d: Device) needs { pdfobj.Tell } {
+    if d.colors.len() > 1 { pdfobj.Tell.warn("You've mistakenly made a global color change within nested colors.") }
+    d.colors = [(Color {}, Color {})]
+}
+
+/// The extended graphics state every page starts with.
+fn usual_look() -> pdfobj.Dict needs { pdfobj.Tell } {
+    let text = b"<< /Type /ExtGState /LW 1 /LC 0 /LJ 0 /ML 10 /D [[] 0] /RI /RelativeColorimetric /SA false /BM /Normal /SMask /None /AIS false /TK false /CA 1 /ca 1 /OP false /op false /OPM 0 /FL 1>>"
+    let at: u64 = 0
+    if pdfobj.parse_dict(text, mut at, pdfobj.Syntax {}) is .Some(.Dict(d)) { d } else { pdfobj.Dict {} }
+}
+
+fn Device.set_look(mut d: Device, mut out: pdfobj.Out, change: pdfobj.Dict, all: pdfobj.Dict) needs { pdfobj.Tell } {
+    let name = "DPX_GS${d.look_count}"
+    d.put(" /$name gs")
+    d.use(mut out, b"ExtGState", name, .Dict(change.clone()))
+    let t = d.top()
+    d.states[t].look = .Some(all.clone())
+    d.look_count += 1
+}
+
+fn Device.look(d: Device) -> pdfobj.Dict needs { pdfobj.Tell } {
+    if d.looks.is_empty() { usual_look() } else { d.looks[d.looks.len() - 1].all.clone() }
+}
+
+/// Brings the state of the content in line with the looks that were pushed.
+pub fn Device.reset_look(mut d: Device, mut out: pdfobj.Out, force: bool) needs { pdfobj.Tell } {
+    let t = d.top()
+    if d.looks.is_empty() && d.states[t].look is .None && !force { return }
+    let want = d.look()
+    let now = if d.states[t].look is .Some(l) { l.clone() } else { usual_look() }
+    let change = pdfobj.Dict {}
+    for (k, v) in want.items {
+        let same = if now.get(k) is .Some(w) { out.alike(v, w) } else { false }
+        if !same { change.put(k, v.clone()) }
+    }
+    if !change.items.is_empty() { d.set_look(mut out, change, want) }
+}
+
+pub fn Device.push_look(mut d: Device, mut out: pdfobj.Out, own: pdfobj.Dict) needs { pdfobj.Tell } {
+    let all = d.look()
+    all.merge(own)
+    d.set_look(mut out, own, all)
+    d.looks.push(Look { own: own.clone(), all })
+}
+
+pub fn Device.pop_look(mut d: Device, mut out: pdfobj.Out) needs { pdfobj.Tell } {
+    let old = d.looks.pop() ?? { pdfobj.Tell.warn("Too many pop operation for ExtGState!"); return }
+    let all = d.look()
+    let change = pdfobj.Dict {}
+    for (k, _) in old.own.items {
+        if all.get(k) is .Some(v) { change.put(k, v.to_owned()) } else {
+            pdfobj.Tell.warn("No previous ExtGState entry known for \"${str.from_utf8_lossy(k)}\", ignoring...")
+        }
+    }
+    d.set_look(mut out, change, all)
+}

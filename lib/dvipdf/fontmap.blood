@@ -1,0 +1,526 @@
+/// Map files: which font file, encoding and shape stand for a font of TeX.
+namespace dvipdf
+
+@derive(Copy, Eq) pub enum Style { Plain, Bold, Italic, BoldItalic }
+
+/// What a map says about a font. Empty names mean nothing was said.
+pub struct MapEntry {
+    /// The entry with `@…@` in its name that this one was made from.
+    pub parent: Vec<u8> = [],
+    pub sfd: Vec<u8> = [],
+    pub sub: Vec<u8> = [],
+    pub font: Vec<u8> = [],
+    pub enc: Vec<u8> = [],
+    pub slant: f64 = 0.0,
+    pub extend: f64 = 1.0,
+    pub bold: f64 = 0.0,
+    pub embed: bool = true,
+    pub down: bool = false,
+    /// What to put above the low byte of a code, or -1.
+    pub high: i64 = -1,
+    pub tounicode: Vec<u8> = [],
+    pub tags: Vec<u8> = [],
+    pub index: u64 = 0,
+    pub collection: Vec<u8> = [],
+    pub style: Style = .Plain,
+    pub stem: i64 = -1,
+    /// The codes are glyph numbers, as for the native fonts of XeTeX.
+    pub by_glyph: bool = false,
+}
+
+@derive(Copy) struct Span { text: u32, from: u32, to: u32 }
+
+/// Most lines are never asked for, so a line of the common kind is only read once somebody does.
+enum Row { Line(Span, Span), Whole(MapEntry), Gone }
+
+pub struct FontMaps {
+    texts: Vec<Vec<u8>> = [],
+    rows: Vec<Row> = [],
+    names: Vec<Vec<u8>> = [],
+    /// Row numbers plus one at places that follow from the hash of the name.
+    slots: Vec<u32> = [],
+    pub subfonts: Subfonts = Subfonts {},
+}
+
+@derive(Copy, Eq) pub enum Change { Replace, Append, Remove }
+
+fn hash_of(name: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in name { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h ^ h >> 29
+}
+
+fn FontMaps.name_at(m: FontMaps, row: u64) -> [u8] from { m } {
+    match m.rows[row] {
+        .Line(key, _) => m.texts[key.text.to_u64()][key.from.to_u64()..key.to.to_u64()],
+        _ => m.names[row].view_of(),
+    }
+}
+
+/// The slot of a name, or the empty one where it belongs.
+fn FontMaps.slot(m: FontMaps, name: [u8]) -> u64 {
+    let mask = m.slots.len() - 1
+    let i = hash_of(name) & mask
+    while m.slots[i] != 0 && !m.name_at(m.slots[i].to_u64() - 1).eq(name) { i = i + 1 & mask }
+    i
+}
+
+fn FontMaps.row(m: FontMaps, name: [u8]) -> Option<u64> {
+    if m.slots.is_empty() { return .None }
+    let n = m.slots[m.slot(name)].to_u64()
+    if n == 0 || m.rows[n - 1] is .Gone { .None } else { .Some(n - 1) }
+}
+
+/// Puts a row under a name. `spare` is the name itself unless the row has it.
+fn FontMaps.enter(mut m: FontMaps, name: [u8], move row: Row, move spare: Vec<u8>) {
+    if (m.rows.len() + 1) * 2 > m.slots.len() {
+        m.slots = Vec.filled(if m.slots.is_empty() { 1024 } else { m.slots.len() * 4 }, 0)
+        for r in 0..m.rows.len() {
+            let i = m.slot(m.name_at(r))
+            m.slots[i] = (r + 1).to_u32()
+        }
+    }
+    let i = m.slot(name)
+    if m.slots[i] == 0 {
+        m.rows.push(row)
+        m.names.push(spare)
+        m.slots[i] = m.rows.len().to_u32()
+    } else {
+        let r = m.slots[i].to_u64() - 1
+        if m.names[r].is_empty() { m.names[r] = if spare.is_empty() { name.to_vec() } else { spare } }
+        m.rows[r] = row
+    }
+}
+
+pub fn FontMaps.find(mut m: FontMaps, name: [u8]) -> Option<MapEntry> needs { pdfobj.Tell } {
+    let r = m.row(name) ?? return .None
+    match m.rows[r] {
+        .Whole(e) => .Some(e.clone()),
+        .Line(key, line) => {
+            let e = MapEntry {}
+            let _ = e.read_dvips(m.texts[line.text.to_u64()][line.from.to_u64()..line.to.to_u64()])
+            e.fill(m.texts[key.text.to_u64()][key.from.to_u64()..key.to.to_u64()])
+            e.parent = []
+            .Some(e)
+        }
+        .Gone => .None,
+    }
+}
+
+/// Splits `a@b@c` into `ac` and `b`.
+fn split_name(name: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let p = find(name, '@') ?? return .None
+    if p == 0 || p + 1 == name.len { return .None }
+    let n = find(name[p + 1..], '@') ?? return .None
+    if n == 0 { return .None }
+    let whole = name[..p].to_vec()
+    whole.push_bytes(name[p + 2 + n..])
+    .Some((whole, name[p + 1..p + 1 + n].to_vec()))
+}
+
+/// Enters a font, and one for each of its subfonts if the name stands for several.
+pub fn FontMaps.insert(mut m: FontMaps, name: [u8], e: MapEntry, keep_old: bool) -> bool needs { pdfobj.Tell, Files } {
+    let loud = pdfobj.Tell.verbose() > 3
+    if loud { pdfobj.Tell.say("fontmap>> ${if keep_old { "append" } else { "insert" }} key=\"${text_of(name)}\"...") }
+    if split_name(name) is .Some((_, sfd)) {
+        let ids = m.subfonts.ids(sfd) ?? {
+            if !keep_old { pdfobj.Tell.warn("Could not open SFD file: ${text_of(sfd)}") }
+            return false
+        }
+        if loud && !keep_old { pdfobj.Tell.say("\nfontmap>> Expand @${text_of(sfd)}@:") }
+        for k in 0..ids.len() {
+            let id = ids[ids.len() - 1 - k].clone()
+            let full = subfont_name(name, id)
+            if loud && !keep_old { pdfobj.Tell.say(" ${text_of(full)}") }
+            if keep_old && m.row(full) is .Some(_) { continue }
+            m.enter(full, .Whole(MapEntry { parent: name.to_vec(), sfd: sfd.clone(), sub: id }), full.clone())
+        }
+    }
+    if !keep_old || m.row(name) is .None {
+        let own = e.clone()
+        own.parent = []
+        m.enter(name, .Whole(own), name.to_vec())
+    }
+    if loud { pdfobj.Tell.say("\n") }
+    true
+}
+
+fn subfont_name(name: [u8], id: [u8]) -> Vec<u8> {
+    let p = find(name, '@') ?? 0
+    let q = find_last(name, '@') ?? 0
+    let n = find(name[p + 1..], '@') ?? q
+    let out = name[..p].to_vec()
+    out.push_bytes(id)
+    out.push_bytes(name[p + 2 + n..])
+    out
+}
+
+fn FontMaps.drop(mut m: FontMaps, name: [u8]) { if m.row(name) is .Some(r) { m.names[r] = name.to_vec(); m.rows[r] = .Gone } }
+
+pub fn FontMaps.remove(mut m: FontMaps, name: [u8]) needs { pdfobj.Tell, Files } {
+    let loud = pdfobj.Tell.verbose() > 3
+    if loud { pdfobj.Tell.say("fontmap>> remove key=\"${text_of(name)}\"...") }
+    if split_name(name) is .Some((_, sfd)) {
+        let ids = m.subfonts.ids(sfd) ?? return
+        if loud { pdfobj.Tell.say("\nfontmap>> Expand @${text_of(sfd)}@:") }
+        for k in 0..ids.len() {
+            let full = subfont_name(name, ids[ids.len() - 1 - k])
+            if loud { pdfobj.Tell.say(" ${text_of(full)}") }
+            m.drop(full)
+        }
+    }
+    m.drop(name)
+    if loud { pdfobj.Tell.say("\n") }
+}
+
+/// A word, or a string in quotes.
+fn take_word(b: [u8], mut at: u64) -> Vec<u8> needs { pdfobj.Tell } {
+    if at < b.len && b[at] == '"' { return take_quoted(b, mut at) ?? [] }
+    let from = at
+    while at < b.len && !is_space(b[at]) { at += 1 }
+    let w = b[from..at]
+    w[..find(w, 0) ?? w.len].to_vec()
+}
+
+/// An integer as text, if there is one.
+fn take_integer(b: [u8], mut at: u64, base: u64) -> Option<[u8]> from { b } {
+    let i = at
+    if i < b.len && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let base = base
+    if (base == 0 || base == 16) && i + 2 <= b.len && b[i] == '0' && b[i + 1] == 'x' { i += 2; base = 16 }
+    if base == 0 { base = if i < b.len && b[i] == '0' { 8 } else { 10 } }
+    let from = i
+    while i < b.len && digit(b[i]) < base { i += 1 }
+    if i == from { return .None }
+    let all = b[at..i]
+    at = i
+    .Some(all)
+}
+
+/// Whether a line is in the format of dvipdfmx (1), of dvips (-1), or could be either (0).
+fn format_of(line: [u8]) -> i64 {
+    if find(line, '"') is .Some(_) || find(line, '<') is .Some(_) { return -1 }
+    let at: u64 = 0
+    let words: u64 = 0
+    skip_tabs(line, mut at)
+    while at < line.len {
+        if line[at] == '-' { return 1 }
+        words += 1
+        while at < line.len && line[at] != ' ' && line[at] != '\t' { at += 1 }
+        skip_tabs(line, mut at)
+    }
+    if words == 2 { 0 } else { 1 }
+}
+
+/// Reads one line that starts with the name of the font. Gives nothing if it is wrong.
+pub fn FontMaps.read_line(line: [u8], format: i64) -> Option<(Vec<u8>, MapEntry)> needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let at: u64 = 0
+    skip_tabs(line, mut at)
+    if at >= line.len { return .None }
+    let name = take_word(line, mut at)
+    if name.is_empty() { return .None }
+    let e = MapEntry {}
+    let fine = if format > 0 { e.read_dvipdfm(line[at..])? } else { e.read_dvips(line[at..]) }
+    if !fine { return .None }
+    if split_name(name) is .Some((whole, sfd)) {
+        if e.font.is_empty() { e.font = whole }
+        e.sfd = sfd
+    }
+    e.fill(name)
+    .Some((name, e))
+}
+
+fn is_default(name: Vec<u8>) -> bool { name.view_of().eq(b"default") || name.view_of().eq(b"none") }
+
+fn MapEntry.fill(mut e: MapEntry, name: [u8]) {
+    if is_default(e.enc) { e.enc = [] }
+    if is_default(e.font) { e.font = [] }
+    if e.font.is_empty() { e.font = name.to_vec() }
+    e.parent = name.to_vec()
+    let plain = e.enc.view_of().eq(b"Identity-H") || e.enc.view_of().eq(b"Identity-V")
+    if !e.sfd.is_empty() && plain && e.collection.is_empty() {
+        for part in ["Uni", "UBig", "UBg", "UGB", "UKS", "UJIS"] { if has(e.sfd, part) { e.collection = b"UCS".to_vec() } }
+    }
+}
+
+fn wrong(what: str) -> bool needs { pdfobj.Tell } { pdfobj.Tell.warn(what); false }
+
+fn MapEntry.read_dvipdfm(mut e: MapEntry, b: [u8]) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let at: u64 = 0
+    skip_tabs(b, mut at)
+    if at < b.len && b[at] != '-' { e.enc = take_word(b, mut at); skip_tabs(b, mut at) }
+    if at < b.len && b[at] != '-' { e.font = take_word(b, mut at); skip_tabs(b, mut at) }
+    if !e.font.is_empty() { e.split_font()? }
+    while at + 1 < b.len && b[at] == '-' {
+        let which = b[at + 1]
+        at += 2
+        skip_tabs(b, mut at)
+        match which {
+            's' | 'e' | 'b' => {
+                let q = take_decimal(b, mut at) ?? return wrong("Missing a number value for '${char_text(which)}' option.")
+                let v = real(q)
+                if which == 's' { e.slant = v } else if v <= 0.0 { return wrong("Invalid value for '${char_text(which)}' option: ${text_of(q)}") } else if which == 'e' { e.extend = v } else { e.bold = v }
+            }
+            'r' => {}
+            'i' => { let q = take_integer(b, mut at, 10) ?? return wrong("Missing TTC index number..."); e.index = long_in(q).to_u64() & 0xffffffff }
+            'p' => {
+                let q = take_integer(b, mut at, 0) ?? return wrong("Missing a number for 'p' option.")
+                let from: u64 = 0
+                let v = take_long(q, mut from, 0) ?? 0
+                if v < 0 || v > 16 { pdfobj.Tell.warn("Invalid value for option 'p': ${text_of(q)}") } else { e.high = v << 16 }
+            }
+            'u' => { e.tounicode = take_word(b, mut at); if e.tounicode.is_empty() { return wrong("Missing string value for option 'u'.") } }
+            'v' => {
+                let q = take_integer(b, mut at, 10) ?? return wrong("Missing a number for 'v' option.")
+                let from: u64 = 0
+                e.stem = take_long(q, mut from, 0) ?? 0
+            }
+            'l' => { e.tags = take_word(b, mut at); if e.tags.is_empty() { return wrong("Missing string value for option 'l'.") } }
+            'm' => if !e.read_charmap(b, mut at) { return false },
+            'w' => {
+                if !e.enc.view_of().eq(b"unicode") { return wrong("Fontmap option 'w' meaningless for encoding other than \"unicode\".") }
+                let q = take_integer(b, mut at, 10) ?? return wrong("Missing wmode value...")
+                match long_in(q) { 1 => { e.down = true }, 0 => { e.down = false }, _ => pdfobj.Tell.warn("Invalid value for option 'w': ${text_of(q)}") }
+            }
+            _ => return wrong("Unrecognized font map option: '${char_text(which)}'"),
+        }
+        skip_tabs(b, mut at)
+    }
+    if at < b.len { return wrong("Invalid char in fontmap line: ${char_text(b[at])}") }
+    true
+}
+
+/// The option `-m`: a high byte, or a subfont.
+fn MapEntry.read_charmap(mut e: MapEntry, b: [u8], mut at: u64) -> bool needs { pdfobj.Tell } {
+    let rest = b[at..]
+    if rest.len >= 4 && rest[0] == '<' && rest[3] == '>' {
+        at += 1
+        let q = take_integer(b, mut at, 16) ?? return wrong("Invalid value for option 'm'.")
+        if at < b.len && b[at] != '>' { return wrong("Invalid value for option 'm': ${text_of(q)}") }
+        at += 1
+        let from: u64 = 0
+        e.high = (take_long(q, mut from, 16) ?? 0) << 8 & 0xff00
+    } else if rest.starts_with(b"sfd:") {
+        at += 4
+        skip_tabs(b, mut at)
+        let q = take_word(b, mut at)
+        if q.is_empty() { return wrong("Missing value for option 'm'.") }
+        let comma = find(q, ',') ?? return wrong("Invalid value for option 'm': ${text_of(q)}")
+        let from = comma + 1
+        skip_tabs(q, mut from)
+        if from == q.len() { return wrong("Invalid value for option 'm': ${text_of(q[..comma])},") }
+        e.sfd = q[..comma].to_vec()
+        e.sub = q[from..].to_vec()
+    } else if rest.len > 4 && rest.starts_with(b"pad:") {
+        at += 4
+        skip_tabs(b, mut at)
+        let q = take_integer(b, mut at, 16) ?? return wrong("Invalid value for option 'm'.")
+        if at < b.len && !is_space(b[at]) { return wrong("Invalid value for option 'm': ${text_of(q)}") }
+        let from: u64 = 0
+        e.high = (take_long(q, mut from, 16) ?? 0) << 8 & 0xff00
+    } else { return wrong("Invalid value for option 'm'.") }
+    true
+}
+
+/// Reads a line of dvips after the name of the font.
+fn MapEntry.read_dvips(mut e: MapEntry, b: [u8]) -> bool needs { pdfobj.Tell } {
+    let at: u64 = 0
+    skip_tabs(b, mut at)
+    if at >= b.len { return wrong("Missing a PostScript font name.") }
+    if b[at] != '"' && b[at] != '<' { let _ = take_word(b, mut at); skip_tabs(b, mut at) }
+    while at < b.len && (b[at] == '<' || b[at] == '"') {
+        if b[at] == '<' {
+            at += 1
+            if at < b.len && (b[at] == '[' || b[at] == '<') { at += 1 }
+            skip_tabs(b, mut at)
+            let q = take_word(b, mut at)
+            if q.len() > 4 && q[q.len() - 4..].eq(b".enc") { e.enc = q } else if !q.is_empty() { e.font = q }
+        } else {
+            let q = take_quoted(b, mut at) ?? []
+            let i: u64 = 0
+            skip_tabs(q, mut i)
+            while i < q.len() {
+                let from = i
+                if take_decimal(q, mut i) is .Some(v) {
+                    skip_tabs(q, mut i)
+                    let w = take_word(q, mut i)
+                    if w.view_of().eq(b"SlantFont") { e.slant = real(v) } else if w.view_of().eq(b"ExtendFont") { e.extend = real(v) }
+                } else { let _ = take_word(q, mut i) }
+                skip_tabs(q, mut i)
+                // a character no rule takes would hold the original up forever
+                if i == from { i += 1 }
+            }
+        }
+        skip_tabs(b, mut at)
+    }
+    if at < b.len { return wrong("Invalid char in fontmap line: ${char_text(b[at])}") }
+    true
+}
+
+/// Whether a line of dvips is surely right, seen without taking it apart.
+fn plain_dvips(b: [u8]) -> bool {
+    let at: u64 = 0
+    skip_tabs(b, mut at)
+    if at >= b.len { return false }
+    if b[at] != '"' && b[at] != '<' { while at < b.len && !is_space(b[at]) { at += 1 }; skip_tabs(b, mut at) }
+    while at < b.len {
+        if b[at] == '"' {
+            at += 1
+            while at < b.len && b[at] != '"' { if b[at] == '\\' { return false }; at += 1 }
+            if at == b.len { return false }
+            at += 1
+        } else if b[at] == '<' {
+            at += 1
+            if at < b.len && (b[at] == '[' || b[at] == '<') { at += 1 }
+            skip_tabs(b, mut at)
+            if at < b.len && b[at] == '"' { return false }
+            while at < b.len && !is_space(b[at]) { at += 1 }
+        } else { return false }
+        skip_tabs(b, mut at)
+    }
+    true
+}
+
+/// Reads a map file. False if there is none or a line of it is wrong, where reading stops.
+pub fn FontMaps.load(mut m: FontMaps, name: str, change: Change) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let loud = pdfobj.Tell.verbose()
+    if loud > 0 { pdfobj.Tell.say("<FONTMAP:") }
+    let path = Files.find(name, .Fontmap)
+    if loud > 0 && path is .Some(p) { pdfobj.Tell.say(p) }
+    let text = Files.read(path ?? "") ?? { pdfobj.Tell.warn("Couldn't open font map file \"$name\"."); return false }
+    let id = m.texts.len().to_u32()
+    let at: u64 = 0
+    let number: u64 = 0
+    let format: i64 = 0
+    let good = true
+    let quick = change != .Remove && loud < 4
+    loop {
+        let from = at
+        let line = next_line(text, mut at) ?? break
+        number += 1
+        let to = find(line, '%') ?? line.len
+        let line = line[..find(line[..to], 0) ?? to]
+        let start: u64 = 0
+        skip_tabs(line, mut start)
+        if start == line.len { continue }
+        let kind = format_of(line[start..])
+        if format * kind < 0 {
+            pdfobj.Tell.warn("Found a mismatched fontmap line $number from $name.")
+            pdfobj.Tell.warn("-- Ignore the current input buffer: ${text_of(line[start..])}")
+            continue
+        }
+        format += kind
+        if quick && format <= 0 && start == 0 && line[0] != '"' {
+            let end: u64 = 0
+            while end < line.len && !is_space(line[end]) { end += 1 }
+            if find(line[..end], '@') is .None && plain_dvips(line[end..]) {
+                if change == .Append && m.row(line[..end]) is .Some(_) { continue }
+                // the name is looked up in the text, which must be among the others by then
+                if m.texts.len() == id.to_u64() { m.texts.push(text.clone()) }
+                let key = Span { text: id, from: from.to_u32(), to: (from + end).to_u32() }
+                m.enter(line[..end], .Line(key, Span { text: id, from: key.to, to: (from + line.len).to_u32() }), [])
+                continue
+            }
+        }
+        // Blanks in front shift the end of the line, for the original, into what follows its text.
+        let padded = line[start..].to_vec()
+        for _ in 0..start { padded.push(0) }
+        if FontMaps.read_line(padded, format)? is .Some((key, e)) {
+            if change == .Remove { m.remove(key) } else { let _ = m.insert(key, e, change == .Append) }
+        } else {
+            pdfobj.Tell.warn("Invalid map record in fontmap line $number from $name.")
+            pdfobj.Tell.warn("-- Ignore the current input buffer: ${text_of(line[start..])}")
+            good = false
+            break
+        }
+    }
+    if loud > 0 { pdfobj.Tell.say(">") }
+    good
+}
+
+/// Enters a font that an XDV file names by its path. Gives the name to find it by.
+pub fn FontMaps.insert_native(mut m: FontMaps, path: [u8], index: u64, down: bool, extend: i64, slant: i64, bold: i64) -> Vec<u8> needs { pdfobj.Tell, Files } {
+    let key = "${text_of(path)}/$index/${if down { "V" } else { "H" }}/$extend/$slant/$bold"
+    let loud = pdfobj.Tell.verbose() > 0
+    if loud { pdfobj.Tell.say("<NATIVE-FONTMAP:$key") }
+    let e = MapEntry {
+        enc: (if down { b"Identity-V" } else { b"Identity-H" }).to_vec(), font: path.to_vec(), index, down,
+        extend: extend.to_f64() / 65536.0, slant: slant.to_f64() / 65536.0, bold: bold.to_f64() / 65536.0, by_glyph: true,
+    }
+    let _ = m.insert(key, e, false)
+    if loud { pdfobj.Tell.say(">") }
+    std.bytes.of_str(key)
+}
+
+/// Takes the index, collection and style out of a font name like `:1:!name/AJ1,Bold`.
+fn MapEntry.split_font(mut e: MapEntry) fails { pdfobj.Fatal } {
+    let all = e.font.clone()
+    let b = all.view_of()
+    let at: u64 = 0
+    e.collection = []
+    e.index = 0
+    e.style = .Plain
+    e.embed = true
+    e.down = false
+    if b.len > 1 && b[0] == ':' && pdfobj.is_digit(b[1]) {
+        let i: u64 = 1
+        let n = take_long(b, mut i, 10) ?? 0
+        if i < b.len && b[i] == ':' { e.index = n.to_u64(); at = i + 1 }
+    }
+    if at < b.len && b[at] == '!' {
+        at += 1
+        if at == b.len { fail bad_entry(b, at) }
+        e.embed = false
+    }
+    let rest = b[at..]
+    let slash = find(rest, '/')
+    let comma = find(rest, ',')
+    let cut = slash ?? comma ?? { e.font = rest.to_vec(); return }
+    if cut == 0 { fail bad_entry(b, at) }
+    e.font = rest[..cut].to_vec()
+    at += cut + 1
+    if slash is .Some(_) {
+        let rest = b[at..]
+        if find(rest, ',') is .Some(n) {
+            e.collection = rest[..n].to_vec()
+            // an empty collection leaves the comma where the style should be
+            if n > 0 { at += n + 1 }
+        } else if rest.is_empty() { fail pdfobj.Fatal { text: "Invalid map record: ${text_of(b)}." } } else { e.collection = rest.to_vec(); return }
+    }
+    let rest = b[at..]
+    for (word, style) in [("BoldItalic", Style.BoldItalic), ("Bold", Style.Bold), ("Italic", Style.Italic)] {
+        if !rest.starts_with(word) { continue }
+        if rest.len > word.len() { fail bad_entry(b, at) }
+        e.style = style
+        return
+    }
+}
+
+fn bad_entry(all: [u8], at: u64) -> pdfobj.Fatal { pdfobj.Fatal { text: "Invalid map record: ${text_of(all)} (--> ${text_of(all[at..])})" } }
+
+/// What is said about a font that gets used.
+pub fn MapEntry.describe(e: MapEntry, name: [u8]) -> str {
+    let s = "\nfontmap: ${text_of(name)} -> ${text_of(e.font)}"
+    if !e.enc.is_empty() { s = "$s(${text_of(e.enc)})" }
+    if e.extend != 1.0 { s = "$s[extend:${show(e.extend)}]" }
+    if e.slant != 0.0 { s = "$s[slant:${show(e.slant)}]" }
+    if e.bold != 0.0 { s = "$s[bold:${show(e.bold)}]" }
+    if !e.embed { s = "$s[noemb]" }
+    if e.high >= 0 { s = "$s[map:<${hex_text(e.high.to_u64(), 2)}>]" }
+    if !e.collection.is_empty() { s = "$s[csi:${text_of(e.collection)}]" }
+    if e.index != 0 { s = "$s[index:${e.index}]" }
+    s = match e.style { .Plain => s, .Bold => "$s[style:bold]", .Italic => "$s[style:italic]", .BoldItalic => "$s[style:bolditalic]" }
+    "$s\n"
+}
+
+/// Lower-case hexadecimal digits, at least `width` of them.
+pub fn hex_text(n: u64, width: u64) -> str {
+    let out: Vec<u8> = []
+    let shift = 64u64
+    while shift > 0 {
+        shift -= 4
+        let d = (n >> shift & 15).to_u8()
+        if d != 0 || !out.is_empty() || shift < width * 4 { out.push(if d < 10 { '0' + d } else { 'W' + d }) }
+    }
+    str.from_utf8_lossy(out)
+}

@@ -1,0 +1,228 @@
+/// Undoes the filters of a stream.
+namespace pdfobj
+
+struct Rows { kind: i64 = 1, colors: i64 = 1, bits: i64 = 8, columns: i64 = 1 }
+
+/// What an object is called in the upstream program's complaints.
+fn kind_number(v: Option<view Value>) -> i64 {
+    match v {
+        .None => -1,
+        .Some(.Bool(_)) => 1,
+        .Some(.Number(_)) => 2,
+        .Some(.Text(_)) => 3,
+        .Some(.Name(_)) => 4,
+        .Some(.Array(_)) => 5,
+        .Some(.Dict(_)) => 6,
+        .Some(.Null) => 8,
+        .Some(.Ref(_) | .Foreign(_) | .Named(_)) => 9,
+    }
+}
+
+/// The error for a value of the wrong type. `line` is the one upstream names.
+pub fn mistyped(v: Option<view Value>, want: i64, line: i64) -> Fatal {
+    Fatal { text: "typecheck: Invalid object type: ${kind_number(v)} $want (line $line)" }
+}
+
+pub fn number_of(v: Option<view Value>) -> f64 fails { Fatal } { if v is .Some(.Number(x)) { x } else { fail mistyped(v, 2, 1123) } }
+
+fn File.rows(mut f: File, d: Value) -> Rows needs { Tell } fails { Fatal } {
+    let r = Rows {}
+    if f.value(d.get("Predictor"))? is .Some(v) { r.kind = number_of(.Some(v))?.to_i64() }
+    if f.value(d.get("Colors"))? is .Some(v) { r.colors = number_of(.Some(v))?.to_i64() }
+    if f.value(d.get("BitsPerComponent"))? is .Some(v) { r.bits = number_of(.Some(v))?.to_i64() }
+    if f.value(d.get("Columns"))? is .Some(v) { r.columns = number_of(.Some(v))?.to_i64() }
+    if r.bits != 1 && r.bits != 2 && r.bits != 4 && r.bits != 8 && r.bits != 16 { Tell.warn("Invalid BPC value in DecodeParms: ${r.bits}") }
+    r
+}
+
+/// Puts back what each row holds only as differences to its neighbours. A last row that ends with the data is lost, as upstream.
+@overflow(wrap)
+fn Rows.undo(r: Rows, d: [u8]) -> Option<Vec<u8>> needs { Tell } {
+    if r.kind == 1 { return .Some(d.to_vec()) }
+    let known = r.kind == 2 || r.kind >= 10 && r.kind <= 15
+    if !known { Tell.warn("Unknown Predictor type value :${r.kind}"); return .None }
+    if r.colors <= 0 || r.bits <= 0 || r.columns <= 0 || r.colors > 65536 || r.bits > 32 || r.columns > 1 << 30 { return .None }
+    let pixel = ((r.colors * r.bits + 7) / 8).to_u64()
+    let size = ((r.columns * r.colors * r.bits + 7) / 8).to_u64()
+    let out: Vec<u8> = []
+    let last: Vec<u8> = Vec.filled(size, 0)
+    let row: Vec<u8> = Vec.filled(size, 0)
+    let at: u64 = 0
+    while at + size < d.len {
+        if r.kind == 2 {
+            let p = d[at..at + size]
+            match r.bits {
+                8 => for i in 0..size { row[i] = p[i] + (if i >= pixel { row[i - pixel] } else { 0 }) },
+                16 => for i in 0..size / 2 {
+                    let k = i * 2
+                    let before: u32 = 0
+                    // Upstream adds a low byte above 127 as a negative number.
+                    if k >= pixel {
+                        let low = row[k - pixel + 1].to_u32()
+                        before = if low >= 128 { 0xff00 | low } else { row[k - pixel].to_u32() << 8 | low }
+                    }
+                    let c = before + (p[k].to_u32() << 8 | p[k + 1].to_u32())
+                    row[k] = (c >> 8).to_u8()
+                    row[k + 1] = c.to_u8()
+                },
+                _ => r.undo_small(p, mut row),
+            }
+        } else {
+            let kind = d[at].to_i64()
+            if r.kind < 15 && kind != r.kind - 10 { Tell.warn("Mismatched Predictor type in data stream."); return .None }
+            at += 1
+            if kind > 4 { Tell.warn("Unknown PNG predictor type: $kind"); return .None }
+            let p = d[at..at + size]
+            for i in 0..size {
+                let left: i32 = if i >= pixel { row[i - pixel].to_i32() } else { 0 }
+                let up = last[i].to_i32()
+                let guess = match kind {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => (up + left) / 2,
+                    _ => paeth(left, up, if i >= pixel { last[i - pixel].to_i32() } else { 0 }),
+                }
+                row[i] = p[i] + guess.to_u8()
+            }
+            last = row.clone()
+        }
+        out.push_bytes(row)
+        at += size
+    }
+    .Some(out)
+}
+
+pub fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let q = a + b - c
+    let (qa, qb, qc) = ((q - a).abs(), (q - b).abs(), (q - c).abs())
+    if qa <= qb && qa <= qc { a } else if qb <= qc { b } else { c }
+}
+
+@overflow(wrap)
+fn Rows.undo_small(r: Rows, p: [u8], mut row: Vec<u8>) {
+    let col: Vec<u32> = Vec.filled(r.colors.to_u64(), 0)
+    let bits = r.bits.to_u32()
+    let mask: u32 = (1 << bits) - 1
+    let (into, have, from, left, j, k) = (0u32, 0u32, 0u32, 0u32, 0u64, 0u64)
+    for _ in 0..r.columns.to_u64() {
+        for c in 0..col.len() {
+            if left < bits { from = from << 8 | p[j].to_u32(); j += 1; left += 8 }
+            left -= bits
+            col[c] = (col[c] + (from >> left)) & mask
+            into = into << bits | col[c]
+            have += bits
+            if have >= 8 { have -= 8; row[k] = (into >> have).to_u8(); k += 1 }
+        }
+    }
+    if have > 0 { row[k] = (into << (8 - have)).to_u8() }
+}
+
+fn from_hex(d: [u8]) -> Option<Vec<u8>> needs { Tell } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let high: i32 = -1
+    skip_white(d, mut at)
+    while at < d.len {
+        let v = hex_digit(d[at])
+        if d[at] == '>' {
+            if high >= 0 { out.push((high * 16).to_u8()) }
+            return .Some(out)
+        }
+        if v < 0 { Tell.warn("Invalid ASCIIHex data seen: Invalid character"); return .None }
+        if high >= 0 { out.push((high * 16 + v).to_u8()); high = -1 } else { high = v }
+        at += 1
+        skip_white(d, mut at)
+    }
+    Tell.warn("Invalid ASCIIHex data seen: No EOD marker")
+    .None
+}
+
+@overflow(wrap)
+fn from_85(d: [u8]) -> Option<Vec<u8>> needs { Tell } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len && is_blank(d[at]) { at += 1 }
+    let bad = false
+    let ended = false
+    while at < d.len && !bad && !ended {
+        let q: [i64; 5] = [84; 5]
+        let n: u64 = 0
+        while n < 5 && at < d.len {
+            let c = d[at]
+            at += 1
+            while at < d.len && is_blank(d[at]) { at += 1 }
+            if c == '~' {
+                if at < d.len && d[at] == '>' { ended = true; at += 1 } else { bad = true }
+                break
+            }
+            if n == 0 && c == 'z' { break }
+            if n > 0 && (c < '!' || c > 'u') { bad = true; break }
+            q[n] = c.to_i8().to_i64() - 33
+            n += 1
+        }
+        if bad { break }
+        if n == 0 { if !ended { out.push_bytes([0, 0, 0, 0]) }; continue }
+        let v = (q[0] * 614125 + q[1] * 7225 + q[2] * 85 + q[3]).to_u32().to_i64()
+        if n == 1 || v > 50529027 || v * 85 + q[4] > 0xffffffff { bad = true; break }
+        v = v * 85 + q[4]
+        for i in 0..n - 1 { out.push((v >> (24 - 8 * i.to_i64())).to_u8()) }
+    }
+    if bad { Tell.warn("Error in reading ASCII85 data."); return .None }
+    if !ended { Tell.warn("Error in reading ASCII85 data: No EOD"); return .None }
+    .Some(out)
+}
+
+/// Undoes one filter.
+fn File.undo(mut f: File, filter: [u8], d: [u8], how: Option<Value>) -> Option<Vec<u8>> needs { Tell } fails { Fatal } {
+    if filter.eq(b"ASCIIHexDecode") { return from_hex(d) }
+    if filter.eq(b"ASCII85Decode") { return from_85(d) }
+    if !filter.eq(b"FlateDecode") {
+        let t = b"DecodeFilter \"".to_vec()
+        t.push_bytes(filter)
+        t.push_str("\" not supported.")
+        Tell.warn(t)
+        return .None
+    }
+    let rows = if how is .Some(h) { f.rows(h)? } else { Rows {} }
+    let got = flate.inflate(d)
+    if got.ending == .Bad && got.used == d.len {
+        Tell.warn("Ignoring zlib error: status=-3, message=\"incorrect data check\"")
+    } else if got.ending != .Whole {
+        Tell.warn("inflate() failed. Broken PDF file?")
+        return .None
+    }
+    rows.undo(got.data)
+}
+
+/// The data of a stream with all its filters undone.
+pub fn File.decoded(mut f: File, dict: Value, d: [u8]) -> Option<Vec<u8>> needs { Tell } fails { Fatal } {
+    let .Some(filter) = dict.get("Filter") else { return .Some(d.to_vec()) }
+    let how: Option<Value> = .None
+    if dict.get("DecodeParms") is .Some(h) {
+        how = f.value(.Some(h))?
+        if how is .None { Tell.warn("Failed to deref DeocdeParms..."); return .None }
+        if !(how is .Some(.Array(_) | .Dict(_))) { Tell.warn("PDF dict or array expected for DecodeParms..."); return .None }
+    }
+    match filter {
+        .Name(n) => f.undo(n, d, how)?,
+        .Array(names) => {
+            let data = d.to_vec()
+            let each: Vec<Value> = []
+            if how is .Some(h) {
+                if h is .Array(a) { each = a.clone() }
+                if !h.is_array() || each.len() != names.len() { Tell.warn("Invalid DecodeParam object found."); return .None }
+            }
+            for i in 0..names.len() {
+                let own: Option<Value> = if i < each.len() { f.value(.Some(each[i]))? } else { .None }
+                match f.value(.Some(names[i]))? {
+                    .Some(.Name(n)) => data = f.undo(n, data, own)? ?? return .None,
+                    .None => {}
+                    _ => { Tell.warn("Unexpected object found for /Filter..."); return .None }
+                }
+            }
+            .Some(data)
+        }
+        _ => { Tell.warn("Invalid value for /Filter found."); .None }
+    }
+}

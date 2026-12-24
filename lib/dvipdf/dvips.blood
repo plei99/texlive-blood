@@ -1,0 +1,346 @@
+/// The specials of dvips: figures, PostScript code, and PSTricks through Ghostscript.
+namespace dvipdf
+
+/// What specials of PSTricks leave for later ones.
+struct PsTricks {
+    /// Files of definitions that everything needs.
+    headers: Vec<str> = [],
+    page_defs: Vec<u8> = [],
+    /// Definitions that only last until the next label.
+    own_defs: Vec<u8> = [],
+    puts: Vec<Point> = [],
+    angles: Vec<f64> = [],
+    /// Code that waits for the end of its picture.
+    code: Option<Vec<u8>> = .None,
+    /// The next command in the file is one more special of PSTricks.
+    more: bool = false,
+}
+
+const FAMILY: [str; 10] = ["header", "PSfile", "psfile", "ps: plotfile ", "PS: plotfile ", "PS:", "ps:", "PST:", "pst:", "\" "]
+
+fn is_dvips(b: [u8]) -> bool { for s in FAMILY { if b.starts_with(s) { return true } }; false }
+
+fn Job.dvips_special(mut j: Job, b: [u8], mut at: u64) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    pdfobj.skip_white(b, mut at)
+    let from = at
+    while at < b.len && b[at] != '_' && is_letter(b[at]) { at += 1 }
+    if peek(b, at) == ':' {
+        at += 1
+        if b[at..].starts_with(b" plotfile ") { at += 10 }
+    } else if at + 1 < b.len && b[at] == '"' && b[at + 1] == ' ' { at += 2 }
+    let word = text_of(b[from..at])
+    let known = false
+    for s in FAMILY { if s == word { known = true } }
+    if !known { return false }
+    j.sp.command = .Some(word.clone())
+    pdfobj.skip_white(b, mut at)
+    match word {
+        "header" => j.ps_header(b, mut at),
+        "PSfile" | "psfile" => j.ps_file(b, mut at)?,
+        "ps: plotfile " | "PS: plotfile " => {
+            pdfobj.Tell.warn("\"ps: plotfile\" found (not properly implemented)")
+            let name = take_file_name(b, mut at) ?? { pdfobj.Tell.warn("Expecting filename but not found..."); return false }
+            let id = j.load_image(.None, name, Ask {}, .None)? ?? { pdfobj.Tell.warn("Could not open PS file: $name"); return false }
+            j.show_image(id, Placing { matrix: Matrix { d: -1.0 } }, Point {})
+            true
+        }
+        "PS:" | "ps:" => j.ps_literal(b, mut at)?,
+        "PST:" => { let good = j.tricks(b[at..])?; at = b.len; good }
+        "pst:" => { let good = j.draw_tricks(b[at..])?; at = b.len; good }
+        _ => j.ps_figure_code(b, mut at)?,
+    }
+}
+
+const NO_NAME: str = "No filename specified for PSfile special."
+
+fn Job.ps_header(mut j: Job, b: [u8], mut at: u64) -> bool needs { pdfobj.Tell, Files } {
+    if at + 1 >= b.len || b[at] != '=' { pdfobj.Tell.warn(NO_NAME); return false }
+    let name = text_of(b[at + 1..])
+    at += 1
+    let path = Files.plain(name, .TexPsHeader, false) ?? { pdfobj.Tell.warn("PS header $name not found."); return false }
+    j.sp.pst.headers.push(path)
+    at = b.len
+    true
+}
+
+/// A file name, in quotes or up to the next space.
+fn take_file_name(b: [u8], mut at: u64) -> Option<str> {
+    if at >= b.len { return .None }
+    let quoted = b[at] == '"' || b[at] == '\''
+    let end = if quoted { b[at] } else { ' ' }
+    let from = if quoted { at + 1 } else { at }
+    let i = from
+    while i < b.len && b[i] != end { i += 1 }
+    if i == from || quoted && i == b.len { return .None }
+    at = if quoted { i + 1 } else { i }
+    .Some(text_of(b[from..i]))
+}
+
+fn Job.ps_file(mut j: Job, b: [u8], mut at: u64) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    if at + 1 >= b.len || b[at] != '=' { pdfobj.Tell.warn(NO_NAME); return false }
+    at += 1
+    let name = take_file_name(b, mut at) ?? { pdfobj.Tell.warn(NO_NAME); return false }
+    let p = take_dvips_placing(b, mut at) ?? return false
+    let id = j.load_image(.None, name, Ask {}, .None)? ?? { pdfobj.Tell.warn("Failed to read image file: $name"); return false }
+    j.show_image(id, p, j.here())
+    true
+}
+
+const BROKEN_CODE: str = "Interpreting PS code failed!!! Output might be broken!!!"
+
+fn tell_leftover() needs { pdfobj.Tell } {
+    pdfobj.Tell.warn("Stack not empty after execution of inline PostScript code.")
+    pdfobj.Tell.warn(">> Your macro package makes some assumption on internal behaviour of DVI drivers.")
+    pdfobj.Tell.warn(">> It may not compatible with dvipdfmx.")
+}
+
+/// Code that changes the state of the page. With one more colon it belongs to the last place.
+fn Job.ps_literal(mut j: Job, b: [u8], mut at: u64) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let p = j.point()
+    let rest = b[at..]
+    if rest.starts_with(b":[begin]") {
+        j.sp.ps.blocks += 1
+        j.sp.ps.placed = true
+        j.sp.ps.pending = p
+        at += 8
+    } else if rest.starts_with(b":[end]") {
+        if j.sp.ps.blocks == 0 { pdfobj.Tell.warn("No corresponding ::[begin] found."); return false }
+        j.sp.ps.blocks -= 1
+        j.sp.ps.placed = false
+        p = j.sp.ps.pending
+        at += 6
+    } else if rest.starts_with(b":") {
+        if j.sp.ps.placed { p = j.sp.ps.pending }
+        at += 1
+    } else {
+        j.sp.ps.placed = true
+        j.sp.ps.pending = p
+    }
+    pdfobj.skip_white(b, mut at)
+    if at >= b.len { return true }
+    let kept = j.sp.ps.stack.len()
+    let depth = j.dev.depth()
+    let good = j.run_inline_ps(b, mut at, p)?
+    if !good {
+        pdfobj.Tell.warn(BROKEN_CODE)
+        j.dev.restore_to(depth)
+    } else if j.sp.ps.stack.len() != kept { tell_leftover() }
+    good
+}
+
+/// Code that draws around the current point and leaves nothing behind.
+fn Job.ps_figure_code(mut j: Job, b: [u8], mut at: u64) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    j.dev.save()
+    let kept = j.sp.ps.stack.len()
+    let depth = j.dev.depth()
+    let p = j.point()
+    let _ = j.dev.concat(Matrix { e: p.x, f: p.y })
+    let good = j.run_inline_ps(b, mut at, p)?
+    let _ = j.dev.concat(Matrix { e: -p.x, f: -p.y })
+    if !good { pdfobj.Tell.warn(BROKEN_CODE) } else if j.sp.ps.stack.len() != kept { tell_leftover() }
+    j.dev.restore_to(depth)
+    let _ = j.dev.restore()
+    good
+}
+
+fn matrix_text(m: Matrix) -> str { "[${fixed(m.a, 6)} ${fixed(m.b, 6)} ${fixed(m.c, 6)} ${fixed(m.d, 6)} ${fixed(m.e, 6)} ${fixed(m.f, 6)}]" }
+fn point_text(p: Point) -> str { "${fixed(p.x, 6)} ${fixed(p.y, 6)}" }
+
+const USUAL_DEFS: str = "tx@Dict begin /STV {} def end\n"
+
+/// The parts of a job for Ghostscript that come before the code itself.
+fn Job.tricks_prologue(j: Job, start: str, own: bool) -> Vec<u8> needs { Files } {
+    let out: Vec<u8> = []
+    for path in j.sp.pst.headers {
+        out.push_bytes(Files.read(path) ?? [])
+        out.push('\n')
+    }
+    out.push_str(start)
+    out.push_str(USUAL_DEFS)
+    out.push('\n')
+    if !j.sp.pst.page_defs.is_empty() { out.push_bytes(j.sp.pst.page_defs); out.push('\n') }
+    if own && !j.sp.pst.own_defs.is_empty() { out.push_bytes(j.sp.pst.own_defs); out.push('\n') }
+    out
+}
+
+const NO_TEMPORARY: str = "Failed to create temporary input file for PSTricks image conversion."
+
+/// Lets Ghostscript work out numbers, which the code prints.
+fn Job.tricks_numbers(j: Job, code: [u8], count: u64) -> Option<Vec<f64>> needs { pdfobj.Tell, Files } {
+    let path = Files.temporary() ?? { pdfobj.Tell.warn(NO_TEMPORARY); return .None }
+    let all = j.tricks_prologue("0 0 moveto\n", true)
+    all.push_bytes(code)
+    let _ = Files.write(path, all)
+    let b = Files.output_of("gs -q -dALLOWPSTRANSPARENCY -dNOPAUSE -dBATCH -sDEVICE=nullpage -f $path") ?? []
+    Files.remove(path)
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    skip_white(b, mut at)
+    if count == 6 && peek(b, at) == '[' { at += 1 }
+    while out.len() < count {
+        skip_white(b, mut at)
+        let end = number_end(b, at)
+        out.push(real(b[at..end]))
+        at = end
+    }
+    .Some(out)
+}
+
+/// What the words of PSTricks in a special ask for.
+struct TricksWork {
+    draw: bool = false, page_def: bool = false, own_def: bool = false, put: bool = false, label: bool = false, known: bool = false,
+    end_put: bool = false, turn: bool = false, end_turn: bool = false, path: bool = false, transform: bool = false,
+}
+
+fn work_of(b: [u8]) -> TricksWork {
+    TricksWork {
+        draw: has(b, "InitNC") || has(b, "stroke") || has(b, "fill") || has(b, "Fill"),
+        page_def: has(b, "NewNode") || has(b, "tx@LightThreeDDict") || has(b, "/rotAngle"),
+        own_def: has(b, "InitNC"),
+        put: has(b, "PutBegin"),
+        label: has(b, "LPut") || has(b, "HPutPos") || has(b, "/Glbx") || has(b, "NewtonSolving"),
+        known: has(b, "LPut") || has(b, "HPutPos") || has(b, "NewNode") || has(b, " Glbx") || has(b, "NAngle"),
+        end_put: has(b, "PutEnd"),
+        turn: has(b, "RotBegin"),
+        end_turn: has(b, "RotEnd"),
+        path: has(b, "clip") || has(b, "mtrxc") || has(b, "TextPathShow"),
+        transform: has(b, "TMatrix"),
+    }
+}
+
+fn Job.tricks(mut j: Job, b: [u8]) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let w = work_of(b[..find(b, 0) ?? b.len])
+    let good = true
+    if w.own_def { j.sp.pst.own_defs = b.to_vec(); j.sp.pst.own_defs.push('\n') }
+    if w.draw { good = j.draw_tricks(b)? && good }
+    if w.path { good = j.clip_tricks(b)? && good }
+    if w.put { good = j.put_tricks(b, w.label, w.known) && good }
+    if w.end_put {
+        let p = j.sp.pst.puts.pop() ?? Point {}
+        let _ = j.dev.concat(Matrix { e: -p.x, f: -p.y })
+    }
+    if w.turn { good = j.turn_tricks(b) && good }
+    if w.end_turn { let a = j.sp.pst.angles.pop() ?? 0.0; j.transform(turned(-(a * RADIAN_PI / 180.0), Point { x: 1.0, y: 1.0 }, Point {})) }
+    if w.transform { good = j.transform_tricks(b) && good }
+    let any = w.draw || w.own_def || w.path || w.put || w.label || w.known || w.end_put || w.turn || w.end_turn || w.transform
+    if w.page_def || !any { j.define_tricks(b) }
+    good
+}
+
+/// Keeps definitions for the rest of the page.
+fn Job.define_tricks(mut j: Job, b: [u8]) {
+    let o = last_of(j.sp.fixed)
+    let p = j.here()
+    let m = j.dev.ctm().after(Matrix { e: o.x, f: o.y })
+    j.sp.pst.page_defs.push_str("gsave initmatrix ${matrix_text(m)} concat ${point_text(Point { x: p.x - o.x, y: p.y - o.y })} moveto\n")
+    j.sp.pst.page_defs.push_bytes(b)
+    j.sp.pst.page_defs.push_str("\ngrestore\n")
+}
+
+fn Job.put_tricks(mut j: Job, b: [u8], define: bool, known: bool) -> bool needs { pdfobj.Tell, Files } {
+    let on_line = define && (has(b, b"LPut") || has(b, b"HPutPos"))
+    if !known { j.sp.pst.own_defs = [] }
+    let m = j.dev.ctm()
+    let p = j.here()
+    let o = if on_line { j.dvi.origin } else { Point {} }
+    let code = std.bytes.of_str("${matrix_text(m)} concat ${point_text(Point { x: p.x + o.x, y: p.y + o.y })} moveto\n")
+    code.push_bytes(b[..find_text(b, b"PutBegin") ?? b.len])
+    code.push_str("exch = =")
+    let to = Point {}
+    if j.tricks_numbers(code, 2) is .Some(v) { to = Point { x: v[0], y: v[1] }; j.sp.pst.puts.push(to) }
+    let _ = j.dev.concat(Matrix { e: to.x, f: to.y })
+    if define {
+        j.sp.pst.own_defs.push_str("gsave\n")
+        if !on_line { j.sp.pst.own_defs.push_str("${matrix_text(m)} concat ${point_text(p)} moveto\n") }
+        j.sp.pst.own_defs.push_bytes(b)
+        j.sp.pst.own_defs.push_str("\ngrestore\n")
+    }
+    true
+}
+
+fn Job.turn_tricks(mut j: Job, b: [u8]) -> bool needs { pdfobj.Tell, Files } {
+    let sum: f64 = 0.0
+    for a in j.sp.pst.angles { sum += a }
+    let code = std.bytes.of_str("tx@Dict begin /RAngle { ${fixed(sum, 6)} } def\n")
+    code.push_bytes(b[..find_text(b, b"RotBegin") ?? b.len])
+    code.push_str("= end")
+    let v = j.tricks_numbers(code, 1) ?? return false
+    j.sp.pst.angles.push(v[0])
+    j.transform(turned(v[0] * RADIAN_PI / 180.0, Point { x: 1.0, y: 1.0 }, Point {}))
+    true
+}
+
+fn Job.transform_tricks(mut j: Job, b: [u8]) -> bool needs { pdfobj.Tell, Files } {
+    let end = find_text(b, b"concat") ?? { j.restore_transform(); return true }
+    let code = b"matrix setmatrix ".to_vec()
+    code.push_bytes(b[..end])
+    code.push_str("concat matrix currentmatrix ==")
+    if find(code, '{') is .Some(i) { code[i] = ' ' }
+    let v = j.tricks_numbers(code, 6) ?? return false
+    j.save_transform()
+    j.transform(Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+    true
+}
+
+/// Starts the code of a picture.
+fn Job.begin_tricks(j: Job) -> Vec<u8> needs { Files } {
+    j.tricks_prologue("${matrix_text(j.dev.ctm())} concat ${point_text(j.here())} translate 0 0 moveto\n", false)
+}
+
+/// Turns the collected code into a PDF file; the file is the caller's to remove.
+fn Job.distill_tricks(mut j: Job, move code: Vec<u8>) -> Option<str> needs { pdfobj.Tell, Files } {
+    code.push_str(" showpage\n")
+    let input = Files.temporary() ?? { pdfobj.Tell.warn(NO_TEMPORARY); return .None }
+    let output = Files.temporary() ?? { pdfobj.Tell.warn("Failed to create temporary output file for PSTricks image conversion."); return .None }
+    let _ = Files.write(input, code)
+    let good = Files.convert(j.set.template ?? "", input, output, j.out.version)
+    Files.remove(input)
+    if good { return .Some(output) }
+    pdfobj.Tell.warn("Image format conversion for PSTricks failed.")
+    Files.remove(output)
+    .None
+}
+
+fn Job.draw_tricks(mut j: Job, b: [u8]) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let code = std.mem.replace(mut j.sp.pst.code, .None) ?? j.begin_tricks()
+    code.push_str("\nsave\n")
+    code.push_bytes(b)
+    code.push_str("\ncount 1 sub {pop} repeat restore\n")
+    if j.sp.pst.more { j.sp.pst.code = .Some(code); return true }
+    let path = j.distill_tricks(code) ?? return false
+    let id = j.load_image(.None, path, Ask {}, .None)? ?? { pdfobj.Tell.warn("Failed to read converted PSTricks image file."); return false }
+    j.show_image(id, Placing { matrix: j.dev.ctm().inverse() ?? Matrix {} }, Point {})
+    Files.remove(path)
+    true
+}
+
+/// Uses a path of PSTricks for clipping.
+fn Job.clip_tricks(mut j: Job, b: [u8]) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let code: Vec<u8> = []
+    if std.mem.replace(mut j.sp.pst.code, .None) is .Some(c) { code = c; code.push_str("flattenpath stroke\n") } else {
+        code = j.begin_tricks()
+        let clip = find_text(b, b" clip") ?? {
+            code.push_str("tx@TextPathDict begin /stroke {} def\n")
+            code.push_bytes(b)
+            code.push_str("\nend\n")
+            j.sp.pst.code = .Some(code)
+            return true
+        }
+        code.push_bytes(b[..clip])
+        code.push_str(" stroke ")
+        code.push_bytes(b[clip + 5..])
+    }
+    let path = j.distill_tricks(code) ?? return false
+    let good = j.copy_clip(Files.read(path) ?? [])?
+    if !good { pdfobj.Tell.warn("Failed to parse the clipping path.") }
+    Files.remove(path)
+    good
+}
+
+/// Whether a special of PSTricks that draws comes next in the file.
+fn goes_on(b: [u8], at: u64) -> bool {
+    let c = peek(b, at)
+    if c < 239 || c > 242 || c == 239 && peek(b, at + 1) < 5 { return false }
+    let from = at + 2 + (c - 239).to_u64()
+    from < b.len && b[from..].starts_with(b"pst:")
+}

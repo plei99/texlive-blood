@@ -1,0 +1,540 @@
+/// Writes a PDF file.
+namespace pdfobj
+
+/// How the samples of an image lie in its rows, for storing them as differences.
+@derive(Copy) pub struct Shape { pub how: u64, pub columns: u64, pub bits: u64, pub colors: u64 }
+
+/// The data of a stream before they are compressed.
+pub struct Data { pub bytes: Vec<u8> = [], pub squeeze: bool = true, pub shape: Option<Shape> = .None }
+
+/// An object under construction. A stream has its dictionary as the value.
+struct Object {
+    value: Value,
+    data: Data = Data {},
+    stream: bool = false,
+    /// How many still need it. The last one that lets go has it written, which decides the order in the file.
+    holds: u32 = 1,
+    /// Never packed into an object stream.
+    alone: bool = false,
+    /// Never encrypted.
+    open: bool = false,
+}
+
+@derive(Copy) struct Entry { kind: u8 = 0, at: u64 = 0, sub: u32 = 0 }
+
+/// A stream that waits to be compressed, and its place in the text.
+struct Job { label: u32, at: u64, value: Value, data: Data, level: u64, cover: Option<Cover> }
+
+struct Packed { bytes: Vec<u8>, saved: i64 }
+
+struct Bundle { label: u32, heads: Vec<u64>, text: Vec<u8> }
+
+pub struct Settings { pub major: i64, pub minor: i64, pub level: i64, pub pack: bool, pub differ: bool, pub id: Vec<u8>, pub second_id: Vec<u8> }
+
+pub struct Out {
+    pub version: i64,
+    level: u64,
+    differ: bool,
+    pack: bool,
+    pub sealed: bool,
+    seal: Option<Seal>,
+    id: Vec<u8>,
+    trailer: Dict,
+    objects: Vec<Object>,
+    labels: Vec<u32>,
+    next: u32,
+    entries: Vec<Entry>,
+    /// Text not yet in the file, the objects that start in it, and the streams that belong between.
+    text: Vec<u8>,
+    marks: Vec<(u32, u64)>,
+    jobs: Vec<Job>,
+    waiting: u64,
+    bundle: Option<Bundle>,
+    /// The open file, or -1.
+    fd: i32,
+    to_stdout: bool,
+    size: u64,
+    saved: i64,
+}
+
+/// Opens the file, or standard output if there is no path.
+pub fn Out.new(path: Option<str>, s: Settings) -> Out needs { Tell, std.sys.Fs } fails { Fatal } {
+    // the original takes a wrong version for 1.15, and says "1.?" in the file
+    let version: i64 = 25
+    if s.major * 10 + s.minor < 13 || s.major * 10 + s.minor > 20 { Tell.warn("Unsupported PDF version ${s.major}.${s.minor} ... Ignoring.") } else { version = s.major * 10 + s.minor }
+    if s.level < 0 || s.level > 9 { fail Fatal { text: "set_compression: invalid compression level: ${s.level}" } }
+    let fd: i32 = -1
+    if path is .Some(p) {
+        fd = std.os.into_raw(std.sys.Fs.open(p, std.sys.OpenHow.Truncate) catch { _ => fail Fatal { text: if p.len() < 128 { "Unable to open \"$p\"." } else { "Unable to open file." } } })
+    }
+    let o = Out {
+        version, level: s.level.to_u64(), differ: s.differ, pack: s.pack && version >= 15, sealed: false, seal: .None, id: s.id.clone(),
+        trailer: Dict {}, objects: [], labels: [], next: 1, entries: [Entry { sub: 65535 }],
+        text: [], marks: [], jobs: [], waiting: 0, bundle: .None, fd, to_stdout: path is .None, size: 0, saved: 0,
+    }
+    if o.pack { o.trailer.put("Type", name("XRef")) }
+    o.trailer.put("ID", .Array([text(s.id), text(s.second_id)]))
+    o.text.push_str(if version == 25 { "%PDF-1.?\n" } else { "%PDF-${version / 10}.${version % 10}\n" })
+    o.text.push_bytes(b"%\xe4\xf0\xed\xf8\n")
+    o
+}
+
+/// Encrypts the file from here on. Gives what the catalog must have for it.
+pub fn Out.lock(mut o: Out, want: Lock, time: u64) -> Option<Value> needs { Tell } {
+    let s = Seal.new(o.id, want, o.version.to_u64(), time)
+    let how = o.add(.Dict(s.dict()))
+    let r = o.refer(how)
+    o.trailer.put("Encrypt", r)
+    let more = s.extension()
+    o.sealed = true
+    o.objects[how.at.to_u64()].open = true
+    o.objects[how.at.to_u64()].alone = true
+    // readers want the catalog outside of all bundles
+    if o.trailer.get("Root") is .Some(.Ref(root)) { o.stand_alone(root) }
+    o.release(how)
+    o.seal = .Some(s)
+    more
+}
+
+pub fn Out.add(mut o: Out, move v: Value) -> Obj {
+    o.objects.push(Object { value: v })
+    o.labels.push(0)
+    Obj { at: (o.objects.len() - 1).to_u32() }
+}
+
+pub fn Out.add_stream(mut o: Out, move d: Dict, move data: Data) -> Obj {
+    o.objects.push(Object { value: .Dict(d), data, stream: true, alone: true })
+    o.labels.push(0)
+    Obj { at: (o.objects.len() - 1).to_u32() }
+}
+
+/// Refers to an object, which gets its number now if it has none.
+pub fn Out.refer(mut o: Out, x: Obj) -> Value { o.number(x); .Ref(x) }
+
+fn Out.number(mut o: Out, x: Obj) { if o.labels[x.at.to_u64()] == 0 { o.labels[x.at.to_u64()] = o.next; o.next += 1 } }
+
+pub fn Out.numbered(o: Out, x: Obj) -> bool { o.labels[x.at.to_u64()] != 0 }
+
+/// Gives the number of `from` to `to`, which stands in for it.
+pub fn Out.pass_number(mut o: Out, from: Obj, to: Obj) {
+    o.labels[to.at.to_u64()] = o.labels[from.at.to_u64()]
+    o.objects[from.at.to_u64()].value = .Ref(to)
+}
+
+/// Whether two references name the same object of the file.
+pub fn Out.alike(o: Out, a: Value, b: Value) -> bool {
+    let .Ref(x) = a else { return a.same(b) }
+    if b is .Ref(y) { o.labels[x.at.to_u64()] == o.labels[y.at.to_u64()] } else { false }
+}
+
+pub fn Out.hold(mut o: Out, x: Obj) { o.objects[x.at.to_u64()].holds += 1 }
+
+pub fn Out.value(o: Out, x: Obj) -> view Value { o.objects[x.at.to_u64()].value }
+pub fn Out.set(mut o: Out, x: Obj, move v: Value) { o.objects[x.at.to_u64()].value = v }
+pub fn Out.is_stream(o: Out, x: Obj) -> bool { o.objects[x.at.to_u64()].stream }
+pub fn Out.written(o: Out, x: Obj) -> bool { o.objects[x.at.to_u64()].holds == 0 }
+pub fn Out.put(mut o: Out, x: Obj, key: [u8], move v: Value) { o.objects[x.at.to_u64()].value.put(key, v) }
+pub fn Out.remove(mut o: Out, x: Obj, key: [u8]) -> Option<Value> { o.objects[x.at.to_u64()].value.remove(key) }
+
+/// Changes an entry of a dictionary that stands under `key` in `x`.
+pub fn Out.put_under(mut o: Out, x: Obj, key: [u8], inner: [u8], move v: Value) {
+    let i = x.at.to_u64()
+    o.objects[i].value = match std.mem.replace(mut o.objects[i].value, .Null) {
+        .Dict(d) => { if d.at(key) is .Some(k) { d.items[k].1.put(inner, v) }; .Dict(d) }
+        w => w
+    }
+}
+
+pub fn Out.push(mut o: Out, x: Obj, move v: Value) { o.objects[x.at.to_u64()].value.push(v) }
+pub fn Out.stand_alone(mut o: Out, x: Obj) { o.objects[x.at.to_u64()].alone = true }
+
+pub fn Out.append(mut o: Out, x: Obj, more: [u8]) {
+    o.objects[x.at.to_u64()].data.bytes.push_bytes(more)
+}
+
+/// The object a value refers to, as long as it isn't written yet.
+pub fn Out.target(o: Out, v: Value) -> Option<Obj> {
+    let .Ref(x) = v else { return .None }
+    let left: u64 = 30
+    loop {
+        if o.written(x) { return .None }
+        if o.objects[x.at.to_u64()].value is .Ref(y) { if left == 0 { return .None }; left -= 1; x = y } else { return .Some(x) }
+    }
+}
+
+/// The value itself or what it refers to. Nothing for null and for objects already written.
+pub fn Out.deref(o: Out, v: Option<view Value>) -> Option<Value> {
+    let .Some(x) = v else { return .None }
+    let got = if x is .Ref(_) { let t = o.target(x) ?? return .None; o.value(t).to_owned() } else { x.to_owned() }
+    if got is .Null { .None } else { .Some(got) }
+}
+
+pub fn Out.set_root(mut o: Out, x: Obj) {
+    let r = o.refer(x)
+    o.trailer.put("Root", r)
+    if o.sealed { o.stand_alone(x) }
+}
+
+pub fn Out.set_info(mut o: Out, x: Obj) { let r = o.refer(x); o.trailer.put("Info", r) }
+
+/// Lets go of an object. It is written if nobody else holds it and something refers to it.
+pub fn Out.release(mut o: Out, x: Obj) {
+    let i = x.at.to_u64()
+    o.objects[i].holds -= 1
+    if o.objects[i].holds > 0 { return }
+    let Object { value, data, stream, alone, open, .. } = std.mem.replace(mut o.objects[i], Object { value: .Null, holds: 0 })
+    let label = o.labels[i]
+    if label == 0 { return }
+    if !o.pack || alone || open && o.sealed { if stream { o.write_stream(label, value, data, open) } else { o.write(label, value, open) }; return }
+    if o.bundle is .None { o.bundle = .Some(Bundle { label: o.next, heads: [], text: [] }); o.next += 1 }
+    let b = std.mem.take(mut o.bundle) ?? return
+    o.enter(label, Entry { kind: 2, at: b.label.to_u64(), sub: (b.heads.len() / 2).to_u32() })
+    b.heads.push(label.to_u64())
+    b.heads.push(b.text.len())
+    let line = Line { start: 0, breaks: false }
+    line.write(mut b.text, value, o.labels)
+    b.text.push('\n')
+    if b.heads.len() == 400 { o.close_bundle(b) } else { o.bundle = .Some(b) }
+}
+
+fn Out.close_bundle(mut o: Out, move b: Bundle) {
+    let all: Vec<u8> = []
+    for n in b.heads { all.push_u64(n); all.push(' ') }
+    let d = Dict {}
+    d.put("Type", name("ObjStm"))
+    d.put("N", int(b.heads.len().to_i64() / 2))
+    d.put("First", int(all.len().to_i64()))
+    all.push_bytes(b.text)
+    o.write_stream(b.label, .Dict(d), Data { bytes: all }, false)
+}
+
+fn Out.enter(mut o: Out, label: u32, e: Entry) {
+    while o.entries.len() <= label.to_u64() { o.entries.push(Entry {}) }
+    o.entries[label.to_u64()] = e
+}
+
+/// Puts an object into the file's text.
+fn Out.write(mut o: Out, label: u32, move value: Value, open: bool) {
+    let _ = o.conceal(mut value, label, false, open)
+    o.marks.push((label, o.text.len()))
+    o.text.push_u64(label.to_u64())
+    o.text.push_str(" 0 obj\n")
+    let line = Line { start: o.text.len(), breaks: true }
+    line.write(mut o.text, value, o.labels)
+    o.text.push_str("\nendobj\n")
+}
+
+/// Puts a stream in the queue.
+fn Out.write_stream(mut o: Out, label: u32, move value: Value, move data: Data, open: bool) {
+    let cover = o.conceal(mut value, label, true, open)
+    o.waiting += data.bytes.len()
+    o.jobs.push(Job { label, at: o.text.len(), value, data, level: o.level, cover })
+}
+
+/// Encrypts the strings of an object, and gives the key for the data of a stream.
+fn Out.conceal(mut o: Out, mut value: Value, label: u32, stream: bool, open: bool) -> Option<Cover> {
+    if open || !o.sealed { return .None }
+    let .Some(seal) = std.mem.take(mut o.seal) else { return .None }
+    let cover: Option<Cover> = if stream { .Some(seal.cover(label)) } else { .None }
+    seal.hide_texts(mut value, label)
+    o.seal = .Some(seal)
+    cover
+}
+
+fn pack(j: Job, differ: bool) -> Packed {
+    let raw = j.data.bytes.view_of()
+    if !j.squeezed() { return Packed { bytes: j.cover_of(raw.to_vec()), saved: 0 } }
+    let done = if j.shape(differ) is .Some(s) {
+        let rows = s.differences(raw)
+        let z = flate.deflate(rows, j.level)
+        let saved = rows.len().to_i64() - z.len().to_i64()
+        Packed { bytes: z, saved }
+    } else {
+        let z = flate.deflate(raw, j.level)
+        let saved = raw.len.to_i64() - z.len().to_i64()
+        Packed { bytes: z, saved }
+    }
+    Packed { bytes: j.cover_of(done.bytes), saved: done.saved }
+}
+
+fn Job.squeezed(j: Job) -> bool {
+    let plain = if j.value.get("Type") is .Some(t) { t.is_name("Metadata") } else { false }
+    j.level > 0 && j.data.squeeze && !plain && j.data.bytes.len() > 0
+}
+
+fn Job.shape(j: Job, differ: bool) -> Option<Shape> {
+    if differ && j.value.get("DecodeParms") is .None { j.data.shape } else { .None }
+}
+
+fn Job.cover_of(j: Job, move d: Vec<u8>) -> Vec<u8> { if j.cover is .Some(c) { c.hide(d) } else { d } }
+
+/// Enough to be worth waking other threads for.
+const MANY: u64 = 40000
+
+/// Compresses what waits and moves all text to the file.
+pub fn Out.drain(mut o: Out) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let jobs = std.mem.take(mut o.jobs)
+    let differ = o.differ
+    let packed: Vec<Packed> = if jobs.len() > 1 && o.waiting > MANY && o.level > 0 {
+        if differ { std.tasks.par_map_dynamic(jobs, 1, |j: Job| -> Packed { pack(j, true) }) } else { std.tasks.par_map_dynamic(jobs, 1, |j: Job| -> Packed { pack(j, false) }) }
+    } else { [ pack(j, differ) for j in jobs] }
+    o.waiting = 0
+    let all: Vec<u8> = []
+    let from: u64 = 0
+    let mark: u64 = 0
+    for i in 0..=jobs.len() {
+        let to = if i < jobs.len() { jobs[i].at } else { o.text.len() }
+        while mark < o.marks.len() && o.marks[mark].1 < to {
+            let (label, at) = o.marks[mark]
+            o.enter(label, Entry { kind: 1, at: o.size + all.len() + at - from })
+            mark += 1
+        }
+        all.push_bytes(o.text[from..to])
+        from = to
+        if i == jobs.len() { break }
+        o.enter(jobs[i].label, Entry { kind: 1, at: o.size + all.len() })
+        o.saved += packed[i].saved
+        o.frame(mut all, jobs[i], packed[i].bytes, mut o.saved)
+    }
+    o.text.clear()
+    o.marks.clear()
+    o.size += all.len()
+    if o.to_stdout { std.sys.Stdio.write_out(all) catch { _ => {} } }
+    if o.fd >= 0 {
+        let fd = std.os.from_raw(o.fd)
+        std.sys.Fs.write_all(fd, all) catch { _ => {} }
+        o.fd = std.os.into_raw(fd)
+    }
+}
+
+/// A stream object with its dictionary completed.
+fn Out.frame(o: Out, mut all: Vec<u8>, j: Job, bytes: [u8], mut saved: i64) {
+    let d = j.value.clone()
+    if j.squeezed() {
+        if j.shape(o.differ) is .Some(s) {
+            let how = Dict {}
+            how.put("BitsPerComponent", int(s.bits.to_i64()))
+            how.put("Colors", int(s.colors.to_i64()))
+            how.put("Columns", int(s.columns.to_i64()))
+            how.put("Predictor", int(s.how.to_i64()))
+            d.put("DecodeParms", .Dict(how))
+        }
+        let flate = name("FlateDecode")
+        let old = d.remove_in_place("Filter")
+        if old is .Some(.Array(items)) {
+            let list: Vec<Value> = [flate]
+            list.append_cloned(items)
+            d.put("Filter", .Array(list))
+            saved -= 13
+        } else { d.put("Filter", flate); saved -= 20 }
+    }
+    d.put("Length", int(bytes.len.to_i64()))
+    all.push_u64(j.label.to_u64())
+    all.push_str(" 0 obj\n")
+    let line = Line { start: all.len(), breaks: true }
+    line.write(mut all, d, o.labels)
+    all.push_str("\nstream\n")
+    all.push_bytes(bytes)
+    all.push_str("\nendstream\nendobj\n")
+}
+
+/// Takes the value out but leaves its place in the order.
+fn Value.remove_in_place(mut v: Value, key: [u8]) -> Option<Value> {
+    if v.get(key) is .None { return .None }
+    let old: Option<Value> = .None
+    v = match std.mem.replace(mut v, .Null) {
+        .Dict(d) => {
+            if d.at(key) is .Some(i) { old = .Some(std.mem.replace(mut d.items[i].1, .Null)) }
+            .Dict(d)
+        }
+        x => x
+    }
+    old
+}
+
+/// Drains when much has gathered, so that long documents don't fill the memory.
+pub fn Out.settle(mut o: Out) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { if o.waiting + o.text.len() > 1 << 24 { o.drain() } }
+
+/// Writes the cross-reference table and closes the file.
+pub fn Out.finish(mut o: Out) needs { Tell, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if std.mem.take(mut o.bundle) is .Some(b) { o.close_bundle(b) }
+    o.drain()
+    let own = o.next
+    if o.pack { o.next += 1 }
+    let start = o.size
+    o.trailer.put("Size", int(o.next.to_i64()))
+    while o.entries.len() < o.next.to_u64() { o.entries.push(Entry {}) }
+    let trailer = std.mem.replace(mut o.trailer, Dict {})
+    if o.pack {
+        o.entries[own.to_u64()] = Entry { kind: 1, at: start }
+        let wide: u64 = 1
+        while wide < 8 && start >> (wide * 8) > 0 { wide += 1 }
+        trailer.put("W", .Array([int(1), int(wide.to_i64()), int(2)]))
+        let rows: Vec<u8> = []
+        for e in o.entries {
+            rows.push(e.kind)
+            for i in 0..wide { rows.push((e.at >> ((wide - 1 - i) * 8)).to_u8()) }
+            rows.push((e.sub >> 8).to_u8())
+            rows.push(e.sub.to_u8())
+        }
+        o.write_stream(own, .Dict(trailer), Data { bytes: rows }, true)
+    } else {
+        o.text.push_str("xref\n0 ${o.next}\n")
+        for e in o.entries {
+            push_padded(mut o.text, e.at, 10)
+            o.text.push(' ')
+            push_padded(mut o.text, e.sub.to_u64(), 5)
+            o.text.push_str(if e.kind > 0 { " n \n" } else { " f \n" })
+        }
+        o.text.push_str("trailer\n")
+        let line = Line { start: o.text.len(), breaks: true }
+        line.write_dict(mut o.text, trailer, o.labels)
+        o.text.push('\n')
+    }
+    o.drain()
+    o.text.push_str("startxref\n$start\n%%EOF\n")
+    o.drain()
+    Tell.say("\n")
+    if Tell.verbose() > 0 && o.level > 0 { Tell.say("Compression saved ${o.saved} bytes\n") }
+    Tell.say("${o.size} bytes written")
+    let _ = o.close()
+}
+
+/// Closes the file as it is. Says whether there was one.
+pub fn Out.close(mut o: Out) -> bool needs { std.sys.Fs } {
+    if o.fd < 0 { return o.to_stdout }
+    std.sys.Fs.close_quiet(std.os.from_raw(o.fd))
+    o.fd = -1
+    true
+}
+
+fn push_padded(mut out: Vec<u8>, n: u64, width: u64) {
+    let unit: u64 = 1
+    for _ in 1..width { unit *= 10 }
+    while unit > 0 { out.push('0' + (n / unit % 10).to_u8()); unit /= 10 }
+}
+
+/// Stores rows as differences to their neighbours, in the way that suits each row best.
+@overflow(wrap)
+fn Shape.differences(s: Shape, d: [u8]) -> Vec<u8> {
+    let size = (s.columns * s.colors * s.bits + 7) / 8
+    let rows = d.len / size
+    if s.how == 2 { return s.tiff(d, size, rows) }
+    let pixel = (s.colors * s.bits + 7) / 8
+    size = s.columns * pixel
+    let out: Vec<u8> = Vec.with_capacity((size + 1) * rows)
+    let none: Vec<u8> = Vec.filled(size, 0)
+    let tries: Vec<u8> = Vec.filled(size * 4, 0)
+    for j in 0..rows {
+        let p = d[j * size..(j + 1) * size]
+        let up = if j > 0 { d[(j - 1) * size..j * size] } else { none[..] }
+        let sums: [u32; 5] = [0; 5]
+        for i in 0..size {
+            let x = p[i].to_i32()
+            let a: i32 = 0
+            let c: i32 = 0
+            let b = up[i].to_i32()
+            if i >= pixel { a = p[i - pixel].to_i32(); c = up[i - pixel].to_i32() }
+            let m = (a + b) >> 1
+            let q = paeth(a, b, c)
+            sums[0] += x.to_u32()
+            sums[1] += (x - a).abs().to_u32()
+            sums[2] += (x - b).abs().to_u32()
+            sums[3] += (x - m).abs().to_u32()
+            sums[4] += (x - q).abs().to_u32()
+            tries[i] = (x - a).to_u8()
+            tries[size + i] = (x - b).to_u8()
+            tries[size * 2 + i] = (x - m).to_u8()
+            tries[size * 3 + i] = (x - q).to_u8()
+        }
+        let best: u64 = 0
+        for k in 1u64..5 { if sums[k] < sums[best] { best = k } }
+        out.push(best.to_u8())
+        out.push_bytes(if best == 0 { p } else { tries[(best - 1) * size..best * size] })
+    }
+    out
+}
+
+@overflow(wrap)
+fn Shape.tiff(s: Shape, d: [u8], size: u64, rows: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size * rows)
+    for j in 0..rows {
+        let p = d[j * size..(j + 1) * size]
+        match s.bits {
+            8 => for i in 0..size { out.push(p[i] - (if i >= s.colors { p[i - s.colors] } else { 0 })) },
+            16 => for i in 0..size / 2 {
+                let was: u32 = 0
+                if i >= s.colors { let k = (i - s.colors) * 2; was = p[k].to_u32() << 8 | p[k + 1].to_u32() }
+                let c = (p[i * 2].to_u32() << 8 | p[i * 2 + 1].to_u32()) - was
+                out.push((c >> 8).to_u8())
+                out.push(c.to_u8())
+            },
+            _ => {
+                let bits = s.bits.to_u32()
+                let mask: u32 = (1 << bits) - 1
+                let last: Vec<u32> = Vec.filled(s.colors, 0)
+                let (into, have) = (0u32, 0u32)
+                for i in 0..s.columns * s.colors {
+                    let at = i * s.bits
+                    let c = p[at / 8].to_u32() >> (8 - bits - (at % 8).to_u32()) & mask
+                    into = into << bits | (c - last[i % s.colors]) & mask
+                    last[i % s.colors] = c
+                    have += bits
+                    if have == 8 { out.push(into.to_u8()); have = 0 }
+                }
+                if have > 0 { out.push((into << (8 - have)).to_u8()) }
+            }
+        }
+    }
+    out
+}
+
+/// Copies an object of `f` with all it refers to. Nothing if something in it can't be read.
+pub fn Out.import(mut o: Out, mut f: File, v: Value) -> Option<Value> needs { Tell } fails { Fatal } {
+    match v {
+        .Foreign(p) => .Some(o.import_at(mut f, p)?),
+        .Array(items) => {
+            let own: Vec<Value> = []
+            for x in items { own.push(o.import(mut f, x)? ?? return .None) }
+            .Some(.Array(own))
+        }
+        .Dict(d) => {
+            let own = Dict {}
+            for (k, x) in d.items { let y = o.import(mut f, x)? ?? return .None; own.put(k, y) }
+            .Some(.Dict(own))
+        }
+        _ => .Some(v.clone()),
+    }
+}
+
+fn Out.import_at(mut o: Out, mut f: File, p: Place) -> Value needs { Tell } fails { Fatal } {
+    if !f.known(p) { Tell.warn("Can't resolve object: ${p.num} ${p.gen}"); return .Null }
+    let n = p.num.to_u64()
+    if f.slots[n].taken is .Some(x) { return .Ref(x) }
+    let (l, kept) = f.load(p)?
+    let x = o.add(.Null)
+    let r = o.refer(x)
+    f.slots[n].taken = .Some(x)
+    let Loaded { value, body } = l
+    let own = o.import(mut f, value)?
+    let done = own is .None
+    if own is .Some(v) { o.set(x, v) }
+    if body is .Some((from, to)) {
+        if !done {
+            let i = x.at.to_u64()
+            o.objects[i].data = Data { bytes: f.b[from..to].to_vec(), squeeze: false }
+            o.objects[i].stream = true
+            o.objects[i].alone = true
+        }
+    }
+    // Upstream keeps numbers, names and the like until the file is closed.
+    if done || !kept || value.is_dict() || value.is_array() { o.release(x) }
+    r
+}
+
+/// Writes what is left of the objects taken from `f`.
+pub fn Out.finish_import(mut o: Out, f: File) {
+    for s in f.slots { if s.taken is .Some(x) { if !o.written(x) { o.release(x) } } }
+}
+
+pub fn Out.version_text(o: Out) -> str { if o.version > 20 { "1.${o.version - 10}" } else { "${o.version / 10}.${o.version % 10}" } }

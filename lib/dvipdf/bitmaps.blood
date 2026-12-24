@@ -1,0 +1,246 @@
+/// Fonts of bitmaps in the packed format of Metafont's `gftopk`.
+namespace dvipdf
+
+/// What precedes the bitmap of a character.
+struct Packet { size: u64, code: i64, width: i64, wide: u64, high: u64, x: i64, y: i64, format: u8, black: bool }
+
+pub fn Job.find_tfm(mut j: Job, name: [u8]) -> Option<u64> needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    for i in 0..j.tfms.len() { if j.tfms[i].name.view_of().eq(name) { return .Some(i) } }
+    if find_metrics(name) is .None { return .None }
+    .Some(j.open_tfm(name)?)
+}
+
+/// The resolution at which the glyphs of a font are needed for its size.
+fn Job.glyph_dpi(mut j: Job, ident: [u8], size: f64) -> u64 needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let t = j.find_tfm(ident)? ?? return j.conf.dpi
+    let design = j.tfms[t].points()
+    if design <= 0.0 { pdfobj.Tell.warn("DESGIN_SIZE <= 0.0? (TFM=\"${text_of(ident)}\")"); return j.conf.dpi }
+    round_to(j.conf.dpi.to_f64() * size / design, 1.0).to_u64()
+}
+
+fn Job.open_bitmaps(mut j: Job, n: u64) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let ident = text_of(j.fonts.list[n].file)
+    let size = j.fonts.list[n].size
+    if size <= 0.0 { return false }
+    if !j.fonts.list[n].embed { pdfobj.Tell.warn("Ignoring no-embed option for PK font: $ident") }
+    if j.fonts.list[n].index != 0 { pdfobj.Tell.warn("Ignoring font index option for PK font: $ident") }
+    let dpi = j.glyph_dpi(j.fonts.list[n].file, size)?
+    // from here on the font goes without the suffix
+    let ident = if lower(ident).ends_with(".pfb") { ident[..ident.len() - 4].clone() } else { ident.clone() }
+    j.fonts.list[n].file = std.bytes.of_str(ident)
+    let path = Files.glyphs(ident, dpi, j.conf.dpi) ?? return false
+    if Files.read(path) is .None { return false }
+    j.fonts.list[n].name = std.bytes.of_str(ident)
+    let e = j.fonts.list[n].encoding
+    if e >= 0 {
+        j.encodings.list[e.to_u64()].for_bitmaps = true
+        pdfobj.Tell.warn("PK font is found for font \"$ident\" but non built-in encoding \"${text_of(j.encodings.list[e.to_u64()].name)}\" is specified.")
+        pdfobj.Tell.warn(">> Assuming this is for glyph name assignment.")
+    }
+    true
+}
+
+fn signed_byte(n: u64) -> i64 { n.to_i8().to_i64() }
+
+fn In.packet(mut r: In, op: u64) -> Packet fails { pdfobj.Fatal } {
+    let p = if op & 4 == 0 {
+        let size = (op & 3) << 8 | r.byte()?
+        let code = r.byte()?.to_i64()
+        let width = r.triple()?.to_i64()
+        r.skip(1)?
+        Packet { size: size.wrapping_sub(8), code, width, wide: r.byte()?, high: r.byte()?, x: signed_byte(r.byte()?), y: signed_byte(r.byte()?), format: 0, black: false }
+    } else if op & 7 == 7 {
+        let size = r.positive("PK", "pkt_len")?.to_u64()
+        let code = r.signed_quad()?
+        let width = r.signed_quad()?
+        r.skip(8)?
+        Packet { size: size.wrapping_sub(28), code, width, wide: r.positive("PK", "bm_wd")?.to_u64(), high: r.positive("PK", "bm_ht")?.to_u64(), x: r.signed_quad()?, y: r.signed_quad()?, format: 0, black: false }
+    } else {
+        let size = (op & 3) << 16 | r.pair()?
+        let code = r.byte()?.to_i64()
+        let width = r.triple()?.to_i64()
+        r.skip(2)?
+        Packet { size: size.wrapping_sub(13), code, width, wide: r.pair()?, high: r.pair()?, x: signed16(r.pair()?), y: signed16(r.pair()?), format: 0, black: false }
+    }
+    p.format = (op / 16).to_u8()
+    p.black = op & 8 != 0
+    p
+}
+
+/// Reads numbers of four bits.
+struct Nibbles { b: Vec<u8>, at: u64 = 0 }
+
+fn Nibbles.more(s: Nibbles) -> bool { s.at / 2 < s.b.len() }
+fn Nibbles.peek(s: Nibbles) -> u32 { let c = s.b[s.at / 2]; (if s.at % 2 == 1 { c & 15 } else { c >> 4 }).to_u32() }
+fn Nibbles.next(mut s: Nibbles) -> Option<u32> needs { pdfobj.Tell } {
+    if !s.more() { pdfobj.Tell.warn("EOD reached while unpacking pk_packed_num."); return .None }
+    let n = s.peek()
+    s.at += 1
+    .Some(n)
+}
+
+/// A number whose length depends on how large it is.
+fn Nibbles.number(mut s: Nibbles, format: u32) -> u32 needs { pdfobj.Tell } {
+    let start = s.at
+    let n = s.next() ?? return 0
+    if n == 0 {
+        let zeros: u64 = 0
+        while n == 0 { n = s.next() ?? break; zeros += 1 }
+        for _ in 0..zeros { n = n.wrapping_mul(16).wrapping_add(s.next() ?? break) }
+        return n.wrapping_add((13 - format) * 16 + format - 15)
+    }
+    if n <= format { return n }
+    if n >= 14 { return 0 }
+    let low = s.next() ?? { s.at = start; return 0 }
+    (n - format - 1) * 16 + low + format + 1
+}
+
+/// Goes on in a row by as much of a run as fits, and blackens it if it is a black one.
+fn fill_run(mut row: Vec<u8>, mut x: u64, mut left: u64, wide: u64, black: bool) {
+    let n = std.num.min(left, wide - x)
+    if black { for i in x..x + n { row[i / 8] &= ~(128u8 >> (i % 8).to_u8()) } }
+    x += n
+    left -= n
+}
+
+/// Unpacks a bitmap of runs of black and white. White is 1.
+fn Packet.unpack_runs(p: Packet, move b: Vec<u8>, mut out: Vec<u8>) needs { pdfobj.Tell } {
+    let s = Nibbles { b }
+    let format = p.format.to_u32()
+    // the first run has the color that the packet names, and each run turns it round before it is drawn
+    let black = !p.black
+    let row_size = (p.wide + 7) / 8
+    let left: u64 = 0
+    let y: u64 = 0
+    while y < p.high {
+        let row = Vec.filled(row_size, 255u8)
+        let x: u64 = 0
+        let copies: u64 = 0
+        if left > 0 { fill_run(mut row, mut x, mut left, p.wide, black) }
+        while s.more() && x < p.wide {
+            let n = s.peek()
+            if n >= 14 {
+                if copies != 0 { pdfobj.Tell.warn("Second repeat count for this row!") }
+                s.at += 1
+                copies = if n == 14 { s.number(format).to_u64() } else { 1 }
+                continue
+            }
+            left = s.number(format).to_u64()
+            black = !black
+            fill_run(mut row, mut x, mut left, p.wide, black)
+        }
+        out.push_bytes(row)
+        // the rows of a repeat count, but the original goes one line on in any case
+        while y < p.high && copies > 0 { out.push_bytes(row); copies -= 1; y += 1 }
+        y += 1
+    }
+}
+
+fn Packet.unpack_bits(p: Packet, b: [u8], mut out: Vec<u8>) needs { pdfobj.Tell } {
+    let need = (p.wide * p.high + 7) / 8
+    if p.black { pdfobj.Tell.warn("run_color != 0 for bitmap pk data?") } else if b.len < need { pdfobj.Tell.warn("Insufficient bitmap pk data. ${need}bytes expected but only ${b.len}bytes read."); return }
+    let i: u64 = 0
+    for _ in 0..p.high {
+        let row: Vec<u8> = Vec.filled((p.wide + 7) / 8, 0)
+        for x in 0..p.wide { if i / 8 < b.len && b[i / 8] & 128u8 >> (i % 8).to_u8() == 0 { row[x / 8] |= 128u8 >> (i % 8).to_u8() }; i += 1 }
+        out.push_bytes(row)
+    }
+}
+
+/// The drawing of one character.
+fn Packet.draw(p: Packet, width: f64, move b: Vec<u8>) -> Vec<u8> needs { pdfobj.Tell } {
+    let out: Vec<u8> = []
+    let (x, y) = (-p.x, p.y - p.high.to_i64())
+    pdfobj.push_number(mut out, width, 8)
+    out.push_str(" 0 $x $y ${p.wide.to_i64() - p.x} ${p.y} d1\n")
+    if p.wide == 0 || p.high == 0 || b.is_empty() { return out }
+    out.push_str("q\n${p.wide} 0 0 ${p.high} $x $y cm\nBI\n/W ${p.wide}\n/H ${p.high}\n/IM true\n/BPC 1\nID ")
+    if p.format == 14 { p.unpack_bits(b, mut out) } else { p.unpack_runs(b, mut out) }
+    out.push_str("\nEI\nQ")
+    out
+}
+
+fn code_name(c: u64) -> Vec<u8> { std.bytes.of_str("x${upper(hex_text(c, 2))}") }
+
+fn Job.write_bitmaps(mut j: Job, n: u64) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let ident = text_of(j.fonts.list[n].file)
+    let size = j.fonts.list[n].size
+    let used = j.fonts.list[n].used.clone()
+    let e = j.fonts.list[n].encoding
+    let names: Vec<Vec<u8>> = if e >= 0 { j.encodings.list[e.to_u64()].glyphs.clone() } else { [] }
+
+    let dpi = j.glyph_dpi(j.fonts.list[n].file, size)?
+    let lost = pdfobj.Fatal { text: "Could not find/open PK font file: $ident (at ${dpi}dpi)" }
+    let r = In { b: Files.read(Files.glyphs(ident, dpi, j.conf.dpi) ?? { fail lost }) ?? { fail lost } }
+    let have: Vec<bool> = Vec.filled(256, false)
+    let widths: Vec<f64> = Vec.filled(256, 0.0)
+    let unit = 72.0 * 1000.0 / j.conf.dpi.to_f64() / size
+    let box = Rect { llx: std.f64.INFINITY, lly: std.f64.INFINITY, urx: -std.f64.INFINITY, ury: -std.f64.INFINITY }
+    let drawings = pdfobj.Dict {}
+    while r.at < r.b.len() {
+        let op = r.byte()?
+        if op == 245 { break }
+        match op {
+            240 | 241 | 242 | 243 => { let k = r.number(op - 239)?; if k.to_u32().to_i32() < 0 { pdfobj.Tell.warn("PK: Special with ${k.to_u32().to_i32()} bytes???") } else { r.skip(k.to_u64())? } }
+            244 => r.skip(4)?,
+            247 => {
+                if r.byte()? != 89 { fail pdfobj.Fatal { text: "embed_pk_font: PK ID byte is incorrect.  Are you sure this is a PK file?" } }
+                let k = r.byte()?
+                r.skip(k + 16)?
+            }
+            246 | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255 => {}
+            _ => {
+                let p = r.packet(op)?
+                if p.code < 0 || p.code > 255 {
+                    pdfobj.Tell.warn("Unable to handle long characters in PK files: code=0x${hex_text(p.code.to_u32().to_u64(), 4)}")
+                    fail pdfobj.Fatal { text: "Error in reading PK character header." }
+                }
+                let c = p.code.to_u64()
+                if have[c] { pdfobj.Tell.warn("More than two bitmap image for single glyph?: font=\"$ident\" code=0x${hex_text(c, 2)}") }
+                have[c] = true
+                if used[c] == 0 { r.at = std.num.min(r.at + p.size, r.b.len()); continue }
+                widths[c] = round_to(1000.0 * p.width.to_f64() / (1048576.0 * unit), 0.1)
+                box.llx = box.llx.min(-p.x.to_f64())
+                box.lly = box.lly.min(p.y.to_f64() - p.high.to_f64())
+                box.urx = box.urx.max(p.wide.to_f64() - p.x.to_f64())
+                box.ury = box.ury.max(p.y.to_f64())
+                let left = r.b.len() - r.at
+                let bits = r.take(p.size) ?? { fail pdfobj.Fatal { text: "Only $left bytes PK packet read. (expected ${p.size} bytes)" } }
+                let drawing = p.draw(widths[c], bits)
+                let name = if e >= 0 { names[c].clone() } else { code_name(c) }
+                if name.is_empty() { pdfobj.Tell.warn("\".notdef\" glyph used in font (code=0x${hex_text(c, 2)}): $ident"); name = code_name(c) }
+                let x = j.out.add_stream(pdfobj.Dict {}, pdfobj.Data { bytes: drawing })
+                drawings.put(text_of(name), j.out.refer(x))
+                j.out.release(x)
+            }
+        }
+    }
+    for c in 0u64..256 { if used[c] != 0 && !have[c] { pdfobj.Tell.warn("Missing glyph code=0x${hex_text(c, 2)} in PK font \"$ident\".") } }
+    let d = j.fonts.dict(mut j.out, n)
+    j.attach(d, "CharProcs", .Dict(drawings))
+    let sets = pdfobj.Dict {}
+    sets.put("ProcSet", .Array([pdfobj.name("PDF"), pdfobj.name("ImageB")]))
+    j.out.put(d, "Resources", .Dict(sets))
+    let (first, last) = code_range(used) ?? { fail pdfobj.Fatal { text: "Unexpected error: firstchar > lastchar (255 0)" } }
+    if e < 0 {
+        let list: Vec<pdfobj.Value> = []
+        for c in first..last + 1 {
+            if used[c] == 0 { continue }
+            if c == first || used[c - 1] == 0 { list.push(pdfobj.int(c.to_i64())) }
+            list.push(.Name(code_name(c)))
+        }
+        let v = pdfobj.Dict {}
+        v.put("Type", pdfobj.name("Encoding"))
+        v.put("Differences", .Array(list))
+        j.attach(d, "Encoding", .Dict(v))
+    }
+    j.out.put(d, "FontBBox", .Array([ pdfobj.num(v) for v in [box.llx, box.lly, box.urx, box.ury]]))
+    let list: Vec<pdfobj.Value> = []
+    for c in first..last + 1 { list.push(pdfobj.num(if used[c] != 0 { widths[c] } else { 0.0 })) }
+    j.attach(d, "Widths", .Array(list))
+    let scale = pdfobj.num(0.001 * unit)
+    let zero = pdfobj.num(0.0)
+    j.out.put(d, "FontMatrix", .Array([scale.clone(), zero.clone(), zero.clone(), scale, zero.clone(), zero]))
+    j.out.put(d, "FirstChar", pdfobj.int(first.to_i64()))
+    j.out.put(d, "LastChar", pdfobj.int(last.to_i64()))
+}

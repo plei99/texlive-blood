@@ -1,0 +1,912 @@
+/// Reads DVI and XDV files.
+namespace dvipdf
+
+@derive(Copy) struct Registers { h: i32 = 0, v: i32 = 0, w: i32 = 0, x: i32 = 0, y: i32 = 0, z: i32 = 0, d: u64 = 0 }
+
+@derive(Copy, Eq) enum Setting { Physical, Virtual, Native }
+
+@derive(Copy, Eq) enum Spelling { Plain, Unicode, Utf16 }
+
+@derive(Copy) struct Glyph { advance: i32 = 0, ascent: i32 = 0, descent: i32 = 0 }
+
+/// A font as the DVI file uses it, at one size.
+struct Loaded {
+    kind: Setting = .Physical,
+    /// Its place among the fonts of the device or among the virtual fonts.
+    font: u64 = 0,
+    subfont: Option<u64> = .None,
+    tfm: u64 = 0,
+    size: i32,
+    color: Option<u32> = .None,
+    look: Option<pdfobj.Obj> = .None,
+    glyphs: Vec<Glyph> = [],
+    /// Glyph 0 is not `.notdef`, so all numbers are off by one.
+    shift: bool = false,
+    codes: Spelling = .Plain,
+    /// The least number of bytes in a code, and what goes before the given ones.
+    least: u64 = 1,
+    pad: [u8; 4] = [0; 4],
+}
+
+struct FontDef {
+    id: i64,
+    name: Vec<u8>,
+    size: i32,
+    design: i32,
+    loaded: Option<u64> = .None,
+    native: bool = false,
+    index: u64 = 0,
+    down: bool = false,
+    color: Option<u32> = .None,
+    extend: i64 = 65536,
+    slant: i64 = 0,
+    bold: i64 = 0,
+}
+
+/// How text is set: from left to right, from right to left, or only measured. `Skim` counts the reflections inside.
+@derive(Copy, Eq) enum Flow { Right, Left, Skim(u64) }
+
+/// How links treat space without characters.
+@derive(Copy, Eq) enum Phantom { Ignore, FontSize, Given(f64, f64) }
+
+pub struct Dvi {
+    file: In = In { b: [] },
+    /// Read from standard input, so that nothing is known of what comes later.
+    linear: bool = false,
+    /// Where the pages begin.
+    starts: Vec<u64> = [],
+    pub count: u64 = 0,
+    unit: (f64, f64),
+    mag: f64 = 1000.0,
+    pub scale: f64 = 1.0,
+    /// Points in a unit.
+    pub points: f64 = 1.52018,
+    pub comment: Vec<u8> = [],
+    japanese: bool = false,
+    japanese_used: bool = false,
+    first_id: u64 = 0,
+    /// The page that was last scanned, and where its commands are.
+    scanned: Option<u64> = .None,
+    page: (u64, u64),
+    now: Registers = Registers {},
+    stack: Vec<Registers> = [],
+    font: Option<u64> = .None,
+    inside: bool = false,
+    flow: Flow = .Right,
+    /// Where a reflected part begins, its font and the flow around it.
+    turn: (u64, Option<u64>, Flow),
+    width: i32 = 0,
+    widths: Vec<i32> = [],
+    marked: i64 = 0,
+    tagged: i64 = -1,
+    track: bool = false,
+    pub links: bool = true,
+    pub phantom: Phantom = .Ignore,
+    /// How far a form that is being made is from its place.
+    off_x: i32 = 0,
+    off_y: i32 = 0,
+    fonts: Vec<Loaded> = [],
+    defs: Vec<FontDef> = [],
+    /// The fonts around the virtual characters that are being set.
+    outer: Vec<Option<u64>> = [],
+    /// Where the page has its origin.
+    origin: Point = Point {},
+}
+
+pub fn new_dvi() -> Dvi { Dvi { unit: (25400000.0, 473628672.0), page: (0, 0), turn: (0, .None, .Right) } }
+
+const NOT_DVI: str = "Something is wrong. Are you sure this is a DVI file?"
+
+fn is_dvi_id(c: u64) -> bool { c == 2 || c == 6 || c == 7 }
+
+fn Job.check_ids(j: Job, last: u64) fails { pdfobj.Fatal } {
+    let first = j.dvi.first_id
+    if first != last && (first != 2 || last != 3) { fail pdfobj.Fatal { text: "Inconsistent DVI id_bytes $first (pre) and $last (post)" } }
+}
+
+fn not_dvi(said: str) -> pdfobj.Fatal needs { pdfobj.Tell } { pdfobj.Tell.say(said); pdfobj.Fatal { text: NOT_DVI } }
+
+/// Says what the system would about a place before the start of a file.
+fn bad_place() -> pdfobj.Fatal needs { pdfobj.Tell } { pdfobj.Tell.raw("${pdfobj.Tell.me()}: DVI: Invalid argument\n"); pdfobj.Fatal { text: "" } }
+
+/// Moves to a place in the file, which may be beyond its end.
+fn In.go(mut r: In, at: i64) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if at < 0 { fail bad_place() }
+    r.at = at.to_u64()
+}
+
+fn Job.find_postamble(mut j: Job, mut r: In) -> i64 needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let size = r.b.len()
+    let at = size
+    let c: u64 = 223
+    while at > 0 && c == 223 { at -= 1; c = r.b[at].to_u64() }
+    if size == 0 { fail bad_place() }
+    if size - at < 4 || at == 0 || !(is_dvi_id(c) || c == 3) { fail not_dvi("DVI ID = $c\n") }
+    let last = c
+    if c == 6 || c == 7 { j.conf.mode = .Xdv }
+    j.dvi.japanese = c == 3
+    j.vertical = c == 3
+    r.go(at.to_i64() - 5)?
+    if r.at >= size { fail not_dvi("Found -1 where post_post opcode should be\n") }
+    c = r.byte()?
+    if c != 249 { fail not_dvi("Found $c where post_post opcode should be\n") }
+    let post = r.signed_quad()?
+    r.go(post)?
+    if r.at >= size { fail not_dvi("Found -1 where post_post opcode should be\n") }
+    c = r.byte()?
+    if c != 248 { fail not_dvi("Found $c where post_post opcode should be\n") }
+    r.at = 0
+    j.read_preamble_ids(mut r)?
+    j.check_ids(last)?
+    post
+}
+
+fn Job.read_preamble_ids(mut j: Job, mut r: In) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let c = r.byte()?
+    if c != 247 { fail not_dvi("Found $c where PRE was expected\n") }
+    c = r.byte()?
+    if !is_dvi_id(c) { fail not_dvi("DVI ID = $c\n") }
+    j.dvi.first_id = c
+}
+
+fn Job.set_scale(mut j: Job, mag: f64) {
+    j.dvi.scale = j.dvi.mag / 1000.0 * mag
+    j.dvi.points = j.dvi.unit.0 / j.dvi.unit.1
+    j.dvi.points *= 72.0 / 254000.0
+}
+
+fn Job.read_comment(mut j: Job, mut r: In) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let n = r.byte()?
+    let all = r.take(n) ?? { fail pdfobj.Fatal { text: NOT_DVI } }
+    if find(all, 0) is .Some(i) { all.truncate(i) }
+    j.dvi.comment = all
+}
+
+fn Job.tell_comment(j: Job) needs { pdfobj.Tell } {
+    if pdfobj.Tell.verbose() == 0 { return }
+    pdfobj.Tell.say("DVI Comment: ")
+    pdfobj.Tell.say(j.dvi.comment)
+    pdfobj.Tell.say("\n")
+}
+
+/// Opens a DVI file, or takes `input` as one that came through a pipe.
+pub fn Job.open_dvi(mut j: Job, name: Option<str>, move input: Vec<u8>, mag: f64) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let loud = pdfobj.Tell.verbose() > 2
+    let .Some(name) = name else {
+        let r = In { b: input }
+        j.dvi.linear = true
+        j.read_preamble_ids(mut r)?
+        if j.dvi.first_id != 2 { j.conf.mode = .Xdv }
+        j.dvi.japanese = j.dvi.first_id == 2
+        j.dvi.unit = (r.positive("DVI", "unit_num")?.to_f64(), r.positive("DVI", "unit_den")?.to_f64())
+        j.dvi.mag = r.positive("DVI", "mag")?.to_f64()
+        j.read_comment(mut r)?
+        if loud { pdfobj.Tell.say("DVI File Info\n"); j.tell_units() }
+        j.tell_comment()
+        j.dvi.count = 0x7fffffff
+        j.set_scale(mag)
+        if r.byte()? == 248 { j.check_postamble(mut r)? } else { r.at -= 1 }
+        j.dvi.file = r
+        return
+    }
+    let found: Option<Vec<u8>> = .None
+    let own = suffix_of(name)
+    let shown = name.clone()
+    if own != ".dvi" && own != ".xdv" {
+        shown = "$name.dvi"
+        found = Files.read("$name.xdv")
+        if found is .Some(_) { shown = "$name.xdv" } else { found = Files.read(shown) }
+    }
+    let b = found ?? Files.read(name) ?? { fail pdfobj.Fatal { text: "Could not open specified DVI (or XDV) file: $shown" } }
+    j.set.input = .Some(shown)
+    if b.len() > 0x7fffffff { fail pdfobj.Fatal { text: "DVI file size exceeds 31-bit" } }
+    let r = In { b }
+    let post = j.find_postamble(mut r)?
+    r.go(post + 5)?
+    j.dvi.unit = (r.quad()?.to_f64(), r.quad()?.to_f64())
+    j.dvi.mag = r.quad()?.to_f64()
+    let height = r.quad()?
+    let width = r.quad()?
+    let depth = r.pair()?
+    if loud {
+        pdfobj.Tell.say("DVI File Info\n")
+        j.tell_units()
+        pdfobj.Tell.say("Media Height: $height\nMedia Width: $width\nStack Depth: $depth\n")
+    }
+    j.set_scale(mag)
+    j.dvi.count = r.pair()?
+    if j.dvi.count == 0 { fail pdfobj.Fatal { text: "Page count is 0!" } }
+    if loud { let n = "${j.dvi.count}"; pdfobj.Tell.say("Page count:\t ${padded(n, 4)}\n") }
+    r.go(post + 1)?
+    let at = r.quad()?
+    let size = r.b.len()
+    if (at + 41 & 0xffffffff) > size { fail pdfobj.Fatal { text: NOT_DVI } }
+    let starts: Vec<u64> = [at]
+    for _ in 1..j.dvi.count {
+        r.go(at.to_u32().to_i32().to_i64() + 41)?
+        at = r.quad()?
+        starts.push(at)
+    }
+    starts.reverse()
+    j.dvi.starts = starts
+    r.at = 14
+    j.read_comment(mut r)?
+    j.tell_comment()
+    r.go(post + 29)?
+    loop {
+        let c = r.byte()?
+        if c == 249 { break }
+        if c >= 243 && c <= 246 { j.read_font_def(mut r, c - 242)? } else if c == 252 {
+            j.need_xdv(c)?
+            j.read_native_def(mut r)?
+        } else { fail not_dvi("Unexpected op code: ${padded("$c", 3)}\n") }
+    }
+    if loud {
+        pdfobj.Tell.say("\nDVI file font info\n")
+        for d in j.dvi.defs {
+            pdfobj.Tell.say("TeX Font: ${padded(text_of(d.name), 10)} loaded at ID=${padded("${d.id}", 5)}, ")
+            pdfobj.Tell.say("size=${padded(fixed(d.size.to_f64() * j.dvi.points, 2), 5)}pt (scaled ${padded(fixed(100.0 * (d.size.to_f64() / d.design.to_f64()), 1), 4)}%)\n")
+        }
+    }
+    j.dvi.file = r
+}
+
+fn Job.tell_units(j: Job) needs { pdfobj.Tell } {
+    pdfobj.Tell.say("Unit: ${j.dvi.unit.0.to_i64()} / ${j.dvi.unit.1.to_i64()}\nMagnification: ${j.dvi.mag.to_i64()}\n")
+}
+
+/// Puts spaces before a text that is shorter than `width`.
+fn padded(s: str, width: u64) -> str { let t = s.clone(); while t.len() < width { t = " $t" }; t }
+
+pub fn fixed(x: f64, places: u64) -> str {
+    let out: Vec<u8> = []
+    type1.push_fixed(mut out, x, places)
+    text_of(out)
+}
+
+fn Job.need_xdv(j: Job, c: u64) fails { pdfobj.Fatal } { if j.conf.mode != .Xdv { fail pdfobj.Fatal { text: "DVI opcode $c only valid for XeTeX" } } }
+
+fn Job.need_japanese(mut j: Job, c: u64) fails { pdfobj.Fatal } {
+    if !j.dvi.japanese { fail pdfobj.Fatal { text: "DVI opcode $c only valid for Ascii pTeX" } }
+    j.dvi.japanese_used = true
+}
+
+fn Job.read_font_def(mut j: Job, mut r: In, bytes: u64) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let id = r.number(bytes)?
+    let sum = r.quad()?
+    let size = r.positive("DVI", "point_size")?.to_i32()
+    let design = r.positive("DVI", "design_size")?.to_i32()
+    let folder = r.byte()?
+    let length = r.byte()?
+    if r.take(folder) is .None { fail pdfobj.Fatal { text: NOT_DVI } }
+    let name = r.take(length) ?? { fail pdfobj.Fatal { text: NOT_DVI } }
+    // LuaTeX names a font file in brackets, and says so in place of the check sum
+    let lua = sum == 0x4c756146 && length > 0 && name[0] == '['
+    if find(name, 0) is .Some(i) { name.truncate(i) }
+    let d = FontDef { id, name, size, design }
+    if lua { d.read_lua()? }
+    j.dvi.defs.push(d)
+}
+
+/// Splits `[file]:key=value;…`.
+fn FontDef.read_lua(mut d: FontDef) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let whole = text_of(d.name)
+    let end = find(d.name, ']') ?? { fail pdfobj.Fatal { text: "Syntax error in dvilua fnt_def: no ']' found in font name." } }
+    let all = d.name.clone()
+    d.name = all[1..end].to_vec()
+    d.native = true
+    let at = end + 1
+    if at >= all.len() || all[at] != ':' { return }
+    at += 1
+    while at < all.len() {
+        let rest = all[at..]
+        let stop = find(rest, ';') ?? rest.len
+        let mid = find(rest, '=') ?? rest.len
+        if mid >= stop { fail pdfobj.Fatal { text: "Syntax error in dvilua fnt_def: not in key=value format: $whole" } }
+        let key = text_of(rest[..mid])
+        let part = rest[mid + 1..stop]
+        let used: u64 = 0
+        let value = take_long(part, mut used, 10) ?? 0
+        if key != "index" && key != "embolden" && key != "slant" && key != "extend" {
+            pdfobj.Tell.warn("Ignoring unrecognized/unsupported key \"$key\" in dvilua fnt_def: $whole")
+        } else if used != part.len { pdfobj.Tell.warn("Syntax error in dvilua fnt_def: invalid value specified for \"$key\": $whole") } else {
+            match key { "index" => d.index = value.to_u64() & 0xffffffff, "embolden" => d.bold = value, "slant" => d.slant = value, _ => d.extend = value }
+        }
+        at += stop + 1
+    }
+}
+
+const VERTICAL: u64 = 0x100
+const COLORED: u64 = 0x200
+const EXTEND: u64 = 0x1000
+const SLANT: u64 = 0x2000
+const EMBOLDEN: u64 = 0x4000
+
+fn Job.read_native_def(mut j: Job, mut r: In) fails { pdfobj.Fatal } {
+    let id = r.signed_quad()?
+    let size = r.positive("DVI", "point_size")?.to_i32()
+    let flags = r.pair()?
+    let length = r.byte()?
+    let name = r.take(length) ?? { fail pdfobj.Fatal { text: NOT_DVI } }
+    if find(name, 0) is .Some(i) { name.truncate(i) }
+    let d = FontDef { id, name, size, design: 655360, native: true, index: r.positive("DVI", "index")?.to_u64(), down: flags & VERTICAL != 0 }
+    if flags & COLORED != 0 { d.color = .Some(r.quad()?.to_u32()) }
+    if flags & EXTEND != 0 { d.extend = r.signed_quad()? }
+    if flags & SLANT != 0 { d.slant = r.signed_quad()? }
+    if flags & EMBOLDEN != 0 { d.bold = r.signed_quad()? }
+    j.dvi.defs.push(d)
+}
+
+fn skip_font_def(mut r: In) fails { pdfobj.Fatal } {
+    r.skip(12)?
+    let n = r.byte()?
+    n += r.byte()?
+    r.skip(n)?
+}
+
+fn skip_native_def(mut r: In) fails { pdfobj.Fatal } {
+    r.skip(4)?
+    let flags = r.pair()?
+    let n = r.byte()? + 4
+    for f in [COLORED, EXTEND, SLANT, EMBOLDEN] { if flags & f != 0 { n += 4 } }
+    r.skip(n)?
+}
+
+/// Reads the postamble of a file that came through a pipe, after its first byte.
+fn Job.check_postamble(mut j: Job, mut r: In) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    r.skip(28)?
+    loop {
+        let c = r.byte()?
+        if c == 249 { break }
+        if c >= 243 && c <= 246 { r.skip(c - 242)?; skip_font_def(mut r)? } else if c == 252 { r.skip(4)?; skip_native_def(mut r)? } else {
+            fail pdfobj.Fatal { text: "Unexpected op code ($c) in postamble" }
+        }
+    }
+    r.skip(4)?
+    let last = r.byte()?
+    if !(is_dvi_id(last) || last == 3) { fail not_dvi("DVI ID = $last\n") }
+    j.check_ids(last)?
+    if j.dvi.japanese_used && last != 3 { fail pdfobj.Fatal { text: "Saw opcode 255 in DVI file not for Ascii pTeX" } }
+    j.dvi.count = 0
+}
+
+/// Looks through a page for the specials that must be known before it is set. False if that was done already.
+pub fn Job.scan_page(mut j: Job, n: u64, special: Heads) -> Heads needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let heads = special.clone()
+    if j.dvi.scanned is .Some(old) { if old == n { return heads } }
+    if j.dvi.count == 0 { return heads }
+    j.dvi.scanned = .Some(n)
+    let r = std.mem.replace(mut j.dvi.file, In { b: [] })
+    if !j.dvi.linear {
+        if n >= j.dvi.count { fail pdfobj.Fatal { text: "Invalid page number: $n" } }
+        r.at = j.dvi.starts[n]
+    }
+    let start = r.at
+    loop {
+        let c = r.byte()?
+        if c == 140 { break }
+        let skip: u64 = match c {
+            139 => 44,
+            128 | 133 | 143 | 148 | 153 | 157 | 162 | 167 | 235 => 1,
+            129 | 134 | 144 | 149 | 154 | 158 | 163 | 168 | 236 => 2,
+            130 | 135 | 145 | 150 | 155 | 159 | 164 | 169 | 237 => 3,
+            131 | 136 | 146 | 151 | 156 | 160 | 165 | 170 | 238 => 4,
+            132 | 137 => 8,
+            _ => 0,
+        }
+        if skip > 0 { r.skip(skip)?; continue }
+        if c < 128 || c >= 171 && c < 235 || c == 138 || c == 141 || c == 142 || c == 147 || c == 152 || c == 161 || c == 166 { continue }
+        match c {
+            239 | 240 | 241 | 242 => {
+                let size: u64 = 0
+                for i in 0..c - 238 {
+                    size = size << 8 | r.byte()?
+                    if i == 1 && c == 242 && size > 0x7fff { pdfobj.Tell.warn("Unsigned number starting with ${hex_text(size, 1)} exceeds 0x7fffffff") }
+                }
+                let text = r.take(size) ?? { fail pdfobj.Fatal { text: "Reading DVI file failed!" } }
+                if !j.scan_special(mut heads, text)? { pdfobj.Tell.warn("Reading special command failed: \"${text_of(text)}\"") }
+            }
+            243 | 244 | 245 | 246 => if j.dvi.linear { j.read_font_def(mut r, c - 242)? } else { r.skip(c - 242)?; skip_font_def(mut r)? },
+            253 | 254 => {
+                j.need_xdv(c)?
+                if c == 254 { let units = r.pair()?; r.skip(units * 2)? }
+                r.skip(4)?
+                let glyphs = r.pair()?
+                r.skip(glyphs * 10)?
+            }
+            252 => {
+                j.need_xdv(c)?
+                if j.dvi.linear { j.read_native_def(mut r)? } else { r.skip(4)?; skip_native_def(mut r)? }
+            }
+            250 | 251 => j.need_xdv(c)?,
+            255 => { j.need_japanese(c)?; r.skip(1)? }
+            _ => {
+                if c == 248 && j.dvi.linear && r.at == start + 1 { break }
+                fail pdfobj.Fatal { text: "Unexpected opcode $c at pos=0x${hex_text(r.at, 1)}" }
+            }
+        }
+    }
+    j.dvi.page = (start, r.at)
+    j.dvi.file = r
+    heads
+}
+
+@overflow(wrap)
+fn signed(b: [u8], at: u64, bytes: u64) -> i32 {
+    let n: u32 = if b[at] > 127 { 0xffffffff } else { 0 }
+    for i in 0..bytes { n = n << 8 | b[at + i].to_u32() }
+    n.to_i32()
+}
+
+fn unsigned(b: [u8], at: u64, bytes: u64) -> i64 {
+    let n: u32 = 0
+    for i in 0..bytes { n = n << 8 | b[at + i].to_u32() }
+    n.to_i32().to_i64()
+}
+
+const LONG_CODE: str = "Multibyte (>24 bits) character not supported!"
+
+/// Sets the page that was scanned last. The top left corner is at `origin`.
+pub fn Job.set_page(mut j: Job, origin: Point) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let r = std.mem.replace(mut j.dvi.file, In { b: [] })
+    let (from, to) = j.dvi.page
+    j.dvi.origin = origin
+    let at = from
+    j.dvi.stack = []
+    while at < to {
+        let b = r.b.view_of()
+        let c = b[at].to_u64()
+        at += 1
+        if c < 128 { j.set_char(c.to_i64())?; continue }
+        if c >= 171 && c < 235 { j.pick_font(c.to_i64() - 171)?; continue }
+        match c {
+            128 | 129 | 130 => { let n = c - 127; at += n; j.set_char(unsigned(b, at - n, n))? }
+            133 | 134 | 135 => { let n = c - 132; at += n; j.put_char(unsigned(b, at - n, n))? }
+            131 | 136 => fail pdfobj.Fatal { text: LONG_CODE },
+            132 | 137 => {
+                at += 8
+                let height = signed(b, at - 8, 4)
+                let width = signed(b, at - 4, 4)
+                match j.dvi.flow {
+                    .Right => { j.set_rule(width, height); if c == 132 { j.right(width) } }
+                    .Left => { j.right(width); j.set_rule(width, height); if c == 137 { j.right(negative(width)) } }
+                    .Skim(_) => if c == 132 { j.dvi.width = plus(j.dvi.width, width) },
+                }
+            }
+            138 => {}
+            139 => {
+                at += 44
+                if j.dvi.inside { fail pdfobj.Fatal { text: "Got a bop in the middle of a page!" } }
+                j.dvi.now = Registers {}
+                j.dvi.stack = []
+                j.dvi.font = .None
+                j.dvi.inside = true
+                j.dev.set_direction(0)
+                j.begin_page(j.dvi.scale, origin)?
+                j.specials_at_page()
+            }
+            140 => {
+                j.dvi.inside = false
+                if !j.dvi.stack.is_empty() { fail pdfobj.Fatal { text: "DVI stack depth is not zero at end of page" } }
+                j.specials_after_page()?
+                j.end_page()?
+            }
+            141 => { j.push(); if j.dvi.flow is .Skim(_) { j.dvi.widths.push(j.dvi.width) }; j.mark_depth()? }
+            142 => { j.pop()?; if j.dvi.flow is .Skim(_) { j.pop_width()? }; j.mark_depth()? }
+            143 | 144 | 145 | 146 => { let n = c - 142; at += n; j.right(signed(b, at - n, n)) }
+            147 => j.right(j.dvi.now.w),
+            148 | 149 | 150 | 151 => { let n = c - 147; at += n; j.dvi.now.w = signed(b, at - n, n); j.right(j.dvi.now.w) }
+            152 => j.right(j.dvi.now.x),
+            153 | 154 | 155 | 156 => { let n = c - 152; at += n; j.dvi.now.x = signed(b, at - n, n); j.right(j.dvi.now.x) }
+            157 | 158 | 159 | 160 => { let n = c - 156; at += n; j.down(signed(b, at - n, n)) }
+            161 => j.down(j.dvi.now.y),
+            162 | 163 | 164 | 165 => { let n = c - 161; at += n; j.dvi.now.y = signed(b, at - n, n); j.down(j.dvi.now.y) }
+            166 => j.down(j.dvi.now.z),
+            167 | 168 | 169 | 170 => { let n = c - 166; at += n; j.dvi.now.z = signed(b, at - n, n); j.down(j.dvi.now.z) }
+            235 | 236 | 237 | 238 => { let n = c - 234; at += n; j.pick_font(unsigned(b, at - n, n))? }
+            239 | 240 | 241 | 242 => {
+                let n = c - 238
+                at += n
+                let size = unsigned(b, at - n, n).to_u64()
+                at += size
+                if !(j.dvi.flow is .Skim(_)) {
+                    j.sp.pst.more = goes_on(b, at)
+                    j.do_special(b[at - size..at])?
+                }
+            }
+            243 | 244 | 245 | 246 => {
+                let e = at + c - 242 + 12
+                at = e + 2 + b[e].to_u64() + b[e + 1].to_u64()
+            }
+            252 => {
+                let flags = unsigned(b, at + 8, 2).to_u64()
+                at += 11 + b[at + 10].to_u64() + 4
+                for f in [COLORED, EXTEND, SLANT, EMBOLDEN] { if flags & f != 0 { at += 4 } }
+            }
+            253 | 254 => at = j.set_glyphs(b, at, c == 254)?,
+            250 => match j.dvi.flow {
+                .Skim(n) => j.dvi.flow = .Skim(n + 1),
+                f => { j.dvi.turn = (at, j.dvi.font, f); j.dvi.flow = .Skim(0); j.dvi.width = 0 }
+            },
+            251 => match j.dvi.flow {
+                .Skim(0) => {
+                    let (back, font, flow) = j.dvi.turn
+                    at = back
+                    j.dvi.font = font
+                    j.dvi.flow = if flow is .Right { Flow.Left } else { .Right }
+                    j.right(negative(j.dvi.width))
+                    j.dvi.widths.push(j.dvi.width)
+                }
+                .Skim(n) => j.dvi.flow = .Skim(n - 1),
+                f => {
+                    j.pop_width()?
+                    j.right(negative(j.dvi.width))
+                    j.dvi.flow = if f is .Right { Flow.Left } else { .Right }
+                }
+            },
+            255 => { j.dvi.now.d = b[at].to_u64(); at += 1; j.dev.set_direction(j.dvi.now.d) }
+            _ => {
+                if c == 248 && j.dvi.linear && !j.dvi.inside { j.dvi.count = 0; j.dvi.file = r; return }
+                fail pdfobj.Fatal { text: "Unexpected preamble or postamble in dvi file" }
+            }
+        }
+    }
+    if j.dvi.linear {
+        r.at = to
+        if r.byte()? == 248 { j.check_postamble(mut r)? } else { r.at -= 1 }
+    }
+    j.dvi.file = r
+}
+
+@overflow(wrap) fn negative(x: i32) -> i32 { 0 - x }
+@overflow(wrap) fn plus(x: i32, y: i32) -> i32 { x + y }
+
+fn Job.pop_width(mut j: Job) fails { pdfobj.Fatal } {
+    j.dvi.width = j.dvi.widths.pop() ?? { fail pdfobj.Fatal { text: "Tried to pop an empty segment width stack." } }
+}
+
+fn Job.push(mut j: Job) { j.dvi.stack.push(j.dvi.now) }
+
+fn Job.pop(mut j: Job) fails { pdfobj.Fatal } {
+    j.dvi.now = j.dvi.stack.pop() ?? { fail pdfobj.Fatal { text: "Tried to pop an empty stack." } }
+    j.dev.set_direction(j.dvi.now.d)
+}
+
+/// Ends the link's box on this line if the text goes on in another one.
+fn Job.mark_depth(mut j: Job) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let depth = j.dvi.stack.len().to_i64()
+    if j.dvi.links && j.dvi.marked == j.dvi.tagged && depth == j.dvi.tagged - 1 { j.doc.break_link(mut j.out)? }
+    j.dvi.marked = depth
+}
+
+pub fn Job.tag_depth(mut j: Job) { j.dvi.tagged = j.dvi.marked; j.dvi.track = true }
+pub fn Job.untag_depth(mut j: Job) { j.dvi.tagged = -1; j.dvi.track = false }
+pub fn Job.is_tracking(j: Job) -> bool { j.dvi.track && j.dvi.links && j.dvi.marked >= j.dvi.tagged }
+
+/// Moves the origin while a form is made.
+pub fn Job.compensate(mut j: Job, p: Point) {
+    j.dvi.off_x = std.f64.round(p.x / j.dvi.points).to_i32()
+    j.dvi.off_y = std.f64.round(p.y / j.dvi.points).to_i32()
+}
+
+/// The current point on the page, in points before scaling.
+pub fn Job.here(j: Job) -> Point { Point { x: j.dvi.now.h.to_f64() * j.dvi.points, y: -(j.dvi.now.v.to_f64() * j.dvi.points) } }
+
+/// Where something at `h` and `v` goes, in device terms.
+@overflow(wrap) fn Job.place(j: Job, h: i32, v: i32) -> (i64, i64) { ((h - j.dvi.off_x).to_i64(), (0 - v - j.dvi.off_y).to_i64()) }
+
+/// Makes the link cover a box at `h` and `v`.
+fn Job.cover(mut j: Job, h: i32, v: i32, width: i32, height: i32, depth: i32) {
+    let (x, y) = j.place(h, v)
+    j.doc.stretch_link(j.dev.box_of(x, y, width.to_i64(), height.to_i64(), depth.to_i64()))
+}
+
+@overflow(wrap)
+fn Job.right(mut j: Job, by: i32) needs { pdfobj.Tell } {
+    if j.dvi.flow is .Skim(_) { j.dvi.width += by; return }
+    let step = if j.dvi.flow is .Left { 0 - by } else { by }
+    let (h, v) = (j.dvi.now.h, j.dvi.now.v)
+    match j.dvi.now.d { 0 => j.dvi.now.h += step, 1 => j.dvi.now.v += step, 3 => j.dvi.now.v -= step, _ => {} }
+    if j.dvi.phantom is .Ignore || !j.is_tracking() { return }
+    let height: i32 = 0
+    let depth: i32 = 0
+    match j.dvi.phantom {
+        .Given(a, b) => { height = (a / j.dvi.points).to_i32(); depth = (b / j.dvi.points).to_i32() }
+        _ => if j.dvi.font is .Some(f) { height = j.dvi.fonts[f].size } else if pdfobj.Tell.verbose() > 0 {
+            pdfobj.Tell.warn("Don't know how to calculate the box height since current font is not set...")
+        },
+    }
+    let width = if j.dvi.now.d == 1 || j.dvi.now.d == 2 { j.dvi.now.v - v } else { j.dvi.now.h - h }
+    j.cover(h, v, width, height, depth)
+}
+
+@overflow(wrap)
+fn Job.down(mut j: Job, by: i32) {
+    if j.dvi.flow is .Skim(_) { return }
+    match j.dvi.now.d { 0 => j.dvi.now.v += by, 1 => j.dvi.now.h -= by, 3 => j.dvi.now.h += by, _ => {} }
+}
+
+@overflow(wrap)
+fn Job.set_rule(mut j: Job, width: i32, height: i32) needs { pdfobj.Tell } {
+    if width <= 0 || height <= 0 { return }
+    let (h, v) = (j.dvi.now.h, j.dvi.now.v)
+    let (at, w, t) = match j.dvi.now.d {
+        0 => (j.place(h, v), width, height),
+        1 => (j.place(h, v + width), height, width),
+        3 => (j.place(h - height, v), height, width),
+        _ => return,
+    }
+    j.dev.rule(at.0, at.1, w.to_i64(), t.to_i64())
+}
+
+fn no_font() -> pdfobj.Fatal { pdfobj.Fatal { text: "No font selected!" } }
+
+pub fn Job.set_char(mut j: Job, code: i64) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let f = j.dvi.font ?? { fail no_font() }
+    let width: i32 = 0
+    if j.dvi.fonts[f].kind == .Native {
+        if code < 0 || code.to_u64() >= j.dvi.fonts[f].glyphs.len() {
+            pdfobj.Tell.warn("Invalid char for dvilua font (ignored): ${hex_text(code.to_u32().to_u64(), 4)}")
+            return
+        }
+        width = j.dvi.fonts[f].glyphs[code.to_u64()].advance
+    } else { width = scaled(j.dvi.fonts[f].size, j.tfms[j.dvi.fonts[f].tfm].width(code)?) }
+    if j.dvi.flow is .Skim(_) { j.dvi.width = plus(j.dvi.width, width); return }
+    if j.dvi.flow is .Left { j.right(width) }
+    match j.dvi.fonts[f].kind {
+        .Physical => j.show_char(f, code, width)?,
+        .Native => {
+            let (x, y) = j.place(j.dvi.now.h, j.dvi.now.v)
+            let g = j.dvi.fonts[f].glyphs[code.to_u64()]
+            j.set_string(x, y, [(code >> 8).to_u8(), code.to_u8()], width.to_i64(), j.dvi.fonts[f].font)?
+            if j.is_tracking() { j.cover(j.dvi.now.h, j.dvi.now.v, width, g.ascent, g.descent) }
+        }
+        .Virtual => j.set_virtual(code, j.dvi.fonts[f].font)?,
+    }
+    if j.dvi.flow is .Right { j.right(width) }
+}
+
+fn Job.put_char(mut j: Job, code: i64) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let f = j.dvi.font ?? { fail no_font() }
+    match j.dvi.fonts[f].kind {
+        .Physical => { let width = scaled(j.dvi.fonts[f].size, j.tfms[j.dvi.fonts[f].tfm].width(code)?); j.show_char(f, code, width)? }
+        .Virtual => j.set_virtual(code, j.dvi.fonts[f].font)?,
+        .Native => {}
+    }
+}
+
+/// Shows a character of a font that is no virtual one.
+fn Job.show_char(mut j: Job, f: u64, code: i64, width: i32) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let bytes = j.dvi.fonts[f].pad
+    let n: u64 = 1
+    if code > 65535 {
+        let c = code.to_u32()
+        if j.dvi.fonts[f].codes == .Utf16 && j.tfms[j.dvi.fonts[f].tfm].is_wide() {
+            let u = c.wrapping_sub(0x10000)
+            c = (0xd800 + (u >> 10 & 0x3ff)) << 16 | 0xdc00 + (c & 0x3ff)
+        }
+        for i in 0u64..4 { bytes[i] = (c >> (24 - i.to_u32() * 8)).to_u8() }
+        n = 4
+    } else {
+        let c = code.to_u32()
+        if code > 255 { n = 2 } else if j.dvi.fonts[f].subfont is .Some(t) { c = j.maps.subfonts.code(t, code.to_u8()).to_u32(); n = 2 }
+        if n == 2 { bytes[2] = (c >> 8).to_u8() }
+        bytes[3] = c.to_u8()
+    }
+    if j.dvi.fonts[f].least > n { n = j.dvi.fonts[f].least }
+    let (x, y) = j.place(j.dvi.now.h, j.dvi.now.v)
+    j.set_string(x, y, bytes[4 - n..], width.to_i64(), j.dvi.fonts[f].font)?
+    if j.is_tracking() {
+        let t = j.dvi.fonts[f].tfm
+        let height = scaled(j.dvi.fonts[f].size, j.tfms[t].height(code)?)
+        let depth = scaled(j.dvi.fonts[f].size, j.tfms[t].depth(code)?)
+        j.cover(j.dvi.now.h, j.dvi.now.v, width, height, depth)
+    }
+}
+
+/// Sets a run of glyphs of XeTeX, and gives where the next command is.
+fn Job.set_glyphs(mut j: Job, b: [u8], start: u64, meaning: bool) -> u64 needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let at = start
+    let f = j.dvi.font ?? { fail no_font() }
+    let skim = j.dvi.flow is .Skim(_)
+    if meaning {
+        let n = unsigned(b, at, 2).to_u64()
+        at += 2
+        if !skim { j.dev.begin_meaning([ unsigned(b, at + i * 2, 2).to_u16() for i in 0..n]) }
+        at += n * 2
+    }
+    let width = signed(b, at, 4)
+    let n = unsigned(b, at + 4, 2).to_u64()
+    at += 6
+    let end = at + n * 10
+    if skim { j.dvi.width = plus(j.dvi.width, width); return end }
+    if j.dvi.flow is .Left { j.right(width) }
+    let color = j.dvi.fonts[f].color
+    if color is .Some(c) {
+        let own = Color.make(.Rgb, [ (c >> shift & 255).to_f64() / 255.0 for shift in [24u32, 16, 8]]) ?? Color {}
+        j.dev.push_color(mut j.out, own, own)
+        if j.dvi.fonts[f].look is .Some(x) {
+            let name = "Xtx_Gs_${hex_text(f, 8)}"
+            let ref = j.out.refer(x)
+            j.dev.use(mut j.out, b"ExtGState", name, ref)
+            j.dev.graphics_mode()
+            j.dev.save()
+            j.dev.put(" /$name gs ")
+        }
+    }
+    let codes = at + n * 8
+    let (h, v) = (j.dvi.now.h, j.dvi.now.v)
+    let font = j.dvi.fonts[f].font
+    for i in 0..n {
+        let x = plus(h, signed(b, at + i * 8, 4))
+        let y = plus(v, signed(b, at + i * 8 + 4, 4))
+        let g = unsigned(b, codes + i * 2, 2).to_u64()
+        let advance: i32 = 0
+        if g < j.dvi.fonts[f].glyphs.len() {
+            if j.dvi.fonts[f].shift { g += 1 }
+            let m = if g < j.dvi.fonts[f].glyphs.len() { j.dvi.fonts[f].glyphs[g] } else { Glyph {} }
+            advance = m.advance
+            if j.is_tracking() { j.cover(x, y, advance, m.ascent, negative(m.descent)) }
+        }
+        let (px, py) = j.place(x, y)
+        j.set_string(px, py, [(g >> 8).to_u8(), g.to_u8()], advance.to_i64(), font)?
+    }
+    if color is .Some(_) {
+        if j.dvi.fonts[f].look is .Some(_) { j.dev.graphics_mode(); let _ = j.dev.restore() }
+        j.dev.pop_color(mut j.out)
+    }
+    if meaning { j.dev.end_meaning() }
+    if j.dvi.flow is .Right { j.right(width) }
+    end
+}
+
+fn Job.pick_font(mut j: Job, id: i64) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let i: u64 = 0
+    while i < j.dvi.defs.len() && j.dvi.defs[i].id != id { i += 1 }
+    if i == j.dvi.defs.len() { fail pdfobj.Fatal { text: "Tried to select a font that hasn't been defined: id=$id" } }
+    if j.dvi.defs[i].loaded is .None {
+        let name = j.dvi.defs[i].name.clone()
+        let size = j.dvi.defs[i].size
+        let f = if j.dvi.defs[i].native { j.load_native(i)? } else { j.load_dvi_font(name, size)? }
+        if j.dvi.defs[i].color is .Some(c) {
+            let d = pdfobj.Dict {}
+            let alpha = (c & 255).to_f64() / 255.0
+            d.put("Type", pdfobj.name("ExtGState"))
+            d.put("ca", pdfobj.num(alpha))
+            d.put("CA", pdfobj.num(alpha))
+            j.dvi.fonts[f].color = .Some(c)
+            let x = j.out.add(.Dict(d))
+            j.dvi.fonts[f].look = .Some(j.kept.define(mut j.out, "ExtGState", .None, x))
+        }
+        j.dvi.defs[i].loaded = .Some(f)
+    }
+    j.dvi.font = j.dvi.defs[i].loaded
+}
+
+/// Loads a font of TeX, which may be a virtual one.
+pub fn Job.load_dvi_font(mut j: Job, name: [u8], size: i32) -> u64 needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let loud = pdfobj.Tell.verbose() > 0
+    let text = text_of(name)
+    if loud { pdfobj.Tell.say("<$text@${fixed(size.to_f64() * j.dvi.points, 2)}pt") }
+    let i = j.dvi.fonts.len()
+    j.dvi.fonts.push(Loaded { size })
+    let map = j.maps.find(name)
+    if map is .Some(m) {
+        if !m.sfd.is_empty() && !m.sub.is_empty() { j.dvi.fonts[i].subfont = j.maps.subfonts.table(m.sfd, m.sub) }
+    }
+    j.dvi.fonts[i].tfm = j.open_tfm(name)?
+    if map is .None {
+        if j.load_virtual(name, size)? is .Some(v) {
+            j.dvi.fonts[i].kind = .Virtual
+            j.dvi.fonts[i].font = v
+            if loud { pdfobj.Tell.say("(VF)>") }
+            return i
+        }
+    }
+    let inner = if map is .Some(m) { m.parent.clone() } else { [] }
+    let other: Option<MapEntry> = if inner.is_empty() { .None } else { j.maps.find(inner) }
+    if j.dvi.fonts[i].subfont is .Some(_) && other is .Some(o) && o.enc.is_empty() {
+        if j.load_virtual(o.font, size)? is .Some(v) {
+            j.dvi.fonts[i].kind = .Virtual
+            j.dvi.fonts[i].font = v
+            if loud { pdfobj.Tell.say("(OVF)>") }
+            return i
+        }
+        pdfobj.Tell.warn("Could not locate Omega Virtual Font \"${text_of(o.font)}\" for \"$text\".")
+    }
+    let own = if inner.is_empty() { name.to_vec() } else { inner.clone() }
+    let f = j.locate_font(own, size.to_i64())? ?? {
+        pdfobj.Tell.warn("Could not locate a virtual/physical font for TFM \"$text\".")
+        if map is .Some(m) {
+            if !inner.is_empty() {
+                pdfobj.Tell.warn(">> This font is mapped to an intermediate 16-bit font \"${text_of(inner)}\" with SFD charmap=<${text_of(m.sfd)},${text_of(m.sub)}>,")
+                if other is .Some(o) {
+                    pdfobj.Tell.warn(">> and then mapped to a physical font \"${text_of(o.font)}\" by fontmap.")
+                    pdfobj.Tell.warn(">> Please check if kpathsea library can find this font: ${text_of(o.font)}")
+                } else { pdfobj.Tell.warn(">> but I couldn't find font mapping for \"${text_of(inner)}\".") }
+            } else if suffix_of(m.font) == ".pfa" {
+                pdfobj.Tell.warn("This font is mapped to a physical font \"${text_of(m.font)}\".")
+                fail pdfobj.Fatal { text: "Sorry, pfa format not supported; please convert the font to pfb, e.g., with t1binary." }
+            } else {
+                pdfobj.Tell.warn(">> This font is mapped to a physical font \"${text_of(m.font)}\".")
+                pdfobj.Tell.warn(">> Please check if kpathsea library can find this font: ${text_of(m.font)}")
+            }
+        } else {
+            pdfobj.Tell.warn(">> There are no valid font mapping entry for this font.")
+            pdfobj.Tell.warn(">> Font file name \"$text\" was assumed but failed to locate that font.")
+        }
+        fail pdfobj.Fatal { text: "Cannot proceed without .vf or \"physical\" font for PDF output..." }
+    }
+    if map is .Some(m) {
+        if m.high >= 0 { j.dvi.fonts[i].pad[2] = (m.high >> 8).to_u8() }
+        if m.enc.view_of().eq(b"unicode") {
+            j.dvi.fonts[i].codes = .Unicode
+            if m.high >= 0 { j.dvi.fonts[i].pad[0] = (m.high >> 24).to_u8(); j.dvi.fonts[i].pad[1] = (m.high >> 16).to_u8() }
+        } else if has(m.enc, b"UTF16") { j.dvi.fonts[i].codes = .Utf16 }
+    }
+    j.dvi.fonts[i].least = j.least_bytes(f)
+    j.dvi.fonts[i].font = f
+    if loud { pdfobj.Tell.say(">") }
+    i
+}
+
+/// The least number of bytes in a code of a font of the device.
+fn Job.least_bytes(j: Job, f: u64) -> u64 needs { pdfobj.Tell } {
+    let n = if j.dev.fonts[f].wide && j.dev.fonts[f].encoding >= 0 { j.cmaps.least_bytes(j.dev.fonts[f].encoding.to_u64()) } else { 1 }
+    if n > 4 { pdfobj.Tell.warn("Input encoding requries more than 4 bytes per char... (unsupported)"); 4 } else { n }
+}
+
+/// Loads a font that the DVI file names by its file, and the sizes of its glyphs.
+fn Job.load_native(mut j: Job, def: u64) -> u64 needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let name = text_of(j.dvi.defs[def].name)
+    let (size, index, down) = (j.dvi.defs[def].size, j.dvi.defs[def].index, j.dvi.defs[def].down)
+    let loud = pdfobj.Tell.verbose() > 0
+    if loud { pdfobj.Tell.say("<$name@${fixed(size.to_f64() * j.dvi.points, 2)}pt") }
+    let kind = Wanted.Dfont
+    let path = Files.find(name, .Dfont)
+    for k in [Wanted.Type1, Wanted.OpenType, Wanted.TrueType] { if path is .None { kind = k; path = Files.find(name, k) } }
+    let path = path ?? { fail pdfobj.Fatal { text: "Cannot proceed without the font: $name" } }
+    let i = j.dvi.fonts.len()
+    j.dvi.fonts.push(Loaded { kind: .Native, size })
+    let (extend, slant, bold) = (j.dvi.defs[def].extend, j.dvi.defs[def].slant, j.dvi.defs[def].bold)
+    let key = std.bytes.of_str("$path/$index/${if down { "V" } else { "H" }}/$extend/$slant/$bold")
+    let known = j.maps.find(key) ?? {
+        let _ = j.maps.insert_native(path, index, down, extend, slant, bold)
+        j.maps.find(key) ?? { fail pdfobj.Fatal { text: "Failed to insert font record for font: $name" } }
+    }
+    let f = j.locate_font(key, size.to_i64())? ?? { fail pdfobj.Fatal { text: "Cannot proceed without the font: $name" } }
+    j.dvi.fonts[i].font = f
+    j.dvi.fonts[i].least = j.least_bytes(f)
+    let b = Files.read(path) ?? { fail pdfobj.Fatal { text: "Cannot proceed without the font: $name" } }
+    let s = size.to_f64()
+    if kind == .Type1 {
+        let (shift, sizes) = type1_sizes(b, name, down)?
+        j.dvi.fonts[i].shift = shift
+        for g in sizes {
+            j.dvi.fonts[i].glyphs.push(Glyph { advance: (s * (g.0 / 1000.0 * known.extend)).to_i32(), ascent: (s * (g.1 / 1000.0)).to_i32(), descent: (s * (g.2 / 1000.0)).to_i32() })
+        }
+    } else {
+        let (ascent, descent, sizes) = opentype_sizes(b, kind == .Dfont, index, down)?
+        let a = (s * ascent).to_i32()
+        let d = (s * descent).to_i32()
+        for w in sizes { j.dvi.fonts[i].glyphs.push(Glyph { advance: (s * w * known.extend).to_i32(), ascent: a, descent: d }) }
+    }
+    if loud { pdfobj.Tell.say(">") }
+    i
+}
+
+/// Runs a special at the current point.
+fn Job.do_special(mut j: Job, s: [u8]) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    j.dev.graphics_mode()
+    let (ok, area) = j.run_special(s)?
+    if !ok { if pdfobj.Tell.verbose() > 0 && !j.sp.ps.mild { dump(s) }; return }
+    if area is .Some(r) { if j.is_tracking() { j.doc.stretch_link(r) } }
+}
+
+/// Shows the start of a text that couldn't be read.
+fn dump(s: [u8]) needs { pdfobj.Tell } {
+    pdfobj.Tell.say("\nCurrent input buffer is -->")
+    pdfobj.Tell.say(if s.len > 50 { s[..50] } else { s })
+    if s.len >= 50 { pdfobj.Tell.say("...") }
+    pdfobj.Tell.say("<--\n")
+}

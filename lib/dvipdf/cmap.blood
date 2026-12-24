@@ -1,0 +1,517 @@
+/// CMaps: what character codes of one to four bytes mean, as CIDs or as Unicode.
+namespace dvipdf
+
+@derive(Copy, Eq) enum Entry { Free, Cid, Code, Notdef, Deeper }
+
+/// Where the meaning of one byte stands: bytes in `text`, or another table.
+@derive(Copy) struct Cell { kind: Entry, len: u32, at: u32 }
+
+struct Codes { low: Vec<u8>, high: Vec<u8> }
+
+pub struct CMap {
+    pub name: Option<Vec<u8>> = .None,
+    /// 0 is identity, 1 leads to CIDs, 2 to Unicode, 3 from CIDs to codes.
+    pub kind: i64 = 1,
+    pub wmode: i64 = 0,
+    base: Option<u64> = .None,
+    pub collection: Option<Collection> = .None,
+    space: Vec<Codes> = [],
+    /// Tables of 256 cells each, the first one for first bytes.
+    cells: Vec<Cell> = [],
+    text: Vec<u8> = [],
+    least: u64 = 65535,
+    most: u64 = 0,
+    /// Doesn't mention codes that are defined twice.
+    pub hush: bool = false,
+}
+
+pub struct CMaps { pub list: Vec<CMap> = [] }
+
+pub fn unicode_collection() -> Collection { Collection { registry: b"Adobe".to_vec(), ordering: b"UCS".to_vec(), supplement: 0 } }
+
+pub fn new_cmap(name: [u8], kind: i64, wmode: i64, c: Collection, low: [u8], high: [u8]) -> CMap {
+    CMap { name: .Some(name.to_vec()), kind, wmode, collection: .Some(c.clone()), space: [Codes { low: low.to_vec(), high: high.to_vec() }], least: low.len, most: low.len }
+}
+
+pub fn new_cmaps() -> CMaps {
+    let c = CMaps {}
+    for (name, wmode) in [("Identity-H", 0i64), ("Identity-V", 1)] { c.list.push(new_cmap(name, 0, wmode, identity(), [0, 0], [255, 255])) }
+    c
+}
+
+pub fn CMap.is_identity(m: CMap) -> bool { if m.name is .Some(n) { let t = text_of(n); t == "Identity-H" || t == "Identity-V" } else { false } }
+
+fn CMaps.is_valid(c: CMaps, m: CMap) -> bool needs { pdfobj.Tell } {
+    if m.name is .None || m.kind < 0 || m.kind > 3 || m.space.is_empty() || m.kind != 0 && m.cells.is_empty() { return false }
+    let .Some(b) = m.base else { return true }
+    if m.collection is .Some(mine) && c.list[b].collection is .Some(other) && !mine.fits(other) {
+        pdfobj.Tell.warn("CIDSystemInfo mismatched ${text_of(m.name ?? [])} <--> ${text_of(c.list[b].name ?? [])}")
+        return false
+    }
+    true
+}
+
+fn CMap.table(mut m: CMap) -> u64 {
+    let n = m.cells.len()
+    let free: Entry = .Free
+    for _ in 0..256 { m.cells.push(Cell { kind: free, len: 0, at: 0 }) }
+    n
+}
+
+/// Whether codes of this length and range are declared.
+fn CMap.declares(m: CMap, code: [u8]) -> bool {
+    for s in m.space { if s.low.len() == code.len && within(s, code) == code.len { return true } }
+    false
+}
+
+/// How many bytes of a code lie within a range before one doesn't.
+fn within(s: Codes, code: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < s.low.len() && n < code.len && code[n] >= s.low[n] && code[n] <= s.high[n] { n += 1 }
+    n
+}
+
+pub fn CMap.declare(mut m: CMap, low: [u8], high: [u8]) needs { pdfobj.Tell } {
+    for s in m.space {
+        let overlap = true
+        for i in 0..std.num.min(low.len, s.low.len()) {
+            overlap = overlap && (low[i] >= s.low[i] && low[i] <= s.high[i] || high[i] >= s.low[i] && high[i] <= s.high[i])
+        }
+        if overlap { pdfobj.Tell.warn("Overlapping codespace found. (ingored)"); return }
+    }
+    m.least = std.num.min(m.least, low.len)
+    m.most = std.num.max(m.most, low.len)
+    m.space.push(Codes { low: low.to_vec(), high: high.to_vec() })
+}
+
+/// The table for the last byte of a range of codes, if the range is a good one.
+fn CMap.place(mut m: CMap, low: [u8], high: [u8], size: u64) -> Option<u64> needs { pdfobj.Tell } {
+    let n = low.len
+    if n < 1 || size < 1 || !low[..n - 1].eq(high[..n - 1]) || low[n - 1] > high[n - 1] || !m.declares(low) || !m.declares(high) {
+        pdfobj.Tell.warn("Invalid CMap mapping entry. (ignored)")
+        return .None
+    }
+    m.least = std.num.min(m.least, n)
+    m.most = std.num.max(m.most, n)
+    if m.cells.is_empty() { let _ = m.table() }
+    let t: u64 = 0
+    for i in 0..n - 1 {
+        let at = t + low[i].to_u64()
+        match m.cells[at].kind {
+            .Deeper => t = m.cells[at].at.to_u64(),
+            .Free => {
+                t = m.table()
+                m.cells[at].kind = .Deeper
+                m.cells[at].at = t.to_u32()
+            }
+            _ => { pdfobj.Tell.warn("Ambiguous CMap entry."); return .None }
+        }
+    }
+    .Some(t)
+}
+
+fn CMap.write(mut m: CMap, cell: u64, kind: Entry, s: [u8]) {
+    let at = m.text.len().to_u32()
+    m.text.push_bytes(s)
+    m.cells[cell] = Cell { kind, len: s.len.to_u32(), at }
+}
+
+/// Maps a range of codes to strings that count up from `to`.
+pub fn CMap.add_text(mut m: CMap, low: [u8], high: [u8], to: [u8]) needs { pdfobj.Tell } {
+    let t = m.place(low, high, to.len) ?? return
+    let first = low[low.len - 1].to_u64()
+    for c in first..high[high.len - 1].to_u64() + 1 {
+        let s = to.to_vec()
+        let more = c - first
+        let i = s.len()
+        while more > 0 && i > 0 {
+            i -= 1
+            let v = s[i].to_u64() + more
+            s[i] = v.to_u8()
+            more = if v > 255 { 1 } else { 0 }
+        }
+        m.write(t + c, .Code, s)
+    }
+}
+
+/// Maps a range of codes to CIDs that count up, or all to one CID that stands for a missing glyph.
+pub fn CMap.add_cids(mut m: CMap, low: [u8], high: [u8], cid: u64, missing: bool = false) needs { pdfobj.Tell } {
+    let t = m.place(low, high, 2) ?? return
+    let cid = cid
+    for c in low[low.len - 1].to_u64()..high[high.len - 1].to_u64() + 1 {
+        let kind = m.cells[t + c].kind
+        if kind != .Free && !(missing && kind == .Deeper) {
+            if !m.hush { pdfobj.Tell.warn("Trying to redefine already defined ${if missing { "code" } else { "CID" }} mapping. (ignored)") }
+        } else { m.write(t + c, if missing { .Notdef } else { .Cid }, [(cid >> 8).to_u8(), cid.to_u8()]) }
+        if !missing {
+            if cid >= 65535 { pdfobj.Tell.warn("CID number too large.") }
+            cid = (cid + 1) & 0xffff
+        }
+    }
+}
+
+/// How long a code without a meaning is.
+fn CMap.undefined_length(m: CMap, s: [u8]) -> u64 {
+    for d in m.space { if within(d, s) == d.low.len() { return d.low.len() } }
+    std.num.min(m.least, s.len)
+}
+
+/// Adds the meaning of the code at the start of a string, and moves behind it.
+pub fn CMaps.decode_one(c: CMaps, n: u64, s: [u8], mut at: u64, mut out: Vec<u8>) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if c.list[n].kind == 0 {
+        if (s.len - at) % 2 != 0 { fail pdfobj.Fatal { text: "CMap: Invalid/truncated input string." } }
+        out.push_bytes(s[at..at + 2])
+        at += 2
+        return
+    }
+    let i = at
+    if c.list[n].cells.is_empty() {
+        if c.list[n].base is .Some(b) { return c.decode_one(b, s, mut at, mut out)? }
+        pdfobj.Tell.warn("No mapping available for this character.")
+    } else {
+        let t: u64 = 0
+        let cell = c.list[n].cells[t]
+        loop {
+            if i >= s.len { fail pdfobj.Fatal { text: "CMap: Premature end of input string." } }
+            cell = c.list[n].cells[t + s[i].to_u64()]
+            i += 1
+            if cell.kind != .Deeper { break }
+            t = cell.at.to_u64()
+        }
+        if cell.kind != .Free {
+            if cell.kind == .Notdef { pdfobj.Tell.warn("Character mapped to .notdef found.") }
+            out.push_bytes(c.list[n].text[cell.at.to_u64()..(cell.at + cell.len).to_u64()])
+            at = i
+            return
+        }
+        if c.list[n].base is .Some(b) { return c.decode_one(b, s, mut at, mut out)? }
+        pdfobj.Tell.warn("No character mapping available.")
+        pdfobj.Tell.say(" CMap name: ${text_of(c.list[n].name ?? [])}\n")
+        pdfobj.Tell.say(" input str: ")
+        pdfobj.Tell.say("<")
+        for b in s[at..i] { pdfobj.Tell.say(hex_text(b.to_u64(), 2)) }
+        pdfobj.Tell.say(">\n")
+    }
+    match c.list[n].kind {
+        1 => out.push_bytes([0, 0]),
+        2 => out.push_bytes([255, 253]),
+        _ => {
+            pdfobj.Tell.warn("Cannot handle undefined mapping for this type of CMap mapping: ${c.list[n].kind}")
+            pdfobj.Tell.warn("<0000> is used for .notdef char.")
+            out.push_bytes([0, 0])
+        }
+    }
+    at += c.list[n].undefined_length(s[at..])
+}
+
+pub fn CMaps.decode(c: CMaps, n: u64, s: [u8], mut out: Vec<u8>) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if n < 2 && s.len % 2 == 0 { out.push_bytes(s); return }
+    let at: u64 = 0
+    while at < s.len { c.decode_one(n, s, mut at, mut out)? }
+}
+
+pub fn CMaps.least_bytes(c: CMaps, n: u64) -> u64 { c.list[n].least }
+
+pub fn CMaps.known(c: CMaps, name: [u8]) -> Option<u64> {
+    for i in 0..c.list.len() { if c.list[i].name is .Some(n) { if n.view_of().eq(name) { return .Some(i) } } }
+    .None
+}
+
+/// Finds a CMap or reads its file.
+pub fn CMaps.find(mut c: CMaps, name: [u8]) -> Option<u64> needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    if c.known(name) is .Some(i) { return .Some(i) }
+    let b = load(text_of(name), .CMap) ?? return .None
+    if !signed_cmap(b) { return .None }
+    let loud = pdfobj.Tell.verbose() > 0
+    if loud { pdfobj.Tell.say("(CMap:${text_of(name)}") }
+    let n = c.list.len()
+    c.list.push(CMap {})
+    let r = c.read(b)?
+    if r is .None { fail pdfobj.Fatal { text: "CMap: Parsing CMap file failed." } }
+    c.list[n] = r ?? CMap {}
+    if loud { pdfobj.Tell.say(")") }
+    .Some(n)
+}
+
+pub fn CMaps.add(mut c: CMaps, move m: CMap) -> u64 needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if !c.is_valid(m) { fail pdfobj.Fatal { text: "CMap: Invalid CMap." } }
+    let name = m.name.clone() ?? []
+    if c.known(name) is .Some(_) { fail pdfobj.Fatal { text: "CMap: CMap \"${text_of(name)}\" already defined." } }
+    c.list.push(m)
+    c.list.len() - 1
+}
+
+/// Whether the first line says that this is a CMap.
+pub fn signed_cmap(b: [u8]) -> bool { b.len >= 64 && b.starts_with(b"%!PS") && has(b[4..64], b"Resource-CMap") }
+
+const BAD_RECORD: str = "CMap_parse:: Invalid CMap mapping record. (ignored)"
+
+/// Reads a CMap. None if it is broken.
+pub fn CMaps.read(mut c: CMaps, move b: Vec<u8>) -> Option<CMap> needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let m = CMap {}
+    let p = Ps { b }
+    let count: i64 = -1
+    loop {
+        let w = p.next()? ?? break
+        match w {
+            .Name(name) => match text_of(name) {
+                "CMapName" => {
+                    match p.next()? ?? return .None { .Name(s) => m.name = .Some(s), .Text(s) => m.name = .Some(s), _ => return .None }
+                    if !p.expects("def")? { return .None }
+                }
+                "CMapType" | "WMode" => {
+                    let .Int(n) = p.next()? ?? return .None else { return .None }
+                    if text_of(name) == "WMode" { m.wmode = n } else { m.kind = n }
+                    if !p.expects("def")? { return .None }
+                }
+                "CIDSystemInfo" => if !p.collection(mut m)? { return .None },
+                "Version" | "UIDOffset" | "XUID" => {}
+                _ => if p.next()? is .Some(.Op(op)) && text_of(op) == "usecmap" {
+                    let base = c.find(name)? ?? return .None
+                    c.set_base(mut m, base)?
+                },
+            },
+            .Int(n) => count = n,
+            .Op(op) => {
+                let op = text_of(op)
+                if !op.starts_with("begin") { continue }
+                let what = op[5..].clone()
+                match what {
+                    "codespacerange" | "notdefrange" | "notdefchar" | "bfrange" | "bfchar" | "cidrange" | "cidchar" => {}
+                    _ => continue,
+                }
+                for _ in 0..std.num.max(count, 0) { if !p.record(what, mut m)? { return .None } }
+                if !p.expects("end$what")? { return .None }
+            }
+            _ => {}
+        }
+    }
+    let _ = c.is_valid(m)
+    .Some(m)
+}
+
+fn Ps.expects(mut p: Ps, what: str) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    match p.next()? ?? return false { .Op(s) => text_of(s) == what, .Name(s) => text_of(s) == what, .Text(s) => text_of(s) == what, _ => false }
+}
+
+fn CMaps.set_base(c: CMaps, mut m: CMap, b: u64) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if !c.is_valid(c.list[b]) { fail pdfobj.Fatal { text: "CMap: Invalid CMap." } }
+    let own = m.name.clone() ?? []
+    let other = c.list[b].name.clone() ?? []
+    if own == other { fail pdfobj.Fatal { text: "CMap: CMap refering itself not allowed: CMap ${text_of(own)} --> ${text_of(other)}" } }
+    if m.collection is .Some(x) && c.list[b].collection is .Some(y) && !x.fits(y) {
+        fail pdfobj.Fatal { text: "CMap: CMap ${text_of(own)} required by ${text_of(other)} have different CSI." }
+    }
+    for s in c.list[b].space { m.declare(s.low, s.high) }
+    m.base = .Some(b)
+}
+
+/// One entry of a `begin…` block. False if it is broken.
+fn Ps.record(mut p: Ps, what: str, mut m: CMap) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let first = p.next()? ?? return false
+    let low: Vec<u8> = []
+    let high: Vec<u8> = []
+    let sound = true
+    if what.ends_with("char") {
+        if first is .Text(s) { low = s.clone(); high = s } else { sound = false }
+    } else {
+        let second = p.next()? ?? return false
+        let .Text(a) = first else { return false }
+        let .Text(z) = second else { return false }
+        if a.len() != z.len() || a.len() > 127 { return false }
+        low = a
+        high = z
+    }
+    if what == "codespacerange" { m.declare(low, high); return true }
+    let to = p.next()? ?? return false
+    if what.starts_with("bf") {
+        match to {
+            .Text(s) => if sound { m.add_text(low, high, s); return true },
+            .Name(_) => if what == "bfchar" { fail pdfobj.Fatal { text: "CMap_parse:: Mapping to charName not supported." } },
+            .Mark => if what == "bfrange" { return p.targets(low, high, mut m)? },
+            _ => {}
+        }
+        pdfobj.Tell.warn(BAD_RECORD)
+        return true
+    }
+    if to is .Int(n) && sound {
+        if n >= 0 && n <= 65535 { m.add_cids(low, high, n.to_u64(), what.starts_with("notdef")) }
+    } else { pdfobj.Tell.warn(BAD_RECORD) }
+    true
+}
+
+/// The targets of a range of codes, each on its own.
+fn Ps.targets(mut p: Ps, low: Vec<u8>, high: Vec<u8>, mut m: CMap) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if low.is_empty() { fail pdfobj.Fatal { text: "Invalid code range." } }
+    let code = low.clone()
+    let k = low.len() - 1
+    for _ in low[k].to_u64()..high[k].to_u64() + 1 {
+        match p.next()? ?? return false {
+            .Text(s) => m.add_text(code, code, s),
+            .Name(_) => fail pdfobj.Fatal { text: "CMap_parse:: Mapping to charName not supported." },
+            _ => fail pdfobj.Fatal { text: "CMap_parse:: Invalid CMap mapping record." },
+        }
+        code[k] = code[k].wrapping_add(1)
+    }
+    p.expects("]")?
+}
+
+fn Ps.collection(mut p: Ps, mut m: CMap) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let simple = false
+    loop {
+        let w = p.next()? ?? break
+        if w is .Mark { simple = true; break }
+        if w.is_op("begin") { break }
+    }
+    let registry: Option<Vec<u8>> = .None
+    let ordering: Option<Vec<u8>> = .None
+    let supplement: i64 = -1
+    loop {
+        let w = p.next()? ?? break
+        if w.is_op(if simple { ">>" } else { "end" }) { break }
+        let .Name(key) = w else { continue }
+        let key = text_of(key)
+        if key != "Registry" && key != "Ordering" && key != "Supplement" { continue }
+        match p.next()? ?? continue {
+            .Text(s) => match key { "Registry" => registry = .Some(s), "Ordering" => ordering = .Some(s), _ => return false },
+            .Int(n) => if key == "Supplement" { supplement = n } else { return false },
+            _ => return false,
+        }
+        if !simple && !p.expects("def")? { return false }
+    }
+    if !p.expects("def")? { return false }
+    if supplement >= 0 && registry is .Some(r) && ordering is .Some(o) { m.collection = .Some(Collection { registry: r, ordering: o, supplement }) }
+    true
+}
+
+/// Writes a CMap as a stream, unless it is one that every viewer has.
+pub fn CMaps.stream(c: CMaps, m: CMap, mut out: pdfobj.Out) -> Option<pdfobj.Obj> needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if !c.is_valid(m) { pdfobj.Tell.warn("Invalid CMap"); return .None }
+    if m.kind == 0 { return .None }
+    let to_unicode = m.kind == 2
+    let k = m.collection.clone() ?? (if to_unicode { unicode_collection() } else { identity() })
+    let name = m.name.clone() ?? []
+    let d = pdfobj.Dict {}
+    if !to_unicode {
+        let info = pdfobj.Dict {}
+        info.put("Registry", pdfobj.text(k.registry))
+        info.put("Ordering", pdfobj.text(k.ordering))
+        info.put("Supplement", pdfobj.int(k.supplement))
+        d.put("Type", pdfobj.name("CMap"))
+        d.put("CMapName", pdfobj.name(name))
+        d.put("CIDSystemInfo", .Dict(info))
+        if m.wmode != 0 { d.put("WMode", pdfobj.int(m.wmode)) }
+    }
+    if m.base is .Some(_) { fail pdfobj.Fatal { text: "UseCMap found (not supported yet)..." } }
+    let s: Vec<u8> = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName ".to_vec()
+    push_ps_name(mut s, name)
+    s.push_str(" def\n/CMapType ${m.kind} def\n")
+    if m.wmode != 0 && !to_unicode { s.push_str("/WMode ${m.wmode} def\n") }
+    s.push_str("/CIDSystemInfo <<\n  /Registry ")
+    push_ps_string(mut s, k.registry)
+    s.push_str("\n  /Ordering ")
+    push_ps_string(mut s, k.ordering)
+    s.push_str("\n  /Supplement ${k.supplement}\n>> def\n${m.space.len()} begincodespacerange\n")
+    for r in m.space {
+        push_code(mut s, r.low)
+        s.push(' ')
+        push_code(mut s, r.high)
+        s.push('\n')
+    }
+    s.push_str("endcodespacerange\n")
+    if !m.cells.is_empty() {
+        let w = Writer { out: s }
+        w.table(m, 0, [])
+        w.flush()
+        s = w.out
+    }
+    s.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    .Some(out.add_stream(d, pdfobj.Data { bytes: s }))
+}
+
+fn push_code(mut out: Vec<u8>, code: [u8]) {
+    out.push('<')
+    for c in code { pdfobj.push_hex_large(mut out, c) }
+    out.push('>')
+}
+
+fn push_ps_string(mut out: Vec<u8>, s: [u8]) {
+    out.push('(')
+    for c in s {
+        if c < 32 || c > 126 { out.push('\\'); for k in [6u8, 3, 0] { out.push('0' + (c >> k & 7)) }; continue }
+        if c == '(' || c == ')' || c == '\\' { out.push('\\') }
+        out.push(c)
+    }
+    out.push(')')
+}
+
+fn push_ps_name(mut out: Vec<u8>, s: [u8]) {
+    out.push('/')
+    for c in s { if c < '!' || c > '~' || c == '#' || ps_mark(c) { out.push('#'); pdfobj.push_hex_large(mut out, c) } else { out.push(c) } }
+}
+
+/// Entries wait in `held` until there are a hundred of them or ranges come.
+struct Writer { out: Vec<u8>, held: Vec<u8> = [], count: u64 = 0 }
+
+fn Writer.flush(mut w: Writer) {
+    if w.count == 0 { return }
+    w.out.push_str("${w.count} beginbfchar\n")
+    w.out.push_bytes(w.held)
+    w.out.push_str("endbfchar\n")
+    w.held.truncate(0)
+    w.count = 0
+}
+
+/// Runs of more than two entries that count up become ranges. Those of a table follow its other entries.
+fn Writer.table(mut w: Writer, m: CMap, t: u64, code: Vec<u8>) {
+    let ranges: Vec<(u64, u64)> = []
+    let c: u64 = 0
+    while c < 256 {
+        let cell = m.cells[t + c]
+        let here = code.clone()
+        here.push(c.to_u8())
+        match cell.kind {
+            .Deeper => w.table(m, cell.at.to_u64(), here),
+            .Cid | .Code => {
+                let run: u64 = 0
+                while c + run + 1 < 256 && m.follows(t + c + run) { run += 1 }
+                if run >= 2 { ranges.push((c, run)); c += run } else {
+                    push_code(mut w.held, here)
+                    w.held.push(' ')
+                    push_code(mut w.held, m.meaning(t + c))
+                    w.held.push('\n')
+                    w.count += 1
+                }
+            }
+            _ => {}
+        }
+        if w.count >= 100 { w.flush() }
+        c += 1
+    }
+    if ranges.is_empty() { return }
+    w.flush()
+    w.out.push_str("${ranges.len()} beginbfrange\n")
+    for (from, run) in ranges {
+        for end in [from, from + run] {
+            let here = code.clone()
+            here.push(end.to_u8())
+            push_code(mut w.out, here)
+            w.out.push(' ')
+        }
+        push_code(mut w.out, m.meaning(t + from))
+        w.out.push('\n')
+    }
+    w.out.push_str("endbfrange\n")
+}
+
+fn CMap.meaning(m: CMap, cell: u64) -> [u8] from { m } { let c = m.cells[cell]; m.text[c.at.to_u64()..(c.at + c.len).to_u64()] }
+
+/// Whether the next cell means one more than this one, in the last byte only.
+fn CMap.follows(m: CMap, cell: u64) -> bool {
+    let next = m.cells[cell + 1]
+    if next.kind != .Cid && next.kind != .Code || next.len != m.cells[cell].len || next.len == 0 { return false }
+    let a = m.meaning(cell)
+    let b = m.meaning(cell + 1)
+    let n = a.len - 1
+    a[..n].eq(b[..n]) && a[n] < 255 && a[n] + 1 == b[n]
+}

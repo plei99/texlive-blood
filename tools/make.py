@@ -30,8 +30,8 @@ NAMES = {
     'texttools': '''autosp axohelp bg5conv bibtex8 cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
                   msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc upmendex vlna xml2pmx'''.split(),
     'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
-    'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp
-                   updvitomp'''.split(),
+    'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
+                   xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev'''.split(),
 }

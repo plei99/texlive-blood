@@ -26,6 +26,7 @@ these groups.
 | `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. |
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. |
 | `dvips` | A message about a missing figure cuts its name off after 500 characters. |
+| `xdvipdfmx` | Fixed limits on the DVI and PostScript stacks, Type 1 stems and charstrings, ligatures, long names; vertical text in some fonts writes uninitialised memory; `-M` without a file crashes; a failed converter leaves temporary files and is not reported as one. |
 | `histretch` | One case reads uninitialised memory. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. |
 
@@ -58,3 +59,4 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 - `mf`: the window that shows characters on the screen (`mf-nowin` is complete).
 - `xdvipsk`: Lua callbacks, OpenType and CID fonts, PNG, JPEG and TIFF images.
 - `ttf2pk`: hinted glyphs may differ by single pixels.
+- `xdvipdfmx`: `--kpathsea-debug` does nothing.

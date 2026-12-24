@@ -1,0 +1,421 @@
+/// Reads PDF files.
+namespace pdfobj
+
+enum Spot { Free, At(u64), In { group: u32, index: u32 } }
+
+/// One entry of the cross-reference table, with the object once it has been read.
+struct Slot { kind: u8 = 0, at: u32 = 0, sub: u32 = 0, got: Option<Loaded> = .None, taken: Option<Obj> = .None }
+
+/// An object as read. A stream has its dictionary as the value, and its data stand in the file.
+pub struct Loaded { pub value: Value, pub body: Option<(u64, u64)> }
+
+/// An object stream taken apart: numbers and places of its objects, from `first` on.
+struct Group { num: u32, heads: Vec<i64>, first: u64, data: Vec<u8> }
+
+pub struct File {
+    b: Vec<u8>,
+    pub version: i64,
+    pub trailer: Value,
+    pub catalog: Value,
+    slots: Vec<Slot>,
+    /// Where objects start, in order.
+    starts: Vec<u64>,
+    groups: Vec<Group>,
+    deep: u64,
+}
+
+fn scan_unsigned(b: [u8], mut at: u64) -> Option<i64> {
+    let d = take_digits(b, mut at)
+    if d.len == 0 { return .None }
+    .Some(whole(d))
+}
+
+@overflow(wrap)
+fn whole(d: [u8]) -> i64 {
+    let n: i64 = 0
+    for c in d { n = n * 10 + (c - '0').to_i64() }
+    n
+}
+
+/// The version of a file times ten, or -1 if it isn't PDF.
+pub fn version_of(b: [u8]) -> i64 {
+    if !b.starts_with(b"%PDF-") { return -1 }
+    let at: u64 = 5
+    let major = scan_unsigned(b, mut at) ?? return -1
+    if at >= b.len || b[at] != '.' { return -1 }
+    at += 1
+    let minor = scan_unsigned(b, mut at) ?? return -1
+    major * 10 + minor
+}
+
+/// Takes a line of at most `most` bytes; nothing at the end of the file or if it is longer.
+fn take_line(b: [u8], mut at: u64, most: u64) -> Option<(u64, u64)> {
+    let from = at
+    while at < b.len && b[at] != '\n' && b[at] != '\r' {
+        if at - from >= most { return .None }
+        at += 1
+    }
+    if at >= b.len && at == from { return .None }
+    let to = at
+    if at < b.len { if b[at] == '\r' && at + 1 < b.len && b[at + 1] == '\n' { at += 2 } else { at += 1 } }
+    .Some((from, to))
+}
+
+/// Finds where the last cross-reference table is. The word that tells it must be among the last lines.
+fn find_table(b: [u8]) -> u64 needs { Tell } {
+    let at = b.len
+    for tries in 0..10 {
+        if at <= 1 { return 0 }
+        let seen = false
+        loop {
+            at -= 2
+            if at == 0 { break }
+            seen = true
+            at += 1
+            if b[at - 1] == '\n' || b[at - 1] == '\r' { break }
+            if at < 2 { break }
+        }
+        if !seen { return 0 }
+        if b[at..].starts_with(b"startxref") {
+            if tries == 9 { return 0 }
+            let _ = take_line(b, mut at, 1023)
+            let (from, to) = take_line(b, mut at, 1024) ?? (0, 0)
+            if from == to { Tell.warn("Reading xref location data failed... Not a PDF file?"); return 0 }
+            let i: u64 = 0
+            let v = std.num.parse_f64_bytes(take_number(b[from..to], mut i)) ?? 0.0
+            return if v < 0.0 { 0 } else { v.to_u64() & 0x7fffffff }
+        }
+    }
+    0
+}
+
+/// Reads a file. `newest` is the version being written, which a newer file gets a warning about.
+pub fn File.open(move b: Vec<u8>, newest: Option<i64>) -> Option<File> needs { Tell } fails { Fatal } {
+    let version = version_of(b)
+    if newest is .Some(v) {
+        if version < 10 { Tell.warn("Unrecognized PDF version specified for input PDF file: ${version / 10}.${version % 10}") }
+        else if version > v { Tell.warn("Trying to include PDF file with version (${version / 10}.${version % 10}), which is newer than current output PDF setting (${v / 10}.${v % 10}).") }
+    }
+    let f = File { b, version, trailer: .Null, catalog: .Null, slots: [], starts: [], groups: [], deep: 0 }
+    if !f.read_tables()? { Tell.warn("Error while parsing PDF file."); return .None }
+    if f.trailer.get("Encrypt") is .Some(_) { Tell.warn("PDF document is encrypted."); return .None }
+    let root = own(f.trailer.get("Root"))
+    f.catalog = f.value_of(root)? ?? .Null
+    if !f.catalog.is_dict() { Tell.warn("Cannot read PDF document catalog. Broken PDF file?"); return .None }
+    let said = own(f.catalog.get("Version"))
+    if f.value_of(said)? is .Some(v) {
+        let own: i64 = -1
+        if v is .Name(n) { let t = b"%PDF-".to_vec(); t.push_bytes(n); own = version_of(t) }
+        if own < 0 { Tell.warn("Illegal Version entry in document catalog. Broken PDF file?"); return .None }
+        if own > f.version { f.version = own }
+    }
+    .Some(f)
+}
+
+fn File.read_tables(mut f: File) -> bool needs { Tell } fails { Fatal } {
+    let at = find_table(f.b)
+    if at == 0 { return false }
+    let first = true
+    let seen: Vec<u64> = []
+    while at != 0 {
+        if seen.contains(at) { return false }
+        seen.push(at)
+        let trailer: Value = .Null
+        match f.read_table(at) {
+            .Some(end) => {
+                trailer = f.read_trailer(end) ?? return false
+                if trailer.get("XRefStm") is .Some(x) {
+                    let ok = if x is .Number(n) { f.read_table_stream(n.to_i32().to_u64())? is .Some(_) } else { false }
+                    if !ok { Tell.warn("Skipping hybrid reference section.") }
+                }
+            }
+            .None => trailer = f.read_table_stream(at)? ?? return false,
+        }
+        at = match trailer.get("Prev") { .Some(.Number(n)) => n.to_u64(), .Some(_) => return false, .None => 0 }
+        if first { f.trailer = trailer; first = false }
+        if at >= f.b.len() { if at != 0 { let _ = f.read_table_stream(at)?; return false } }
+    }
+    f.starts = []
+    for s in f.slots { if s.kind == 1 { f.starts.push(s.at.to_u64()) } }
+    f.starts.sort()
+    true
+}
+
+/// The trailer must fit a buffer of 1024 bytes, as upstream.
+fn File.read_trailer(f: File, at: u64) -> Option<Value> needs { Tell } {
+    let part = f.b[at..std.num.min(at + 1024, f.b.len())]
+    if !part.starts_with(b"trailer") {
+        Tell.warn("No trailer.  Are you sure this is a PDF file?")
+        let t = b"buffer:\n->".to_vec()
+        t.push_bytes(part[..std.bytes.find_byte(part, 0, part.len, 0)])
+        t.push_str("<-\n")
+        Tell.warn(t)
+        return .None
+    }
+    let i: u64 = 7
+    parse_dict(part, mut i, Syntax { refs: true })
+}
+
+fn File.reach(mut f: File, count: u64) { while f.slots.len() < count { f.slots.push(Slot {}) } }
+
+/// No file has more objects.
+const MOST: i64 = 1 << 23
+
+/// Reads a table of the old kind and gives where it ends. Nothing if it is wrong or isn't there; `read_table_stream` finds out which.
+fn File.read_table(mut f: File, start: u64) -> Option<u64> needs { Tell } {
+    let at = start
+    let (from, to) = take_line(f.b, mut at, 255) ?? return .None
+    if !f.b[from..to].starts_with(b"xref") { return .None }
+    let i = from + 4
+    skip_white(f.b[..to], mut i)
+    if i != to { Tell.warn("Garbage after \"xref\" keyword found."); return f.spoil() }
+    loop {
+        let here = at
+        let (a, z) = take_line(f.b, mut at, 255) ?? { Tell.warn(NO_NUMBER); return f.spoil() }
+        i = a
+        skip_white(f.b[..z], mut i)
+        if i == z { continue }
+        if f.b[i..z].starts_with(b"trailer") { return .Some(here + i - a) }
+        let first = scan_unsigned(f.b[..z], mut i) ?? { Tell.warn(NO_NUMBER); return f.spoil() }
+        let count = scan_unsigned(f.b[..z], mut i) ?? { Tell.warn(NO_NUMBER); return f.spoil() }
+        skip_white(f.b[..z], mut i)
+        if i != z { Tell.warn("Unexpected token found in xref table."); return f.spoil() }
+        if first + count > MOST { return f.spoil() }
+        f.reach((first + count).to_u64())
+        let k = first.to_u64()
+        while k < (first + count).to_u64() {
+            let (p, q) = take_line(f.b, mut at, 255) ?? { Tell.warn(NO_NUMBER); return f.spoil() }
+            let line = f.b[p..q]
+            i = 0
+            skip_white(line, mut i)
+            if i == line.len { continue }
+            let d = take_digits(line, mut i)
+            if d.len != 10 { Tell.warn(if d.len == 0 { NO_NUMBER } else { "Offset must be a 10 digits number. (xref)" }); return f.spoil() }
+            let offset = whole(d).to_i32().to_i64()
+            d = take_digits(line, mut i)
+            if d.len != 5 { Tell.warn(if d.len == 0 { NO_NUMBER } else { "Expecting a 5 digits number. (xref)" }); return f.spoil() }
+            let gen = whole(d)
+            skip_white(line, mut i)
+            if i == line.len { Tell.warn("Unexpected EOL reached while reading a xref subsection entry."); return f.spoil() }
+            let flag = line[i]
+            i += 1
+            skip_white(line, mut i)
+            if i < line.len { Tell.warn("Garbage in xref subsection entry found..."); return f.spoil() }
+            if flag != 'n' && flag != 'f' || flag == 'n' && (offset < 0 || offset >= f.b.len().to_i64() || offset > 0 && offset < 4) {
+                Tell.warn("Invalid xref table entry [$k]. PDF file is corrupt...")
+                return f.spoil()
+            }
+            if f.slots[k].at == 0 { f.slots[k] = Slot { kind: if flag == 'n' { 1 } else { 0 }, at: offset.to_u32(), sub: gen.to_u32() & 65535 } }
+            k += 1
+        }
+    }
+}
+
+const NO_NUMBER: str = "An unsigned integer expected but could not find. (xref)"
+
+/// Marks the table as wrong, so that no stream is looked for in its place.
+fn File.spoil(mut f: File) -> Option<u64> { f.version = -99; .None }
+
+fn File.read_table_stream(mut f: File, at: u64) -> Option<Value> needs { Tell } fails { Fatal } {
+    if f.version == -99 { return .None }
+    let got = f.table_stream(at)?
+    if got is .None { Tell.warn("Cannot parse cross-reference stream.") }
+    got
+}
+
+fn File.table_stream(mut f: File, at: u64) -> Option<Value> needs { Tell } fails { Fatal } {
+    let size = f.b.len()
+    let .Some(Loaded { value, body: .Some((from, to)) }) = f.read_object(.None, at, size)? else { return .None }
+    let raw = f.b[from..to].to_vec()
+    let data = f.decoded(value, raw)? ?? []
+    let _ = value.remove("Length")
+    let .Some(.Number(count)) = value.get("Size") else { return .None }
+    let .Some(.Array(w)) = value.get("W") else { return .None }
+    if w.len() != 3 { return .None }
+    let widths: [u64; 3] = [0; 3]
+    let i: u64 = 0
+    while i < 3 {
+        let .Number(n) = w[i] else { return .None }
+        if n < 0.0 || n > 1000.0 { return .None }
+        widths[i] = n.to_u64()
+        i += 1
+    }
+    let ranges: Vec<i64> = [0, count.to_i64()]
+    if value.get("Index") is .Some(index) {
+        let .Array(a) = index else { return .None }
+        if a.len() % 2 != 0 { return .None }
+        ranges.clear()
+        for v in a { ranges.push(v.number()?.to_i64()) }
+    }
+    let p: u64 = 0
+    i = 0
+    while i < ranges.len() {
+        let (first, n) = (ranges[i], ranges[i + 1])
+        i += 2
+        if first < 0 || n < 0 || first + n > MOST || p + (widths[0] + widths[1] + widths[2]) * n.to_u64() > data.len() { return .None }
+        f.reach((first + n).to_u64())
+        for k in first.to_u64()..(first + n).to_u64() {
+            let kind = take_field(data, mut p, widths[0], 1).to_u8()
+            if kind > 2 { Tell.warn("Unknown cross-reference stream entry type.") }
+            let place = take_field(data, mut p, widths[1], 0)
+            let sub = take_field(data, mut p, widths[2], 0) & 65535
+            if f.slots[k].at == 0 { f.slots[k] = Slot { kind, at: place, sub } }
+        }
+    }
+    if p < data.len() { Tell.warn("Garbage in xref stream.") }
+    .Some(value)
+}
+
+@overflow(wrap)
+fn take_field(d: [u8], mut at: u64, size: u64, default: u32) -> u32 {
+    if size == 0 { return default }
+    let v: u32 = 0
+    for _ in 0..size { v = v << 8 | d[at].to_u32(); at += 1 }
+    v
+}
+
+fn File.next_start(f: File, at: u64) -> u64 {
+    let size = f.b.len()
+    // While the tables are being read there are no starts yet.
+    let (low, high) = (0u64, f.starts.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if f.starts[mid] > at { high = mid } else { low = mid + 1 }
+    }
+    if low < f.starts.len() { std.num.min(f.starts[low], size) } else { size }
+}
+
+/// Reads the object at `at`, which must be `want` if that is given.
+fn File.read_object(mut f: File, want: Option<Place>, at: u64, limit: u64) -> Option<Loaded> needs { Tell } fails { Fatal } {
+    if limit <= at || limit > f.b.len() { return .None }
+    let i = at
+    let num = scan_unsigned(f.b[..limit], mut i) ?? return .None
+    let gen = scan_unsigned(f.b[..limit], mut i) ?? return .None
+    if want is .Some(p) { if num != p.num.to_i64() || gen != p.gen.to_i64() { return .None } }
+    skip_white(f.b[..limit], mut i)
+    if !f.b[i..limit].starts_with(b"obj") { Tell.warn("Didn't find \"obj\"."); return .None }
+    i += 3
+    let value = parse(f.b[..limit], mut i, Syntax { refs: true })
+    let body: Option<(u64, u64)> = .None
+    if value is .Some(v) {
+        skip_white(f.b[..limit], mut i)
+        if v.is_dict() && i + 15 <= limit && f.b[i..limit].starts_with(b"stream") {
+            if v.get("Length") is .Some(said) {
+                let size: i64 = if f.value(.Some(said))? is .Some(.Number(n)) { n.to_i32().to_i64() } else { -1 }
+                body = take_stream(f.b[..limit], mut i, size)
+            }
+            if body is .None { value = .None }
+        }
+    }
+    skip_white(f.b[..limit], mut i)
+    if !f.b[i..limit].starts_with(b"endobj") { Tell.warn("Didn't find \"endobj\"."); return .None }
+    .Some(Loaded { value: value ?? return .None, body })
+}
+
+fn File.known(f: File, p: Place) -> bool {
+    let n = p.num.to_u64()
+    n > 0 && n < f.slots.len() && (f.slots[n].kind == 1 && f.slots[n].sub == p.gen || f.slots[n].kind == 2 && p.gen == 0)
+}
+
+/// Finds or reads an object stream.
+fn File.group(mut f: File, num: u32) -> Option<u64> needs { Tell } fails { Fatal } {
+    for i in 0..f.groups.len() { if f.groups[i].num == num { return .Some(i) } }
+    let n = num.to_u64()
+    if n >= f.slots.len() || f.slots[n].kind != 1 { return .None }
+    let g = f.read_group(num)?
+    if g is .Some(g) { f.groups.push(g); return .Some(f.groups.len() - 1) }
+    Tell.warn("Cannot parse object stream.")
+    .None
+}
+
+fn File.read_group(mut f: File, num: u32) -> Option<Group> needs { Tell } fails { Fatal } {
+    let at = f.slots[num.to_u64()].at.to_u64()
+    let gen = f.slots[num.to_u64()].sub
+    let limit = f.next_start(at)
+    let .Some(Loaded { value, body: .Some((from, to)) }) = f.read_object(.Some(Place { num, gen }), at, limit)? else { return .None }
+    let raw = f.b[from..to].to_vec()
+    let data = f.decoded(value, raw)? ?? []
+    if !(value.get("Type") is .Some(t)) || !t.is_name("ObjStm") { return .None }
+    let .Some(.Number(count)) = value.get("N") else { return .None }
+    let .Some(.Number(first)) = value.get("First") else { return .None }
+    if first < 0.0 || first.to_u64() >= data.len() { return .None }
+    let heads: Vec<i64> = []
+    let i: u64 = 0
+    let head = data[..first.to_u64()]
+    for _ in 0..count.to_u64() * 2 { heads.push(scan_unsigned(head, mut i) ?? return .None) }
+    skip_white(head, mut i)
+    if i != head.len { return .None }
+    .Some(Group { num, heads, first: first.to_u64(), data })
+}
+
+/// Reads an object, or finds it if it has been read. The second part says whether it is kept.
+fn File.load(mut f: File, p: Place) -> (Loaded, bool) needs { Tell } fails { Fatal } {
+    if !f.known(p) {
+        Tell.warn("Trying to read nonexistent or deleted object: ${p.num} ${p.gen}")
+        return (Loaded { value: .Null, body: .None }, false)
+    }
+    let n = p.num.to_u64()
+    if f.slots[n].got is .Some(l) { return (l.clone(), true) }
+    if f.deep > 100 { fail Fatal { text: "Loop in object hierarchy detected. Broken PDF file?" } }
+    f.deep += 1
+    let got: Option<Loaded> = .None
+    if f.slots[n].kind == 1 {
+        let at = f.slots[n].at.to_u64()
+        let limit = f.next_start(at)
+        got = f.read_object(.Some(p), at, limit)?
+        if got is .None { fail Fatal { text: "pdf_link_obj(): passed invalid object." } }
+    } else {
+        let index = f.slots[n].sub.to_u64()
+        if f.group(f.slots[n].at)? is .Some(k) { got = f.groups[k].object(index, p.num) }
+        if got is .None {
+            Tell.warn("Could not read object from object stream.")
+            f.deep -= 1
+            return (Loaded { value: .Null, body: .None }, false)
+        }
+    }
+    f.deep -= 1
+    f.slots[n].got = got.clone()
+    (got ?? Loaded { value: .Null, body: .None }, true)
+}
+
+fn Group.object(g: Group, i: u64, num: u32) -> Option<Loaded> needs { Tell } {
+    if i * 2 >= g.heads.len() || g.heads[i * 2] != num.to_i64() { return .None }
+    let at = g.first + g.heads[i * 2 + 1].to_u64()
+    let end = if i * 2 + 2 == g.heads.len() { g.data.len() } else { g.first + g.heads[i * 2 + 3].to_u64() }
+    if end > g.data.len() || at > end { return .None }
+    let value = parse(g.data[..end], mut at, Syntax { refs: true }) ?? return .None
+    .Some(Loaded { value, body: .None })
+}
+
+/// A copy of what a dictionary has.
+pub fn own(v: Option<view Value>) -> Option<Value> { if v is .Some(x) { .Some(x.to_owned()) } else { .None } }
+
+/// Follows references. Nothing for null.
+pub fn File.value(mut f: File, v: Option<view Value>) -> Option<Value> needs { Tell } fails { Fatal } {
+    if v is .Some(.Foreign(p)) { return f.value_of(.Some(.Foreign(p)))? }
+    if v is .Some(x) { if x is .Null { .None } else { .Some(x.to_owned()) } } else { .None }
+}
+
+pub fn File.value_of(mut f: File, move v: Option<Value>) -> Option<Value> needs { Tell } fails { Fatal } {
+    let l = f.follow(v)? ?? return .None
+    let Loaded { value, .. } = l
+    .Some(value)
+}
+
+/// Follows references to an object, which may be a stream. Nothing for null.
+pub fn File.follow(mut f: File, move v: Option<Value>) -> Option<Loaded> needs { Tell } fails { Fatal } {
+    let l = Loaded { value: v ?? return .None, body: .None }
+    let left: u64 = 30
+    while l.value is .Foreign(p) {
+        left -= 1
+        if left == 0 { fail Fatal { text: "Loop in object hierarchy detected. Broken PDF file?" } }
+        l = f.load(p)?.0
+    }
+    if l.value is .Null { .None } else { .Some(l) }
+}
+
+/// The data of a stream as they stand in the file.
+pub fn File.body(f: File, l: Loaded) -> [u8] from { f } {
+    let (from, to) = l.body ?? (0, 0)
+    f.b[from..to]
+}

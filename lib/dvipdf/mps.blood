@@ -1,0 +1,432 @@
+/// The part of PostScript that MetaPost writes and that `ps:` specials use, as far as PDF can express it.
+namespace dvipdf
+
+/// A font at a size, as `setfont` left it.
+struct PsFont {
+    name: Vec<u8> = [],
+    font: Option<u64> = .None,
+    tfm: Option<u64> = .None,
+    subfont: Option<u64> = .None,
+    size: f64 = 0.0,
+}
+
+/// A figure between `startTexFig` and `endTexFig`.
+struct TexFigure { id: u64, place: Placing }
+
+struct PsState {
+    stack: Vec<pdfobj.Value> = [],
+    fonts: Vec<PsFont> = [PsFont {}],
+    /// `scale` has its numbers the other way round in vertical text.
+    vertical: bool = false,
+    figure: Option<TexFigure> = .None,
+    figures: u64 = 0,
+    /// The points that `ps::[begin]` left, and whether literal code still belongs there.
+    pending: Point = Point {},
+    blocks: u64 = 0,
+    placed: bool = false,
+    /// Whether code failed in a way that the user needn't see again.
+    mild: bool = false,
+}
+
+/// Notes that something failed that the device wouldn't do.
+fn PsState.checked(mut p: PsState, good: bool) -> bool { if !good { p.mild = false }; good }
+fn PsState.push(mut p: PsState, x: f64) -> bool { p.stack.push(.Number(x)); true }
+fn PsState.pop(mut p: PsState) -> pdfobj.Value { p.stack.pop() ?? .Null }
+
+/// Takes numbers off the stack, in the order in which they were put there.
+fn PsState.numbers(mut p: PsState, count: u64) -> Option<Vec<f64>> needs { pdfobj.Tell } {
+    let out: Vec<f64> = []
+    for _ in 0..count {
+        if p.stack.is_empty() { pdfobj.Tell.warn("mpost: Stack underflow."); return .None }
+        let .Number(x) = p.pop() else { pdfobj.Tell.warn("mpost: Not a number!"); return .None }
+        out.push(x)
+    }
+    out.reverse()
+    .Some(out)
+}
+
+/// Takes a matrix off the stack.
+fn PsState.matrix(mut p: PsState) -> Option<Matrix> needs { pdfobj.Tell } {
+    let .Array(all) = p.pop() else { pdfobj.Tell.warn("mpost: Not an array!"); return .None }
+    let v: [f64; 6] = [0.0; 6]
+    for i in 0u64..6 {
+        let k = 5 - i
+        if k >= all.len() { pdfobj.Tell.warn("mpost: Not a number!"); return .None }
+        let .Number(x) = all[k] else { pdfobj.Tell.warn("mpost: Not a number!"); return .None }
+        v[k] = x
+    }
+    .Some(Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+}
+
+fn font_value(name: [u8], size: f64) -> pdfobj.Value {
+    let d = pdfobj.Dict {}
+    d.put("Type", pdfobj.name("Font"))
+    d.put("FontName", .Name(name.to_vec()))
+    d.put("FontScale", .Number(size))
+    .Dict(d)
+}
+
+/// The name and size in what `findfont` made.
+fn font_in(v: pdfobj.Value) -> Option<(Vec<u8>, f64)> {
+    let .Dict(d) = v else { return .None }
+    let .Some(.Name(kind)) = d.get("Type") else { return .None }
+    if !kind.view_of().eq(b"Font") { return .None }
+    let .Some(.Name(name)) = d.get("FontName") else { return .None }
+    let .Some(.Number(size)) = d.get("FontScale") else { return .None }
+    .Some((name.clone(), size))
+}
+
+fn Job.ps_set_font(mut j: Job, name: [u8], size: f64) needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let f = PsFont { name: name.to_vec(), size }
+    let own = name.to_vec()
+    if j.maps.find(name) is .Some(m) {
+        if !m.sfd.is_empty() && !m.sub.is_empty() { f.subfont = j.maps.subfonts.table(m.sfd, m.sub) }
+        if !m.parent.is_empty() { own = m.parent.clone() }
+    }
+    if find_metrics(name) is .Some(_) { f.tfm = .Some(j.open_tfm(name)?) }
+    f.font = j.locate_font(own, (size * (1.0 / j.dev.unit)).to_i64())?
+    if f.font is .None { fail pdfobj.Fatal { text: "MPOST: No physical font assigned for \"${text_of(name)}\"." } }
+    if j.sp.ps.fonts.is_empty() { j.sp.ps.fonts.push(f) } else { let i = j.sp.ps.fonts.len() - 1; j.sp.ps.fonts[i] = f }
+}
+
+fn Job.ps_font(j: Job) -> PsFont { if j.sp.ps.fonts.is_empty() { PsFont {} } else { j.sp.ps.fonts[j.sp.ps.fonts.len() - 1].clone() } }
+
+fn Job.ps_show(mut j: Job) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let f = j.ps_font()
+    let font = f.font ?? { pdfobj.Tell.warn("Currentfont not set."); return false }
+    let at = j.dev.at()
+    let .Text(s) = j.sp.ps.pop() else { return false }
+    if f.tfm is .None {
+        pdfobj.Tell.warn("mpost: TFM not found for \"${text_of(f.name)}\".")
+        pdfobj.Tell.warn("mpost: Text width not calculated...")
+    }
+    let units = 1.0 / j.dev.unit
+    let width: f64 = 0.0
+    let codes = s.clone()
+    if f.subfont is .Some(table) {
+        codes = []
+        for c in s {
+            push_pair(mut codes, j.maps.subfonts.code(table, c).to_u64())
+            if f.tfm is .Some(t) { width += j.tfms[t].width(c.to_i64())?.to_f64() / 1048576.0 }
+        }
+    } else if f.tfm is .Some(t) {
+        let sum: i64 = 0
+        if j.tfms[t].kind == .Jfm {
+            for i in 0..s.len() / 2 { sum += j.tfms[t].width(short(s, 2 * i).to_i64())?.to_i64() }
+        } else { for c in s { sum += j.tfms[t].width(c.to_i64())?.to_i64() } }
+        width = sum.to_i32().to_f64() / 1048576.0
+    }
+    width *= f.size
+    j.set_string((at.x * units).to_i64(), (at.y * units).to_i64(), codes, (width * units).to_i64(), font)?
+    if j.dev.fonts[font].down { j.dev.move_by(0.0, -width) } else { j.dev.move_by(width, 0.0) }
+    j.dev.graphics_mode()
+    true
+}
+
+fn Device.move_by(mut d: Device, x: f64, y: f64) { let p = d.at(); d.move_to(p.x + x, p.y + y) }
+
+fn Job.ps_color(mut j: Job, model: Model) -> bool needs { pdfobj.Tell } {
+    let v = j.sp.ps.numbers(model.count()) ?? return false
+    if Color.make(model, v) is .Some(c) { j.dev.set_color(mut j.out, c, false); j.dev.set_color(mut j.out, c, true) }
+    true
+}
+
+/// Turns a distance on the stack into one of the device, or back. A matrix above it is used in place of the current one.
+fn Job.ps_distance(mut j: Job, back: bool) -> bool needs { pdfobj.Tell } {
+    let m = j.dev.ctm()
+    // the original claims a resolution of 1000 dots in a point
+    m = Matrix { a: m.a * 1000.0, b: m.b * 1000.0, c: m.c * 1000.0, d: m.d * 1000.0 }
+    let n = j.sp.ps.stack.len()
+    if n > 0 && j.sp.ps.stack[n - 1].is_array() { m = j.sp.ps.matrix() ?? return false }
+    let .Number(y) = j.sp.ps.pop() else { return false }
+    let .Number(x) = j.sp.ps.pop() else { return false }
+    let p = Point { x, y }
+    if back {
+        let det = m.det()
+        if det.abs() >= TINY { p = Point { x: (x * m.d - y * m.c) / det, y: (-x * m.b + y * m.a) / det } }
+    } else { p = m.turn(p) }
+    let _ = j.sp.ps.push(p.x)
+    j.sp.ps.push(p.y)
+}
+
+fn Job.ps_dash(mut j: Job) -> bool needs { pdfobj.Tell } {
+    let v = j.sp.ps.numbers(1) ?? return false
+    let .Array(all) = j.sp.ps.pop() else { return false }
+    if all.len() > 16 { pdfobj.Tell.warn("Too many dashes..."); return false }
+    let pattern: Vec<f64> = []
+    for x in all { let .Number(n) = x else { return false }; pattern.push(n) }
+    j.dev.set_dash(pattern, v[0])
+    true
+}
+
+fn Job.ps_figure(mut j: Job, begin: bool, at: Point) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if begin {
+        let v = j.sp.ps.numbers(6) ?? return false
+        let u = 1.0 / (1.0 / j.dev.unit)
+        let place = Placing { box: .Some(Rect { llx: v[2] * u, lly: -v[3] * u, urx: v[4] * u, ury: -v[5] * u }) }
+        let r = place.box ?? Rect {}
+        let id = j.begin_form(.Some(std.bytes.of_str("__tf${j.sp.ps.figures}__")), Point { x: r.llx, y: r.ury }, r)?
+        j.sp.ps.figure = .Some(TexFigure { id, place })
+        j.sp.ps.figures += 1
+        return true
+    }
+    let f = std.mem.replace(mut j.sp.ps.figure, .None) ?? { fail pdfobj.Fatal { text: "endTexFig without valid startTexFig!." } }
+    j.end_form(.None)
+    let _ = j.put_image(f.id, f.place, at)
+    true
+}
+
+/// Runs one operator. False if that failed.
+fn Job.ps_operator(mut j: Job, op: str, at: Point) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    match op {
+        "add" => { let v = j.sp.ps.numbers(2) ?? return false; j.sp.ps.push(v[0] + v[1]) }
+        "sub" => { let v = j.sp.ps.numbers(2) ?? return false; j.sp.ps.push(v[0] - v[1]) }
+        "mul" => { let v = j.sp.ps.numbers(2) ?? return false; j.sp.ps.push(v[0] * v[1]) }
+        "div" => { let v = j.sp.ps.numbers(2) ?? return false; j.sp.ps.push(v[0] / v[1]) }
+        "neg" => { let v = j.sp.ps.numbers(1) ?? return false; j.sp.ps.push(-v[0]) }
+        "truncate" => { let v = j.sp.ps.numbers(1) ?? return false; j.sp.ps.push(if v[0] > 0.0 { std.f64.floor(v[0]) } else { std.f64.ceil(v[0]) }) }
+        "clear" => { j.sp.ps.stack.clear(); true }
+        "pop" => { let _ = j.sp.ps.pop(); true }
+        "exch" => {
+            let n = j.sp.ps.stack.len()
+            if n < 2 { return j.sp.ps.checked(false) }
+            j.sp.ps.stack.swap(n - 1, n - 2)
+            true
+        }
+        "def" => { let _ = j.sp.ps.pop(); let _ = j.sp.ps.pop(); true }
+        "moveto" | "m" => { let v = j.sp.ps.numbers(2) ?? return false; j.dev.move_to(v[0], v[1]); true }
+        "rmoveto" => { let v = j.sp.ps.numbers(2) ?? return false; j.dev.move_by(v[0], v[1]); true }
+        "lineto" | "l" => { let v = j.sp.ps.numbers(2) ?? return false; j.dev.line_to(v[0], v[1]); true }
+        "rlineto" | "r" => { let v = j.sp.ps.numbers(2) ?? return false; let p = j.dev.at(); j.dev.line_to(p.x + v[0], p.y + v[1]); true }
+        "curveto" | "c" | "rcurveto" => {
+            let v = j.sp.ps.numbers(6) ?? return false
+            let o = if op == "rcurveto" { j.dev.at() } else { Point {} }
+            j.dev.curve_to(Point { x: v[0] + o.x, y: v[1] + o.y }, Point { x: v[2] + o.x, y: v[3] + o.y }, Point { x: v[4] + o.x, y: v[5] + o.y })
+            true
+        }
+        "arc" | "arcn" => { let v = j.sp.ps.numbers(5) ?? return false; j.sp.ps.checked(j.dev.arc(Point { x: v[0], y: v[1] }, v[2], v[2], v[3], v[4], op == "arc", 0.0)) }
+        "closepath" | "p" => j.sp.ps.checked(j.dev.close_path()),
+        "newpath" | "n" => { j.dev.new_path(); true }
+        "stroke" | "S" => { j.dev.paint("S", .Nonzero); true }
+        "fill" | "F" => { j.dev.paint("f", .Nonzero); true }
+        "clip" | "W" => { j.dev.clip(.Nonzero); true }
+        "eoclip" => { j.dev.clip(.EvenOdd); true }
+        "gsave" | "q" => {
+            j.dev.save()
+            j.sp.ps.fonts.push(j.ps_font())
+            true
+        }
+        "grestore" | "Q" => {
+            let good = j.dev.restore()
+            if !j.sp.ps.fonts.is_empty() { j.sp.ps.fonts.truncate(j.sp.ps.fonts.len() - 1) }
+            j.sp.ps.checked(good)
+        }
+        "concat" | "t" => { let m = j.sp.ps.matrix() ?? { pdfobj.Tell.warn("Missing array before \"concat\"."); return false }; j.sp.ps.checked(j.dev.concat(m)) }
+        "scale" | "s" => {
+            let v = j.sp.ps.numbers(2) ?? return false
+            j.sp.ps.checked(j.dev.concat(if j.sp.ps.vertical { Matrix { a: v[1], d: v[0] } } else { Matrix { a: v[0], d: v[1] } }))
+        }
+        "rotate" => {
+            let v = j.sp.ps.numbers(1) ?? return false
+            let t = v[0] * RADIAN_PI / 180.0
+            // backwards, as in the original
+            j.sp.ps.checked(j.dev.concat(Matrix { a: std.f64.cos(t), b: -std.f64.sin(t), c: std.f64.sin(t), d: std.f64.cos(t) }))
+        }
+        "translate" => { let v = j.sp.ps.numbers(2) ?? return false; j.sp.ps.checked(j.dev.concat(Matrix { e: v[0], f: v[1] })) }
+        "setdash" | "sd" => j.ps_dash(),
+        "rd" => { j.dev.set_dash([], 0.0); true }
+        "setlinecap" | "lc" => { let v = j.sp.ps.numbers(1) ?? return false; j.dev.set_cap(v[0].to_i32().to_i64()); true }
+        "setlinejoin" | "lj" => { let v = j.sp.ps.numbers(1) ?? return false; j.dev.set_join(v[0].to_i32().to_i64()); true }
+        "setlinewidth" => { let v = j.sp.ps.numbers(1) ?? return false; j.dev.set_width(v[0]); true }
+        "setmiterlimit" | "ml" => { let v = j.sp.ps.numbers(1) ?? return false; j.dev.set_miter(v[0]); true }
+        "setgray" | "G" => j.ps_color(.Gray),
+        "setrgbcolor" | "R" => j.ps_color(.Rgb),
+        "setcmykcolor" | "C" => j.ps_color(.Cmyk),
+        "showpage" | "P" => true,
+        "currentpoint" => { let p = j.dev.at(); let _ = j.sp.ps.push(p.x); j.sp.ps.push(p.y) }
+        "dtransform" => j.ps_distance(false),
+        "idtransform" => j.ps_distance(true),
+        "findfont" => {
+            let name = match j.sp.ps.pop() { .Name(s) => s, .Text(s) => s[..find(s, 0) ?? s.len()].to_vec(), _ => return false }
+            j.sp.ps.stack.push(font_value(name, 1.0))
+            true
+        }
+        "scalefont" => {
+            let v = j.sp.ps.numbers(1) ?? return false
+            let (name, size) = font_in(j.sp.ps.pop()) ?? return false
+            j.sp.ps.stack.push(font_value(name, size * v[0]))
+            true
+        }
+        "setfont" => { let (name, size) = font_in(j.sp.ps.pop()) ?? return false; j.ps_set_font(name, size)?; true }
+        "currentfont" => {
+            let f = j.ps_font()
+            if f.font is .None { pdfobj.Tell.warn("Currentfont undefined..."); return false }
+            j.sp.ps.stack.push(font_value(f.name, f.size))
+            true
+        }
+        "show" => j.ps_show()?,
+        "stringwidth" => false,
+        "fshow" => j.run_ps("exch findfont exch scalefont setfont show", mut 0, at)?,
+        "startTexFig" => j.ps_figure(true, at)?,
+        "endTexFig" => j.ps_figure(false, at)?,
+        "hlw" => j.run_ps("0 dtransform exch truncate exch idtransform pop setlinewidth", mut 0, at)?,
+        "vlw" => j.run_ps("0 exch dtransform truncate idtransform setlinewidth pop", mut 0, at)?,
+        "B" => j.run_ps("gsave fill grestore", mut 0, at)?,
+        _ => {
+            if j.maps.find(op) is .None && Files.plain(op, .Ofm, false) is .None && Files.plain(op, .Tfm, false) is .None {
+                pdfobj.Tell.warn("Unknown token \"$op\"")
+                return false
+            }
+            j.sp.ps.stack.push(pdfobj.name(op))
+            true
+        }
+    }
+}
+
+/// The end of a number as C's `strtod` finds it.
+fn number_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    if peek(b, i) == '+' || peek(b, i) == '-' { i += 1 }
+    let digits: u64 = 0
+    while pdfobj.is_digit(peek(b, i)) { i += 1; digits += 1 }
+    if peek(b, i) == '.' { i += 1; while pdfobj.is_digit(peek(b, i)) { i += 1; digits += 1 } }
+    if digits == 0 { return from }
+    if (peek(b, i) | 32) == 'e' {
+        let k = i + 1
+        if peek(b, k) == '+' || peek(b, k) == '-' { k += 1 }
+        if pdfobj.is_digit(peek(b, k)) { while pdfobj.is_digit(peek(b, k)) { k += 1 }; i = k }
+    }
+    i
+}
+
+/// Runs code until its end. False as soon as something in it fails.
+fn Job.run_ps(mut j: Job, b: [u8], mut at: u64, place: Point) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    j.sp.ps.mild = true
+    pdfobj.skip_white(b, mut at)
+    while at < b.len {
+        let c = b[at]
+        let more = at + 1 < b.len
+        let i = at
+        let v: Option<pdfobj.Value> = .None
+        if pdfobj.is_digit(c) || more && (c == '+' || c == '-' || c == '.') {
+            i = number_end(b, at)
+            if i < b.len && !is_space(b[i]) && find("<([{/%", b[i]) is .None && b[i] != 0 {
+                pdfobj.Tell.warn("Unkown PostScript operator.")
+                dump(b[at..i])
+                return false
+            }
+            v = .Some(.Number(real(b[at..i])))
+        }
+        if c == '[' { v = pdfobj.parse_array(b, mut i, pdfobj.Syntax {}) }
+        if c == '<' && more && b[at + 1] == '<' { v = pdfobj.parse_dict(b, mut i, pdfobj.Syntax {}); if v is .None { i = at } }
+        if (c == '(' || c == '<') && v is .None { v = pdfobj.parse_string(b, mut i) }
+        if c == '/' { v = pdfobj.parse_name(b, mut i) }
+        if v is .Some(x) { at = i; j.sp.ps.stack.push(x) } else {
+            let word = pdfobj.take_word(b, mut at)
+            if word.is_empty() || !j.ps_operator(text_of(word), place)? { pdfobj.skip_white(b, mut at); return false }
+        }
+        pdfobj.skip_white(b, mut at)
+    }
+    true
+}
+
+/// Runs the code of a special.
+fn Job.run_inline_ps(mut j: Job, b: [u8], mut at: u64, place: Point) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let direction = j.dev.direction()
+    j.sp.ps.vertical = direction != 0
+    let upright = j.dev.upright
+    j.dev.set_upright(false)
+    j.dev.move_to(place.x, place.y)
+    let good = j.run_ps(b, mut at, place)?
+    j.dev.set_upright(upright)
+    j.dev.set_direction(direction)
+    good
+}
+
+/// The bounding box among the comments at the start of a file, and the point that becomes the origin.
+fn Job.scan_bounds(j: Job, b: [u8], mut at: u64) -> Option<(Rect, Point)> {
+    while at < b.len && is_space(b[at]) { at += 1 }
+    while at < b.len && b[at] == '%' {
+        if at + 14 < b.len && b[at..].starts_with(b"%%BoundingBox:") {
+            at += 14
+            let v: [f64; 4] = [0.0; 4]
+            for i in 0u64..4 {
+                pdfobj.skip_white(b, mut at)
+                let s = pdfobj.take_number(b, mut at)
+                if s.is_empty() { return .None }
+                v[i] = real(s)
+            }
+            if j.conf.move_origin { return .Some((Rect { urx: v[2] - v[0], ury: v[3] - v[1] }, Point { x: v[0], y: v[1] })) }
+            return .Some((Rect { llx: v[0], lly: v[1], urx: v[2], ury: v[3] }, Point {}))
+        }
+        end_line(b, mut at)
+        while at < b.len && is_space(b[at]) { at += 1 }
+    }
+    .None
+}
+
+/// Moves to the start of the next line.
+fn end_line(b: [u8], mut at: u64) {
+    while at < b.len && b[at] != '\n' && b[at] != '\r' { at += 1 }
+    if peek(b, at) == '\r' { at += 1 }
+    if peek(b, at) == '\n' { at += 1 }
+}
+
+/// Goes to the end of the prologue, if there is one before the first page.
+fn skip_prologue(b: [u8], mut at: u64) {
+    let i = at
+    while i < b.len {
+        if b[i] != '%' { pdfobj.skip_white(b, mut i) }
+        if i >= b.len || b[i..].starts_with(b"%%Page:") { return }
+        let found = b[i..].starts_with(b"%%EndProlog")
+        end_line(b, mut i)
+        if found { at = i; return }
+    }
+}
+
+const NO_BOUNDS: str = "Error occured while scanning MetaPost file headers: Could not find BoundingBox."
+
+/// Makes a form of a figure of MetaPost.
+fn Job.load_mps(mut j: Job, ident: Option<Vec<u8>>, b: [u8]) -> Option<u64> needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    if b.len == 0 { pdfobj.Tell.warn("Can't read any byte in the MPS file."); return .None }
+    let at: u64 = 0
+    let (box, origin) = j.scan_bounds(b, mut at) ?? { pdfobj.Tell.warn(NO_BOUNDS); return .None }
+    skip_prologue(b, mut at)
+    let direction = j.dev.direction()
+    let upright = j.dev.upright
+    j.dev.set_upright(false)
+    let id = j.begin_form(ident, origin, box)?
+    j.sp.ps.vertical = false
+    let depth = j.dev.depth()
+    let kept = j.sp.ps.stack.len()
+    j.dev.enter()
+    let good = j.run_ps(b, mut at, Point {})?
+    if !good { pdfobj.Tell.warn("Errors occured while interpreting MPS file.") }
+    let _ = j.dev.leave()
+    j.sp.ps.stack.truncate(kept)
+    j.dev.restore_to(depth)
+    j.end_form(.None)
+    j.dev.set_upright(upright)
+    j.dev.set_direction(direction)
+    j.sp.ps.mild = false
+    if good { .Some(id) } else { .None }
+}
+
+/// Makes a page of a figure of MetaPost.
+fn Job.mps_page(mut j: Job, b: [u8]) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    if b.len == 0 { pdfobj.Tell.warn("Can't read any byte in the MPS file."); return false }
+    let at: u64 = 0
+    let (box, origin) = j.scan_bounds(b, mut at) ?? { pdfobj.Tell.warn(NO_BOUNDS); return false }
+    j.sp.ps.vertical = false
+    j.begin_page(1.0, Point { x: -origin.x, y: -origin.y })?
+    j.doc.set_page_box(j.doc.count + 1, box)?
+    let direction = j.dev.direction()
+    j.dev.set_upright(false)
+    skip_prologue(b, mut at)
+    let good = j.run_ps(b, mut at, Point {})?
+    if !good { pdfobj.Tell.warn("Errors occured while interpreting MetaPost file.") }
+    j.dev.set_upright(true)
+    j.dev.set_direction(direction)
+    j.end_page()?
+    good
+}

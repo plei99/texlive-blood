@@ -1,0 +1,309 @@
+/// Fits the colors of a PNG image to what PDF can say about them.
+namespace dvipdf
+
+/// Tells whether a gamma, in hundred-thousandths, is more than a trifle away from 1.
+fn matters(g: i64) -> bool { g < 95000 || g > 105000 }
+
+/// The gamma that undoes one or two others; 0 if there is none.
+fn undone(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { return 0 }
+    let r = std.f64.floor(1e15 / a.to_f64() / b.to_f64() + 0.5)
+    if r <= 2147483647.0 { r.to_i64() } else { 0 }
+}
+
+fn undone_one(a: i64) -> i64 {
+    if a == 0 { return 0 }
+    let r = std.f64.floor(1e10 / a.to_f64() + 0.5)
+    if r <= 2147483647.0 { r.to_i64() } else { 0 }
+}
+
+fn table8(gamma: i64) -> Vec<u8> {
+    let t: Vec<u8> = []
+    for i in 0u64..256 {
+        t.push(if !matters(gamma) || i == 0 || i == 255 { i.to_u8() }
+            else { std.f64.floor(255.0 * std.f64.pow(i.to_f64() / 255.0, gamma.to_f64() * 0.00001) + 0.5).to_i64().to_u8() })
+    }
+    t
+}
+
+/// Samples of 16 bits are corrected without their last `drop` bits. The place in the table has the rest of the low byte first.
+struct Table16 { t: Vec<u16>, drop: u64 }
+
+fn Table16.of(t: Table16, high: u8, low: u8) -> u64 { t.t[(low.to_u64() >> t.drop) * 256 + high.to_u64()].to_u64() }
+
+fn table16(gamma: i64, drop: u64) -> Table16 {
+    let count = 1u64 << (8 - drop)
+    let top = (1u64 << (16 - drop)) - 1
+    let scale = 1.0 / top.to_f64()
+    let t: Vec<u16> = Vec.with_capacity(count * 256)
+    for i in 0..count {
+        for j in 0u64..256 {
+            let n = (j << (8 - drop)) + i
+            t.push(if matters(gamma) { std.f64.floor(65535.0 * std.f64.pow(n.to_f64() * scale, gamma.to_f64() * 0.00001) + 0.5).to_i64().to_u16() }
+                else if drop > 0 { ((n * 65535 + (1u64 << (15 - drop))) / top).to_u16() } else { n.to_u16() })
+        }
+    }
+    Table16 { t, drop }
+}
+
+/// The table for samples that lose their low byte. `gamma` leads from the result back to the sample.
+fn table_to8(gamma: i64, drop: u64) -> Table16 {
+    let count = 1u64 << (8 - drop)
+    let top = (1u64 << (16 - drop)) - 1
+    let t: Vec<u16> = Vec.filled(count * 256, 65535)
+    let last: u64 = 0
+    for i in 0u64..255 {
+        // the largest sample that becomes this value
+        let edge = std.f64.floor(65535.0 * std.f64.pow((i * 257 + 128).to_f64() / 65535.0, gamma.to_f64() * 0.00001) + 0.5).to_i64().to_u16().to_u64()
+        let bound = (edge * top + 32768) / 65535 + 1
+        while last < bound {
+            t[(last & (0xff >> drop)) * 256 + (last >> (8 - drop))] = (i * 257).to_u16()
+            last += 1
+        }
+    }
+    Table16 { t, drop }
+}
+
+/// Puts a sample on white.
+fn on_white8(c: u8, alpha: u8) -> u8 {
+    let t = c.to_u32() * alpha.to_u32() + 255 * (255 - alpha.to_u32()) + 128
+    ((t + (t >> 8)) >> 8).to_u8()
+}
+
+fn on_white16(c: u64, alpha: u64) -> u64 {
+    let t = c * alpha + 65535 * (65535 - alpha) + 32768
+    (t + (t >> 16)) >> 16 & 0xffff
+}
+
+/// How samples are changed: `file` and `screen` are gammas, `fix` whether to correct them, `flat` whether to put the image on white.
+struct Tone { file: i64, screen: i64, fix: bool, flat: bool, half: bool }
+
+fn Png.tone(g: Png, flat: bool, half: bool) -> Tone fails { pdfobj.Fatal } {
+    let (file, screen) = (0i64, 0i64)
+    if g.profile is .None && g.intent is .None && g.chroma is .None {
+        if g.gamma is .Some(n) {
+            if n == 0 { fail broken("invalid file gamma in png_set_gamma") }
+            // the original takes values from 128 on for hundred-thousandths
+            let n = if n < 12800000 { n } else { (n + 50000) / 100000 }
+            if n >= 1000 && n <= 10000000 { file = n; screen = 220000 }
+        }
+    }
+    if file == 0 { file = if g.intent is .Some(_) { 45455 } else { g.gamma ?? 0 } }
+    let fix = false
+    if file == 0 { file = 100000; screen = 100000 }
+    else if screen == 0 { screen = undone_one(file) }
+    else { fix = matters(std.f64.floor(screen.to_f64() * file.to_f64() / 100000.0 + 0.5).to_i64()) }
+    Tone { file, screen, fix, flat, half }
+}
+
+/// Whether the image is put on white in linear light.
+fn Tone.linear(c: Tone) -> bool { c.fix || matters(c.file) || matters(c.screen) }
+
+/// Changes the samples, and takes the alpha channel away if the image is put on white.
+fn Png.changed(mut g: Png, move d: Vec<u8>, c: Tone) -> Vec<u8> {
+    if !c.fix && !c.flat && !c.half { return d }
+    let to_screen = if c.screen > 0 { undone(c.screen, c.file) } else { 100000 }
+    let from_linear = if c.screen > 0 { undone_one(c.screen) } else { c.file }
+    if g.mapped() {
+        let table = table8(if c.fix || c.flat && c.linear() { to_screen } else { 100000 })
+        let into = table8(if c.linear() { undone_one(c.file) } else { 100000 })
+        let back = table8(if c.linear() { from_linear } else { 100000 })
+        for i in 0..g.palette.len() {
+            let a: u8 = if c.flat && i / 3 < g.opaque.len() { g.opaque[i / 3] } else { 255 }
+            let v = g.palette[i]
+            g.palette[i] = if a == 255 { table[v.to_u64()] } else if a == 0 { 255 } else { back[on_white8(into[v.to_u64()], a).to_u64()] }
+        }
+        return d
+    }
+    let n = g.channels()
+    let colors = if g.alpha() { n - 1 } else { n }
+    let drop = if c.flat { colors } else { n }
+    if g.depth < 8 {
+        let table = table8(to_screen)
+        let bits = g.depth
+        // a gray of one bit is right as it is
+        if bits > 1 {
+            let spread: u64 = if bits == 2 { 0x55 } else { 0x11 }
+            for i in 0..d.len() {
+                let all: u64 = 0
+                for k in 0..8 / bits { all = all << bits | table[bits_at(d, i * 8 + k * bits, bits) * spread].to_u64() >> (8 - bits) }
+                d[i] = all.to_u8()
+            }
+        }
+        return d
+    }
+    let count = g.size.width * g.size.height
+    if g.depth == 8 {
+        let table = table8(to_screen)
+        let linear = c.linear()
+        let into = table8(if linear { undone_one(c.file) } else { 100000 })
+        let back = table8(if linear { from_linear } else { 100000 })
+        for i in 0..count {
+            let a: u8 = if c.flat { d[i * n + colors] } else { 255 }
+            for k in 0..drop {
+                let v = d[i * n + k]
+                d[i * drop + k] = if k >= colors || a == 255 && !c.fix && !linear { v } else if a == 255 { table[v.to_u64()] }
+                    else if a == 0 { 255 } else { back[on_white8(into[v.to_u64()], a).to_u64()] }
+            }
+        }
+        d.truncate(count * drop)
+        return d
+    }
+    let lost = if g.significant > 0 && g.significant < 16 { 16 - g.significant } else { 0 }
+    if c.half && lost < 5 { lost = 5 }
+    if lost > 8 { lost = 8 }
+    let tables = c.fix || c.flat && c.linear()
+    let plain = Table16 { t: [], drop: 0 }
+    let table = if !tables { plain.clone() } else if c.half { table_to8(undone_one(to_screen), lost) } else { table16(to_screen, lost) }
+    let into = if tables && c.flat { table16(undone_one(c.file), lost) } else { plain.clone() }
+    let back = if tables && c.flat { table16(from_linear, lost) } else { plain }
+    let at: u64 = 0
+    for i in 0..count {
+        let from = i * n * 2
+        let a: u64 = if c.flat { short(d, from + colors * 2) } else { 65535 }
+        for k in 0..drop {
+            let high = d[from + k * 2]
+            let low = d[from + k * 2 + 1]
+            let v = high.to_u64() << 8 | low.to_u64()
+            if k < colors {
+                if a == 65535 { if tables { v = table.of(high, low) } }
+                else if a == 0 { v = 65535 }
+                else if tables {
+                    let w = on_white16(into.of(high, low), a)
+                    v = back.of((w >> 8).to_u8(), w.to_u8())
+                } else { v = on_white16(v, a) }
+            }
+            d[at] = (v >> 8).to_u8()
+            at += 1
+            if !c.half { d[at] = v.to_u8(); at += 1 }
+        }
+    }
+    d.truncate(at)
+    d
+}
+
+fn rounded(all: [f64]) -> pdfobj.Value {
+    let list: Vec<pdfobj.Value> = []
+    for x in all { list.push(pdfobj.num(round_to(x, 0.00001))) }
+    .Array(list)
+}
+
+/// A color space made from the chromaticities of white, red, green and blue.
+fn calibrated(g: f64, c: [f64], color: bool) -> Option<pdfobj.Value> needs { pdfobj.Tell } {
+    let (xw, yw, xr, yr, xg, yg, xb, yb) = (c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
+    let zw = 1.0 - (xw + yw)
+    let (zr, zg, zb) = (1.0 - (xr + yr), 1.0 - (xg + yg), 1.0 - (xb + yb))
+    let (xx, zz) = (xw / yw, zw / yw)
+    let det = xr * (yg * zb - zg * yb) - xg * (yr * zb - zr * yb) + xb * (yr * zg - zr * yg)
+    if det.abs() < 1.0e-10 { pdfobj.Tell.warn("Non invertible matrix: Maybe invalid value(s) specified in cHRM chunk."); return .None }
+    let fr = (xx * (yg * zb - zg * yb) - xg * (zb - zz * yb) + xb * (zg - zz * yg)) / det
+    let fg = (xr * (zb - zz * yb) - xx * (yr * zb - zr * yb) + xb * (yr * zz - zr)) / det
+    let fb = (xr * (yg * zz - zg) - xg * (yr * zz - zr) + xx * (yr * zg - zr * yg)) / det
+    if g < 1.0e-2 { pdfobj.Tell.warn("Unusual Gamma specified: 1.0 / ${show(g)}"); return .None }
+    let d = pdfobj.Dict {}
+    d.put("WhitePoint", rounded([xx, 1.0, zz]))
+    if color {
+        if g != 1.0 { d.put("Gamma", rounded([g, g, g])) }
+        d.put("Matrix", rounded([fr * xr, fr * yr, fr * zr, fg * xg, fg * yg, fg * zg, fb * xb, fb * yb, fb * zb]))
+    } else if g != 1.0 { d.put("Gamma", pdfobj.num(round_to(g, 0.00001))) }
+    .Some(.Array([pdfobj.name(if color { "CalRGB" } else { "CalGray" }), .Dict(d)]))
+}
+
+/// The color space of the samples, or of the palette.
+fn Job.png_space(mut j: Job, g: Png) -> pdfobj.Value needs { pdfobj.Tell } {
+    let color = g.color()
+    let device = pdfobj.name(if color { "DeviceRGB" } else { "DeviceGray" })
+    if g.profile is .Some(p) {
+        let (name, data) = p
+        if !profile_fits(data, if color { 3 } else { 1 }) { return device }
+        return j.load_profile(text_of(name), data) ?? device
+    }
+    if g.intent is .Some(_) { return calibrated(2.2, [0.3127, 0.329, 0.64, 0.33, 0.3, 0.6, 0.15, 0.06], color) ?? device }
+    let c = if g.chroma is .Some(own) { own.clone() } else { return device }
+    let bad = c[0] <= 0.0 || c[1] < 1.0e-10
+    for i in 2u64..8 { if c[i] < 0.0 { bad = true } }
+    if bad { pdfobj.Tell.warn("PNG: Invalid cHRM chunk parameters found."); return device }
+    let gamma = 2.2
+    if g.gamma is .Some(n) {
+        let own = n.to_f64() * 0.00001
+        if own < 1.0e-2 { pdfobj.Tell.warn("PNG: Unusual Gamma value: 1.0 / ${show(own)}"); return device }
+        gamma = 1.0 / own
+    }
+    calibrated(gamma, c, color) ?? device
+}
+
+/// Adds an image that says how opaque another one is.
+fn Job.add_mask(mut j: Job, size: Extent, bits: u64, wide: bool, move data: Vec<u8>) -> pdfobj.Value {
+    let d = pdfobj.Dict {}
+    d.put("Type", pdfobj.name("XObject"))
+    d.put("Subtype", pdfobj.name("Image"))
+    d.put("Width", pdfobj.int(size.width.to_i64()))
+    d.put("Height", pdfobj.int(size.height.to_i64()))
+    d.put("ColorSpace", pdfobj.name("DeviceGray"))
+    d.put("BitsPerComponent", pdfobj.int(bits.to_i64()))
+    let shape: Option<pdfobj.Shape> = if wide && size.width > 64 { .Some(pdfobj.Shape { how: 2, columns: size.width, bits, colors: 1 }) } else { .None }
+    let x = j.out.add_stream(d, pdfobj.Data { bytes: data, shape })
+    let r = j.out.refer(x)
+    j.out.release(x)
+    r
+}
+
+fn Job.read_png(mut j: Job, b: [u8]) -> Option<Picture> needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let version = j.out.version
+    let g = read_chunks(b, j.conf.mode == .Old, true)?
+    let half = g.depth == 16 && version < 15
+    if half { pdfobj.Tell.warn("PNG: 16-bpc PNG requires PDF version 1.5.") }
+    let partly = g.alpha()
+    for a in g.opaque { if a != 0 && a != 255 { partly = true } }
+    let flat = partly && version < 14
+    let tone = g.tone(flat, half)?
+    if flat {
+        pdfobj.Tell.warn("PNG: Transparency will be ignored. (no support in PDF ver. < 1.3)")
+        pdfobj.Tell.warn("PNG: Please use -V 4 option to enable full alpha channel support.")
+    }
+    let bits = if half { 8 } else { g.depth }
+    let data = g.changed(g.samples()?, tone)
+    let d = pdfobj.Dict {}
+    if g.intent is .Some(n) { d.put("Intent", pdfobj.name(INTENTS[n])) }
+    let space = j.png_space(g)
+    if g.mapped() { space = .Array([pdfobj.name("Indexed"), space, pdfobj.int((g.palette.len() / 3).to_i64() - 1), .Text(g.palette.clone())]) }
+    let mask: Option<pdfobj.Value> = .None
+    let count = g.size.width * g.size.height
+    if partly && !flat {
+        let own: Vec<u8> = Vec.with_capacity(count)
+        if g.mapped() {
+            for i in 0..count {
+                // like the original this forgets that each row starts with a new byte
+                let k = bits_at(data, bits * i, bits)
+                own.push(if k < g.opaque.len() { g.opaque[k] } else { 255 })
+            }
+        } else {
+            let step = bits / 8
+            let colors = (g.channels() - 1) * step
+            for i in 0..count {
+                let from = i * (colors + step)
+                for k in 0..colors { data[i * colors + k] = data[from + k] }
+                for k in 0..step { own.push(data[from + colors + k]) }
+            }
+            data.truncate(count * colors)
+        }
+        mask = .Some(j.add_mask(g.size, if g.mapped() { 8 } else { bits }, bits >= 8, own))
+    } else if !partly && (!g.opaque.is_empty() || !g.clear.is_empty()) {
+        let keys: Vec<pdfobj.Value> = []
+        for i in 0..g.opaque.len() { if g.opaque[i] == 0 { keys.push(pdfobj.int(i.to_i64())); keys.push(pdfobj.int(i.to_i64())) } }
+        for v in g.clear { keys.push(pdfobj.int(v.to_i64())); keys.push(pdfobj.int(v.to_i64())) }
+        mask = .Some(.Array(keys))
+    }
+    d.put("ColorSpace", space)
+    if mask is .Some(m) { d.put(if partly { "SMask" } else { "Mask" }, m.clone()) }
+    if version >= 14 {
+        let had = false
+        for n in g.notes {
+            if n.is_empty() { pdfobj.Tell.warn("PNG: Invalid value(s) in iTXt chunk for XMP Metadata.") }
+            else if had { pdfobj.Tell.warn("PNG: Multiple XMP Metadata. Don't know how to treat it.") }
+            else { d.put("Metadata", j.add_notes(n.clone())); had = true }
+        }
+    }
+    let shape: Option<pdfobj.Shape> = if !g.mapped() && bits >= 8 && g.size.height > 64 { .Some(pdfobj.Shape { how: 15, columns: g.size.width, bits, colors: if g.color() { 3 } else { 1 } }) } else { .None }
+    .Some(Picture { width: g.size.width, height: g.size.height, bits, dx: g.size.dx, dy: g.size.dy, dict: d, data: pdfobj.Data { bytes: data, shape } })
+}

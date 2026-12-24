@@ -24,6 +24,7 @@ RUNS = {
     'bbox': ('img', ['F', '-l F', '-r 300 F']),
     'epsffit': ('eps', ['0 0 500 700 F O', '-c -a 10 10 400 600 F O', '-r -m 0 0 300 400 F O']),
     'odvicopy': ('dvi', ['F O']),
+    'xdvipdfmx': ('xdv', ['-q -o O F', '-vv -z 1 -V 4 -d 5 -o O F', '--dvipdfm -r 300 -o O F']),
     'dvitodvi': ('dvi', ['-q 2:0(5cm,1cm),1(3cm,2cm) F O', '-q 0 F O']),
     'dvibook': ('dvi', ['F O', '-s4 -q F O', '-r -q F O']),
     'dviselect': ('dvi', ['-i F -o O 1:3', '-s -i F -o O =1:2']),
@@ -63,20 +64,33 @@ def find(*ext):
     return sorted(r)
 
 
-def dvis():
+def dvis(ext='.dvi'):
     """Upstream's DVI files and those the other suites have left in build/, each once."""
     seen, r = set(), []
     for top in ('vendor/texlive-20260301-source', 'build/parity'):
         for d, _, fs in os.walk(os.path.join(ROOT, top)):
             for f in fs:
                 p = os.path.join(d, f)
-                if f.endswith('.dvi') and 0 < os.path.getsize(p) < 2000000:
+                if f.endswith(ext) and 0 < os.path.getsize(p) < 2000000:
                     with open(p, 'rb') as h:
                         b = h.read()
                     if b not in seen:
                         seen.add(b)
                         r.append(p)
     return sorted(r)
+
+
+def native(d, fonts):
+    """XDV files that each show some glyphs of one font."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import dvipdfmx
+    out = []
+    for i, f in enumerate(fonts):
+        o = os.path.join(d, 'glyphs-%d.xdv' % i)
+        with open(o, 'wb') as h:
+            h.write(dvipdfmx.glyphs(f, i))
+        out.append(o)
+    return out
 
 
 def tool(p):
@@ -99,6 +113,7 @@ def prepare(d, needed=None):
     if 'mp' in want: k['mp'] = find('.mp')
     if 'tfm' in want: k['tfm'] = find('.tfm')
     if want & {'dvi', 'dt', 'ps'}: k['dvi'] = dvis()
+    if 'xdv' in want: k['xdv'] = dvis('.dvi') + dvis('.xdv') + native(d, find('.otf', '.ttf', '.ttc', '.pfb', '.dfont')[::7])
     def convert(src, prog, args, suffix):
         out = []
         for i, f in enumerate(src):
@@ -153,6 +168,8 @@ def main(argv):
         else: names.append(a)
     names = names or list(RUNS)
     os.environ['TEX'] = os.path.join(BIN, 'universal-darwin/tex')      # what mpost has its labels set with
+    if 'xdvipdfmx' in names:
+        os.environ.update(SOURCE_DATE_EPOCH='1700000000', MKTEXPK='0', MKTEXTFM='0')
     with tempfile.TemporaryDirectory(prefix='wide-in') as d, cf.ThreadPoolExecutor(jobs) as pool:
         kinds = prepare(d, [RUNS[p][0] for p in names])
         for p in names:

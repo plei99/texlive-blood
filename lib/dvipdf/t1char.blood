@@ -1,0 +1,377 @@
+/// Turns the glyph programs of Type 1 fonts into those of compact fonts.
+namespace dvipdf
+
+// Operators of glyph programs; those after an escape are 32 higher here.
+const HSTEM: u8 = 1
+const VSTEM: u8 = 3
+const VMOVETO: u8 = 4
+const RLINETO: u8 = 5
+const HLINETO: u8 = 6
+const VLINETO: u8 = 7
+const CURVETO: u8 = 8
+const CLOSEPATH: u8 = 9
+const HSBW: u8 = 13
+const ENDCHAR: u8 = 14
+const CNTRMASK: u8 = 20
+const RMOVETO: u8 = 21
+const HMOVETO: u8 = 22
+const CURVELINE: u8 = 24
+const LINECURVE: u8 = 25
+const VHCURVETO: u8 = 30
+const HVCURVETO: u8 = 31
+const ESCAPED: u8 = 32
+const HFLEX: u8 = 66
+const FLEX: u8 = 67
+const HFLEX1: u8 = 68
+/// Marks a hint that starts to count here, and a point on a flex.
+const HINT: u8 = 254
+const FLEX_POINT: u8 = 255
+
+struct Stem { id: u64, down: bool, pos: f64, size: f64 }
+
+/// A path operator with its arguments, which are `count` numbers from `from` on.
+struct Stroke { op: u8, from: u64, count: u64 }
+
+/// How far the program has come. Before the path starts, moves count from the left sidebearing.
+@derive(Copy, Eq) enum Phase { Start, Path, Flex }
+
+pub struct Seac { pub x: f64, pub y: f64, pub base: u64, pub accent: u64 }
+
+pub struct Outline {
+    pub width: f64 = 0.0,
+    pub down: f64 = 0.0,
+    left: f64 = 0.0,
+    low: f64 = 0.0,
+    pub box: Rect = Rect {},
+    pub seac: Option<Seac> = .None,
+    stems: Vec<Stem> = [],
+    strokes: Vec<Stroke> = [],
+    args: Vec<f64> = [],
+    /// Hints get replaced on the way, or control counters.
+    swaps: bool = false,
+    counters: bool = false,
+    phase: Phase = .Start,
+    stack: Vec<f64> = [],
+    /// What `callothersubr` left for `pop`.
+    kept: Vec<f64> = [],
+}
+
+@derive(Copy, Eq) enum Way { On, Back, Done }
+
+fn Outline.broken(o: Outline, status: i64) -> pdfobj.Fatal { pdfobj.Fatal { text: "Parsing charstring failed: (status=$status, stack=${o.stack.len()})" } }
+
+fn Outline.need(o: Outline, n: u64) fails { pdfobj.Fatal } { if o.stack.len() < n { fail o.broken(-2) } }
+
+fn Outline.add_stem(mut o: Outline, pos: f64, size: f64, down: bool) -> u64 {
+    let pos = pos + (if down { o.left } else { o.low })
+    for s in o.stems { if s.down == down && s.pos == pos && s.size == size { return s.id } }
+    o.stems.push(Stem { id: o.stems.len(), down, pos, size })
+    o.stems.len() - 1
+}
+
+fn Outline.add(mut o: Outline, op: u8, args: [f64]) {
+    let from = o.args.len()
+    for x in args { o.args.push(x) }
+    o.strokes.push(Stroke { op, from, count: args.len })
+    if o.phase != .Flex && (op >= VMOVETO && op <= CLOSEPATH || op >= RMOVETO && op <= HVCURVETO) { o.phase = .Path }
+}
+
+/// Reads a program into strokes and stems.
+fn Outline.run(mut o: Outline, b: Vec<u8>, subrs: Vec<Vec<u8>>, depth: u64) -> Way needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if depth > 16 { fail pdfobj.Fatal { text: "Subroutine nested too deeply." } }
+    let way: Way = .On
+    let at: u64 = 0
+    while at < b.len() && way == .On {
+        let c = b[at]
+        if c == 11 { way = .Back; break }
+        at += 1
+        if c == 255 {
+            if at + 4 > b.len() { fail o.broken(-1) }
+            o.stack.push(long(b, at).to_i32().to_f64())
+            at += 4
+        } else if c >= 32 || c == 28 {
+            let more: u64 = if c == 28 { 2 } else if c >= 247 { 1 } else { 0 }
+            if at + more > b.len() { fail o.broken(-1) }
+            let n = c.to_f64()
+            o.stack.push(if c == 28 { short(b, at).to_i16().to_f64() } else if c <= 246 { n - 139.0 } else if c <= 250 { (n - 247.0) * 256.0 + b[at].to_f64() + 108.0 } else { (251.0 - n) * 256.0 - b[at].to_f64() - 108.0 })
+            at += more
+        } else if c == 10 {
+            let i = o.stack.pop() ?? { fail o.broken(-2) }
+            if i < 0.0 || i.to_u64() >= subrs.len() { fail pdfobj.Fatal { text: "Invalid Subr#." } }
+            if o.run(subrs[i.to_u64()], subrs, depth + 1)? == .Done { way = .Done }
+        } else if c == 12 {
+            if at + 1 > b.len() { fail o.broken(-1) }
+            at += 1
+            o.escaped(b[at - 1])?
+        } else if o.plain(c)? { way = .Done }
+    }
+    if way == .Done && at < b.len() && !(at + 1 == b.len() && b[at] == 11) { pdfobj.Tell.warn("Garbage after endchar. (${b.len() - at} bytes)") }
+    way
+}
+
+/// Runs an operator of one byte. True if it ends the glyph.
+fn Outline.plain(mut o: Outline, op: u8) -> bool needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let need: u64 = match op { HSBW | HSTEM | VSTEM | RMOVETO | RLINETO => 2, HMOVETO | VMOVETO | HLINETO | VLINETO => 1, CURVETO => 6, VHCURVETO | HVCURVETO => 4, _ => 0 }
+    o.need(need)?
+    let a = o.stack[o.stack.len() - need..].to_vec()
+    match op {
+        CLOSEPATH => {}
+        HSBW => { o.width = a[1]; o.down = 0.0; o.left = a[0]; o.low = 0.0 }
+        HSTEM | VSTEM => { let id = o.add_stem(a[0], a[1], op == VSTEM); o.add(HINT, [id.to_f64()]) }
+        RMOVETO => { if o.phase == .Start { a[0] += o.left; a[1] += o.low }; o.add(op, a) }
+        HMOVETO => {
+            if o.phase == .Start { a[0] += o.left; if o.low != 0.0 { a.push(o.low) } }
+            o.add(if a.len() == 2 { RMOVETO } else { op }, a)
+        }
+        VMOVETO => {
+            if o.phase == .Start { a[0] += o.low; if o.left != 0.0 { a = [o.left, a[0]] } }
+            o.add(if a.len() == 2 { RMOVETO } else { op }, a)
+        }
+        RLINETO | HLINETO | VLINETO | CURVETO | VHCURVETO | HVCURVETO => o.add(op, a),
+        ENDCHAR => {}
+        _ => { pdfobj.Tell.warn("Unknown charstring operator: 0x${hex_text(op.to_u64(), 2)}"); fail o.broken(-1) }
+    }
+    o.stack.clear()
+    op == ENDCHAR
+}
+
+fn Outline.escaped(mut o: Outline, op: u8) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let n = o.stack.len()
+    match op {
+        0 => {}
+        1 | 2 => {
+            o.need(6)?
+            let a = o.stack[n - 6..].to_vec()
+            for i in 0u64..3 { let id = o.add_stem(a[2 * i], a[2 * i + 1], op == 1); o.add(HINT, [id.to_f64()]) }
+            o.stack.clear()
+        }
+        6 => {
+            o.need(5)?
+            let a = o.stack[n - 5..].to_vec()
+            o.seac = .Some(Seac { x: a[1] + (o.left - a[0]), y: a[2] + o.low, base: a[3].to_u64() & 255, accent: a[4].to_u64() & 255 })
+            o.stack.clear()
+        }
+        7 => {
+            o.need(4)?
+            o.left = o.stack[n - 4]
+            o.low = o.stack[n - 3]
+            o.width = o.stack[n - 2]
+            o.down = o.stack[n - 1]
+            o.stack.clear()
+        }
+        12 => { o.need(2)?; let d = o.stack.pop() ?? 1.0; o.stack[n - 2] /= d }
+        16 => o.other()?,
+        17 => o.stack.push(o.kept.pop() ?? { fail o.broken(-1) }),
+        33 => { o.need(2)?; o.stack.clear() }
+        _ => { pdfobj.Tell.warn("Unknown charstring operator: 0x0c${hex_text(op.to_u64(), 2)}"); fail o.broken(-1) }
+    }
+}
+
+/// Runs one of the routines in PostScript that every Type 1 font has.
+fn Outline.other(mut o: Outline) fails { pdfobj.Fatal } {
+    o.need(2)?
+    let which = (o.stack.pop() ?? 0.0).to_i64()
+    let count = std.num.max((o.stack.pop() ?? 0.0).to_i64(), 0).to_u64()
+    o.need(count)?
+    for _ in 0..count { o.kept.push(o.stack.pop() ?? 0.0) }
+    let last = o.strokes.len()
+    match which {
+        0 => {
+            let first: u64 = 0
+            while first < last && o.strokes[first].op != FLEX_POINT { first += 1 }
+            if o.kept.is_empty() || first + 7 != last { fail o.broken(-1) }
+            for i in first..last { if o.strokes[i].op != FLEX_POINT || o.strokes[i].count != 2 { fail o.broken(-1) } }
+            // The first two moves lead to the same reference point and back.
+            let p: Vec<f64> = []
+            for i in first..last { let k = o.strokes[i].from; p.push(o.args[k]); p.push(o.args[k + 1]) }
+            o.args.truncate(o.strokes[first].from)
+            o.args.push(p[0] + p[2])
+            o.args.push(p[1] + p[3])
+            for x in p[4..] { o.args.push(x) }
+            o.args.push(o.kept.pop() ?? 0.0)
+            o.strokes.truncate(first + 1)
+            o.strokes[first].op = FLEX
+            o.strokes[first].count = 13
+            o.phase = .Path
+        }
+        1 => o.phase = .Flex,
+        2 => {
+            if o.phase != .Flex || last == 0 { fail o.broken(-1) }
+            match o.strokes[last - 1].op {
+                RMOVETO => {}
+                HMOVETO => { o.args.push(0.0); o.strokes[last - 1].count = 2 }
+                VMOVETO => { let k = o.args.len(); o.args.push(o.args[k - 1]); o.args[k - 1] = 0.0; o.strokes[last - 1].count = 2 }
+                _ => fail o.broken(-1),
+            }
+            o.strokes[last - 1].op = FLEX_POINT
+        }
+        3 => o.swaps = true,
+        12 => if o.phase != .Start { fail o.broken(-1) },
+        13 => {
+            if o.phase != .Start { fail o.broken(-1) }
+            let groups: Vec<Vec<f64>> = []
+            for down in [false, true] {
+                let count = (o.kept.pop() ?? 0.0).to_i64()
+                if count < 0 || count > 96 { fail o.broken(-1) }
+                let n: u64 = 0
+                let pos = 0.0
+                while o.kept.len() >= 2 && n < count.to_u64() {
+                    pos += o.kept.pop() ?? 0.0
+                    let size = o.kept.pop() ?? 0.0
+                    let id = if size < 0.0 { o.add_stem(pos + size, -size, down) } else { o.add_stem(pos, size, down) }
+                    while groups.len() <= n { groups.push([]) }
+                    groups[n].push(id.to_f64())
+                    pos += size
+                    if size < 0.0 { pos = 0.0; n += 1 }
+                }
+                if n != count.to_u64() { fail o.broken(-2) }
+                while groups.len() < n { groups.push([]) }
+            }
+            for g in groups { o.add(CNTRMASK, g) }
+            o.counters = true
+        }
+        _ => fail pdfobj.Fatal { text: "Unknown othersubr #$which." },
+    }
+}
+
+/// Joins strokes that one operator can draw, and finds the bounding box.
+fn Outline.tidy(mut o: Outline) {
+    if o.strokes.is_empty() { return }
+    let left: f64 = 100000.0
+    let low = left
+    let right = -left
+    let top = -left
+    let x: f64 = 0.0
+    let y = x
+    let list: Vec<Stroke> = []
+    for i in 0..o.strokes.len() {
+        let s = Stroke { op: o.strokes[i].op, from: o.strokes[i].from, count: o.strokes[i].count }
+        let a = o.args[s.from..s.from + s.count].to_vec()
+        let steps: Vec<(f64, f64)> = match s.op {
+            RMOVETO | RLINETO => [(a[0], a[1])],
+            HMOVETO | HLINETO => [(a[0], 0.0)],
+            VMOVETO | VLINETO => [(0.0, a[0])],
+            CURVETO => [(a[0], a[1]), (a[2], a[3]), (a[4], a[5])],
+            VHCURVETO => [(0.0, a[0]), (a[1], a[2]), (a[3], 0.0)],
+            HVCURVETO => [(a[0], 0.0), (a[1], a[2]), (0.0, a[3])],
+            // the original takes the same height for all of these points
+            FLEX => [(a[0], a[3]), (a[2], a[3]), (a[4], a[3]), (a[6], a[3]), (a[8], a[3]), (a[10], a[3])],
+            _ => [],
+        }
+        for (dx, dy) in steps {
+            x += dx
+            y += dy
+            left = if left > x { x } else { left }
+            right = if right < x { x } else { right }
+            low = if low > y { y } else { low }
+            top = if top < y { y } else { top }
+        }
+        if s.op == FLEX && a[12] == 50.0 {
+            let k = s.from
+            if a[1] == 0.0 && a[11] == 0.0 && a[5] == 0.0 && a[7] == 0.0 && a[3] + a[9] == 0.0 {
+                for (to, x) in [(1u64, a[2]), (2, a[3]), (3, a[4]), (4, a[6]), (5, a[8]), (6, a[10])] { o.args[k + to] = x }
+                s = Stroke { op: HFLEX, from: k, count: 7 }
+            } else if a[5] == 0.0 && a[7] == 0.0 && a[1] + a[3] + a[9] + a[11] == 0.0 {
+                for (to, x) in [(5u64, a[6]), (6, a[8]), (7, a[9]), (8, a[10])] { o.args[k + to] = x }
+                s = Stroke { op: HFLEX1, from: k, count: 9 }
+            }
+        }
+        let n = list.len()
+        if n > 0 && list[n - 1].count + s.count < 48 {
+            let (op, count) = (list[n - 1].op, list[n - 1].count)
+            let joined: Option<u8> = match s.op {
+                RLINETO => if op == RLINETO { .Some(op) } else if op == CURVETO { .Some(CURVELINE) } else { .None },
+                CURVETO => if op == CURVETO { .Some(op) } else if op == RLINETO { .Some(LINECURVE) } else { .None },
+                HLINETO => if op == VLINETO && count % 2 == 1 || op == HLINETO && count % 2 == 0 { .Some(op) } else { .None },
+                VLINETO => if op == HLINETO && count % 2 == 1 || op == VLINETO && count % 2 == 0 { .Some(op) } else { .None },
+                VHCURVETO => if op == HVCURVETO && count / 4 % 2 == 1 || op == VHCURVETO && count / 4 % 2 == 0 { .Some(op) } else { .None },
+                HVCURVETO => if op == VHCURVETO && count / 4 % 2 == 1 || op == HVCURVETO && count / 4 % 2 == 0 { .Some(op) } else { .None },
+                _ => .None,
+            }
+            if joined is .Some(j) { list[n - 1].op = j; list[n - 1].count += s.count; continue }
+        }
+        list.push(s)
+    }
+    o.strokes = list
+    if left > right { left = o.width; right = o.width }
+    if low > top { low = o.down; top = o.down }
+    o.box = Rect { llx: left, lly: low, urx: right, ury: top }
+}
+
+/// Reads a glyph.
+pub fn T1Font.outline(f: T1Font, g: u64) -> Outline needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    let o = Outline {}
+    let _ = o.run(f.glyph(g), f.subrs, 0)?
+    if !o.stack.is_empty() || !o.kept.is_empty() { pdfobj.Tell.warn("Stack not empty. (${o.stack.len()}, ${o.kept.len()})") }
+    o.tidy()
+    o
+}
+
+fn push_cs_number(mut out: Vec<u8>, x: f64) fails { pdfobj.Fatal } {
+    if x >= 32768.0 || x <= -32769.0 { fail pdfobj.Fatal { text: "Argument value too large. (This is bug)" } }
+    let n = (x + 0.5).floor()
+    if (x - n).abs() > 3.0e-5 {
+        let whole = x.floor()
+        out.push(255)
+        push_pair(mut out, whole.to_i64().to_u64())
+        push_pair(mut out, ((x - whole) * 65536.0).to_i64().to_u64())
+    } else { push_cff_int(mut out, n.to_i32()) }
+}
+
+/// Writes the glyph as a program for compact fonts.
+pub fn Outline.write(mut o: Outline, default: f64, nominal: f64, mut out: Vec<u8>) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    o.stems.sort_by(|a: Stem, b: Stem| -> std.Ordering {
+        if a.down != b.down { return if b.down { .Less } else { .Greater } }
+        if a.pos != b.pos { return if a.pos < b.pos { .Less } else { .Greater } }
+        if a.size < b.size { .Less } else if a.size > b.size { .Greater } else { .Equal }
+    })
+    if o.width != default { push_cs_number(mut out, o.width - nominal)? }
+    let across: u64 = 0
+    while across < o.stems.len() && !o.stems[across].down { across += 1 }
+    for (from, to, op) in [(0u64, across, HSTEM), (across, o.stems.len(), VSTEM)] {
+        let op = if o.swaps { op + 17 + (if op == VSTEM { 3 } else { 0 }) } else { op }
+        let count: u64 = 0
+        let start = true
+        for i in from..to {
+            push_cs_number(mut out, if start { o.stems[i].pos } else { o.stems[i].pos - (o.stems[i - 1].pos + o.stems[i - 1].size) })?
+            push_cs_number(mut out, o.stems[i].size)?
+            count += 1
+            start = 2 * count > 45
+            if start { out.push(op) }
+        }
+        if start { continue }
+        if from == 0 && op != VSTEM && op != 23 || !(o.swaps || o.counters) { out.push(op) } else {
+            // a mask that follows at once says the same
+            let first = if o.strokes.is_empty() { ENDCHAR } else { o.strokes[0].op }
+            if first != HINT && first != CNTRMASK { out.push(23) }
+        }
+    }
+    let i: u64 = 0
+    while i < o.strokes.len() {
+        let op = o.strokes[i].op
+        let mask: Vec<u8> = Vec.filled((o.stems.len() + 7) / 8, 0)
+        if op == HINT {
+            while i < o.strokes.len() && o.strokes[i].op == HINT { o.mark(mut mask, o.args[o.strokes[i].from]); i += 1 }
+            if o.swaps { out.push(19); out.push_bytes(mask) }
+            continue
+        }
+        let (from, count) = (o.strokes[i].from, o.strokes[i].count)
+        i += 1
+        if op == CNTRMASK {
+            for k in from..from + count { o.mark(mut mask, o.args[k]) }
+            out.push(CNTRMASK)
+            out.push_bytes(mask)
+            continue
+        }
+        if op == FLEX_POINT { fail pdfobj.Fatal { text: "Unexpected Type 2 charstring command -2." } }
+        for k in from..from + count { push_cs_number(mut out, o.args[k])? }
+        if op >= ESCAPED { out.push(12); out.push(op - ESCAPED) } else { out.push(op) }
+    }
+    if o.seac is .Some(_) { pdfobj.Tell.warn("Obsolete four arguments of \"endchar\" will be used for Type 1 \"seac\" operator.") }
+    if o.seac is .Some(s) { for x in [s.x, s.y, s.base.to_f64(), s.accent.to_f64()] { push_cs_number(mut out, x)? } }
+    out.push(ENDCHAR)
+}
+
+fn Outline.mark(o: Outline, mut mask: Vec<u8>, id: f64) {
+    for i in 0..o.stems.len() { if o.stems[i].id == id.to_u64() { mask[i / 8] |= 128u8 >> (i % 8).to_u8() } }
+}

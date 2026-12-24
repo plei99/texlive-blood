@@ -1,0 +1,157 @@
+/// Finds image files, tells what they are and loads them.
+namespace dvipdf
+
+@derive(Copy, Eq) enum Format { Jpeg, Jp2, Png, Bmp, Pdf, Figure, PostScript, Unknown }
+
+/// A PDF file that images came from. It is kept, as another page of it may share objects with the first.
+struct PdfSource { path: str, file: pdfobj.File }
+
+/// The size of an image, and how many points a pixel has.
+struct Extent { width: u64, height: u64, dx: f64 = 1.0, dy: f64 = 1.0 }
+
+fn is_jpeg(b: [u8]) -> bool { b.starts_with(b"\xff\xd8") }
+fn is_png(b: [u8]) -> bool { b.starts_with(b"\x89PNG") }
+fn is_bmp(b: [u8]) -> bool { b.starts_with(b"BM") }
+
+fn recognize(b: [u8]) -> Format needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if is_jpeg(b) { return .Jpeg }
+    if is_jp2(b)? { return .Jp2 }
+    if is_png(b) { return .Png }
+    if is_bmp(b) { return .Bmp }
+    if pdfobj.version_of(b) >= 0 { return .Pdf }
+    if is_figure(b) { return .Figure }
+    if b.starts_with(b"%!") { .PostScript } else { .Unknown }
+}
+
+/// Whether the first lines say that MetaPost made the file.
+fn is_figure(b: [u8]) -> bool {
+    if !b.starts_with(b"%!PS") { return false }
+    let at: u64 = 0
+    let _ = next_line(b, mut at)
+    for _ in 0..10 {
+        let line = next_line(b, mut at) ?? return false
+        if line.starts_with(b"%%Creator:") && line.len >= 18 && has(line[10..], b"MetaPost") { return true }
+    }
+    false
+}
+
+/// Without an answer the run ends, except when an old program is imitated.
+fn Job.refuse(j: Job, move text: str) needs { pdfobj.Tell } fails { pdfobj.Fatal } {
+    if j.conf.mode != .Old { fail pdfobj.Fatal { text } }
+    pdfobj.Tell.warn(text)
+}
+
+fn alike(a: Option<pdfobj.Dict>, b: Option<pdfobj.Dict>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => if b is .Some(y) { pdfobj.Value.Dict(x.clone()).same(pdfobj.Value.Dict(y.clone())) } else { false },
+    }
+}
+
+/// Loads an image, or finds it if the same part of the same file was loaded before.
+fn Job.load_image(mut j: Job, ident: Option<Vec<u8>>, name: str, ask: Ask, move more: Option<pdfobj.Dict>) -> Option<u64> needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let known: Option<str> = .None
+    for i in 0..j.images.len() {
+        if !(j.images[i].file is .Some(own)) || own != name { continue }
+        if !j.images[i].path.is_empty() { known = .Some(j.images[i].path.clone()) }
+        if j.images[i].ask == ask && alike(j.images[i].more, more) { return .Some(i) }
+    }
+    let path = known ?? Files.plain(name, .Pict, false) ?? { j.refuse("Image inclusion failed. Could not find file: $name")?; return .None }
+    let b = Files.read(path) ?? {
+        j.refuse(if j.conf.mode == .Old { "Error opening image file \"$path\"" } else { "Error opening image file \"$name\"." })?
+        return .None
+    }
+    let loud = pdfobj.Tell.verbose()
+    if loud > 0 { pdfobj.Tell.say("(Image:$name") }
+    if loud > 1 { pdfobj.Tell.say("[$path]") }
+    let kind = recognize(b)?
+    let id: Option<u64> = .None
+    if kind == .Figure {
+        if loud > 0 { pdfobj.Tell.say("[MPS]") }
+        id = j.load_mps(.Some(std.bytes.of_str(name)), b)?
+        if id is .Some(i) { if j.images[i].file is .None { j.images[i].file = .Some(name.clone()) } }
+        else { pdfobj.Tell.warn("Try again with the distiller."); kind = .PostScript }
+    }
+    if id is .None {
+        let page = ask.page
+        let i = j.image_slot(ident)
+        j.images[i].file = .Some(name.clone())
+        j.images[i].path = path.clone()
+        j.images[i].ask = ask.clone()
+        j.images[i].more = more
+        if loud > 0 { pdfobj.Tell.say(match kind { .Jpeg => "[JPEG]", .Jp2 => "[JP2]", .Png => "[PNG]", .Bmp => "[BMP]", .Pdf => "[PDF]", .PostScript => "[PS]", _ => "[UNKNOWN]" }) }
+        if j.fill_image(i, kind, b, path)? { id = .Some(i) } else { j.images[i] = Image {} }
+        if loud > 0 && id is .Some(_) && j.images[i].kind == .Form { pdfobj.Tell.say(",Page:$page") }
+    }
+    if loud > 0 { pdfobj.Tell.say(")") }
+    if id is .None { j.refuse(if kind == .Pdf || kind == .PostScript { "Image inclusion failed for \"$name\" (page=${ask.page})." } else { "Image inclusion failed for \"$name\"" })? }
+    id
+}
+
+/// Reads the file `b` into a place for an image.
+fn Job.fill_image(mut j: Job, i: u64, kind: Format, b: [u8], path: str) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    if kind == .Pdf { return j.include_page(i, b, path)? }
+    if kind == .PostScript || kind == .Unknown { return j.include_converted(i, path)? }
+    let p = match kind {
+        .Jpeg => j.read_jpeg(b)?,
+        .Jp2 => j.read_jp2(b)?,
+        .Png => j.read_png(b)?,
+        _ => j.read_bmp(b)?,
+    }
+    let more = std.mem.take(mut j.images[i].more)
+    j.set_picture(i, p ?? return false, more)
+    j.images[i].more = more
+    j.images[i].label = "Im$i"
+    true
+}
+
+/// Turns a file into PDF with another program and includes the result.
+fn Job.include_converted(mut j: Job, i: u64, path: str) -> bool needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let template = j.set.template ?? {
+        pdfobj.Tell.warn("No image converter available for converting file \"$path\" to PDF format.")
+        pdfobj.Tell.warn(">> Please check if you have 'D' option in config file.")
+        return false
+    }
+    let made = Files.kept_name(path)
+    let fresh = j.set.kept_hours != -2 && (Files.changed(made) ?? 0) > (Files.changed(path) ?? 1 << 62)
+    if !fresh {
+        if pdfobj.Tell.verbose() > 1 { pdfobj.Tell.say("\npdf_image>> Converting file \"$path\" --> \"$made\" via:\npdf_image>>   $template\npdf_image>> ...") }
+        if !Files.convert(template, path, made, j.out.version) {
+            pdfobj.Tell.warn("Image format conversion for \"$path\" failed...")
+            Files.remove(made)
+            return false
+        }
+    }
+    let b = Files.read(made) ?? {
+        pdfobj.Tell.warn("Could not open conversion result \"$made\" for image \"$path\". Why?")
+        Files.remove(made)
+        return false
+    }
+    j.images[i].path = made.clone()
+    j.images[i].temporary = true
+    if j.include_page(i, b, made)? { return true }
+    pdfobj.Tell.warn("Failed to include image file \"$path\"")
+    pdfobj.Tell.warn(">> Please check if")
+    pdfobj.Tell.warn(">>   $template")
+    pdfobj.Tell.warn(">>   %o = output filename, %i = input filename, %b = input filename without suffix")
+    pdfobj.Tell.warn(">> can really convert \"$path\" to PDF format image.")
+    false
+}
+
+/// Removes the files that converting images left, unless they are to be kept for the next run.
+fn Job.drop_temporaries(j: Job) needs { pdfobj.Tell, Files } {
+    if j.set.kept_hours >= 0 { return }
+    for m in j.images {
+        if !m.temporary { continue }
+        if pdfobj.Tell.verbose() > 1 { pdfobj.Tell.say("pdf_image>> deleting temporary file \"${m.file ?? ""}\"\n") }
+        Files.remove(m.path)
+    }
+}
+
+/// The small picture that stands for a page.
+fn Job.thumbnail(mut j: Job, path: str) -> Option<pdfobj.Value> needs { pdfobj.Tell, Files } fails { pdfobj.Fatal } {
+    let b = Files.read(path) ?? { pdfobj.Tell.warn("Could not open thumbnail file \"$path\""); return .None }
+    if !is_png(b) && !is_jpeg(b) { pdfobj.Tell.warn("Thumbnail \"$path\" not a png/jpeg file!"); return .None }
+    let id = j.load_image(.Some(std.bytes.of_str(path)), path, Ask {}, .None)? ?? { pdfobj.Tell.warn("Could not read thumbnail file \"$path\"."); return .None }
+    if j.images[id].ref is .Some(v) { .Some(v.clone()) } else { .None }
+}
