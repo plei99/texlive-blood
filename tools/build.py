@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Translate and build TeX Live programs in Blood.
 
-usage: build.py [-n] [-k] [NAME...]     every program when no name is given
+usage: build.py [-n] [-k] [NAME...]     the programs in apps/ when no name is given; the
+  others have a finished hand-written version
   -n  skip translation, only run `blood build`
 Binaries land in build/bin. Results are summarised in build/status.json.
 """
@@ -117,7 +118,7 @@ def main(argv):
     if argv[0:1] == ['--app']:              # one already translated package, for the self-tests
         return subprocess.run([BLOOD, 'build', argv[1] + '.main', '-o', argv[2]], cwd=stage(argv[1])).returncode
     skip = '-n' in argv
-    names = [a for a in argv if not a.startswith('-')] or list(PROGS)
+    names = [a for a in argv if not a.startswith('-')] or [n for n in PROGS if os.path.isdir(os.path.join(ROOT, 'apps', ns(n)))]
     os.makedirs(os.path.join(ROOT, 'build', 'bin'), exist_ok=True)
     os.makedirs(os.path.join(ROOT, 'build', 'log'), exist_ok=True)
     status = {}
