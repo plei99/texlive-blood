@@ -9,6 +9,7 @@ these groups.
 - Fixed limits of the C programs are not copied where they only end the program (`ps2pk` runs out of memory on
   `qtmbi.pfb`). A document that needs more than
   the release's 5,000,000 words of memory may go through.
+- METAFONT's `%CAPSULE1234` has the address of a value in it; the number may be another one.
 
 ## Undefined behaviour in the originals
 
@@ -29,6 +30,8 @@ these groups.
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. |
 | `dvips` | A message about a missing figure cuts its name off after 500 characters. |
 | `xdvipdfmx` | Fixed limits on the DVI and PostScript stacks, Type 1 stems and charstrings, ligatures, long names; vertical text in some fonts writes uninitialised memory; `-M` without a file crashes; a failed converter leaves temporary files and is not reported as one. |
+| `texprofile` | Compares only 32 bits of the times, so commands and lines that took more than 4.29 seconds come at the wrong place. |
+| `xsqueeze`, `squeeze` | Never end if the last line is a comment without a line end. |
 | `histretch` | One case reads uninitialised memory. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. |
 

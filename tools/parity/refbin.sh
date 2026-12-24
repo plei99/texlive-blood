@@ -10,4 +10,6 @@ for p in "$R"/apps/*/; do
   if [ -z "$f" ]; then echo "missing $p"; continue; fi
   if file -b "$f" | grep -q Mach-O; then cp "$f" "$O/$p" && strip "$O/$p" 2>/dev/null; else echo "not a program: $p ($f)"; fi
 done
+# built with xdvik, which the native build leaves out
+[ -e "$O/xsqueeze" ] || clang -O2 -w "$R/vendor/texlive-20260301-source/texk/xdvik/squeeze/squeeze.c" -o "$O/xsqueeze"
 ls "$O" | wc -l

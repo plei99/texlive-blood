@@ -28,7 +28,7 @@ NAMES = {
                  opl2ofm otangle otp2ocp outocp ovf2ovp ovp2ovf patgen pktest pooltype tie twill wofm2opl wopl2ofm
                  wovf2ovp'''.split(),
     'texttools': '''autosp axohelp bg5conv bibtex8 bibtexu cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
-                  msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc upmendex vlna xml2pmx'''.split(),
+                  msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc texprofile upmendex vlna xml2pmx xsqueeze'''.split(),
     'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
@@ -37,6 +37,8 @@ NAMES = {
                  uplatex-dev'''.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
+# programs that gain more from speed than from size; the others are built for size
+LEVEL = {'metafont': '2'}
 # program, arguments, whether the run makes a format
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
@@ -117,7 +119,7 @@ def train(name, ws, tmp):
     """Runs an instrumented build on the training documents; gives the merged profile."""
     raw = os.path.join(tmp, 'raw')
     out = os.path.join(tmp, name)
-    compile(ws, name, out, '--opt', 's', '--pgo', 'generate=' + raw)       # at the level the profile is used with
+    compile(ws, name, out, '--opt', LEVEL.get(name, 's'), '--pgo', 'generate=' + raw)       # at the level the profile is used with
     bins = install(out, 'gen', NAMES[name])
     work = os.path.join(tmp, 'work')
     shutil.copytree(TRAIN, work)
@@ -152,7 +154,7 @@ def main(argv):
     for name in names:
         ws = stage(name)
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as tmp:
-            options = ['--opt', 's']
+            options = ['--opt', LEVEL.get(name, 's')]
             if name in RUNS:
                 options += ([] if '--quick' in argv else ['--pgo', 'use=' + train(name, ws, tmp)])
             out = os.path.join(tmp, name)
