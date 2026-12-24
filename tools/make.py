@@ -30,6 +30,10 @@ RUNS = [
     ('tex', ['-fmt=plain', 'prose']),
     ('pdftex', ['-progname=latex', '-fmt=latex', '-output-format=dvi', 'article']),
     ('pdftex', ['-progname=latex', '-fmt=latex', '-output-format=dvi', 'report']),
+    ('pdftex', ['-ini', '-etex', '-jobname=pdfplain', 'plain.tex', '\\dump']),
+    ('pdftex', ['-fmt=pdfplain', '-output-format=pdf', 'prose']),
+    ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'article']),
+    ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'report']),
 ]
 
 
@@ -80,7 +84,7 @@ def train(ws, tmp):
     """Runs an instrumented engine on the training documents; gives the merged profile."""
     raw = os.path.join(tmp, 'raw')
     out = os.path.join(tmp, 'engine')
-    compile(ws, 'engine', out, '--opt', '3', '--pgo', 'generate=' + raw)
+    compile(ws, 'engine', out, '--opt', 's', '--pgo', 'generate=' + raw)       # at the level the profile is used with
     bins = install(out, 'gen', NAMES['engine'])
     work = os.path.join(tmp, 'work')
     shutil.copytree(TRAIN, work)
@@ -114,7 +118,7 @@ def main(argv):
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as tmp:
             options = ['--opt', 's']
             if name == 'engine':
-                options = ['--opt', '3'] + ([] if '--quick' in argv else ['--pgo', 'use=' + train(ws, tmp)])
+                options += ([] if '--quick' in argv else ['--pgo', 'use=' + train(ws, tmp)])
             out = os.path.join(tmp, name)
             compile(ws, name, out, *options)
             d = install(out, 'new', NAMES[name])

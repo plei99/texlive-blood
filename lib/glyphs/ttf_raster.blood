@@ -127,7 +127,7 @@ struct TtGs {
     delta_shift: i64
     min_dist: i64
     instr_ctrl: u8
-    scan_ctrl: u16
+    scan_control: bool
     scan_type: u16
 }
 
@@ -138,7 +138,7 @@ fn TtGs.default() -> TtGs {
         round_state: 1, sr_period: 64, sr_phase: 0, sr_thresh: 32,
         auto_flip: true, cvt_cut_in: 68, sw_cut_in: 0, sw_val: 0,
         delta_base: 9, delta_shift: 3, min_dist: 64,
-        instr_ctrl: 0, scan_ctrl: 0, scan_type: 0,
+        instr_ctrl: 0, scan_control: false, scan_type: 0,
     }
 }
 
@@ -260,7 +260,7 @@ pub fn TtfVm.new(face: TtfFace, dpi: i64, ptsize: i64) -> TtfVm {
             vm.default_gs.delta_shift = vm.gs.delta_shift
             vm.default_gs.auto_flip = vm.gs.auto_flip
             vm.default_gs.instr_ctrl = vm.gs.instr_ctrl
-            vm.default_gs.scan_ctrl = vm.gs.scan_ctrl
+            vm.default_gs.scan_control = vm.gs.scan_control
             vm.default_gs.scan_type = vm.gs.scan_type
         }
     }
@@ -945,7 +945,16 @@ fn TtfVm.exec_src(mut vm: TtfVm, src: u8, start: u64, end: u64, depth: u64, in_p
                 else { vm.glyph.tags[p] = vm.glyph.tags[p] & (~1u8) }
                 p += 1
             }
-        } else if op == 0x85 { vm.gs.scan_ctrl = vm.pop().to_u16() } // SCANCTRL
+        } else if op == 0x85 { // SCANCTRL (exact FreeType ttinterp.c::Ins_SCANCTRL)
+            let arg = vm.pop()
+            let a = arg & 0xFF
+            if a == 0xFF { vm.gs.scan_control = true }
+            else if a == 0 { vm.gs.scan_control = false }
+            else {
+                if (arg & 0x100) != 0 && vm.ppem <= a { vm.gs.scan_control = true }
+                if (arg & 0x800) != 0 && vm.ppem > a { vm.gs.scan_control = false }
+            }
+        }
         else if op == 0x88 { // GETINFO (FreeType v40, FT_RENDER_MODE_NORMAL)
             let sel = vm.pop()
             let res: i64 = 0
@@ -1225,6 +1234,7 @@ fn TtfVm.load_and_hint_rec(
 /// (including per-component composite hinting matching FreeType `TT_Load_Glyph`).
 pub fn TtfVm.load_and_hint(mut vm: TtfVm, face: TtfFace, gid: u64, run_bytecode: bool) -> Option<(TtfOutline, TtfGlyphMetrics)> {
     if gid >= face.num_glyphs { return .None }
+    vm.gs = vm.default_gs
     let um = gid
     let .Some(outl) = vm.load_and_hint_rec(face, gid, 0, run_bytecode, mut um) else { return .None }
     // Read header metrics directly without decoding outline a second time!
@@ -1252,376 +1262,30 @@ pub fn TtfVm.load_and_hint(mut vm: TtfVm, face: TtfFace, gid: u64, run_bytecode:
     .Some((outl, TtfGlyphMetrics { hori_adv, hori_lsb, vert_adv, vert_tsb, glyf_ymin, glyf_ymax }))
 }
 
-// ============================================================
-// Monochrome Scanline Rasteriser (`FT_RENDER_MODE_MONO`)
-// ============================================================
-
-pub struct MonoBitmap {
-    pub width: i64
-    pub rows: i64
-    pub pitch: i64
-    pub left: i64
-    pub top: i64
-    pub buffer: Vec<u8>
-}
-
-@derive(Copy)
-struct RasterSeg {
-    x0: i64
-    y0: i64
-    x1: i64
-    y1: i64
-}
-
-fn flatten_conic(x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, step: i64, depth: u64, mut segs: Vec<RasterSeg>) {
-    let dx = tt_abs(x0 + x2 - 2 * x1)
-    let dy = tt_abs(y0 + y2 - 2 * y1)
-    if depth >= 8 || (dx <= step && dy <= step) {
-        if x0 != x2 || y0 != y2 { segs.push(RasterSeg { x0, y0, x1: x2, y1: y2 }) }
-        return
-    }
-    let mx01 = (x0 + x1) >> 1; let my01 = (y0 + y1) >> 1
-    let mx12 = (x1 + x2) >> 1; let my12 = (y1 + y2) >> 1
-    let mx = (mx01 + mx12) >> 1; let my = (my01 + my12) >> 1
-    flatten_conic(x0, y0, mx01, my01, mx, my, step, depth + 1, mut segs)
-    flatten_conic(mx, my, mx12, my12, x2, y2, step, depth + 1, mut segs)
-}
-
-pub struct RasterScratch {
-    segs: Vec<RasterSeg>
-    h_head: Vec<i32>
-    h_next: Vec<i32>
-    h_x: Vec<i64>
-    h_dir: Vec<i32>
-    v_head: Vec<i32>
-    v_next: Vec<i32>
-    v_y: Vec<i64>
-    v_dir: Vec<i32>
-}
-
-pub fn RasterScratch.new() -> RasterScratch {
-    RasterScratch {
-        segs: Vec.with_capacity(256),
-        h_head: Vec.with_capacity(128),
-        h_next: Vec.with_capacity(1024),
-        h_x: Vec.with_capacity(1024),
-        h_dir: Vec.with_capacity(1024),
-        v_head: Vec.with_capacity(128),
-        v_next: Vec.with_capacity(1024),
-        v_y: Vec.with_capacity(1024),
-        v_dir: Vec.with_capacity(1024),
-    }
-}
-
-fn decompose_outline_into(o: TtfOutline, step: i64, mut segs: Vec<RasterSeg>) {
-    segs.clear()
-    if o.x.len() == 0 || o.contours.len() == 0 { return }
-    let first: u64 = 0
-    for last in o.contours {
-        if last >= o.x.len() || last < first { first = last + 1; continue }
-        let n = last - first + 1
-        let sx: i64 = 0; let sy: i64 = 0
-        let idx = first
-        let first_on = (o.tags[first] & 1) != 0
-        let last_on = (o.tags[last] & 1) != 0
-        if first_on { sx = o.x[first]; sy = o.y[first]; idx = first + 1 }
-        else if last_on { sx = o.x[last]; sy = o.y[last]; idx = first }
-        else { sx = (o.x[first] + o.x[last]) >> 1; sy = (o.y[first] + o.y[last]) >> 1; idx = first }
-
-        let cx = sx; let cy = sy
-        let end_idx = if first_on { last + 1 } else if last_on { last } else { last + 1 }
-        let k = idx
-        let guard: u64 = 0
-        while k < end_idx && guard < n + 4 {
-            guard += 1
-            if (o.tags[k] & 1) != 0 {
-                let nx = o.x[k]; let ny = o.y[k]
-                if cx != nx || cy != ny { segs.push(RasterSeg { x0: cx, y0: cy, x1: nx, y1: ny }) }
-                cx = nx; cy = ny
-                k += 1
-            } else {
-                let bx = o.x[k]; let by = o.y[k]
-                let ex = sx; let ey = sy
-                if k + 1 < end_idx {
-                    if (o.tags[k + 1] & 1) != 0 { ex = o.x[k + 1]; ey = o.y[k + 1]; k += 2 }
-                    else { ex = (bx + o.x[k + 1]) >> 1; ey = (by + o.y[k + 1]) >> 1; k += 1 }
-                } else { k += 1 }
-                flatten_conic(cx, cy, bx, by, ex, ey, step, 0, mut segs)
-                cx = ex; cy = ey
+/// Compute exact FreeType `outline->flags` (`FT_OUTLINE_*`) for the glyph just loaded
+/// by `TtfVm.load_and_hint` (matching `ttgload.c:2570-2613`).
+pub fn TtfVm.outline_flags(vm: TtfVm, is_hinted: bool) -> u32 {
+    let fl: u32 = OUTLINE_NONE
+    if vm.ppem < 24 { fl = fl | OUTLINE_HIGH_PRECISION }
+    if is_hinted {
+        if vm.gs.scan_control {
+            if vm.gs.scan_type == 0 { fl = fl | OUTLINE_INCLUDE_STUBS }
+            else if vm.gs.scan_type == 1 {
+                // default: simple dropouts, exclude stubs
             }
-        }
-        if cx != sx || cy != sy { segs.push(RasterSeg { x0: cx, y0: cy, x1: sx, y1: sy }) }
-        first = last + 1
-    }
-}
-
-fn set_mono_px(mut buf: Vec<u8>, pitch: i64, w: i64, h: i64, col: i64, row_from_top: i64) {
-    if col < 0 || col >= w || row_from_top < 0 || row_from_top >= h { return }
-    let idx = (row_from_top * pitch + (col >> 3)).to_u64()
-    buf[idx] = buf[idx] | (0x80u8 >> (col & 7).to_u8())
-}
-
-fn get_mono_px(buf: [u8], pitch: i64, w: i64, h: i64, col: i64, row_from_top: i64) -> bool {
-    if col < 0 || col >= w || row_from_top < 0 || row_from_top >= h { return false }
-    let idx = (row_from_top * pitch + (col >> 3)).to_u64()
-    (buf[idx] & (0x80u8 >> (col & 7).to_u8())) != 0
-}
-
-/// Rasterise a 26.6-scaled `TtfOutline` (mutated in-place) into a 1-bit MSB-first monochrome bitmap
-/// reusing `sc: RasterScratch` across glyphs to eliminate per-glyph heap churn.
-pub fn ttf_rasterize_mono_with(mut outl: TtfOutline, high_precision: bool, mut sc: RasterScratch) -> MonoBitmap {
-    if outl.x.len() == 0 || outl.contours.len() == 0 {
-        return MonoBitmap { width: 0, rows: 0, pitch: 0, left: 0, top: 0, buffer: [] }
-    }
-    let cb = outl.cbox()
-    let xmin = cb.xmin >> 6
-    let ymin = cb.ymin >> 6
-    let xmax = (cb.xmax + 63) >> 6
-    let ymax = (cb.ymax + 63) >> 6
-    let w = xmax - xmin
-    let h = ymax - ymin
-    if w <= 0 || h <= 0 {
-        return MonoBitmap { width: 0, rows: 0, pitch: 0, left: xmin, top: ymax, buffer: [] }
-    }
-    let pitch = (w + 7) >> 3
-    let buf: Vec<u8> = Vec.filled((h * pitch).to_u64(), 0)
-
-    let pbits: i64 = if high_precision { 12 } else { 6 }
-    let pshift: i64 = if high_precision { 6 } else { 0 }
-    let prec: i64 = 1 << pbits
-    let half: i64 = prec >> 1
-    let step: i64 = if high_precision { 128 } else { 16 }
-
-    let si: u64 = 0
-    while si < outl.x.len() {
-        outl.x[si] = ((outl.x[si] - xmin * 64) << pshift) - half
-        outl.y[si] = ((outl.y[si] - ymin * 64) << pshift) - half
-        si += 1
-    }
-    decompose_outline_into(outl, step, mut sc.segs)
-
-    sc.h_head.clear()
-    let hi0: i64 = 0
-    while hi0 < h { sc.h_head.push(-1); hi0 += 1 }
-    sc.h_next.clear(); sc.h_x.clear(); sc.h_dir.clear()
-
-    sc.v_head.clear()
-    let vi0: i64 = 0
-    while vi0 < w { sc.v_head.push(-1); vi0 += 1 }
-    sc.v_next.clear(); sc.v_y.clear(); sc.v_dir.clear()
-
-    for s in sc.segs {
-        if s.y0 != s.y1 {
-            let dir: i32 = if s.y1 > s.y0 { 1 } else { -1 }
-            let r_lo: i64 = 0; let r_hi: i64 = -1
-            if s.y1 > s.y0 {
-                r_lo = (s.y0 >> pbits) + 1
-                r_hi = s.y1 >> pbits
-            } else {
-                r_lo = (s.y1 + prec - 1) >> pbits
-                r_hi = (s.y0 - 1) >> pbits
-            }
-            if r_lo < 0 { r_lo = 0 }
-            if r_hi >= h { r_hi = h - 1 }
-            if r_lo <= r_hi {
-                let dx = s.x1 - s.x0
-                let dy = s.y1 - s.y0
-                let y_lo = r_lo * prec
-                let x = s.x0 + ft_mul_div(y_lo - s.y0, dx, dy)
-                if dx == 0 {
-                    let r = r_lo
-                    while r <= r_hi {
-                        let idx = sc.h_x.len().to_i32()
-                        sc.h_x.push(x); sc.h_dir.push(dir); sc.h_next.push(sc.h_head[r.to_u64()]); sc.h_head[r.to_u64()] = idx
-                        r += 1
-                    }
-                } else {
-                    let ady = if dy < 0 { -dy } else { dy }
-                    let sdx = if dy < 0 { -dx } else { dx }
-                    let ix = ft_mul_div(prec, sdx, ady)
-                    let rem_num = (y_lo - s.y0) * dx - (x - s.x0) * dy
-                    let ax = if dy < 0 { -rem_num } else { rem_num }
-                    let rx = prec * sdx - ady * ix
-                    let step_x: i64 = 1
-                    if sdx < 0 { ax = -ax; rx = -rx; step_x = -1 }
-                    let r = r_lo
-                    loop {
-                        let idx = sc.h_x.len().to_i32()
-                        sc.h_x.push(x); sc.h_dir.push(dir); sc.h_next.push(sc.h_head[r.to_u64()]); sc.h_head[r.to_u64()] = idx
-                        r += 1
-                        if r > r_hi { break }
-                        x += ix
-                        ax += rx
-                        if ax >= ady { ax -= ady; x += step_x }
-                        else if ax < -ady { ax += ady; x -= step_x }
-                    }
-                }
-            }
-        }
-        if s.x0 != s.x1 {
-            let dir: i32 = if s.x1 > s.x0 { 1 } else { -1 }
-            let c_lo: i64 = 0; let c_hi: i64 = -1
-            if s.x1 > s.x0 {
-                c_lo = (s.x0 >> pbits) + 1
-                c_hi = s.x1 >> pbits
-            } else {
-                c_lo = (s.x1 + prec - 1) >> pbits
-                c_hi = (s.x0 - 1) >> pbits
-            }
-            if c_lo < 0 { c_lo = 0 }
-            if c_hi >= w { c_hi = w - 1 }
-            if c_lo <= c_hi {
-                let dx = s.x1 - s.x0
-                let dy = s.y1 - s.y0
-                let x_lo = c_lo * prec
-                let y = s.y0 + ft_mul_div(x_lo - s.x0, dy, dx)
-                if dy == 0 {
-                    let c = c_lo
-                    while c <= c_hi {
-                        let idx = sc.v_y.len().to_i32()
-                        sc.v_y.push(y); sc.v_dir.push(dir); sc.v_next.push(sc.v_head[c.to_u64()]); sc.v_head[c.to_u64()] = idx
-                        c += 1
-                    }
-                } else {
-                    let adx = if dx < 0 { -dx } else { dx }
-                    let sdy = if dx < 0 { -dy } else { dy }
-                    let iy = ft_mul_div(prec, sdy, adx)
-                    let rem_num = (x_lo - s.x0) * dy - (y - s.y0) * dx
-                    let ay = if dx < 0 { -rem_num } else { rem_num }
-                    let ry = prec * sdy - adx * iy
-                    let step_y: i64 = 1
-                    if sdy < 0 { ay = -ay; ry = -ry; step_y = -1 }
-                    let c = c_lo
-                    loop {
-                        let idx = sc.v_y.len().to_i32()
-                        sc.v_y.push(y); sc.v_dir.push(dir); sc.v_next.push(sc.v_head[c.to_u64()]); sc.v_head[c.to_u64()] = idx
-                        c += 1
-                        if c > c_hi { break }
-                        y += iy
-                        ay += ry
-                        if ay >= adx { ay -= adx; y += step_y }
-                        else if ay < -adx { ay += adx; y -= step_y }
-                    }
-                }
-            }
+            else if vm.gs.scan_type == 4 { fl = fl | OUTLINE_SMART_DROPOUTS | OUTLINE_INCLUDE_STUBS }
+            else if vm.gs.scan_type == 5 { fl = fl | OUTLINE_SMART_DROPOUTS }
+            else { fl = fl | OUTLINE_IGNORE_DROPOUTS }
+        } else {
+            fl = fl | OUTLINE_IGNORE_DROPOUTS
         }
     }
-
-    // Pass 1: Horizontal sweep with stack-allocated inline insertion sort
-    let sx: [i64; 64] = [0; 64]
-    let sd: [i32; 64] = [0; 64]
-    let row: i64 = 0
-    while row < h {
-        let cur = sc.h_head[row.to_u64()]
-        if cur >= 0 {
-            let cnt: u64 = 0
-            while cur >= 0 && cnt < 64 {
-                let u = cur.to_u64()
-                let xv = sc.h_x[u]; let dv = sc.h_dir[u]
-                let k = cnt
-                while k > 0 && sx[k - 1] > xv {
-                    sx[k] = sx[k - 1]; sd[k] = sd[k - 1]
-                    k -= 1
-                }
-                sx[k] = xv; sd[k] = dv
-                cnt += 1
-                cur = sc.h_next[u]
-            }
-            let top_row = h - 1 - row
-            let wind: i32 = 0
-            let span_start: i64 = 0
-            let i: u64 = 0
-            while i < cnt {
-                let x = sx[i]; let dir = sd[i]
-                let prev = wind
-                wind += dir
-                if prev == 0 && wind != 0 {
-                    span_start = x
-                } else if prev != 0 && wind == 0 {
-                    let c0 = (span_start + prec - 1) >> pbits
-                    let c1 = x >> pbits
-                    if c0 <= c1 {
-                        // Fast byte-wide horizontal span fill!
-                        let a = if c0 < 0 { 0 } else { c0 }
-                        let b = if c1 >= w { w - 1 } else { c1 }
-                        if a <= b {
-                            let row_off = (top_row * pitch).to_u64()
-                            let b0 = (a >> 3).to_u64()
-                            let b1 = (b >> 3).to_u64()
-                            let m_lo: u8 = (0xFFu16 >> (a & 7).to_u16()).to_u8()
-                            let m_hi: u8 = (0xFF00u16 >> ((b & 7) + 1).to_u16()).to_u8()
-                            if b0 == b1 {
-                                buf[row_off + b0] = buf[row_off + b0] | (m_lo & m_hi)
-                            } else {
-                                buf[row_off + b0] = buf[row_off + b0] | m_lo
-                                let bi = b0 + 1
-                                while bi < b1 { buf[row_off + bi] = 0xFF; bi += 1 }
-                                buf[row_off + b1] = buf[row_off + b1] | m_hi
-                            }
-                        }
-                    } else if x > span_start {
-                        let dcol = ((span_start + x + (prec * 63) / 64) >> 1) >> pbits
-                        let other = if dcol == c1 { c0 } else { c1 }
-                        if !get_mono_px(buf, pitch, w, h, other, top_row) {
-                            set_mono_px(mut buf, pitch, w, h, dcol, top_row)
-                        }
-                    }
-                }
-                i += 1
-            }
-        }
-        row += 1
-    }
-
-    // Pass 2: Vertical sweep for thin horizontal stem dropout control
-    let col: i64 = 0
-    while col < w {
-        let cur = sc.v_head[col.to_u64()]
-        if cur >= 0 {
-            let cnt: u64 = 0
-            while cur >= 0 && cnt < 64 {
-                let u = cur.to_u64()
-                let yv = sc.v_y[u]; let dv = sc.v_dir[u]
-                let k = cnt
-                while k > 0 && sx[k - 1] > yv {
-                    sx[k] = sx[k - 1]; sd[k] = sd[k - 1]
-                    k -= 1
-                }
-                sx[k] = yv; sd[k] = dv
-                cnt += 1
-                cur = sc.v_next[u]
-            }
-            let wind: i32 = 0
-            let span_start: i64 = 0
-            let i: u64 = 0
-            while i < cnt {
-                let y = sx[i]; let dir = sd[i]
-                let prev = wind
-                wind += dir
-                if prev == 0 && wind != 0 {
-                    span_start = y
-                } else if prev != 0 && wind == 0 {
-                    let r0 = (span_start + prec - 1) >> pbits
-                    let r1 = y >> pbits
-                    if r0 > r1 && y > span_start {
-                        let drow = ((span_start + y + (prec * 63) / 64) >> 1) >> pbits
-                        let other = if drow == r1 { r0 } else { r1 }
-                        if !get_mono_px(buf, pitch, w, h, col, h - 1 - other) {
-                            set_mono_px(mut buf, pitch, w, h, col, h - 1 - drow)
-                        }
-                    }
-                }
-                i += 1
-            }
-        }
-        col += 1
-    }
-
-    MonoBitmap { width: w, rows: h, pitch, left: xmin, top: ymax, buffer: buf }
+    fl
 }
 
 pub fn ttf_rasterize_mono(outl: TtfOutline, high_precision: bool) -> MonoBitmap {
-    let sc = RasterScratch.new()
+    let r = MonoRasterizer.new()
     let copy = outl.clone()
-    ttf_rasterize_mono_with(mut copy, high_precision, mut sc)
+    let fl: u32 = if high_precision { OUTLINE_HIGH_PRECISION } else { OUTLINE_NONE }
+    r.rasterize_ttf_mut(mut copy, fl)
 }

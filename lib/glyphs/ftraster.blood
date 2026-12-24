@@ -1,0 +1,1086 @@
+/// Exact port of FreeType's monochrome scanline rasteriser (`src/raster/ftraster.c`
+/// + `ft_glyphslot_preset_bitmap` from `src/base/ftobjs.c`).
+///
+/// Designed as a clean, reusable public interface in `lib/glyphs` for both
+/// `ttf2pk` (quadratic/conic TrueType outlines) and `dvipng` (Type 1 / CFF cubic
+/// and TrueType conic outlines).
+namespace glyphs
+
+// ============================================================
+// Public outline constants & bitmap types (matching FreeType)
+// ============================================================
+
+pub const CURVE_TAG_OFF_CONIC: u8 = 0
+pub const CURVE_TAG_ON: u8 = 1
+pub const CURVE_TAG_OFF_CUBIC: u8 = 2
+pub const CURVE_TAG_HAS_SCANMODE: u8 = 4
+
+pub const OUTLINE_NONE: u32 = 0
+pub const OUTLINE_IGNORE_DROPOUTS: u32 = 0x008
+pub const OUTLINE_SMART_DROPOUTS: u32 = 0x010
+pub const OUTLINE_INCLUDE_STUBS: u32 = 0x020
+pub const OUTLINE_HIGH_PRECISION: u32 = 0x100
+pub const OUTLINE_SINGLE_PASS: u32 = 0x200
+
+/// 1-bit MSB-first monochrome glyph bitmap (top-down rows, stride `pitch`).
+pub struct MonoBitmap {
+    pub width: i64
+    pub rows: i64
+    pub pitch: i64
+    pub left: i64
+    pub top: i64
+    pub buffer: Vec<u8>
+}
+
+// ============================================================
+// Internal profile & worker structures (exact `ftraster.c`)
+// ============================================================
+
+const FLOW_UP: u16 = 0x08
+const OVERSHOOT_TOP: u16 = 0x10
+const OVERSHOOT_BOTTOM: u16 = 0x20
+const DROPOUT_MARK: u16 = 0x40
+
+const STATE_UNKNOWN: u8 = 0
+const STATE_ASCENDING: u8 = 1
+const STATE_DESCENDING: u8 = 2
+
+const MAX_BEZIER: u64 = 32
+
+@derive(Copy)
+struct RasProfile {
+    link: i32       // index into profiles, -1 = NULL
+    next: i32       // next profile in same contour (for stub detection)
+    offset: i32     // current index inside xs[x_base..]
+    height: i32     // number of scanlines in this profile
+    start: i32      // starting scanline (bottom)
+    flags: u16      // bits 0-2: dropout mode; 3: Flow_Up; 4/5: overshoots; 6: dropout
+    x_cur: i64      // current X coordinate during sweep
+    x_base: u64     // start offset in MonoRasterizer.xs
+}
+
+/// Reusable FreeType-compatible monochrome scanline rasteriser (`FT_RENDER_MODE_MONO`).
+/// Supports lines, quadratic (conic) Beziers, and cubic Beziers with exact
+/// `ftraster.c` subdivision, two-pass (vertical + horizontal) sweep, and dropout
+/// control (simple/smart, stub exclusion, overshoots).
+pub struct MonoRasterizer {
+    precision_bits: u32
+    precision: i64
+    precision_half: i64
+    precision_scale: i64
+    precision_step: i64
+
+    dropout_ctrl: u8
+    last_x: i64
+    last_y: i64
+    min_y: i64
+    max_y: i64
+
+    profiles: Vec<RasProfile>
+    xs: Vec<i64>
+    y_turns: Vec<i32>
+    num_turns: u64
+
+    c_prof: i32
+    f_prof: i32
+    g_prof: i32
+    state: u8
+
+    b_top: i64
+    b_right: i64
+    b_pitch: i64
+    b_origin: i64 // byte offset of bottom row (y = 0) in target buffer
+    b_line: i64   // byte offset of current scanline row during vertical sweep
+}
+
+pub fn MonoRasterizer.new() -> MonoRasterizer {
+    MonoRasterizer {
+        precision_bits: 6,
+        precision: 64,
+        precision_half: 32,
+        precision_scale: 1,
+        precision_step: 32,
+        dropout_ctrl: 0,
+        last_x: 0,
+        last_y: 0,
+        min_y: 0,
+        max_y: 0,
+        profiles: Vec.with_capacity(64),
+        xs: Vec.with_capacity(2048),
+        y_turns: Vec.with_capacity(64),
+        num_turns: 0,
+        c_prof: -1,
+        f_prof: -1,
+        g_prof: -1,
+        state: STATE_UNKNOWN,
+        b_top: 0,
+        b_right: 0,
+        b_pitch: 0,
+        b_origin: 0,
+        b_line: 0,
+    }
+}
+
+fn MonoRasterizer.set_high_precision(mut r: MonoRasterizer, high: bool) {
+    if high {
+        r.precision_bits = 12
+        r.precision_step = 256
+    } else {
+        r.precision_bits = 6
+        r.precision_step = 32
+    }
+    r.precision = 1i64 << r.precision_bits.to_u64()
+    r.precision_half = r.precision >> 1
+    r.precision_scale = r.precision >> 6
+}
+
+fn MonoRasterizer.floor_r(r: MonoRasterizer, x: i64) -> i64 { x & (-r.precision) }
+fn MonoRasterizer.ceil_r(r: MonoRasterizer, x: i64) -> i64 { (x + r.precision - 1) & (-r.precision) }
+fn MonoRasterizer.trunc_r(r: MonoRasterizer, x: i64) -> i64 { x >> r.precision_bits.to_u64() }
+fn MonoRasterizer.frac_r(r: MonoRasterizer, x: i64) -> i64 { x & (r.precision - 1) }
+fn MonoRasterizer.scaled_r(r: MonoRasterizer, x: i64) -> i64 { x * r.precision_scale - r.precision_half }
+
+fn MonoRasterizer.is_bottom_overshoot(r: MonoRasterizer, x: i64) -> bool {
+    r.ceil_r(x) - x >= r.precision_half
+}
+
+fn MonoRasterizer.is_top_overshoot(r: MonoRasterizer, x: i64) -> bool {
+    x - r.floor_r(x) >= r.precision_half
+}
+
+fn MonoRasterizer.smart_r(r: MonoRasterizer, p: i64, q: i64) -> i64 {
+    r.floor_r((p + q + (r.precision * 63) / 64) >> 1)
+}
+
+fn MonoRasterizer.insert_y_turns(mut r: MonoRasterizer, y: i32, top: i32) {
+    // y_turns[0..num_turns] sorted ascending, y_turns[num_turns] holds overall max top
+    if r.y_turns.len() == 0 {
+        r.y_turns.push(top)
+    } else if r.num_turns == 0 || top > r.y_turns[r.num_turns] {
+        r.y_turns[r.num_turns] = top
+    }
+    let n = r.num_turns.to_i64()
+    while n > 0 && y < r.y_turns[(n - 1).to_u64()] { n -= 1 }
+    if n == 0 || y > r.y_turns[(n - 1).to_u64()] {
+        let pos = n.to_u64()
+        let old_len = r.num_turns + 1
+        r.y_turns.push(r.y_turns[old_len - 1])
+        let k = old_len - 1
+        while k > pos {
+            r.y_turns[k] = r.y_turns[k - 1]
+            k -= 1
+        }
+        r.y_turns[pos] = y
+        r.num_turns += 1
+    }
+}
+
+fn MonoRasterizer.new_profile(mut r: MonoRasterizer, a_state: u8) -> bool {
+    if r.c_prof < 0 || r.profiles[r.c_prof.to_u64()].height != 0 {
+        let idx = r.profiles.len().to_i32()
+        r.profiles.push(RasProfile {
+            link: -1,
+            next: -1,
+            offset: 0,
+            height: 0,
+            start: 0,
+            flags: 0,
+            x_cur: 0,
+            x_base: r.xs.len(),
+        })
+        r.c_prof = idx
+    }
+    let cp = r.c_prof.to_u64()
+    let fl = r.dropout_ctrl.to_u16()
+    let e: i64 = 0
+    if a_state == STATE_ASCENDING {
+        fl = fl | FLOW_UP
+        if r.is_bottom_overshoot(r.last_y) { fl = fl | OVERSHOOT_BOTTOM }
+        e = r.ceil_r(r.last_y)
+    } else if a_state == STATE_DESCENDING {
+        if r.is_top_overshoot(r.last_y) { fl = fl | OVERSHOOT_TOP }
+        e = r.floor_r(r.last_y)
+    } else {
+        return false
+    }
+    r.profiles[cp].flags = fl
+    if e > r.max_y { e = r.max_y }
+    if e < r.min_y { e = r.min_y }
+    r.profiles[cp].start = r.trunc_r(e).to_i32()
+    if r.last_y == e { r.xs.push(r.last_x) }
+    r.state = a_state
+    true
+}
+
+fn MonoRasterizer.end_profile(mut r: MonoRasterizer) -> bool {
+    if r.c_prof < 0 { return true }
+    let cp = r.c_prof.to_u64()
+    let base = r.profiles[cp].x_base
+    if r.xs.len() < base { return false }
+    let h = (r.xs.len() - base).to_i32()
+    if h > 0 {
+        r.profiles[cp].height = h
+        let bottom: i32 = 0
+        let top: i32 = 0
+        if (r.profiles[cp].flags & FLOW_UP) != 0 {
+            if r.is_top_overshoot(r.last_y) {
+                r.profiles[cp].flags = r.profiles[cp].flags | OVERSHOOT_TOP
+            }
+            bottom = r.profiles[cp].start
+            top = bottom + h
+            r.profiles[cp].offset = 0
+            r.profiles[cp].x_cur = r.xs[base]
+        } else {
+            if r.is_bottom_overshoot(r.last_y) {
+                r.profiles[cp].flags = r.profiles[cp].flags | OVERSHOOT_BOTTOM
+            }
+            top = r.profiles[cp].start + 1
+            bottom = top - h
+            r.profiles[cp].start = bottom
+            r.profiles[cp].offset = h - 1
+            r.profiles[cp].x_cur = r.xs[base + (h - 1).to_u64()]
+        }
+        r.insert_y_turns(bottom, top)
+        if r.g_prof < 0 { r.g_prof = r.c_prof }
+        r.profiles[cp].next = r.g_prof
+        r.profiles[cp].link = -1
+    }
+    true
+}
+
+fn MonoRasterizer.finalize_profile_table(mut r: MonoRasterizer) {
+    // Only profiles with height > 0 are valid; link them in order of creation
+    // and fix contour `next` loops (matching Finalize_Profile_Table in ftraster.c).
+    let prev: i32 = -1
+    let first: i32 = -1
+    let i: u64 = 0
+    while i < r.profiles.len() {
+        if r.profiles[i].height > 0 {
+            let cur = i.to_i32()
+            if first < 0 { first = cur }
+            if prev >= 0 {
+                let pu = prev.to_u64()
+                r.profiles[pu].link = cur
+                if r.profiles[i].next == r.profiles[pu].next {
+                    r.profiles[pu].next = cur
+                }
+            }
+            prev = cur
+        }
+        i += 1
+    }
+    if prev >= 0 { r.profiles[prev.to_u64()].link = -1 }
+    r.f_prof = first
+}
+
+fn split_conic(mut ax: [i64; 65], mut ay: [i64; 65], base: u64) {
+    ax[base + 4] = ax[base + 2]
+    let a = ax[base] + ax[base + 1]
+    let b = ax[base + 1] + ax[base + 2]
+    ax[base + 3] = b >> 1
+    ax[base + 2] = (a + b) >> 2
+    ax[base + 1] = a >> 1
+
+    ay[base + 4] = ay[base + 2]
+    let ya = ay[base] + ay[base + 1]
+    let yb = ay[base + 1] + ay[base + 2]
+    ay[base + 3] = yb >> 1
+    ay[base + 2] = (ya + yb) >> 2
+    ay[base + 1] = ya >> 1
+}
+
+fn split_cubic(mut ax: [i64; 97], mut ay: [i64; 97], base: u64) {
+    ax[base + 6] = ax[base + 3]
+    let a = ax[base] + ax[base + 1]
+    let b = ax[base + 1] + ax[base + 2]
+    let c = ax[base + 2] + ax[base + 3]
+    ax[base + 5] = c >> 1
+    c += b
+    ax[base + 4] = c >> 2
+    ax[base + 1] = a >> 1
+    a += b
+    ax[base + 2] = a >> 2
+    ax[base + 3] = (a + c) >> 3
+
+    ay[base + 6] = ay[base + 3]
+    let ya = ay[base] + ay[base + 1]
+    let yb = ay[base + 1] + ay[base + 2]
+    let yc = ay[base + 2] + ay[base + 3]
+    ay[base + 5] = yc >> 1
+    yc += yb
+    ay[base + 4] = yc >> 2
+    ay[base + 1] = ya >> 1
+    ya += yb
+    ay[base + 2] = ya >> 2
+    ay[base + 3] = (ya + yc) >> 3
+}
+
+fn MonoRasterizer.line_up(mut r: MonoRasterizer, x1_in: i64, y1: i64, x2: i64, y2: i64, miny: i64, maxy: i64) {
+    if y2 < miny || y1 > maxy { return }
+    let e2 = if y2 > maxy { maxy } else { r.floor_r(y2) }
+    let e = if y1 < miny { miny } else { r.ceil_r(y1) }
+    if y1 == e { e += r.precision }
+    if e2 < e { return }
+
+    let size = r.trunc_r(e2 - e) + 1
+    let dx = x2 - x1_in
+    let dy = y2 - y1
+    let x1 = x1_in
+
+    if dx == 0 {
+        let k = size
+        while k > 0 { r.xs.push(x1); k -= 1 }
+        return
+    }
+
+    let ix = (e - y1) * dx / dy
+    x1 += ix
+    r.xs.push(x1)
+    size -= 1
+
+    if size > 0 {
+        let ax = dx * (e - y1) - dy * ix
+        let ix2 = r.precision * dx / dy
+        let rx = dx * r.precision - dy * ix2
+        let sdx: i64 = 1
+        if x2 < x1 {
+            ax = -ax
+            rx = -rx
+            sdx = -1
+        }
+        while size > 0 {
+            x1 += ix2
+            ax += rx
+            if ax >= dy {
+                ax -= dy
+                x1 += sdx
+            }
+            r.xs.push(x1)
+            size -= 1
+        }
+    }
+}
+
+fn MonoRasterizer.line_down(mut r: MonoRasterizer, x1: i64, y1: i64, x2: i64, y2: i64, miny: i64, maxy: i64) {
+    r.line_up(x1, -y1, x2, -y2, -maxy, -miny)
+}
+
+fn MonoRasterizer.conic_bezier_up(mut r: MonoRasterizer, mut ax: [i64; 65], mut ay: [i64; 65], arc_in: u64, miny: i64, maxy: i64) {
+    let y1 = ay[arc_in + 2]
+    let y2 = ay[arc_in]
+    if y2 < miny || y1 > maxy { return }
+    let e2 = if y2 > maxy { maxy } else { r.floor_r(y2) }
+    let e = if y1 < miny { miny } else { r.ceil_r(y1) }
+    if y1 == e { e += r.precision }
+    if e2 < e { return }
+
+    let arc = arc_in
+    let step = r.precision_step
+    let prec = r.precision
+    while e <= e2 {
+        let cy2 = ay[arc]
+        let cx2 = ax[arc]
+        if cy2 > e {
+            let dy = cy2 - ay[arc + 2]
+            let dx = cx2 - ax[arc + 2]
+            if (dy > step || dx > step || -dx > step) && arc + 4 < 65 {
+                split_conic(mut ax, mut ay, arc)
+                arc += 2
+            } else {
+                r.xs.push(cx2 - ((cy2 - e) * dx / dy))
+                e += prec
+                if arc >= 2 { arc -= 2 } else { break }
+            }
+        } else {
+            if cy2 == e {
+                r.xs.push(cx2)
+                e += prec
+            }
+            if arc >= 2 { arc -= 2 } else { break }
+        }
+    }
+}
+
+fn MonoRasterizer.conic_bezier_down(mut r: MonoRasterizer, mut ax: [i64; 65], mut ay: [i64; 65], arc: u64, miny: i64, maxy: i64) {
+    ay[arc] = -ay[arc]
+    ay[arc + 1] = -ay[arc + 1]
+    ay[arc + 2] = -ay[arc + 2]
+    r.conic_bezier_up(mut ax, mut ay, arc, -maxy, -miny)
+    ay[arc] = -ay[arc]
+}
+
+fn MonoRasterizer.cubic_bezier_up(mut r: MonoRasterizer, mut ax: [i64; 97], mut ay: [i64; 97], arc_in: u64, miny: i64, maxy: i64) {
+    let y1 = ay[arc_in + 3]
+    let y2 = ay[arc_in]
+    if y2 < miny || y1 > maxy { return }
+    let e2 = if y2 > maxy { maxy } else { r.floor_r(y2) }
+    let e = if y1 < miny { miny } else { r.ceil_r(y1) }
+    if y1 == e { e += r.precision }
+    if e2 < e { return }
+
+    let arc = arc_in
+    let step = r.precision_step
+    let prec = r.precision
+    while e <= e2 {
+        let cy2 = ay[arc]
+        let cx2 = ax[arc]
+        if cy2 > e {
+            let dy = cy2 - ay[arc + 3]
+            let dx = cx2 - ax[arc + 3]
+            if (dy > step || dx > step || -dx > step) && arc + 6 < 97 {
+                split_cubic(mut ax, mut ay, arc)
+                arc += 3
+            } else {
+                r.xs.push(cx2 - ((cy2 - e) * dx / dy))
+                e += prec
+                if arc >= 3 { arc -= 3 } else { break }
+            }
+        } else {
+            if cy2 == e {
+                r.xs.push(cx2)
+                e += prec
+            }
+            if arc >= 3 { arc -= 3 } else { break }
+        }
+    }
+}
+
+fn MonoRasterizer.cubic_bezier_down(mut r: MonoRasterizer, mut ax: [i64; 97], mut ay: [i64; 97], arc: u64, miny: i64, maxy: i64) {
+    ay[arc] = -ay[arc]
+    ay[arc + 1] = -ay[arc + 1]
+    ay[arc + 2] = -ay[arc + 2]
+    ay[arc + 3] = -ay[arc + 3]
+    r.cubic_bezier_up(mut ax, mut ay, arc, -maxy, -miny)
+    ay[arc] = -ay[arc]
+}
+
+fn MonoRasterizer.line_to(mut r: MonoRasterizer, x: i64, y: i64) -> bool {
+    if y == r.last_y {
+        r.last_x = x
+        r.last_y = y
+        return true
+    }
+    let st = if r.last_y < y { STATE_ASCENDING } else { STATE_DESCENDING }
+    if r.state != st {
+        if r.state != STATE_UNKNOWN && !r.end_profile() { return false }
+        if !r.new_profile(st) { return false }
+    }
+    if st == STATE_ASCENDING {
+        r.line_up(r.last_x, r.last_y, x, y, r.min_y, r.max_y)
+    } else {
+        r.line_down(r.last_x, r.last_y, x, y, r.min_y, r.max_y)
+    }
+    r.last_x = x
+    r.last_y = y
+    true
+}
+
+fn MonoRasterizer.conic_to(mut r: MonoRasterizer, cx: i64, cy: i64, x: i64, y: i64) -> bool {
+    let ax: [i64; 65] = [0; 65]
+    let ay: [i64; 65] = [0; 65]
+    ax[2] = r.last_x; ay[2] = r.last_y
+    ax[1] = cx;       ay[1] = cy
+    ax[0] = x;        ay[0] = y
+    let arc: i64 = 0
+    while arc >= 0 {
+        let u = arc.to_u64()
+        let y1 = ay[u + 2]
+        let y2 = ay[u + 1]
+        let y3 = ay[u]
+        let x3 = ax[u]
+        let ymin = if y1 <= y3 { y1 } else { y3 }
+        let ymax = if y1 <= y3 { y3 } else { y1 }
+        if (y2 < r.floor_r(ymin) || y2 > r.ceil_r(ymax)) && u + 4 < 65 {
+            split_conic(mut ax, mut ay, u)
+            arc += 2
+        } else if y1 == y3 {
+            arc -= 2
+            r.last_x = x3
+            r.last_y = y3
+        } else {
+            let st = if y1 < y3 { STATE_ASCENDING } else { STATE_DESCENDING }
+            if r.state != st {
+                if r.state != STATE_UNKNOWN && !r.end_profile() { return false }
+                if !r.new_profile(st) { return false }
+            }
+            if st == STATE_ASCENDING {
+                r.conic_bezier_up(mut ax, mut ay, u, r.min_y, r.max_y)
+            } else {
+                r.conic_bezier_down(mut ax, mut ay, u, r.min_y, r.max_y)
+            }
+            arc -= 2
+            r.last_x = x3
+            r.last_y = y3
+        }
+    }
+    true
+}
+
+fn MonoRasterizer.cubic_to(mut r: MonoRasterizer, cx1: i64, cy1: i64, cx2: i64, cy2: i64, x: i64, y: i64) -> bool {
+    let ax: [i64; 97] = [0; 97]
+    let ay: [i64; 97] = [0; 97]
+    ax[3] = r.last_x; ay[3] = r.last_y
+    ax[2] = cx1;      ay[2] = cy1
+    ax[1] = cx2;      ay[1] = cy2
+    ax[0] = x;        ay[0] = y
+    let arc: i64 = 0
+    while arc >= 0 {
+        let u = arc.to_u64()
+        let y1 = ay[u + 3]
+        let y2 = ay[u + 2]
+        let y3 = ay[u + 1]
+        let y4 = ay[u]
+        let x4 = ax[u]
+        let ymin1 = if y1 <= y4 { y1 } else { y4 }
+        let ymax1 = if y1 <= y4 { y4 } else { y1 }
+        let ymin2 = if y2 <= y3 { y2 } else { y3 }
+        let ymax2 = if y2 <= y3 { y3 } else { y2 }
+        if (ymin2 < r.floor_r(ymin1) || ymax2 > r.ceil_r(ymax1)) && u + 6 < 97 {
+            split_cubic(mut ax, mut ay, u)
+            arc += 3
+        } else if y1 == y4 {
+            arc -= 3
+            r.last_x = x4
+            r.last_y = y4
+        } else {
+            let st = if y1 < y4 { STATE_ASCENDING } else { STATE_DESCENDING }
+            if r.state != st {
+                if r.state != STATE_UNKNOWN && !r.end_profile() { return false }
+                if !r.new_profile(st) { return false }
+            }
+            if st == STATE_ASCENDING {
+                r.cubic_bezier_up(mut ax, mut ay, u, r.min_y, r.max_y)
+            } else {
+                r.cubic_bezier_down(mut ax, mut ay, u, r.min_y, r.max_y)
+            }
+            arc -= 3
+            r.last_x = x4
+            r.last_y = y4
+        }
+    }
+    true
+}
+
+fn MonoRasterizer.decompose_curve(
+    mut r: MonoRasterizer,
+    px: [i64], py: [i64], tags: [u8],
+    first: u64, last: u64, flipped: bool,
+) -> bool {
+    let vs_x = r.scaled_r(px[first])
+    let vs_y = r.scaled_r(py[first])
+    let vl_x = r.scaled_r(px[last])
+    let vl_y = r.scaled_r(py[last])
+    if flipped {
+        let t1 = vs_x; vs_x = vs_y; vs_y = t1
+        let t2 = vl_x; vl_x = vl_y; vl_y = t2
+    }
+
+    if (tags[first] & CURVE_TAG_HAS_SCANMODE) != 0 {
+        r.dropout_ctrl = tags[first] >> 5
+    }
+    let tag0 = tags[first] & 3
+    if tag0 == CURVE_TAG_OFF_CUBIC { return false }
+
+    let limit = last.to_i64()
+    let pt_i = first.to_i64()
+    if tag0 == CURVE_TAG_OFF_CONIC {
+        if (tags[last] & 3) == CURVE_TAG_ON {
+            vs_x = vl_x; vs_y = vl_y
+            limit -= 1
+        } else {
+            vs_x = (vs_x + vl_x) / 2
+            vs_y = (vs_y + vl_y) / 2
+        }
+        pt_i -= 1
+    }
+
+    r.last_x = vs_x
+    r.last_y = vs_y
+
+    while pt_i < limit {
+        pt_i += 1
+        let u = pt_i.to_u64()
+        let tag = tags[u] & 3
+        if tag == CURVE_TAG_ON {
+            let x = r.scaled_r(px[u])
+            let y = r.scaled_r(py[u])
+            if flipped { let t = x; x = y; y = t }
+            if !r.line_to(x, y) { return false }
+        } else if tag == CURVE_TAG_OFF_CONIC {
+            let vc_x = r.scaled_r(px[u])
+            let vc_y = r.scaled_r(py[u])
+            if flipped { let t = vc_x; vc_x = vc_y; vc_y = t }
+            loop {
+                if pt_i < limit {
+                    pt_i += 1
+                    let nu = pt_i.to_u64()
+                    let ntag = tags[nu] & 3
+                    let x = r.scaled_r(px[nu])
+                    let y = r.scaled_r(py[nu])
+                    if flipped { let t = x; x = y; y = t }
+                    if ntag == CURVE_TAG_ON {
+                        if !r.conic_to(vc_x, vc_y, x, y) { return false }
+                        break
+                    }
+                    if ntag != CURVE_TAG_OFF_CONIC { return false }
+                    let mx = (vc_x + x) / 2
+                    let my = (vc_y + y) / 2
+                    if !r.conic_to(vc_x, vc_y, mx, my) { return false }
+                    vc_x = x; vc_y = y
+                } else {
+                    if !r.conic_to(vc_x, vc_y, vs_x, vs_y) { return false }
+                    return true
+                }
+            }
+        } else { // CURVE_TAG_OFF_CUBIC
+            if pt_i + 1 > limit || (tags[(pt_i + 1).to_u64()] & 3) != CURVE_TAG_OFF_CUBIC {
+                return false
+            }
+            let x1 = r.scaled_r(px[u])
+            let y1 = r.scaled_r(py[u])
+            let x2 = r.scaled_r(px[u + 1])
+            let y2 = r.scaled_r(py[u + 1])
+            if flipped {
+                let t1 = x1; x1 = y1; y1 = t1
+                let t2 = x2; x2 = y2; y2 = t2
+            }
+            pt_i += 2
+            if pt_i <= limit {
+                let eu = pt_i.to_u64()
+                let x3 = r.scaled_r(px[eu])
+                let y3 = r.scaled_r(py[eu])
+                if flipped { let t = x3; x3 = y3; y3 = t }
+                if !r.cubic_to(x1, y1, x2, y2, x3, y3) { return false }
+            } else {
+                if !r.cubic_to(x1, y1, x2, y2, vs_x, vs_y) { return false }
+                return true
+            }
+        }
+    }
+
+    r.line_to(vs_x, vs_y)
+}
+
+fn MonoRasterizer.convert_glyph(
+    mut r: MonoRasterizer,
+    px: [i64], py: [i64], tags: [u8], contours: [u64],
+    flipped: bool,
+) -> bool {
+    r.f_prof = -1
+    r.c_prof = -1
+    r.profiles.clear()
+    r.xs.clear()
+    r.y_turns.clear()
+    r.num_turns = 0
+
+    let first: u64 = 0
+    for last in contours {
+        if last >= px.len || last < first { return false }
+        r.state = STATE_UNKNOWN
+        r.g_prof = -1
+        if !r.decompose_curve(px, py, tags, first, last, flipped) { return false }
+        if r.g_prof < 0 { first = last + 1; continue }
+
+        // Check whether extreme arcs join (exact ftraster.c lines 1872-1878)
+        if r.frac_r(r.last_y) == 0 && r.last_y >= r.min_y && r.last_y <= r.max_y {
+            if (r.profiles[r.g_prof.to_u64()].flags & FLOW_UP)
+                == (r.profiles[r.c_prof.to_u64()].flags & FLOW_UP)
+            {
+                let _ = r.xs.pop()
+            }
+        }
+        if !r.end_profile() { return false }
+        if r.f_prof < 0 { r.f_prof = r.g_prof }
+        first = last + 1
+    }
+
+    if r.f_prof >= 0 { r.finalize_profile_table() }
+    true
+}
+
+fn MonoRasterizer.ins_new(mut r: MonoRasterizer, mut head: i32, prof: i32) {
+    let x = r.profiles[prof.to_u64()].x_cur
+    let prev: i32 = -1
+    let cur = head
+    while cur >= 0 && r.profiles[cur.to_u64()].x_cur < x {
+        prev = cur
+        cur = r.profiles[cur.to_u64()].link
+    }
+    r.profiles[prof.to_u64()].link = cur
+    if prev < 0 { head = prof } else { r.profiles[prev.to_u64()].link = prof }
+}
+
+fn MonoRasterizer.increment_list(mut r: MonoRasterizer, mut head: i32, flow: i32) {
+    // Advance X coordinates & remove exhausted profiles
+    let prev: i32 = -1
+    let cur = head
+    while cur >= 0 {
+        let u = cur.to_u64()
+        let nxt = r.profiles[u].link
+        r.profiles[u].height -= 1
+        if r.profiles[u].height > 0 {
+            let noff = r.profiles[u].offset + flow
+            r.profiles[u].offset = noff
+            r.profiles[u].x_cur = r.xs[r.profiles[u].x_base + noff.to_u64()]
+            prev = cur
+        } else {
+            if prev < 0 { head = nxt } else { r.profiles[prev.to_u64()].link = nxt }
+        }
+        cur = nxt
+    }
+    // Keep sorted (bubble sort with immediate restart, matching ftraster.c)
+    if head < 0 { return }
+    let p_prev: i32 = -1
+    let p_cur = head
+    while r.profiles[p_cur.to_u64()].link >= 0 {
+        let p_nxt = r.profiles[p_cur.to_u64()].link
+        if r.profiles[p_cur.to_u64()].x_cur <= r.profiles[p_nxt.to_u64()].x_cur {
+            p_prev = p_cur
+            p_cur = p_nxt
+        } else {
+            let after = r.profiles[p_nxt.to_u64()].link
+            if p_prev < 0 { head = p_nxt } else { r.profiles[p_prev.to_u64()].link = p_nxt }
+            r.profiles[p_cur.to_u64()].link = after
+            r.profiles[p_nxt.to_u64()].link = p_cur
+            p_prev = -1
+            p_cur = head
+        }
+    }
+}
+
+fn MonoRasterizer.vert_sweep_span(r: MonoRasterizer, mut buf: Vec<u8>, x1: i64, x2: i64) {
+    let e1 = r.trunc_r(r.ceil_r(x1))
+    let e2 = r.trunc_r(r.floor_r(x2))
+    if e2 >= 0 && e1 <= r.b_right {
+        if e1 < 0 { e1 = 0 }
+        if e2 > r.b_right { e2 = r.b_right }
+        let c1 = e1 >> 3
+        let c2 = e2 >> 3
+        let f1: u8 = (0xFFu32 >> (e1 & 7).to_u32()).to_u8()
+        let f2: u8 = ((0xFF00u32 >> ((e2 & 7) + 1).to_u32()) & 0xFF).to_u8()
+        let t = (r.b_line + c1).to_u64()
+        let diff = c2 - c1
+        if diff > 0 {
+            buf[t] = buf[t] | f1
+            let k: i64 = 1
+            while k < diff { buf[t + k.to_u64()] = 0xFF; k += 1 }
+            buf[t + diff.to_u64()] = buf[t + diff.to_u64()] | f2
+        } else {
+            buf[t] = buf[t] | (f1 & f2)
+        }
+    }
+}
+
+fn MonoRasterizer.vert_sweep_drop(r: MonoRasterizer, mut buf: Vec<u8>, x1: i64, x2: i64) {
+    let e1 = r.trunc_r(x1)
+    let e2 = r.trunc_r(x2)
+    if e1 < 0 || e1 > r.b_right {
+        e1 = e2
+    } else if e2 >= 0 && e2 <= r.b_right {
+        let idx2 = (r.b_line + (e2 >> 3)).to_u64()
+        let m2: u8 = (0x80u32 >> (e2 & 7).to_u32()).to_u8()
+        if (buf[idx2] & m2) != 0 { return }
+    }
+    if e1 >= 0 && e1 <= r.b_right {
+        let idx1 = (r.b_line + (e1 >> 3)).to_u64()
+        let m1: u8 = (0x80u32 >> (e1 & 7).to_u32()).to_u8()
+        buf[idx1] = buf[idx1] | m1
+    }
+}
+
+fn MonoRasterizer.horiz_sweep_span(r: MonoRasterizer, mut buf: Vec<u8>, y: i64, x1: i64, x2: i64) {
+    let e1 = r.ceil_r(x1)
+    let e2 = r.floor_r(x2)
+    let f1: u8 = (0x80u32 >> (y & 7).to_u32()).to_u8()
+    let col_byte = y >> 3
+    if x1 == e1 {
+        let te1 = r.trunc_r(e1)
+        if te1 >= 0 && te1 <= r.b_top {
+            let idx = (r.b_origin + col_byte - te1 * r.b_pitch).to_u64()
+            buf[idx] = buf[idx] | f1
+        }
+    }
+    if x2 == e2 {
+        let te2 = r.trunc_r(e2)
+        if te2 >= 0 && te2 <= r.b_top {
+            let idx = (r.b_origin + col_byte - te2 * r.b_pitch).to_u64()
+            buf[idx] = buf[idx] | f1
+        }
+    }
+}
+
+fn MonoRasterizer.horiz_sweep_drop(r: MonoRasterizer, mut buf: Vec<u8>, y: i64, x1: i64, x2: i64) {
+    let e1 = r.trunc_r(x1)
+    let e2 = r.trunc_r(x2)
+    let f1: u8 = (0x80u32 >> (y & 7).to_u32()).to_u8()
+    let col_byte = y >> 3
+    if e1 < 0 || e1 > r.b_top {
+        e1 = e2
+    } else if e2 >= 0 && e2 <= r.b_top {
+        let idx2 = (r.b_origin + col_byte - e2 * r.b_pitch).to_u64()
+        if (buf[idx2] & f1) != 0 { return }
+    }
+    if e1 >= 0 && e1 <= r.b_top {
+        let idx1 = (r.b_origin + col_byte - e1 * r.b_pitch).to_u64()
+        buf[idx1] = buf[idx1] | f1
+    }
+}
+
+fn MonoRasterizer.draw_sweep(mut r: MonoRasterizer, mut buf: Vec<u8>, is_horiz: bool) {
+    if r.num_turns == 0 { return }
+    let waiting = r.f_prof
+    let draw_left: i32 = -1
+    let draw_right: i32 = -1
+
+    let min_y = r.y_turns[0].to_i64()
+    let max_y = r.y_turns[r.num_turns].to_i64() - 1
+    let turn_idx: u64 = 0
+
+    if !is_horiz {
+        r.b_line = r.b_origin - min_y * r.b_pitch
+    }
+
+    let y = min_y
+    while y <= max_y {
+        // Activate profiles starting at scanline y
+        let w_prev: i32 = -1
+        let w_cur = waiting
+        while w_cur >= 0 {
+            let u = w_cur.to_u64()
+            let nxt = r.profiles[u].link
+            if r.profiles[u].start.to_i64() == y {
+                if w_prev < 0 { waiting = nxt } else { r.profiles[w_prev.to_u64()].link = nxt }
+                if (r.profiles[u].flags & FLOW_UP) != 0 {
+                    r.ins_new(mut draw_left, w_cur)
+                } else {
+                    r.ins_new(mut draw_right, w_cur)
+                }
+            } else {
+                w_prev = w_cur
+            }
+            w_cur = nxt
+        }
+
+        turn_idx += 1
+        let y_turn = r.y_turns[turn_idx].to_i64()
+
+        loop {
+            let dropouts: u64 = 0
+            let pl = draw_left
+            let pr = draw_right
+            while pl >= 0 && pr >= 0 {
+                let lu = pl.to_u64()
+                let ru = pr.to_u64()
+                let x1 = r.profiles[lu].x_cur
+                let x2 = r.profiles[ru].x_cur
+                if x1 > x2 { let t = x1; x1 = x2; x2 = t }
+
+                if r.ceil_r(x1) <= r.floor_r(x2) {
+                    if !is_horiz { r.vert_sweep_span(mut buf, x1, x2) }
+                    else { r.horiz_sweep_span(mut buf, y, x1, x2) }
+                } else {
+                    let dc = r.profiles[lu].flags & 7
+                    let skip = (dc & 2) != 0
+                    if !skip && (dc & 1) != 0 {
+                        // Upper stub test
+                        if r.profiles[lu].height == 1 && r.profiles[lu].next == pr
+                            && !((r.profiles[lu].flags & OVERSHOOT_TOP) != 0 && x2 - x1 >= r.precision_half)
+                        {
+                            skip = true
+                        }
+                        // Lower stub test
+                        if !skip && r.profiles[lu].offset == 0 && r.profiles[ru].next == pl
+                            && !((r.profiles[lu].flags & OVERSHOOT_BOTTOM) != 0 && x2 - x1 >= r.precision_half)
+                        {
+                            skip = true
+                        }
+                    }
+                    if !skip {
+                        let nx1: i64 = 0
+                        let nx2: i64 = 0
+                        if (dc & 4) != 0 {
+                            nx2 = r.smart_r(x1, x2)
+                            nx1 = if x1 > nx2 { nx2 + r.precision } else { nx2 - r.precision }
+                        } else {
+                            nx2 = r.floor_r(x2)
+                            nx1 = r.ceil_r(x1)
+                        }
+                        r.profiles[lu].x_cur = nx2
+                        r.profiles[ru].x_cur = nx1
+                        r.profiles[lu].flags = r.profiles[lu].flags | DROPOUT_MARK
+                        dropouts += 1
+                    }
+                }
+                pl = r.profiles[lu].link
+                pr = r.profiles[ru].link
+            }
+
+            // Handle dropouts AFTER all spans on this scanline are drawn
+            if dropouts > 0 {
+                let dl = draw_left
+                let dr = draw_right
+                while dropouts > 0 && dl >= 0 && dr >= 0 {
+                    let lu = dl.to_u64()
+                    let ru = dr.to_u64()
+                    if (r.profiles[lu].flags & DROPOUT_MARK) != 0 {
+                        if !is_horiz { r.vert_sweep_drop(mut buf, r.profiles[lu].x_cur, r.profiles[ru].x_cur) }
+                        else { r.horiz_sweep_drop(mut buf, y, r.profiles[lu].x_cur, r.profiles[ru].x_cur) }
+                        r.profiles[lu].flags = r.profiles[lu].flags & (~DROPOUT_MARK)
+                        dropouts -= 1
+                    }
+                    dl = r.profiles[lu].link
+                    dr = r.profiles[ru].link
+                }
+            }
+
+            if !is_horiz { r.b_line -= r.b_pitch }
+            r.increment_list(mut draw_left, 1)
+            r.increment_list(mut draw_right, -1)
+
+            y += 1
+            if y >= y_turn { break }
+        }
+    }
+}
+
+/// Compute exact FreeType monochrome bitmap pixel box `(left, bottom, right, top)`
+/// from a 26.6 control box `(xmin, ymin, xmax, ymax)` (matching `ft_glyphslot_preset_bitmap`).
+pub fn ft_preset_mono_box(cbox_xmin: i64, cbox_ymin: i64, cbox_xmax: i64, cbox_ymax: i64) -> (i64, i64, i64, i64) {
+    let p_xmin = cbox_xmin >> 6
+    let p_ymin = cbox_ymin >> 6
+    let p_xmax = cbox_xmax >> 6
+    let p_ymax = cbox_ymax >> 6
+
+    let r_xmin = cbox_xmin & 63
+    let r_ymin = cbox_ymin & 63
+    let r_xmax = cbox_xmax & 63
+    let r_ymax = cbox_ymax & 63
+
+    p_xmin += (r_xmin + 31) >> 6
+    p_xmax += (r_xmax + 32) >> 6
+    if p_xmin == p_xmax {
+        if ((r_xmin + 31) & 63) - 31 + ((r_xmax + 32) & 63) - 32 < 0 {
+            p_xmin -= 1
+        } else {
+            p_xmax += 1
+        }
+    }
+
+    p_ymin += (r_ymin + 31) >> 6
+    p_ymax += (r_ymax + 32) >> 6
+    if p_ymin == p_ymax {
+        if ((r_ymin + 31) & 63) - 31 + ((r_ymax + 32) & 63) - 32 < 0 {
+            p_ymin -= 1
+        } else {
+            p_ymax += 1
+        }
+    }
+    (p_xmin, p_ymin, p_xmax, p_ymax)
+}
+
+/// Render a 26.6 outline directly into a caller-provided 1-bit MSB-first bitmap
+/// (`width` x `rows`, stride `pitch`, top-down). Coordinates must already be
+/// shifted into bitmap space (origin at bottom-left of bitmap, +Y up).
+pub fn MonoRasterizer.render_into(
+    mut r: MonoRasterizer,
+    px: [i64], py: [i64], tags: [u8], contours: [u64], flags: u32,
+    width: i64, rows: i64, pitch: i64, mut buffer: Vec<u8>,
+) -> bool {
+    if px.len == 0 || contours.len == 0 || width <= 0 || rows <= 0 { return true }
+    r.set_high_precision((flags & OUTLINE_HIGH_PRECISION) != 0)
+    let dc: u8 = 0
+    if (flags & OUTLINE_IGNORE_DROPOUTS) != 0 { dc = dc | 2 }
+    if (flags & OUTLINE_SMART_DROPOUTS) != 0 { dc = dc | 4 }
+    if (flags & OUTLINE_INCLUDE_STUBS) == 0 { dc = dc | 1 }
+    r.dropout_ctrl = dc
+
+    r.b_top = rows - 1
+    r.b_right = width - 1
+    r.b_pitch = pitch
+    r.b_origin = if pitch > 0 { r.b_top * pitch } else { 0 }
+
+    // Pass 1: Vertical sweep
+    r.min_y = 0
+    r.max_y = r.b_top * r.precision
+    if !r.convert_glyph(px, py, tags, contours, false) { return false }
+    if r.f_prof >= 0 { r.draw_sweep(mut buffer, false) }
+
+    // Pass 2: Horizontal sweep (unless SINGLE_PASS)
+    if (flags & OUTLINE_SINGLE_PASS) == 0 {
+        r.min_y = 0
+        r.max_y = r.b_right * r.precision
+        if !r.convert_glyph(px, py, tags, contours, true) { return false }
+        if r.f_prof >= 0 { r.draw_sweep(mut buffer, true) }
+    }
+    true
+}
+
+/// Compute the FreeType monochrome bitmap bounding box, shift the 26.6 outline
+/// to pixel origin, and rasterise into a freshly allocated `MonoBitmap`.
+/// Coordinates in `px`/`py` are not modified.
+pub fn MonoRasterizer.rasterize_outline(
+    mut r: MonoRasterizer,
+    px: [i64], py: [i64], tags: [u8], contours: [u64], flags: u32,
+) -> MonoBitmap {
+    if px.len == 0 || contours.len == 0 {
+        return MonoBitmap { width: 0, rows: 0, pitch: 0, left: 0, top: 0, buffer: [] }
+    }
+    let xmin = px[0]; let xmax = px[0]
+    let ymin = py[0]; let ymax = py[0]
+    let i: u64 = 1
+    while i < px.len {
+        let vx = px[i]; let vy = py[i]
+        if vx < xmin { xmin = vx }; if vx > xmax { xmax = vx }
+        if vy < ymin { ymin = vy }; if vy > ymax { ymax = vy }
+        i += 1
+    }
+    let (p_xmin, p_ymin, p_xmax, p_ymax) = ft_preset_mono_box(xmin, ymin, xmax, ymax)
+    let w = p_xmax - p_xmin
+    let h = p_ymax - p_ymin
+    if w <= 0 || h <= 0 {
+        return MonoBitmap { width: 0, rows: 0, pitch: 0, left: p_xmin, top: p_ymax, buffer: [] }
+    }
+    let pitch = (w + 7) >> 3
+    let buf: Vec<u8> = Vec.filled((h * pitch).to_u64(), 0)
+    let x_shift = -p_xmin * 64
+    let y_shift = (h - p_ymax) * 64 // == -p_ymin * 64
+
+    let sx: Vec<i64> = Vec.with_capacity(px.len)
+    let sy: Vec<i64> = Vec.with_capacity(py.len)
+    let k: u64 = 0
+    while k < px.len {
+        sx.push(px[k] + x_shift)
+        sy.push(py[k] + y_shift)
+        k += 1
+    }
+    let _ = r.render_into(sx, sy, tags, contours, flags, w, h, pitch, mut buf)
+    MonoBitmap { width: w, rows: h, pitch, left: p_xmin, top: p_ymax, buffer: buf }
+}
+
+/// Convenience wrapper for `TtfOutline` (mutated in place for zero extra point copy).
+pub fn MonoRasterizer.rasterize_ttf_mut(mut r: MonoRasterizer, mut outl: TtfOutline, flags: u32) -> MonoBitmap {
+    if outl.x.len() == 0 || outl.contours.len() == 0 {
+        return MonoBitmap { width: 0, rows: 0, pitch: 0, left: 0, top: 0, buffer: [] }
+    }
+    let cb = outl.cbox()
+    let (p_xmin, p_ymin, p_xmax, p_ymax) = ft_preset_mono_box(cb.xmin, cb.ymin, cb.xmax, cb.ymax)
+    let w = p_xmax - p_xmin
+    let h = p_ymax - p_ymin
+    if w <= 0 || h <= 0 {
+        return MonoBitmap { width: 0, rows: 0, pitch: 0, left: p_xmin, top: p_ymax, buffer: [] }
+    }
+    let pitch = (w + 7) >> 3
+    let buf: Vec<u8> = Vec.filled((h * pitch).to_u64(), 0)
+    let x_shift = -p_xmin * 64
+    let y_shift = -p_ymin * 64
+    if x_shift != 0 || y_shift != 0 {
+        let k: u64 = 0
+        while k < outl.x.len() {
+            outl.x[k] = outl.x[k] + x_shift
+            outl.y[k] = outl.y[k] + y_shift
+            k += 1
+        }
+    }
+    let _ = r.render_into(outl.x, outl.y, outl.tags, outl.contours, flags, w, h, pitch, mut buf)
+    MonoBitmap { width: w, rows: h, pitch, left: p_xmin, top: p_ymax, buffer: buf }
+}

@@ -11,11 +11,14 @@ BIN = os.path.join(ROOT, 'texlive-release/bin')
 # program: (kind of input, argument lists; F is the input, O an output file)
 RUNS = {
     't1disasm': ('pfb', ['F O']), 't1binary': ('pfa', ['F O']), 't1ascii': ('pfb', ['F O', '-l 200 F O']),
-    't1asm': ('t1', ['F O', '-a F O']), 't1mac': ('pfb', ['F O']), 't1lint': ('pfb', ['F']), 't1rawafm': ('pfb', ['F O']),
+    't1asm': ('t1', ['F O', '-a F O']), 't1mac': ('pfb', ['F O']), 't1unmac': ('mac', ['F O', '--pfb F O']),
+    't1lint': ('pfb', ['F']), 't1rawafm': ('pfb', ['F O']),
     't1testpage': ('pfb', ['F O']), 't1dotlessj': ('pfb', ['F O']), 'pfb2pfa': ('pfb', ['F O']),
     't1reencode': ('pfb', ['-e E F -o O']), 'ttf2afm': ('sfnt', ['F']),
     'cfftot1': ('otf', ['F O', '-a F O']), 'ttftotype42': ('ttf', ['F O']),
     'otfinfo': ('sfnt', ['-s F', '-f F', '-u F', '-g F', '-i F', '-z F', '-t F', '-p F']),
+    'otftotfm': ('sfnt', ['-e E --no-updmap --no-type1 --pl F']),
+    'ttf2tfm': ('ttf', ['F O', '-q -u F O']), 'mmpfb': ('pfb', ['-w 500 F']),
     'dv2dt': ('dvi', ['F O']), 'dt2dv': ('dt', ['F O']), 'dvitype': ('dvi', ['F']), 'odvitype': ('dvi', ['F']), 'bbox': ('eps', ['F']),
     'odvicopy': ('dvi', ['F O']), 'dvitodvi': ('dvi', ['-q 2:0(5cm,1cm),1(3cm,2cm) F O', '-q 0 F O']), 'dvibook': ('dvi', ['F O']),
     'dviselect': ('dvi', ['-i F -o O 1:3']), 'dviconcat': ('dvi', ['-o O F F']), 'dvispc': ('dvi', ['-a F', '-s F', '-c F O', '-d F']),
@@ -57,12 +60,17 @@ def tool(p):
     return a if os.path.exists(a) else os.path.join(BIN, 'ref', p)
 
 
-def prepare(d):
+def prepare(d, needed=None):
     """Input files of each kind."""
-    k = {'pfb': find('.pfb'), 'otf': find('.otf'), 'ttf': find('.ttf'), 'tex': find('.tex', '.sty', '.ltx'), 'eps': find('.eps')}
-    k['sfnt'] = k['otf'] + k['ttf']
-    k['texcopy'] = k['tex']
-    k['dvi'] = dvis()
+    want = set(needed) if needed is not None else {'pfb', 'otf', 'ttf', 'sfnt', 'tex', 'texcopy', 'eps', 'dvi', 'pfa', 't1', 'mac', 'dt', 'ps'}
+    k = {}
+    if want & {'pfb', 'pfa', 't1', 'mac'}: k['pfb'] = find('.pfb')
+    if want & {'otf', 'sfnt'}: k['otf'] = find('.otf')
+    if want & {'ttf', 'sfnt'}: k['ttf'] = find('.ttf')
+    if 'sfnt' in want: k['sfnt'] = k['otf'] + k['ttf']
+    if want & {'tex', 'texcopy'}: k['tex'] = find('.tex', '.sty', '.ltx'); k['texcopy'] = k['tex']
+    if 'eps' in want: k['eps'] = find('.eps')
+    if want & {'dvi', 'dt', 'ps'}: k['dvi'] = dvis()
     def convert(src, prog, args, suffix):
         out = []
         for i, f in enumerate(src):
@@ -72,10 +80,11 @@ def prepare(d):
             if os.path.exists(o) and os.path.getsize(o):
                 out.append(o)
         return out
-    k['pfa'] = convert(k['pfb'][:300], 't1ascii', ['F', 'O'], '.pfa')
-    k['t1'] = convert(k['pfb'][:300], 't1disasm', ['F', 'O'], '.t1')
-    k['dt'] = convert(k['dvi'], 'dv2dt', ['F', 'O'], '.dt')
-    k['ps'] = convert(k['dvi'][:120], 'dvips', ['-q', 'F', '-o', 'O'], '.ps')
+    if 'pfa' in want: k['pfa'] = convert(k['pfb'][:300], 't1ascii', ['F', 'O'], '.pfa')
+    if 't1' in want: k['t1'] = convert(k['pfb'][:300], 't1disasm', ['F', 'O'], '.t1')
+    if 'mac' in want: k['mac'] = convert(k['pfb'][:300], 't1mac', ['F', 'O'], '.mac')
+    if 'dt' in want: k['dt'] = convert(k['dvi'], 'dv2dt', ['F', 'O'], '.dt')
+    if 'ps' in want: k['ps'] = convert(k['dvi'][:120], 'dvips', ['-q', 'F', '-o', 'O'], '.ps')
     return k
 
 
@@ -84,14 +93,15 @@ def one(exe, args, src):
         name = os.path.basename(src)
         shutil.copy(src, os.path.join(w, name))
         a = [name if x == 'F' else 'out' if x == 'O' else x.replace('O', 'out') if x == '-eO' else ENC if x == 'E' else x for x in args.split(' ')]
+        bdir = os.path.dirname(exe).encode()
         try:
             p = subprocess.run([exe] + a, cwd=w, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-            r = [p.returncode, p.stdout, p.stderr.replace(os.path.dirname(exe).encode(), b'BIN')]
+            r = [p.returncode, p.stdout, p.stderr.replace(bdir, b'BIN')]
         except subprocess.TimeoutExpired:
             r = ['timeout', b'', b'']
         for f in sorted(os.listdir(w)):
             with open(os.path.join(w, f), 'rb') as h:
-                r.append((f, h.read()))
+                r.append((f, h.read().replace(bdir, b'BIN')))
         return r
 
 
@@ -108,7 +118,7 @@ def main(argv):
         else: names.append(a)
     names = names or list(RUNS)
     with tempfile.TemporaryDirectory(prefix='wide-in') as d, cf.ThreadPoolExecutor(jobs) as pool:
-        kinds = prepare(d)
+        kinds = prepare(d, [RUNS[p][0] for p in names])
         for p in names:
             kind, forms = RUNS[p]
             files = kinds[kind]

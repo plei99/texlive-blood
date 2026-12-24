@@ -5,6 +5,45 @@ namespace engine
 /// A stretch of the file: text as it is, or a stream to be compressed at `level`.
 struct Part { data: Vec<u8>, level: u8 = 0, piece: u64 = PIECE }
 
+/// Streams that other tasks compress while TeX goes on, each with its place among the parts, and those done.
+@derive(Default) struct Streams { todo: Vec<(u64, Part)>, next: u64, done: Vec<(u64, Vec<u8>)> }
+
+/// The streams, with how many there are to do and how many done.
+struct Press { streams: std.sync.Mutex<Streams>, todo: std.sync.Semaphore, done: std.sync.Semaphore }
+
+fn Press.new() -> Press { Press { streams: std.sync.Mutex.new(Streams { todo: [], next: 0, done: [] }), todo: std.sync.Semaphore.new(0), done: std.sync.Semaphore.new(0) } }
+
+/// Takes over `part`.
+fn Press.add(p: Press, place: u64, mut part: Part) { p.streams.with { mut s => s.todo.push((place, std.mem.replace(mut part, Part { data: [] }))) }; p.todo.release(1) }
+
+/// Compresses the next stream, or finds that there will be no more.
+fn Press.compress(p: Press, mut d: flate.Deflater) -> bool {
+    let (place, part) = p.streams.with { mut s => s.take() } ?? return false
+    let packed = part.pack(mut d)
+    p.streams.with { mut s => s.done.push((place, std.mem.take(mut packed))) }
+    p.done.release(1)
+    true
+}
+
+fn Streams.take(mut s: Streams) -> Option<(u64, Part)> {
+    if s.next == s.todo.len() { return .None }
+    s.next += 1
+    .Some((s.todo[s.next - 1].0, std.mem.replace(mut s.todo[s.next - 1].1, Part { data: [] })))
+}
+
+fn Press.work(p: Press) { let d = flate.Deflater.new(); loop { p.todo.acquire(1); if !p.compress(mut d) { return } } }
+
+/// Helps until all is done, and gives the results.
+fn Press.finish(p: Press, count: u64) -> Vec<(u64, Vec<u8>)> {
+    let d = flate.Deflater.new()
+    while p.todo.try_acquire(1) { let _ = p.compress(mut d) }
+    p.done.acquire(count)
+    let s = p.streams.with { mut s => std.mem.take(mut s) }
+    s.done
+}
+
+fn Part.pack(p: Part, mut d: flate.Deflater) -> Vec<u8> { d.run(p.data, p.level.to_u64(), p.piece) }
+
 struct PdfFile {
     /// What is being written: text of the file, the stream in hand, or objects for an object stream.
     out: Vec<u8> = []
@@ -13,6 +52,7 @@ struct PdfFile {
     sink: Sink = Sink {}
     /// What is still to go to the disk, and how many bytes of it are to be compressed.
     parts: Vec<Part> = [], waiting: u64 = 0
+    press: Option<std.sync.Shared<Press>> = .None
     /// Where the parts before those start, and the first of them.
     starts: Vec<u64> = [0]
     /// Whether objects may go into object streams, and whether one does now.
@@ -41,20 +81,31 @@ fn PdfFile.offset(f: PdfFile, place: i64) -> u64 { let p = place.to_u64(); f.sta
 
 /// Ends a part of the file.
 fn PdfFile.close_part(mut f: PdfFile, level: u8) {
-    if level > 0 { f.waiting += f.out.len() }
-    f.parts.push(Part { data: std.mem.take(mut f.out), level, piece: f.piece })
+    let part = Part { data: std.mem.take(mut f.out), level, piece: f.piece }
     f.piece = PIECE
+    if level > 0 {
+        f.waiting += part.data.len()
+        if f.press is .Some(s) {
+            let i = f.parts.len()
+            s.with { p => p.add(i, mut part) }
+            f.parts.push(Part { data: [], level })
+            return
+        }
+    }
+    f.parts.push(move part)
 }
 
 /// Turns to the object stream, or back to the file.
 fn PdfFile.switch(mut f: PdfFile, pack: bool) { if pack != f.packing { std.mem.swap(mut f.out, mut f.other); f.packing = pack } }
 
-fn pack(p: Part) -> Vec<u8> { if p.level == 0 { [] } else { let d = flate.Deflater.new(); d.run(p.data, p.level.to_u64(), p.piece) } }
-
 /// Compresses what waits, fills in the lengths and writes it all out.
 fn PdfFile.drain(mut f: PdfFile) needs { Io } {
     let parts = std.mem.take(mut f.parts)
-    let packed: Vec<Vec<u8>> = if f.waiting > PIECE { std.tasks.par_map_dynamic(parts, 1, |p: Part| -> Vec<u8> { pack(p) }) } else { [pack(p) for p in parts] }
+    let packed: Vec<Vec<u8>> = [[] for _ in parts]
+    let left: u64 = 0
+    for p in parts { if p.level > 0 { left += 1 } }
+    if f.press is .Some(s) { for x in s.with({ p => p.finish(left) }) { packed[x.0] = move x.1 } }
+    else { let d = flate.Deflater.new(); for i in 0..parts.len() { if parts[i].level > 0 { packed[i] = parts[i].pack(mut d) } } }
     f.waiting = 0
     let at = f.starts[f.starts.len() - 1]
     for i in 0..parts.len() {
@@ -185,7 +236,10 @@ fn Tex.begin_stream(mut t: Tex) needs { Io } {
 
 fn Tex.end_stream(mut t: Tex) needs { Io } {
     let from = t.pdf.file.stream_at
-    if from == 0 { t.pdf.file.close_part(std.num.clamp(t.par(PDFCOMPRESSLEVEL), 1, 9).to_u8()) } else {
+    if from == 0 {
+        if t.par(PDFCOMPRESSLEVEL) > 9 { t.pdf_fail(std.bytes.of_str(": zlib: deflateInit() failed (error code -2)")) }
+        t.pdf.file.close_part(std.num.clamp(t.par(PDFCOMPRESSLEVEL), 1, 9).to_u8())
+    } else {
         put_length(mut t.pdf.file.out, from - 10, t.pdf.file.out.len() - from)
     }
     t.pdf.file.out.push_str("\nendstream\n")
