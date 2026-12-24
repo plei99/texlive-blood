@@ -1,0 +1,357 @@
+namespace lua
+
+/// One place of a table's hash part.
+@derive(Copy)
+struct Node {
+    value: Value
+    key: Value
+    /// The key's number if it is a short string, for quick comparing; otherwise `NONE`.
+    name: u32
+    /// The next node with the same main place.
+    next: u32
+}
+
+/// The sizes, the places and with them the order of traversal are those of PUC Lua, except that a short string's
+/// hash is its number: the release seeds its string hash with the time, so that order is different in every run.
+struct Table {
+    array: Vec<Value>
+    /// Empty, or a power of two long.
+    nodes: Vec<Node>
+    /// The metatable, or `NONE`.
+    meta: u32 = 0xFFFFFFFF
+    /// Every place from here on is taken.
+    last_free: u32 = 0
+    /// If this is a metatable: the table its `__index` holds, valid with `INDEX_KNOWN`.
+    index: u32 = 0
+    /// Bits of the events this table is known not to have, and `INDEX_KNOWN`.
+    absent: u8 = 0
+    mark: u8 = 0
+    /// Whether it is on the list of things to be finalized.
+    watched: bool = false
+}
+
+const INDEX_KNOWN: u8 = 128
+const NO_NODE: Node = Node { value: .Nil, key: .Nil, name: 0xFFFFFFFF, next: 0xFFFFFFFF }
+
+/// A place in the hash part that may not exist.
+const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+
+@overflow(wrap) @inline(always)
+fn Table.find_name(t: Table, id: u32) -> u64 {
+    let nodes: [Node] = t.nodes
+    let i = id.to_u64() & nodes.len - 1
+    while i < nodes.len {
+        if nodes[i].name == id { return i }
+        i = nodes[i].next.to_u64()
+    }
+    NOWHERE
+}
+
+/// The value under a short string.
+@inline(always)
+fn Table.get_name(t: Table, id: u32) -> Value {
+    let i = t.find_name(id)
+    if i < t.nodes.len() { t.nodes[i].value } else { .Nil }
+}
+
+@overflow(wrap)
+fn Table.find_int(t: Table, k: i64) -> u64 {
+    let nodes: [Node] = t.nodes
+    let i = k.to_u64() & nodes.len - 1
+    while i < nodes.len {
+        if nodes[i].key is .Int(x) && x == k { return i }
+        i = nodes[i].next.to_u64()
+    }
+    NOWHERE
+}
+
+@overflow(wrap) @inline(always)
+fn Table.get_int(t: Table, k: i64) -> Value {
+    let i = (k - 1).to_u64()
+    if i < t.array.len() { return t.array[i] }
+    if t.nodes.is_empty() { return .Nil }
+    let at = t.find_int(k)
+    if at < t.nodes.len() { t.nodes[at].value } else { .Nil }
+}
+
+/// Where a key would go if nothing was in its way.
+@overflow(wrap)
+fn main_place(k: Value, s: Strings, size: u64) -> u64 {
+    let n = match k {
+        .Int(i) => i.to_u64()
+        .Str(id) => if id < LONG { id.to_u64() } else { s.long_hash[(id - LONG).to_u64()].to_u64() }
+        .Float(f) => { return hash_float(f).to_u64() % (size - 1 | 1) }
+        .True => 1
+        .False | .Nil => 0
+        .Table(i) | .Func(i) | .Native(i) | .User(i) | .Thread(i) | .Cell(i) => i.to_u64()
+        .Light(p) => p ^ p >> 16
+    }
+    n & size - 1
+}
+
+@overflow(wrap)
+fn hash_float(f: f64) -> u32 {
+    let bits = f.to_bits()
+    let e = (bits >> 52 & 0x7FF).to_i64()
+    if e == 0x7FF { return 0 }
+    if f == 0.0 { return 0 }
+    // the fraction in [0.5, 1), times 2^31, cut to an integer
+    let mantissa = bits & 0xFFFFFFFFFFFFF
+    if e == 0 {
+        let up = mantissa.leading_zeros().to_i64() - 11
+        mantissa = mantissa << up.to_u64() & 0xFFFFFFFFFFFFF
+        e = 1 - up
+    }
+    let m = std.f64.from_bits(bits & 1 << 63 | 1022 << 52 | mantissa) * 2147483648.0
+    let u = (e - 1022).to_u32() + m.to_i64().to_u32()
+    if u <= 0x7FFFFFFF { u } else { ~u }
+}
+
+/// The place of a key in the hash part.
+fn Table.find(t: Table, s: Strings, k: Value) -> u64 {
+    if t.nodes.is_empty() { return NOWHERE }
+    match k {
+        .Str(id) => { if id < LONG { return t.find_name(id) } }
+        .Int(i) => { return t.find_int(i) }
+        _ => {}
+    }
+    let i = main_place(k, s, t.nodes.len())
+    while i < t.nodes.len() {
+        if s.same(t.nodes[i].key, k) { return i }
+        i = t.nodes[i].next.to_u64()
+    }
+    NOWHERE
+}
+
+/// A key as tables keep it: a float that is an integer becomes one.
+fn normal_key(k: Value) -> Value {
+    if k is .Float(f) && exact_int(f) is .Some(n) { .Int(n) } else { k }
+}
+
+/// The value under any key, without metamethods.
+pub fn State.raw_get(mut l: State, t: u32, key: Value) -> Value {
+    match key {
+        .Str(id) => { if id < LONG { return l.tables[t.to_u64()].get_name(id) } }
+        .Int(i) => { return l.tables[t.to_u64()].get_int(i) }
+        .Nil => { return .Nil }
+        _ => {}
+    }
+    let k = normal_key(key)
+    if k is .Int(i) { return l.tables[t.to_u64()].get_int(i) }
+    if k is .Str(id) { let _ = l.strings.hash_long(id) }
+    let at = l.tables[t.to_u64()].find(l.strings, k)
+    if at == NOWHERE { .Nil } else { l.tables[t.to_u64()].nodes[at].value }
+}
+
+/// Sets the value under any key but nil and NaN, without metamethods.
+pub fn State.raw_set(mut l: State, t: u32, key: Value, v: Value) {
+    let k = normal_key(key)
+    if k is .Str(id) && id >= LONG { let _ = l.strings.hash_long(id) }
+    l.tables[t.to_u64()].absent = 0
+    l.spent += l.tables[t.to_u64()].put(l.strings, k, v)
+}
+
+/// Stores a value; gives how many bytes the table grew by.
+@overflow(wrap)
+fn Table.put(mut t: Table, s: Strings, k: Value, v: Value) -> u64 {
+    if k is .Int(i) {
+        let at = (i - 1).to_u64()
+        if at < t.array.len() { t.array[at] = v; return 0 }
+    }
+    let at = t.find(s, k)
+    if at != NOWHERE { t.nodes[at].value = v; return 0 }
+    if v is .Nil { return 0 }
+    t.insert(s, k, v)
+}
+
+/// Adds a key that isn't there yet.
+@inline(never)
+fn Table.insert(mut t: Table, s: Strings, k: Value, v: Value) -> u64 {
+    let n = t.nodes.len()
+    if n == 0 {
+        let grown = t.rehash(s, k)
+        return grown + t.put(s, k, v)
+    }
+    let at = main_place(k, s, n)
+    let name = if k is .Str(id) && id < LONG { id } else { NONE }
+    if !(t.nodes[at].value is .Nil) {
+        let free: u64 = NOWHERE
+        while t.last_free > 0 {
+            t.last_free -= 1
+            if t.nodes[t.last_free.to_u64()].key is .Nil { free = t.last_free.to_u64(); break }
+        }
+        if free == NOWHERE {
+            let grown = t.rehash(s, k)
+            return grown + t.put(s, k, v)
+        }
+        let other = main_place(t.nodes[at].key, s, n)
+        if other != at {
+            // the node there isn't in its main place: move it to the free one and take this
+            while t.nodes[other].next.to_u64() != at { other = t.nodes[other].next.to_u64() }
+            t.nodes[other].next = free.to_u32()
+            t.nodes[free] = t.nodes[at]
+            t.nodes[at] = Node { value: v, key: k, name, next: NONE }
+        } else {
+            t.nodes[free] = Node { value: v, key: k, name, next: t.nodes[at].next }
+            t.nodes[at].next = free.to_u32()
+        }
+        return 0
+    }
+    // a place whose value is gone keeps its links
+    t.nodes[at] = Node { value: v, key: k, name, next: t.nodes[at].next }
+    0
+}
+
+fn ceil_log2(n: u64) -> u64 { if n <= 1 { 0 } else { 64 - (n - 1).leading_zeros() } }
+
+/// Counts the integer keys, chooses new sizes that include `extra`, and lays the table out again.
+fn Table.rehash(mut t: Table, s: Strings, extra: Value) -> u64 {
+    let counts: [u32; 64] = [0; 64]
+    let ints: u64 = 0
+    let all: u64 = 0
+    // array part, in slices (2^(i-1), 2^i]
+    let edge: u64 = 1
+    let at: u64 = 1
+    let log: u64 = 0
+    while log < 63 {
+        let stop = edge
+        if stop > t.array.len() {
+            stop = t.array.len()
+            if at > stop { break }
+        }
+        let c: u32 = 0
+        while at <= stop {
+            if !(t.array[at - 1] is .Nil) { c += 1 }
+            at += 1
+        }
+        counts[log] = counts[log] + c
+        ints += c.to_u64()
+        log += 1
+        edge *= 2
+    }
+    all = ints
+    for n in t.nodes {
+        if !(n.value is .Nil) {
+            if n.key is .Int(i) && i > 0 && i <= 0x7FFFFFFF {
+                let b = ceil_log2(i.to_u64())
+                counts[b] = counts[b] + 1
+                ints += 1
+            }
+            all += 1
+        }
+    }
+    if extra is .Int(i) && i > 0 && i <= 0x7FFFFFFF {
+        let b = ceil_log2(i.to_u64())
+        counts[b] = counts[b] + 1
+        ints += 1
+    }
+    all += 1
+    // the largest n such that more than half of 1..n is in use
+    let a: u64 = 0
+    let kept: u64 = 0
+    let size: u64 = 0
+    let power: u64 = 1
+    for i in 0..64 {
+        if ints <= power / 2 { break }
+        if counts[i] > 0 {
+            a += counts[i].to_u64()
+            if a > power / 2 { size = power; kept = a }
+        }
+        power *= 2
+    }
+    t.resize(s, size, all - kept)
+}
+
+/// Lays the table out with room for `array` items in sequence and `hash` others; gives how many bytes it grew by.
+fn Table.resize(mut t: Table, s: Strings, array: u64, hash: u64) -> u64 {
+    let before = t.array.len()
+    if array > before {
+        t.array.reserve(array - before)
+        for _ in before..array { t.array.push(.Nil) }
+    }
+    let size: u64 = if hash == 0 { 0 } else { 1 << ceil_log2(hash) }
+    let old = std.mem.take(mut t.nodes)
+    t.nodes = Vec.filled(size, NO_NODE)
+    t.last_free = size.to_u32()
+    if array < before {
+        let tail: Vec<Value> = t.array[array..].to_vec()
+        t.array = t.array[..array].to_vec()
+        for i in 0..tail.len() { if !(tail[i] is .Nil) { let _ = t.put(s, .Int((array + i + 1).to_i64()), tail[i]) } }
+    }
+    let i = old.len()
+    while i > 0 {
+        i -= 1
+        if !(old[i].value is .Nil) { let _ = t.put(s, old[i].key, old[i].value) }
+    }
+    (if array > before { (array - before) * 16 } else { 0 }) + size * 40
+}
+
+/// A border of the table, as PUC Lua finds it.
+@overflow(wrap)
+fn Table.length(t: Table) -> i64 {
+    let j = t.array.len()
+    if j > 0 && t.array[j - 1] is .Nil {
+        let i: u64 = 0
+        while j - i > 1 {
+            let m = (i + j) / 2
+            if t.array[m - 1] is .Nil { j = m } else { i = m }
+        }
+        return i.to_i64()
+    }
+    if t.nodes.is_empty() { return j.to_i64() }
+    let i = j.to_i64()
+    let k = i + 1
+    while !(t.get_int(k) is .Nil) {
+        i = k
+        if k > 9223372036854775807 / 2 {
+            let n: i64 = 1
+            while !(t.get_int(n) is .Nil) { n += 1 }
+            return n - 1
+        }
+        k *= 2
+    }
+    while k - i > 1 {
+        let m = (i + k) / 2
+        if t.get_int(m) is .Nil { k = m } else { i = m }
+    }
+    i
+}
+
+/// The first entry at or after place `at`, counting the array part first; gives its place, or `NOWHERE` at the end.
+@inline(always)
+fn Table.entry_from(t: Table, at: u64) -> u64 {
+    let n = t.array.len()
+    let i = at
+    while i < n {
+        if !(t.array[i] is .Nil) { return i }
+        i += 1
+    }
+    let nodes: [Node] = t.nodes
+    let j = i - n
+    while j < nodes.len {
+        if !(nodes[j].value is .Nil) { return n + j }
+        j += 1
+    }
+    NOWHERE
+}
+
+fn Table.key_at(t: Table, place: u64) -> Value {
+    if place < t.array.len() { .Int((place + 1).to_i64()) } else { t.nodes[place - t.array.len()].key }
+}
+
+fn Table.value_at(t: Table, place: u64) -> Value {
+    if place < t.array.len() { t.array[place] } else { t.nodes[place - t.array.len()].value }
+}
+
+/// The place after a key's in the order of traversal; `None` if the table never had this key.
+@overflow(wrap)
+fn Table.place_after(t: Table, s: Strings, key: Value) -> Option<u64> {
+    let k = normal_key(key)
+    match k {
+        .Nil => { return .Some(0) }
+        .Int(i) => { if (i - 1).to_u64() < t.array.len() { return .Some(i.to_u64()) } }
+        _ => {}
+    }
+    let at = t.find(s, k)
+    if at == NOWHERE { .None } else { .Some(t.array.len() + at + 1) }
+}

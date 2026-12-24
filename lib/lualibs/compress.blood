@@ -1,0 +1,480 @@
+/// The modules `zlib` and `gzip`, and what they share with `zip`: reading from bytes that are all there.
+namespace lualibs
+
+const ZLIB: u32 = 1110
+const GZIP: u32 = 1130
+const KIND_STREAM: u32 = 110
+const KIND_GZIP: u32 = 111
+const NOT_OK: str = "attempt to use invalid zlib stream"
+
+const Z_OK: i32 = 0
+const Z_END: i32 = 1
+const Z_STREAM: i32 = -2
+const Z_DATA: i32 = -3
+const Z_BUFFER: i32 = -5
+
+/// One of `zlib.compressobj` or `zlib.decompressobj`.
+struct Stream {
+    packs: bool
+    open: bool = true
+    level: u64 = 6
+    bits: i64 = 15
+    /// All data given so far.
+    input: Vec<u8> = []
+    /// So many bytes of the result were given back.
+    given: u64 = 0
+    sum: u32 = 1
+    started: bool = false
+    done: bool = false
+}
+
+/// A file that is read from memory, or one that is written when it is closed.
+struct Reader {
+    data: Vec<u8> = []
+    at: u64 = 0
+    open: bool = true
+    /// Something was to be read past the end.
+    past: bool = false
+    writes: bool = false
+    fd: i32 = -1
+    level: u64 = 6
+    /// `close` reports a failure: `gzgets` leaves one behind when it comes to the end of a compressed file.
+    packed: bool = false
+    upset: bool = false
+    zip: bool = false
+}
+
+fn open_compress(mut l: lua.State) {
+    let t = l.module(ZLIB, "version adler32 crc32 compressobj decompressobj compress decompress")
+    l.publish("zlib", t)
+    let meta = named_meta(mut l, "zlib.zstream")
+    l.set_name(meta, "__index", .Table(meta))
+    l.add_functions(meta, ZLIB + 7, "reset compress decompress flush close adler __tostring")
+    // `gzip` is a copy of its files' metatable upstream too
+    let files = named_meta(mut l, "zlib.gzFile")
+    l.set_name(files, "__index", .Table(files))
+    l.add_functions(files, GZIP, "- close - flush read lines seek write __tostring")
+    let g = l.module(GZIP, "lines close open")
+    l.publish("gzip", g)
+}
+
+/// Data compressed for a `windowBits`: with zlib's frame, bare below 0, or with that of gzip above 15.
+fn pack(data: [u8], level: u64, bits: i64, piece: u64) -> Vec<u8> {
+    let d = flate.Deflater.new()
+    let whole = d.run(data, level, piece)
+    if bits >= 8 && bits <= 15 { return move whole }
+    let bare = whole[2..whole.len() - 4]
+    if bits < 0 { return bare.to_vec() }
+    let out: Vec<u8> = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, if level == 9 { 2 } else if level < 2 { 4 } else { 0 }, OS_CODE]
+    out.push_bytes(bare)
+    out.push_u32_le(std.hash.crc32(data))
+    out.push_u32_le(data.len.to_u32())
+    move out
+}
+
+const OS_CODE: u8 = 19
+
+/// Where the data after a gzip header begin; nothing if it is no such header, 0 if it isn't complete.
+fn after_header(d: [u8], from: u64) -> Option<u64> {
+    if from + 2 > d.len || d[from] != 0x1F || d[from + 1] != 0x8B { return .None }
+    if from + 10 > d.len { return .Some(0) }
+    let flags = d[from + 3]
+    if d[from + 2] != 8 || flags & 0xE0 != 0 { return .None }
+    let at = from + 10
+    if flags & 4 != 0 { if at + 2 > d.len { return .Some(0) }; at += 2 + d[at].to_u64() + d[at + 1].to_u64() * 256 }
+    if flags & 8 != 0 { if at > d.len { return .Some(0) }; at = std.bytes.find_byte(d, at, d.len, 0) + 1 }
+    if flags & 16 != 0 { if at > d.len { return .Some(0) }; at = std.bytes.find_byte(d, at, d.len, 0) + 1 }
+    if flags & 2 != 0 { at += 2 }
+    .Some(if at > d.len { 0 } else { at })
+}
+
+/// Takes one stream apart. Gives the data, zlib's result, and how much was used.
+fn unpack(d: [u8], bits: i64) -> (Vec<u8>, i32, u64) {
+    let gzip = bits > 15 && (bits < 40 || d.len >= 2 && d[0] == 0x1F && d[1] == 0x8B)
+    if !gzip && bits >= 0 {
+        let r = flate.inflate(d)
+        if d.len >= 2 && d[1] & 32 != 0 && r.ending == .Bad && r.used == 2 && (d[0].to_u64() * 256 + d[1].to_u64()) % 31 == 0 && d[0] & 15 == 8 { return (r.data.clone(), 2, 2) }
+        return (r.data.clone(), code_of(r.ending), r.used)
+    }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    if gzip {
+        if d.len < 2 { return (out, Z_BUFFER, 0) }
+        at = after_header(d, 0) ?? return (out, Z_DATA, 0)
+        if at == 0 { return (out, Z_BUFFER, 0) }
+    }
+    let ending = flate.inflate_raw(d, mut at, mut out)
+    let code = code_of(ending)
+    if gzip && code == Z_END {
+        if at + 8 > d.len { return (out, Z_BUFFER, d.len) }
+        if std.bytes.load_u32_le(d, at) != std.hash.crc32(out) || std.bytes.load_u32_le(d, at + 4) != (out.len() & 0xFFFFFFFF).to_u32() { code = Z_DATA }
+        at += 8
+    }
+    (out, code, at)
+}
+
+fn code_of(e: flate.Ending) -> i32 { match e { .Whole => Z_END, .Short => Z_BUFFER, .Bad => Z_DATA } }
+
+/// What a gzip file holds: all its members, or the bytes themselves if it is something else.
+fn ungzip(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len {
+        let from = after_header(d, at) ?? break
+        if from == 0 { break }
+        let ending = flate.inflate_raw(d, mut from, mut out)
+        if ending != .Whole { return move out }
+        at = from + 8
+    }
+    if at == 0 { d.to_vec() } else { move out }
+}
+
+/// The level, method and window from arguments; nothing if zlib refuses them.
+fn pack_settings(mut l: lua.State, c: lua.Call, i: u64) -> Option<(u64, i64)> fails { lua.Raise } {
+    let level = l.opt_int(c, i, -1)?
+    let method = l.opt_int(c, i + 1, 8)?
+    let bits = l.opt_int(c, i + 2, 15)?
+    let memory = l.opt_int(c, i + 3, 8)?
+    let strategy = l.opt_int(c, i + 4, 0)?
+    if level == -1 { level = 6 }
+    let window = if bits < 0 { -bits } else if bits > 15 { bits - 16 } else { bits }
+    if level < 0 || level > 9 || method != 8 || window < 8 || window > 15 || memory < 1 || memory > 9 || strategy < 0 || strategy > 4 { return .None }
+    .Some((level.to_u64(), bits))
+}
+
+fn good_window(bits: i64) -> bool { bits == 0 || bits >= 8 && bits <= 15 || bits >= -15 && bits <= -8 || bits == 16 || bits >= 24 && bits <= 32 || bits >= 40 && bits <= 47 }
+
+fn open_stream(mut l: lua.State, libs: Libs, c: lua.Call) -> u64 fails { lua.Raise } {
+    let s = l.check_user(c, 1, KIND_STREAM, "zlib.zstream")?
+    if !libs.streams[s].open { l.bad_argument(1, NOT_OK)? }
+    s
+}
+
+fn failure(mut l: lua.State, what: str, code: i32) -> () fails { lua.Raise } {
+    let v = l.text_value("failed to $what [$code]")
+    l.raise_value(v)?
+}
+
+fn zlib_function(mut l: lua.State, mut libs: Libs, id: u32, c: lua.Call) -> u64 needs { lua.C } fails { lua.Raise } {
+    let f = id - ZLIB
+    match f {
+        0 => l.give_text(c, "1.3.2")
+        1 | 2 => {
+            if c.count == 0 { return l.give(c, .Float(if f == 1 { 1.0 } else { 0.0 })) }
+            let sum = (l.check_int(c, 1)? & 0xFFFFFFFF).to_u32()
+            let s = l.check_text(c, 2)?
+            let n = if f == 1 { flate.adler32(sum, l.text(s)) } else { std.hash.crc32_from(sum, l.text(s)) }
+            l.give(c, .Float(n.to_f64()))
+        }
+        3 | 4 => {
+            let s = Stream { packs: f == 3 }
+            if f == 3 {
+                if pack_settings(mut l, c, 1)? is .Some((level, bits)) { s.level = level; s.bits = bits } else {
+                    let v = l.text_value("failed to start decompressing")
+                    l.raise_value(v)?
+                }
+            } else {
+                s.bits = l.opt_int(c, 1, 15)?
+                if !good_window(s.bits) {
+                    let v = l.text_value("failed to start compressing")
+                    l.raise_value(v)?
+                }
+            }
+            libs.streams.push(move s)
+            let v = l.new_user(KIND_STREAM, libs.streams.len() - 1, l.registry_table("zlib.zstream"))
+            l.give(c, v)
+        }
+        5 => {
+            let s = l.check_text(c, 1)?
+            let .Some((level, bits)) = pack_settings(mut l, c, 2)? else { return l.give_two(c, .Nil, .Float(Z_STREAM.to_f64())) }
+            let b = pack(l.text(s), level, bits, 0)
+            let v = l.made_text(move b)
+            l.give_two(c, v, .Float(1.0))
+        }
+        6 => {
+            let s = l.check_text(c, 1)?
+            let bits = l.opt_int(c, 2, 15)?
+            if !good_window(bits) { return l.give_two(c, .Nil, .Float(Z_STREAM.to_f64())) }
+            let (b, code, _) = unpack(l.text(s), bits)
+            let v = l.made_text(move b)
+            l.give_two(c, v, .Float(code.to_f64()))
+        }
+        7 => {
+            let s = open_stream(mut l, libs, c)?
+            if libs.streams[s].packs {
+                let v = l.text_value("invalid zlib stream state")
+                l.raise_value(v)?
+            }
+            libs.streams[s].input.clear()
+            libs.streams[s].given = 0
+            libs.streams[s].done = false
+            libs.streams[s].sum = 1
+            l.give(c, .Float(0.0))
+        }
+        8 => {
+            let s = open_stream(mut l, libs, c)?
+            if !libs.streams[s].packs { l.bad_argument(1, NOT_OK)? }
+            let t = l.check_text(c, 2)?
+            if libs.streams[s].done { failure(mut l, "compress", Z_STREAM)? }
+            if l.text(t).len == 0 && libs.streams[s].started { failure(mut l, "compress", Z_BUFFER)? }
+            libs.streams[s].input.push_bytes(l.text(t))
+            libs.streams[s].sum = if libs.streams[s].bits > 15 { std.hash.crc32_from(if libs.streams[s].started { libs.streams[s].sum } else { 0 }, l.text(t)) } else { flate.adler32(libs.streams[s].sum, l.text(t)) }
+            // the first call gives the header, the end all the rest
+            let out: Vec<u8> = []
+            if !libs.streams[s].started && libs.streams[s].bits >= 0 {
+                let head = pack(out, libs.streams[s].level, libs.streams[s].bits, 0)
+                out.push_bytes(head[0..if libs.streams[s].bits > 15 { 10u64 } else { 2 }])
+                libs.streams[s].given = out.len()
+            }
+            libs.streams[s].started = true
+            l.give_text(c, out)
+        }
+        9 => {
+            let s = open_stream(mut l, libs, c)?
+            if libs.streams[s].packs { l.bad_argument(1, NOT_OK)? }
+            let t = l.check_text(c, 2)?
+            if libs.streams[s].done && l.text(t).len > 0 { return l.give_text(c, "") }
+            if l.text(t).len == 0 { if libs.streams[s].done { return l.give_text(c, "") }; failure(mut l, "decompress", Z_BUFFER)? }
+            libs.streams[s].input.push_bytes(l.text(t))
+            let (b, code, _) = unpack(libs.streams[s].input, libs.streams[s].bits)
+            if code == Z_DATA || code == 2 { failure(mut l, "decompress", code)? }
+            if code == Z_END { libs.streams[s].done = true }
+            let from = std.num.min(libs.streams[s].given, b.len())
+            libs.streams[s].given = b.len()
+            libs.streams[s].sum = if libs.streams[s].bits > 15 { std.hash.crc32(b) } else { flate.adler32(1, b) }
+            l.give_text(c, b[from..])
+        }
+        10 => {
+            let s = open_stream(mut l, libs, c)?
+            if !libs.streams[s].packs || libs.streams[s].done { return l.give_text(c, "") }
+            let b = pack(libs.streams[s].input, libs.streams[s].level, libs.streams[s].bits, 0)
+            libs.streams[s].done = true
+            libs.streams[s].input = []
+            l.give_text(c, b[libs.streams[s].given..])
+        }
+        11 => {
+            let s = open_stream(mut l, libs, c)?
+            libs.streams[s].open = false
+            libs.streams[s].input = []
+            0
+        }
+        12 => {
+            let s = open_stream(mut l, libs, c)?
+            l.give(c, .Float(libs.streams[s].sum.to_f64()))
+        }
+        _ => {
+            let s = l.check_user(c, 1, KIND_STREAM, "zlib.zstream")?
+            if !libs.streams[s].open { return l.give_text(c, "zlib stream (closed)") }
+            let place = address(l, l.arg(c, 1))
+            l.give_text(c, if libs.streams[s].packs { "zlib deflate stream ($place)" } else { "zlib inflate stream ($place)" })
+        }
+    }
+}
+
+// ---- Reading, for `gzip` and `zip`
+
+/// A line without its end; nothing at the end of the data.
+fn Reader.line(mut r: Reader, mut l: lua.State) -> lua.Value {
+    let end = std.bytes.find_byte(r.data, r.at, r.data.len(), 10)
+    let from = r.at
+    if end < r.data.len() { r.at = end + 1 } else {
+        r.at = end
+        if r.packed && !r.past { r.upset = true }
+        r.past = true
+        // LuaZip loses a last line without an end, but for the full pieces it has read
+        if r.zip { end = from + (end - from) / 8191 * 8191 }
+        if end == from { return .Nil }
+    }
+    l.text_value(r.data[from..end])
+}
+
+/// Runs a `read` with formats.
+fn Reader.read(mut r: Reader, mut l: lua.State, c: lua.Call) -> u64 fails { lua.Raise } {
+    if c.count == 1 {
+        let v = r.line(mut l)
+        return l.give(c, v)
+    }
+    let found: Vec<lua.Value> = []
+    for i in 2..c.count + 1 {
+        let v = l.arg(c, i)
+        let got: lua.Value = .Nil
+        if lua.type_name(v) == "number" {
+            let whole = l.to_integer(v) ?? 0
+            let n: u64 = if whole < 0 { 1 << 62 } else { whole.to_u64() }
+            if n == 0 { got = if r.zip { v } else if r.past { .Nil } else { l.text_value("") } } else {
+                let have = r.data.len() - r.at
+                if have < n { r.past = true }
+                let end = r.at + std.num.min(have, n)
+                if end > r.at { got = l.text_value(r.data[r.at..end]) }
+                r.at = end
+            }
+        } else {
+            let way = if v is .Str(_) { l.text(v).to_vec() } else { [] }
+            if way.is_empty() || way[0] != '*' { l.bad_argument(i, "invalid option")? }
+            if way.len() > 1 && way[1] == 'l' { got = r.line(mut l) } else if way.len() > 1 && way[1] == 'a' {
+                got = l.text_value(r.data[r.at..])
+                r.at = r.data.len()
+                r.past = true
+            } else { l.bad_argument(i, "invalid format")? }
+        }
+        found.push(got)
+        if got is .Nil { break }
+    }
+    for i in 0..found.len() { l.give_at(c, i, found[i]) }
+    found.len()
+}
+
+/// Gives true, or nil with what went wrong.
+fn give_done(mut l: lua.State, c: lua.Call, name: [u8], code: i32) -> u64 needs { lua.C } {
+    if code == 0 { return l.give(c, .True) }
+    let m: Vec<u8> = []
+    if name.len > 0 { m.push_bytes(name); m.push_bytes(": ") }
+    lua.push_error_text(mut m, code)
+    l.give_failure(c, m, code.to_i64())
+}
+
+fn write_all(fd: i32, b: [u8]) -> i32 needs { lua.C } {
+    let at: u64 = 0
+    while at < b.len {
+        let e: i32 = 0
+        let n: i64 = lua.C.write(fd, b[at..]) catch { std.os.Errno { code } => { e = code; 0 } }
+        at += n.to_u64()
+        if e != 0 && e != 4 { return e }
+    }
+    0
+}
+
+fn Reader.close(mut r: Reader) -> i32 needs { lua.C } {
+    let code: i32 = 0
+    if r.writes {
+        code = write_all(r.fd, pack(r.data, r.level, 31, 8192))
+        let _ = lua.C.close(r.fd)
+    }
+    r.open = false
+    r.data = []
+    code
+}
+
+/// Opens a file as `gzopen` does; an error's number if it can't.
+fn open_gzip(name: [u8], mode: [u8]) -> Result<Reader, i32> needs { lua.C } {
+    let r = Reader { }
+    let way: u8 = 0
+    for m in mode {
+        if m >= '0' && m <= '9' { r.level = (m - '0').to_u64() } else if m == 'r' || m == 'w' || m == 'a' { way = m } else if m == '+' { return .Err(22) }
+    }
+    if way == 0 { return .Err(22) }
+    if way == 'r' {
+        let b = lua.file_bytes(name) catch { std.os.Errno { code } => return .Err(code) }
+        r.data = ungzip(b)
+        r.packed = after_header(b, 0) is .Some(_)
+        return .Ok(move r)
+    }
+    r.writes = true
+    let e: i32 = 0
+    provide { std.mem.Arena } { r.fd = lua.C.open(lua.c_text(name), if way == 'w' { 0x601 } else { 0x209 }, 438) catch { std.os.Errno { code } => { e = code; -1 } } }
+    if e != 0 { .Err(e) } else { .Ok(move r) }
+}
+
+fn gzip_file(mut l: lua.State, libs: Libs, c: lua.Call) -> u64 fails { lua.Raise } {
+    let f = l.check_user(c, 1, KIND_GZIP, "zlib.gzFile")?
+    if !libs.readers[f].open { l.complain("attempt to use a closed file")? }
+    f
+}
+
+fn gzip_function(mut l: lua.State, mut libs: Libs, id: u32, c: lua.Call) -> u64 needs { lua.C } fails { lua.Raise } {
+    match id - GZIP {
+        0 | 2 => {
+            let s = l.check_text(c, 1)?
+            let name = l.text(s).to_vec()
+            let mode = if id == GZIP { std.bytes.of_str("rb") } else { l.opt_bytes(c, 2, "rb")? }
+            let r = match open_gzip(name, mode) {
+                .Ok(r) => r
+                .Err(code) => {
+                    if id != GZIP { return give_done(mut l, c, name, code) }
+                    let m: Vec<u8> = []
+                    lua.push_error_text(mut m, code)
+                    l.bad_argument(1, m)?
+                    return 0
+                }
+            }
+            libs.readers.push(move r)
+            let v = l.new_user(KIND_GZIP, libs.readers.len() - 1, l.registry_table("zlib.gzFile"))
+            if id != GZIP { return l.give(c, v) }
+            let next = l.native_closure(READ_LINE, [v, .True])
+            l.give(c, next)
+        }
+        1 => {
+            let f = gzip_file(mut l, libs, c)?
+            let upset = libs.readers[f].upset
+            let code = libs.readers[f].close()
+            if upset {
+                l.give_at(c, 2, .Int(0))
+                return l.give_failure(c, "Undefined error: 0", 0) + 1
+            }
+            give_done(mut l, c, "", code)
+        }
+        3 => {
+            let f = gzip_file(mut l, libs, c)?
+            if !libs.readers[f].writes { return give_done(mut l, c, "", 22) }
+            let code = write_all(libs.readers[f].fd, pack(libs.readers[f].data, libs.readers[f].level, 31, 8192))
+            libs.readers[f].data.clear()
+            give_done(mut l, c, "", code)
+        }
+        4 => {
+            let f = gzip_file(mut l, libs, c)?
+            libs.readers[f].read(mut l, c)?
+        }
+        5 => {
+            let _ = gzip_file(mut l, libs, c)?
+            let next = l.native_closure(READ_LINE, [l.arg(c, 1), .False])
+            l.give(c, next)
+        }
+        6 => {
+            let f = gzip_file(mut l, libs, c)?
+            let from = l.check_option(c, 2, "cur", "set cur")?
+            let to = l.opt_int(c, 3, 0)?
+            if from == 1 { to += if libs.readers[f].writes { libs.readers[f].data.len().to_i64() } else { libs.readers[f].at.to_i64() } }
+            if to < 0 { return give_done(mut l, c, "", 22) }
+            if libs.readers[f].writes {
+                if to.to_u64() < libs.readers[f].data.len() { return give_done(mut l, c, "", 22) }
+                while libs.readers[f].data.len() < to.to_u64() { libs.readers[f].data.push(0) }
+            } else {
+                libs.readers[f].at = std.num.min(to.to_u64(), libs.readers[f].data.len())
+                libs.readers[f].past = false
+            }
+            l.give(c, .Int(to))
+        }
+        7 => {
+            let f = gzip_file(mut l, libs, c)?
+            for i in 2..c.count + 1 {
+                let v = l.arg(c, i)
+                let s = if v is .Int(n) { l.text_or_number(.Float(n.to_f64())) ?? v } else { l.check_text(c, i)? }
+                let b = l.text(s)
+                // numbers come without ".0"
+                let n = if v is .Str(_) || b.len < 3 || b[b.len - 1] != '0' || b[b.len - 2] != '.' { b.len } else { b.len - 2 }
+                if !libs.readers[f].writes { return give_done(mut l, c, "", 22) }
+                libs.readers[f].data.push_bytes(b[0..n])
+            }
+            l.give(c, .True)
+        }
+        _ => {
+            let f = l.check_user(c, 1, KIND_GZIP, "zlib.gzFile")?
+            let place = address(l, l.arg(c, 1))
+            l.give_text(c, if libs.readers[f].open { "gzip file ($place)" } else { "gzip file (closed)" })
+        }
+    }
+}
+
+/// The next line for `lines`, of either kind of file.
+const READ_LINE: u32 = 1108
+
+fn next_line(mut l: lua.State, mut libs: Libs, c: lua.Call) -> u64 needs { lua.C } fails { lua.Raise } {
+    let v = l.upvalue(c.func, 0)
+    let own = l.upvalue(c.func, 1).truthy()
+    let f = l.user_data(v, KIND_GZIP) ?? l.user_data(v, KIND_MEMBER) ?? return 0
+    if !libs.readers[f].open { l.complain("file is already closed")? }
+    let line = libs.readers[f].line(mut l)
+    if !(line is .Nil) { return l.give(c, line) }
+    if own { let _ = libs.readers[f].close() }
+    0
+}

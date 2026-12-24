@@ -1,0 +1,785 @@
+/// The machine: runs instructions of Lua functions until native code of the host is to be called or the work is done.
+namespace lua
+
+@derive(Copy, Eq)
+enum Exit {
+    /// Nothing: there are more instructions to run.
+    Go
+    /// The function that native code called has returned; its results are where it was.
+    Done
+    /// The native function on top of the frames has to be called.
+    Native
+}
+
+const WINDOW: u64 = SEGMENT - 1
+
+@inline(always)
+fn field(i: u64, at: u64) -> u64 { i >> at & 255 }
+
+@overflow(wrap) @inline(never)
+fn State.step(mut l: State, call: (mut State, u32, Call) -> u64) -> Exit needs { C } fails { Raise } {
+    loop {
+        // what the instructions of the function on top use, fetched again whenever anything may have moved
+        let at = l.frames.len() - 1
+        let f = l.frames[at]
+        if f.kind != .Lua { return .Native }
+        let func = l.closures[f.closure.to_u64()]
+        let base = f.base.to_u64()
+        let segment = (func.entry + (f.pc - func.entry & 0xFFFF0000)).to_u64()
+        let pc = f.pc.to_u64() - segment
+        let r = l.stack.slice_mut(base, base + 256)
+        let k: [Value] = l.constants[func.constants.to_u64()..func.constants.to_u64() + 256]
+        let links = func.links.to_u64()
+        let code: [u64] = l.code[segment..segment + SEGMENT]
+        loop {
+            let i = code[pc & WINDOW]
+            pc += 1
+            let a = field(i, 8)
+            let b = field(i, 16)
+            let c = field(i, 24)
+            match i & 127 {
+                M_MOVE => { r[a] = r[b] }
+                M_LOADK => {
+                    let n = i >> 32
+                    r[a] = if n < 256 { k[n] } else { l.constants[func.constants.to_u64() + n] }
+                }
+                M_LOADNIL => { for j in a..a + b + 1 { r[j & 255] = .Nil } }
+                M_LOADTRUE => { r[a] = .True }
+                M_LOADFALSE => { r[a] = .False }
+                M_GETUPVAL => { r[a] = l.cells[l.links[links + b].to_u64()] }
+                M_SETUPVAL => { l.cells[l.links[links + b].to_u64()] = r[a] }
+                M_GETCELL => { r[a] = if r[b] is .Cell(x) { l.cells[x.to_u64()] } else { r[b] } }
+                M_SETCELL => { if r[a] is .Cell(x) { l.cells[x.to_u64()] = r[b] } else { r[a] = r[b] } }
+                M_CLOSE => { for j in a..b + 1 { if r[j & 255] is .Cell(_) { r[j & 255] = .Nil } } }
+                M_GETTABUP => {
+                    if l.cells[l.links[links + b].to_u64()] is .Table(t) {
+                        let n = l.tables[t.to_u64()].find_name((i >> 32).to_u32())
+                        if n < l.tables[t.to_u64()].nodes.len() && !(l.tables[t.to_u64()].nodes[n].value is .Nil) { r[a] = l.tables[t.to_u64()].nodes[n].value; continue }
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    l.index(l.cells[l.links[links + b].to_u64()], .Str((i >> 32).to_u32()), base + a)?
+                    break
+                }
+                M_GETFIELD => {
+                    if r[b] is .Table(t) {
+                        let n = l.tables[t.to_u64()].find_name((i >> 32).to_u32())
+                        if n < l.tables[t.to_u64()].nodes.len() && !(l.tables[t.to_u64()].nodes[n].value is .Nil) { r[a] = l.tables[t.to_u64()].nodes[n].value; continue }
+                        if l.tables[t.to_u64()].meta == NONE { r[a] = .Nil; continue }
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    l.index(x, .Str((i >> 32).to_u32()), base + a)?
+                    break
+                }
+                M_GETINT => {
+                    let n = i >> 32
+                    if r[b] is .Table(t) {
+                        if n - 1 < l.tables[t.to_u64()].array.len() {
+                            if !(l.tables[t.to_u64()].array[n - 1] is .Nil) || l.tables[t.to_u64()].meta == NONE { r[a] = l.tables[t.to_u64()].array[n - 1]; continue }
+                        }
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    l.index(x, .Int(n.to_i64()), base + a)?
+                    break
+                }
+                M_GETINDEX => {
+                    if r[b] is .Table(t) {
+                        if r[c] is .Int(n) {
+                            let x = (n - 1).to_u64()
+                            if x < l.tables[t.to_u64()].array.len() {
+                                if !(l.tables[t.to_u64()].array[x] is .Nil) || l.tables[t.to_u64()].meta == NONE { r[a] = l.tables[t.to_u64()].array[x]; continue }
+                            }
+                        } else if r[c] is .Str(s) && s < LONG {
+                            let n = l.tables[t.to_u64()].find_name(s)
+                            if n < l.tables[t.to_u64()].nodes.len() && !(l.tables[t.to_u64()].nodes[n].value is .Nil) { r[a] = l.tables[t.to_u64()].nodes[n].value; continue }
+                            if l.tables[t.to_u64()].meta == NONE { r[a] = .Nil; continue }
+                        }
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.index(x, y, base + a)?
+                    break
+                }
+                M_SETTABUP => {
+                    let v = if i & FLAG != 0 { k[b] } else { r[b] }
+                    let t = l.cells[l.links[links + a].to_u64()]
+                    if t is .Table(t) && l.tables[t.to_u64()].replace_name((i >> 32).to_u32(), v) { continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    l.set_index(t, .Str((i >> 32).to_u32()), v)?
+                    break
+                }
+                M_SETFIELD => {
+                    let v = if i & FLAG != 0 { k[b] } else { r[b] }
+                    if r[a] is .Table(t) && l.tables[t.to_u64()].replace_name((i >> 32).to_u32(), v) { continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[a]
+                    l.set_index(x, .Str((i >> 32).to_u32()), v)?
+                    break
+                }
+                M_SETINT => {
+                    let v = if i & FLAG != 0 { k[b] } else { r[b] }
+                    if r[a] is .Table(t) && l.tables[t.to_u64()].replace_int((i >> 32) - 1, v) { continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[a]
+                    l.set_index(x, .Int((i >> 32).to_i64()), v)?
+                    break
+                }
+                M_SETINDEX => {
+                    let v = if i & FLAG != 0 { k[b] } else { r[b] }
+                    if r[a] is .Table(t) {
+                        if r[c] is .Int(n) { if l.tables[t.to_u64()].replace_int((n - 1).to_u64(), v) { continue } }
+                        else if r[c] is .Str(s) && s < LONG { if l.tables[t.to_u64()].replace_name(s, v) { continue } }
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[a]
+                    let y: Value = r[c]
+                    l.set_index(x, y, v)?
+                    break
+                }
+                M_NEWTABLE => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let t = l.new_table(unpack_size(b.to_u32()), unpack_size(c.to_u32()))
+                    l.stack[base + a] = .Table(t)
+                    if l.spent + l.strings.spent > l.limit { l.safepoint(base + a + 1)? }
+                    break
+                }
+                M_SELF => {
+                    let o: Value = r[b]
+                    r[a + 1 & 255] = o
+                    if o is .Table(t) {
+                        let from = t.to_u64()
+                        let n = l.tables[from].find_name((i >> 32).to_u32())
+                        if n >= l.tables[from].nodes.len() || l.tables[from].nodes[n].value is .Nil {
+                            let m = l.tables[from].meta
+                            if m != NONE && l.tables[m.to_u64()].absent & INDEX_KNOWN != 0 {
+                                from = l.tables[m.to_u64()].index.to_u64()
+                                n = l.tables[from].find_name((i >> 32).to_u32())
+                            }
+                        }
+                        if n < l.tables[from].nodes.len() && !(l.tables[from].nodes[n].value is .Nil) { r[a] = l.tables[from].nodes[n].value; continue }
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    l.index(o, .Str((i >> 32).to_u32()), base + a)?
+                    break
+                }
+                M_ADD => {
+                    if r[b] is .Int(x) && r[c] is .Int(y) { r[a] = .Int(x + y); continue }
+                    if r[b] is .Float(x) && r[c] is .Float(y) { r[a] = .Float(x + y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_ADD, x, y, base + a)?
+                    break
+                }
+                M_ADDK => {
+                    if r[b] is .Int(x) && k[c] is .Int(y) { r[a] = .Int(x + y); continue }
+                    if r[b] is .Float(x) && k[c] is .Float(y) { r[a] = .Float(x + y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(B_ADD, x, y, base + a)?
+                    break
+                }
+                M_ADDI => {
+                    if r[b] is .Int(x) { r[a] = .Int(x + (i.to_i64() >> 32)); continue }
+                    if r[b] is .Float(x) { r[a] = .Float(x + (i.to_i64() >> 32).to_f64()); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(if i & FLAG != 0 { B_SUB } else { B_ADD }, x, y, base + a)?
+                    break
+                }
+                M_SUB => {
+                    if r[b] is .Int(x) && r[c] is .Int(y) { r[a] = .Int(x - y); continue }
+                    if r[b] is .Float(x) && r[c] is .Float(y) { r[a] = .Float(x - y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_SUB, x, y, base + a)?
+                    break
+                }
+                M_SUBK => {
+                    if r[b] is .Int(x) && k[c] is .Int(y) { r[a] = .Int(x - y); continue }
+                    if r[b] is .Float(x) && k[c] is .Float(y) { r[a] = .Float(x - y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(B_SUB, x, y, base + a)?
+                    break
+                }
+                M_MUL => {
+                    if r[b] is .Float(x) && r[c] is .Float(y) { r[a] = .Float(x * y); continue }
+                    if r[b] is .Int(x) && r[c] is .Int(y) { r[a] = .Int(x * y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_MUL, x, y, base + a)?
+                    break
+                }
+                M_MULK => {
+                    if r[b] is .Float(x) && k[c] is .Float(y) { r[a] = .Float(x * y); continue }
+                    if r[b] is .Int(x) && k[c] is .Int(y) { r[a] = .Int(x * y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(B_MUL, x, y, base + a)?
+                    break
+                }
+                M_DIV => {
+                    if r[b] is .Float(x) && r[c] is .Float(y) { r[a] = .Float(x / y); continue }
+                    if r[b] is .Int(x) && r[c] is .Int(y) { r[a] = .Float(x.to_f64() / y.to_f64()); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_DIV, x, y, base + a)?
+                    break
+                }
+                M_DIVK => {
+                    if r[b] is .Float(x) && k[c] is .Float(y) { r[a] = .Float(x / y); continue }
+                    if r[b] is .Int(x) && k[c] is .Int(y) { r[a] = .Float(x.to_f64() / y.to_f64()); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(B_DIV, x, y, base + a)?
+                    break
+                }
+                M_MOD => {
+                    if r[b] is .Int(x) && r[c] is .Int(y) && y > 0 {
+                        let m = x % y
+                        r[a] = .Int(if m < 0 { m + y } else { m })
+                        continue
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_MOD, x, y, base + a)?
+                    break
+                }
+                M_MODK => {
+                    if r[b] is .Int(x) && k[c] is .Int(y) && y > 0 {
+                        let m = x % y
+                        r[a] = .Int(if m < 0 { m + y } else { m })
+                        continue
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(B_MOD, x, y, base + a)?
+                    break
+                }
+                M_IDIV => {
+                    if r[b] is .Int(x) && r[c] is .Int(y) && y > 0 {
+                        let q = x / y
+                        r[a] = .Int(if x < 0 && q * y != x { q - 1 } else { q })
+                        continue
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_IDIV, x, y, base + a)?
+                    break
+                }
+                M_IDIVK => {
+                    if r[b] is .Int(x) && k[c] is .Int(y) && y > 0 {
+                        let q = x / y
+                        r[a] = .Int(if x < 0 && q * y != x { q - 1 } else { q })
+                        continue
+                    }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(B_IDIV, x, y, base + a)?
+                    break
+                }
+                M_BAND => {
+                    if r[b] is .Int(x) && r[c] is .Int(y) { r[a] = .Int(x & y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_BAND, x, y, base + a)?
+                    break
+                }
+                M_BANDK => {
+                    if r[b] is .Int(x) && k[c] is .Int(y) { r[a] = .Int(x & y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute(B_BAND, x, y, base + a)?
+                    break
+                }
+                M_BOR => {
+                    if r[b] is .Int(x) && r[c] is .Int(y) { r[a] = .Int(x | y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_BOR, x, y, base + a)?
+                    break
+                }
+                M_BXOR => {
+                    if r[b] is .Int(x) && r[c] is .Int(y) { r[a] = .Int(x ^ y); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute(B_BXOR, x, y, base + a)?
+                    break
+                }
+                M_POW | M_SHL | M_SHR => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[c]
+                    l.compute((i & 127).to_u32() - M_ADD.to_u32(), x, y, base + a)?
+                    break
+                }
+                M_POWK | M_BORK | M_BXORK | M_SHLK | M_SHRK => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = k[c]
+                    l.compute((i & 127).to_u32() - M_ADDK.to_u32(), x, y, base + a)?
+                    break
+                }
+                M_UNM => {
+                    if r[b] is .Int(x) { r[a] = .Int(0 - x); continue }
+                    if r[b] is .Float(x) { r[a] = .Float(-x); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[b]
+                    l.compute(A_UNM, x, y, base + a)?
+                    break
+                }
+                M_BNOT => {
+                    if r[b] is .Int(x) { r[a] = .Int(~x); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    let y: Value = r[b]
+                    l.compute(A_BNOT, x, y, base + a)?
+                    break
+                }
+                M_NOT => { r[a] = if r[b] is .Nil | .False { .True } else { .False } }
+                M_LEN => {
+                    if r[b] is .Table(t) && l.tables[t.to_u64()].meta == NONE { r[a] = .Int(l.tables[t.to_u64()].length()); continue }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let x: Value = r[b]
+                    l.measure(x, base + a)?
+                    break
+                }
+                M_CONCAT => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    l.concat(base + b, base + c, base + a)?
+                    if l.spent + l.strings.spent > l.limit { l.safepoint(base + std.num.max(a + 1, b))? }
+                    break
+                }
+                M_JMP => { pc = i >> 32 }
+                M_EQ => {
+                    let same: bool = false
+                    if r[a] is .Int(x) && r[b] is .Int(y) { same = x == y }
+                    else if r[a] is .Str(x) && r[b] is .Str(y) && x < LONG { same = x == y }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = r[b]
+                        l.branch_equal(x, y)?
+                        break
+                    }
+                    if same == (c != 0) { pc = i >> 32 }
+                }
+                M_EQK => {
+                    let same: bool = false
+                    match k[b] {
+                        .Nil => { same = r[a] is .Nil }
+                        .False => { same = r[a] is .False }
+                        .True => { same = r[a] is .True }
+                        .Str(y) if y < LONG => { same = if r[a] is .Str(x) { x == y } else { false } }
+                        .Int(y) if r[a] is .Int(_) => { same = if r[a] is .Int(x) { x == y } else { false } }
+                        _ => { same = l.strings.same(r[a], k[b]) }
+                    }
+                    if same == (c != 0) { pc = i >> 32 }
+                }
+                M_EQNIL => { if r[a] is .Nil == (c != 0) { pc = i >> 32 } }
+                M_EQNAME => {
+                    let same: bool = false
+                    if r[a] is .Str(x) && k[b] is .Str(y) { same = x == y }
+                    if same == (c != 0) { pc = i >> 32 }
+                }
+                M_EQI => {
+                    let same: bool = false
+                    if r[a] is .Int(x) { same = x == b.to_i64() } else if r[a] is .Float(x) { same = x == b.to_f64() }
+                    if same == (c != 0) { pc = i >> 32 }
+                }
+                M_LT => {
+                    let less: bool = false
+                    if r[a] is .Int(x) && r[b] is .Int(y) { less = x < y }
+                    else if r[a] is .Float(x) && r[b] is .Float(y) { less = x < y }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = r[b]
+                        l.branch_less(x, y, false)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_LTK => {
+                    let less: bool = false
+                    if r[a] is .Int(x) && k[b] is .Int(y) { less = x < y }
+                    else if r[a] is .Float(x) && k[b] is .Float(y) { less = x < y }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = k[b]
+                        l.branch_less(x, y, false)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_GTK => {
+                    let less: bool = false
+                    if r[a] is .Int(x) && k[b] is .Int(y) { less = y < x }
+                    else if r[a] is .Float(x) && k[b] is .Float(y) { less = y < x }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = k[b]
+                        let y: Value = r[a]
+                        l.branch_less(x, y, false)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_LE => {
+                    let less: bool = false
+                    if r[a] is .Int(x) && r[b] is .Int(y) { less = x <= y }
+                    else if r[a] is .Float(x) && r[b] is .Float(y) { less = x <= y }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = r[b]
+                        l.branch_less(x, y, true)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_LEK => {
+                    let less: bool = false
+                    if r[a] is .Int(x) && k[b] is .Int(y) { less = x <= y }
+                    else if r[a] is .Float(x) && k[b] is .Float(y) { less = x <= y }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = k[b]
+                        l.branch_less(x, y, true)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_GEK => {
+                    let less: bool = false
+                    if r[a] is .Int(x) && k[b] is .Int(y) { less = y <= x }
+                    else if r[a] is .Float(x) && k[b] is .Float(y) { less = y <= x }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = k[b]
+                        let y: Value = r[a]
+                        l.branch_less(x, y, true)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_LTI => {
+                    let less: bool = false
+                    if r[a] is .Int(x) { less = x < b.to_i64() }
+                    else if r[a] is .Float(x) { less = x < b.to_f64() }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = .Int(b.to_i64())
+                        l.branch_less(x, y, false)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_GTI => {
+                    let less: bool = false
+                    if r[a] is .Int(x) { less = b.to_i64() < x }
+                    else if r[a] is .Float(x) { less = b.to_f64() < x }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = .Int(b.to_i64())
+                        l.branch_less(y, x, false)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_LEI => {
+                    let less: bool = false
+                    if r[a] is .Int(x) { less = x <= b.to_i64() }
+                    else if r[a] is .Float(x) { less = x <= b.to_f64() }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = .Int(b.to_i64())
+                        l.branch_less(x, y, true)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_GEI => {
+                    let less: bool = false
+                    if r[a] is .Int(x) { less = b.to_i64() <= x }
+                    else if r[a] is .Float(x) { less = b.to_f64() <= x }
+                    else {
+                        l.frames[at].pc = (segment + pc).to_u32()
+                        let x: Value = r[a]
+                        let y: Value = .Int(b.to_i64())
+                        l.branch_less(y, x, true)?
+                        break
+                    }
+                    if less == (c != 0) { pc = i >> 32 }
+                }
+                M_IF => { if !(r[a] is .Nil | .False) { pc = i >> 32 } }
+                M_IFNOT => { if r[a] is .Nil | .False { pc = i >> 32 } }
+                M_IFSET => { if !(r[b] is .Nil | .False) { r[a] = r[b]; pc = i >> 32 } }
+                M_IFNOTSET => { if r[b] is .Nil | .False { r[a] = r[b]; pc = i >> 32 } }
+                M_CALL => {
+                    let slot = base + a
+                    let n = if b != 0 { b - 1 } else { l.top - slot - 1 }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    if r[a] is .Func(id) {
+                        let g = l.closures[id.to_u64()]
+                        let end = slot + 1 + g.size.to_u64()
+                        if g.entry != NONE && !g.vararg && end + 256 <= l.stack.len() && end < STACK_LIMIT && !l.hooked {
+                            for j in n..g.params.to_u64() { l.stack[slot + 1 + j] = .Nil }
+                            l.frames.push(Frame { kind: .Lua, func: slot.to_u32(), base: (slot + 1).to_u32(), top: end.to_u32(), pc: g.entry, closure: id, want: c.to_i32() - 1 })
+                            break
+                        }
+                    } else if r[a] is .Native(id) && id < FIRST_FLOW {
+                        let given = l.native(id, slot, n)?
+                        if given == DEFER {
+                            let e = l.begin_native(id, NONE, slot, n, c.to_i32() - 1, .Values, 0, l.depth)?
+                            if e != .Go { return e }
+                            break
+                        }
+                        if c == 2 { if given == 0 { l.stack[slot] = .Nil } } else { l.settle(slot, given, c.to_i64() - 1) }
+                        if l.spent + l.strings.spent > l.limit { l.safepoint(if c == 0 { l.top } else { slot + c - 1 })? }
+                        break
+                    } else if r[a] is .Native(id) && id >= HOST && !l.hooked {
+                        // the host's functions run from here too, without leaving the machine
+                        l.check_stack(slot + n + 16)?
+                        l.frames.push(Frame { kind: .Native, func: slot.to_u32(), base: slot.to_u32() + 1, top: (slot + n + 1).to_u32(), pc: id, want: 0, depth: l.depth })
+                        let given = call(mut l, id, Call { func: slot, count: n })
+                        if given == RAISED { fail Raise { } }
+                        l.frames.truncate(at + 1)
+                        if c == 2 { if given == 0 { l.stack[slot] = .Nil } } else { l.settle(slot, given, c.to_i64() - 1) }
+                        if l.spent + l.strings.spent > l.limit { l.safepoint(if c == 0 { l.top } else { slot + c - 1 })? }
+                        break
+                    }
+                    let e = l.begin(slot, n, c.to_i32() - 1, .Values, 0)?
+                    if e != .Go { return e }
+                    break
+                }
+                M_TAILCALL => {
+                    let slot = base + a
+                    let n = if b != 0 { b - 1 } else { l.top - slot - 1 }
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    if r[a] is .Func(id) && !l.hooked {
+                        let g = l.closures[id.to_u64()]
+                        let func = f.func.to_u64()
+                        let end = func + 1 + g.size.to_u64()
+                        if g.entry != NONE && !g.vararg && end + 256 <= l.stack.len() && end < STACK_LIMIT {
+                            for j in 0..n + 1 { l.stack[func + j] = l.stack[slot + j] }
+                            for j in n..g.params.to_u64() { l.stack[func + 1 + j] = .Nil }
+                            let next = l.frames.slice_mut(at, at + 1)
+                            next[0].base = (func + 1).to_u32()
+                            next[0].top = end.to_u32()
+                            next[0].pc = g.entry
+                            next[0].closure = id
+                            next[0].tail = true
+                            break
+                        }
+                    }
+                    let e = l.tail_call(slot, n)?
+                    if e != .Go { return e }
+                    break
+                }
+                M_RETURN0 => {
+                    if f.after == .Values && !l.hooked {
+                        l.frames.truncate(at)
+                        l.settle(f.func.to_u64(), 0, f.want.to_i64())
+                        break
+                    }
+                    let e = l.finish(base, 0)?
+                    if e != .Go { return e }
+                    break
+                }
+                M_RETURN1 => {
+                    if f.after == .Values && !l.hooked {
+                        let slot = f.func.to_u64()
+                        let v = r[a]
+                        l.frames.truncate(at)
+                        l.stack[slot] = v
+                        if f.want != 1 { l.settle(slot, 1, f.want.to_i64()) }
+                        break
+                    }
+                    let e = l.finish(base + a, 1)?
+                    if e != .Go { return e }
+                    break
+                }
+                M_RETURN => {
+                    let n = if b != 0 { b - 1 } else { l.top - (base + a) }
+                    if f.after == .Values && !l.hooked {
+                        let slot = f.func.to_u64()
+                        // only as many as the caller wants
+                        let given = if f.want >= 0 { std.num.min(n, f.want.to_u64()) } else { n }
+                        for j in 0..given { l.stack[slot + j] = l.stack[base + a + j] }
+                        l.frames.truncate(at)
+                        l.settle(slot, given, f.want.to_i64())
+                        break
+                    }
+                    let e = l.finish(base + a, n)?
+                    if e != .Go { return e }
+                    break
+                }
+                M_FORLOOP => {
+                    if r[a] is .Int(x) && r[a + 1 & 255] is .Int(limit) && r[a + 2 & 255] is .Int(by) {
+                        let next = x + by
+                        if (if by > 0 { next <= limit } else { limit <= next }) {
+                            r[a] = .Int(next)
+                            r[a + 3 & 255] = .Int(next)
+                            pc = i >> 32
+                        }
+                    } else if r[a] is .Float(x) && r[a + 1 & 255] is .Float(limit) && r[a + 2 & 255] is .Float(by) {
+                        let next = x + by
+                        if (if by > 0.0 { next <= limit } else { limit <= next }) {
+                            r[a] = .Float(next)
+                            r[a + 3 & 255] = .Float(next)
+                            pc = i >> 32
+                        }
+                    }
+                }
+                M_FORUP => {
+                    if r[a] is .Int(x) && r[a + 1 & 255] is .Int(limit) {
+                        let next = x + c.to_i64()
+                        if next <= limit {
+                            r[a] = .Int(next)
+                            r[a + 3 & 255] = .Int(next)
+                            pc = i >> 32
+                        }
+                    } else if r[a] is .Float(x) && r[a + 1 & 255] is .Float(limit) {
+                        let next = x + c.to_f64()
+                        if next <= limit {
+                            r[a] = .Float(next)
+                            r[a + 3 & 255] = .Float(next)
+                            pc = i >> 32
+                        }
+                    }
+                }
+                M_FORPREP => {
+                    l.frames[at].pc = (segment + (i >> 32)).to_u32()
+                    l.prepare_for(base + a, (segment + pc).to_u32())?
+                    break
+                }
+                M_TFORCALL => {
+                    if r[a] is .Native(id) && r[a + 1 & 255] is .Table(t) {
+                        if id == N_NEXT {
+                            let place: u64 = NOWHERE
+                            let key = r[a + 2 & 255]
+                            if key is .Nil { place = 0 }
+                            else if key is .Int(n) { if (n - 1).to_u64() < l.tables[t.to_u64()].array.len() { place = n.to_u64() } }
+                            else if key is .Str(s) && s < LONG {
+                                let was = l.tables[t.to_u64()].find_name(s)
+                                if was != NOWHERE { place = l.tables[t.to_u64()].array.len() + was + 1 }
+                            }
+                            if place != NOWHERE {
+                                place = l.tables[t.to_u64()].entry_from(place)
+                                if place == NOWHERE { r[a + 3 & 255] = .Nil; continue }
+                                let key = l.tables[t.to_u64()].key_at(place)
+                                r[a + 2 & 255] = key
+                                r[a + 3 & 255] = key
+                                if c > 1 { r[a + 4 & 255] = l.tables[t.to_u64()].value_at(place) }
+                                for j in 2..c { r[a + 3 + j & 255] = .Nil }
+                                pc = i >> 32
+                                continue
+                            }
+                        } else if id == N_IPAIRS_STEP && r[a + 2 & 255] is .Int(n) && n.to_u64() < l.tables[t.to_u64()].array.len() {
+                            let v = l.tables[t.to_u64()].array[n.to_u64()]
+                            if !(v is .Nil) {
+                                r[a + 2 & 255] = .Int(n + 1)
+                                r[a + 3 & 255] = .Int(n + 1)
+                                if c > 1 { r[a + 4 & 255] = v }
+                                for j in 2..c { r[a + 3 + j & 255] = .Nil }
+                                pc = i >> 32
+                                continue
+                            }
+                        }
+                    }
+                    r[a + 5 & 255] = r[a + 2 & 255]
+                    r[a + 4 & 255] = r[a + 1 & 255]
+                    r[a + 3 & 255] = r[a]
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let e = l.begin(base + a + 3, 2, c.to_i32(), .Values, 0)?
+                    if e != .Go { return e }
+                    break
+                }
+                M_TFORLOOP => {
+                    if !(r[a + 1 & 255] is .Nil) {
+                        r[a] = r[a + 1 & 255]
+                        pc = i >> 32
+                    }
+                }
+                M_SETLIST => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let n = if b != 0 { b } else { l.top - (base + a) - 1 }
+                    l.set_list(base + a, n, i >> 32)
+                    break
+                }
+                M_CLOSURE => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    l.make_closure((i >> 32).to_u32(), base, a, func.links)
+                    if l.spent + l.strings.spent > l.limit { l.safepoint(base + a + 1)? }
+                    break
+                }
+                M_VARARG => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    l.spread(f, base + a, b, func.params.to_u64())?
+                    break
+                }
+                M_FAR => {
+                    l.frames[at].pc = func.entry + (i >> 32).to_u32()
+                    break
+                }
+                M_HOOK => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    let e = l.hook_step()?
+                    if e != .Go { return e }
+                    break
+                }
+                // all numbers are listed, so that the jump needs no range check
+                M_LOADKX | M_BAD | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 103 | 104 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 120 | 121 | 122 | 123 | 124 | 125 | 126 | 127 => {
+                    l.frames[at].pc = (segment + pc).to_u32()
+                    l.trouble("bad instruction")?
+                    break
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Overwrites the value under a short string, if there is one.
+@inline(always)
+fn Table.replace_name(mut t: Table, id: u32, v: Value) -> bool {
+    let i = t.find_name(id)
+    if i >= t.nodes.len() || t.nodes[i].value is .Nil { return false }
+    t.nodes[i].value = v
+    t.absent = 0
+    true
+}
+
+/// Overwrites the value at place `i` of the array part; one that is nil only if there is no metatable.
+@inline(always)
+fn Table.replace_int(mut t: Table, i: u64, v: Value) -> bool {
+    if i >= t.array.len() || t.meta != NONE && t.array[i] is .Nil { return false }
+    t.array[i] = v
+    true
+}

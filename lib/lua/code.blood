@@ -1,0 +1,659 @@
+/// The code generator of Lua's compiler. It writes the very instructions PUC Lua 5.3 writes: `string.dump`, `texluac`
+/// and the names in error messages show them. What the machine runs is made from them by `lower`.
+namespace lua
+
+const O_MOVE: u32 = 0
+const O_LOADK: u32 = 1
+const O_LOADKX: u32 = 2
+const O_LOADBOOL: u32 = 3
+const O_LOADNIL: u32 = 4
+const O_GETUPVAL: u32 = 5
+const O_GETTABUP: u32 = 6
+const O_GETTABLE: u32 = 7
+const O_SETTABUP: u32 = 8
+const O_SETUPVAL: u32 = 9
+const O_SETTABLE: u32 = 10
+const O_NEWTABLE: u32 = 11
+const O_SELF: u32 = 12
+/// The arithmetic instructions come in the order of the operators below.
+const O_ADD: u32 = 13
+const O_SHR: u32 = 24
+const O_UNM: u32 = 25
+const O_BNOT: u32 = 26
+const O_NOT: u32 = 27
+const O_LEN: u32 = 28
+const O_CONCAT: u32 = 29
+const O_JMP: u32 = 30
+const O_EQ: u32 = 31
+const O_LT: u32 = 32
+const O_LE: u32 = 33
+const O_TEST: u32 = 34
+const O_TESTSET: u32 = 35
+const O_CALL: u32 = 36
+const O_TAILCALL: u32 = 37
+const O_RETURN: u32 = 38
+const O_FORLOOP: u32 = 39
+const O_FORPREP: u32 = 40
+const O_TFORCALL: u32 = 41
+const O_TFORLOOP: u32 = 42
+const O_SETLIST: u32 = 43
+const O_CLOSURE: u32 = 44
+const O_VARARG: u32 = 45
+const O_EXTRAARG: u32 = 46
+
+/// Binary operators, in the order of PUC Lua's `BinOpr`.
+const B_ADD: u32 = 0
+const B_SUB: u32 = 1
+const B_MUL: u32 = 2
+const B_MOD: u32 = 3
+const B_POW: u32 = 4
+const B_DIV: u32 = 5
+const B_IDIV: u32 = 6
+const B_BAND: u32 = 7
+const B_BOR: u32 = 8
+const B_BXOR: u32 = 9
+const B_SHL: u32 = 10
+const B_SHR: u32 = 11
+const B_CONCAT: u32 = 12
+const B_EQ: u32 = 13
+const B_LT: u32 = 14
+const B_LE: u32 = 15
+const B_NE: u32 = 16
+const B_GT: u32 = 17
+const B_GE: u32 = 18
+const B_AND: u32 = 19
+const B_OR: u32 = 20
+const B_NONE: u32 = 21
+
+const NO_JUMP: i64 = -1
+const NO_REG: u32 = 255
+const MANY: i64 = -1
+/// Constants are marked with this bit where a register could stand.
+const K_BIT: u32 = 256
+
+/// Makers and readers of instruction words: op 6 bits, A 8, C 9, B 9.
+fn word(op: u32, a: u32, b: u32, c: u32) -> u32 { op | a << 6 | b << 23 | c << 14 }
+fn op_of(i: u32) -> u32 { i & 63 }
+fn a_of(i: u32) -> u32 { i >> 6 & 255 }
+fn b_of(i: u32) -> u32 { i >> 23 }
+fn c_of(i: u32) -> u32 { i >> 14 & 511 }
+fn bx_of(i: u32) -> u32 { i >> 14 }
+fn jump_of(i: u32) -> i64 { (i >> 14).to_i64() - 131071 }
+fn with_op(i: u32, op: u32) -> u32 { i & 0xFFFFFFC0 | op }
+fn with_a(i: u32, a: u32) -> u32 { i & 0xFFFFC03F | a << 6 }
+fn with_b(i: u32, b: u32) -> u32 { i & 0x7FFFFF | b << 23 }
+fn with_c(i: u32, c: u32) -> u32 { i & 0xFF803FFF | c << 14 }
+
+@derive(Copy, Eq)
+enum Kind {
+    Void
+    Nil
+    True
+    False
+    /// A constant in the pool: `info` is its place.
+    K
+    Float
+    Int
+    /// A value in the register `info`.
+    Fixed
+    /// A local variable, in the register `info`.
+    Local
+    Upval
+    /// `table[key]`: `table` and `key` say where, `in_upval` whether the table is one.
+    Indexed
+    /// A comparison, whose jump is at `info`.
+    Jump
+    /// The instruction at `info` can still choose its register.
+    Free
+    Call
+    Vararg
+}
+
+/// An expression of which the code isn't finished, and its jumps out: `t` when true, `f` when false.
+@derive(Copy)
+struct Expr {
+    kind: Kind
+    info: i64 = 0
+    number: Value = .Nil
+    table: u32 = 0
+    key: u32 = 0
+    in_upval: bool = false
+    t: i64 = -1
+    f: i64 = -1
+}
+
+fn Expr.new(kind: Kind, info: i64) -> Expr { Expr { kind, info } }
+fn Expr.has_jumps(e: Expr) -> bool { e.t != e.f }
+fn Expr.is_number(e: Expr) -> bool { !e.has_jumps() && e.kind is .Int | .Float }
+fn Expr.many(e: Expr) -> bool { e.kind is .Call | .Vararg }
+
+fn Parser.emit(mut p: Parser, i: u32) -> i64 fails { SyntaxError } {
+    let jumps = p.fun.pending
+    p.fun.pending = NO_JUMP
+    p.patch_list(jumps, p.here(), NO_REG, p.here())?
+    p.fun.proto.code.push(i)
+    p.fun.proto.lines.push(p.last_line.to_i32())
+    p.here() - 1
+}
+
+fn Parser.here(p: Parser) -> i64 { p.fun.proto.code.len().to_i64() }
+fn Parser.code_at(p: Parser, pc: i64) -> u32 { p.fun.proto.code[pc.to_u64()] }
+fn Parser.set_code(mut p: Parser, pc: i64, i: u32) { p.fun.proto.code[pc.to_u64()] = i }
+
+fn Parser.emit_abc(mut p: Parser, op: u32, a: u32, b: u32, c: u32) -> i64 fails { SyntaxError } { p.emit(word(op, a, b, c))? }
+
+/// Gives the last instruction another line.
+fn Parser.fix_line(mut p: Parser, line: i64) { p.fun.proto.lines[p.fun.proto.lines.len() - 1] = line.to_i32() }
+
+fn Parser.load_nil(mut p: Parser, first: u32, n: u32) -> () fails { SyntaxError } {
+    let from = first
+    let last = from + n - 1
+    if p.here() > p.fun.last_target && p.here() > 0 {
+        let i = p.code_at(p.here() - 1)
+        if op_of(i) == O_LOADNIL {
+            let from2 = a_of(i)
+            let last2 = from2 + b_of(i)
+            if from2 <= from && from <= last2 + 1 || from <= from2 && from2 <= last + 1 {
+                from = std.num.min(from, from2)
+                last = std.num.max(last, last2)
+                p.set_code(p.here() - 1, with_b(with_a(i, from), last - from))
+                return
+            }
+        }
+    }
+    let _ = p.emit_abc(O_LOADNIL, from, n - 1, 0)?
+}
+
+fn Parser.next_jump(p: Parser, pc: i64) -> i64 {
+    let offset = jump_of(p.code_at(pc))
+    if offset == NO_JUMP { NO_JUMP } else { pc + 1 + offset }
+}
+
+fn Parser.fix_jump(mut p: Parser, pc: i64, to: i64) -> () fails { SyntaxError } {
+    let offset = to - (pc + 1)
+    if offset.unsigned_abs() > 131071 { p.error("control structure too long")? }
+    p.set_code(pc, p.code_at(pc) & 0x3FFF | (offset + 131071).to_u32() << 14)
+}
+
+/// Joins two lists of jumps.
+fn Parser.join(mut p: Parser, a: i64, b: i64) -> i64 fails { SyntaxError } {
+    if b == NO_JUMP { return a }
+    if a == NO_JUMP { return b }
+    let last = a
+    loop {
+        let next = p.next_jump(last)
+        if next == NO_JUMP { break }
+        last = next
+    }
+    p.fix_jump(last, b)?
+    a
+}
+
+fn Parser.jump(mut p: Parser) -> i64 fails { SyntaxError } {
+    let pending = p.fun.pending
+    p.fun.pending = NO_JUMP
+    let j = p.emit(O_JMP | 131070 << 14)?
+    p.join(j, pending)?
+}
+
+fn Parser.cond_jump(mut p: Parser, op: u32, a: u32, b: u32, c: u32) -> i64 fails { SyntaxError } {
+    let _ = p.emit_abc(op, a, b, c)?
+    p.jump()?
+}
+
+/// Marks this place as one jumps lead to, so that no instruction before it is changed any more.
+fn Parser.label(mut p: Parser) -> i64 {
+    p.fun.last_target = p.here()
+    p.here()
+}
+
+/// The place of the test a jump belongs to, or of the jump itself.
+fn Parser.control_of(p: Parser, pc: i64) -> i64 {
+    if pc >= 1 {
+        let op = op_of(p.code_at(pc - 1))
+        if op >= O_EQ && op <= O_TESTSET { return pc - 1 }
+    }
+    pc
+}
+
+/// Lets a test-and-copy put its value in a register, or makes it a plain test if there is none or it is there already.
+fn Parser.patch_test(mut p: Parser, jump: i64, reg: u32) -> bool {
+    let at = p.control_of(jump)
+    let i = p.code_at(at)
+    if op_of(i) != O_TESTSET { return false }
+    p.set_code(at, if reg != NO_REG && reg != b_of(i) { with_a(i, reg) } else { word(O_TEST, b_of(i), 0, c_of(i)) })
+    true
+}
+
+fn Parser.drop_values(mut p: Parser, list: i64) {
+    let j = list
+    while j != NO_JUMP {
+        let _ = p.patch_test(j, NO_REG)
+        j = p.next_jump(j)
+    }
+}
+
+/// Points jumps that carry a value at one place and the others at another.
+fn Parser.patch_list(mut p: Parser, list: i64, with_value: i64, reg: u32, plain: i64) -> () fails { SyntaxError } {
+    let j = list
+    while j != NO_JUMP {
+        let next = p.next_jump(j)
+        if p.patch_test(j, reg) { p.fix_jump(j, with_value)? } else { p.fix_jump(j, plain)? }
+        j = next
+    }
+}
+
+fn Parser.patch_here(mut p: Parser, list: i64) -> () fails { SyntaxError } {
+    let _ = p.label()
+    p.fun.pending = p.join(p.fun.pending, list)?
+}
+
+fn Parser.patch_to(mut p: Parser, list: i64, target: i64) -> () fails { SyntaxError } {
+    if target == p.here() { p.patch_here(list)? } else { p.patch_list(list, target, NO_REG, target)? }
+}
+
+/// Makes jumps close the variables from `level` on.
+fn Parser.patch_close(mut p: Parser, list: i64, level: u32) {
+    let j = list
+    while j != NO_JUMP {
+        p.set_code(j, with_a(p.code_at(j), level + 1))
+        j = p.next_jump(j)
+    }
+}
+
+fn Parser.load_constant(mut p: Parser, reg: u32, k: u32) -> i64 fails { SyntaxError } {
+    if k < 0x40000 { return p.emit(O_LOADK | reg << 6 | k << 14)? }
+    let at = p.emit(O_LOADKX | reg << 6)?
+    let _ = p.emit(O_EXTRAARG | k << 6)?
+    at
+}
+
+fn Parser.need_stack(mut p: Parser, n: u32) -> () fails { SyntaxError } {
+    let size = p.fun.free + n
+    if size > p.fun.proto.max_stack {
+        if size >= 255 { p.error("function or expression needs too many registers")? }
+        p.fun.proto.max_stack = size
+    }
+}
+
+fn Parser.reserve(mut p: Parser, n: u32) -> () fails { SyntaxError } {
+    p.need_stack(n)?
+    p.fun.free += n
+}
+
+fn Parser.free_reg(mut p: Parser, reg: u32) { if reg & K_BIT == 0 && reg >= p.fun.active { p.fun.free -= 1 } }
+fn Parser.free_expr(mut p: Parser, e: Expr) { if e.kind == .Fixed { p.free_reg(e.info.to_u32()) } }
+
+fn Parser.free_exprs(mut p: Parser, a: Expr, b: Expr) {
+    if a.kind == .Fixed && (b.kind != .Fixed || a.info > b.info) {
+        p.free_expr(a)
+        p.free_expr(b)
+    } else {
+        p.free_expr(b)
+        p.free_expr(a)
+    }
+}
+
+/// The place of a constant in the pool; `key` is what it is looked up by.
+fn Parser.add_constant(mut p: Parser, key: Value, v: Value) -> u32 fails { SyntaxError } {
+    if key is .Str(id) && id >= LONG { let _ = p.strings.hash_long(id) }
+    let k = normal_key(key)
+    let old: Value = .Nil
+    if k is .Int(i) { old = p.known.get_int(i) } else {
+        let at = p.known.find(p.strings, k)
+        if at != NOWHERE { old = p.known.nodes[at].value }
+    }
+    let next = p.fun.proto.constants.len()
+    if old is .Int(i) && i.to_u64() < next && same_constant(p.strings, p.fun.proto.constants[i.to_u64()], v) {
+        return i.to_u32()
+    }
+    let _ = p.known.put(p.strings, k, .Int(next.to_i64()))
+    if next >= 0x3FFFFFF { p.error("too many constants")? }
+    p.fun.proto.constants.push(v)
+    next.to_u32()
+}
+
+fn same_constant(s: Strings, a: Value, b: Value) -> bool {
+    match a {
+        .Int(_) => if b is .Int(_) { s.same(a, b) } else { false }
+        .Float(_) => if b is .Float(_) { s.same(a, b) } else { false }
+        _ => s.same(a, b)
+    }
+}
+
+@overflow(wrap)
+fn Parser.number_constant(mut p: Parser, v: Value) -> u32 fails { SyntaxError } {
+    if v is .Int(i) { p.add_constant(.Light(i.to_u64()), v)? } else { p.add_constant(v, v)? }
+}
+
+fn Parser.set_returns(mut p: Parser, e: Expr, n: i64) -> () fails { SyntaxError } {
+    if e.kind == .Call { p.set_code(e.info, with_c(p.code_at(e.info), (n + 1).to_u32())) }
+    else if e.kind == .Vararg {
+        p.set_code(e.info, with_a(with_b(p.code_at(e.info), (n + 1).to_u32()), p.fun.free))
+        p.reserve(1)?
+    }
+}
+
+fn Parser.set_one_return(mut p: Parser, mut e: Expr) {
+    if e.kind == .Call {
+        e.kind = .Fixed
+        e.info = a_of(p.code_at(e.info)).to_i64()
+    } else if e.kind == .Vararg {
+        p.set_code(e.info, with_b(p.code_at(e.info), 2))
+        e.kind = .Free
+    }
+}
+
+/// Makes a variable into the value it has.
+fn Parser.discharge(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    match e.kind {
+        .Local => { e.kind = .Fixed }
+        .Upval => {
+            e.info = p.emit_abc(O_GETUPVAL, 0, e.info.to_u32(), 0)?
+            e.kind = .Free
+        }
+        .Indexed => {
+            p.free_reg(e.key)
+            if !e.in_upval { p.free_reg(e.table) }
+            e.info = p.emit_abc(if e.in_upval { O_GETTABUP } else { O_GETTABLE }, 0, e.table, e.key)?
+            e.kind = .Free
+        }
+        .Vararg | .Call => { p.set_one_return(mut e) }
+        _ => {}
+    }
+}
+
+fn Parser.discharge_to(mut p: Parser, mut e: Expr, reg: u32) -> () fails { SyntaxError } {
+    p.discharge(mut e)?
+    match e.kind {
+        .Nil => { p.load_nil(reg, 1)? }
+        .False | .True => { let _ = p.emit_abc(O_LOADBOOL, reg, if e.kind == .True { 1 } else { 0 }, 0)? }
+        .K => { let _ = p.load_constant(reg, e.info.to_u32())? }
+        .Float | .Int => {
+            let k = p.number_constant(e.number)?
+            let _ = p.load_constant(reg, k)?
+        }
+        .Free => { p.set_code(e.info, with_a(p.code_at(e.info), reg)) }
+        .Fixed => { if reg.to_i64() != e.info { let _ = p.emit_abc(O_MOVE, reg, e.info.to_u32(), 0)? } }
+        _ => { return }
+    }
+    e.info = reg.to_i64()
+    e.kind = .Fixed
+}
+
+fn Parser.discharge_any(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    if e.kind != .Fixed {
+        p.reserve(1)?
+        p.discharge_to(mut e, p.fun.free - 1)?
+    }
+}
+
+fn Parser.need_value(p: Parser, list: i64) -> bool {
+    let j = list
+    while j != NO_JUMP {
+        if op_of(p.code_at(p.control_of(j))) != O_TESTSET { return true }
+        j = p.next_jump(j)
+    }
+    false
+}
+
+/// Puts the value, whichever way the expression ended, in a register.
+fn Parser.to_reg(mut p: Parser, mut e: Expr, reg: u32) -> () fails { SyntaxError } {
+    p.discharge_to(mut e, reg)?
+    if e.kind == .Jump { e.t = p.join(e.t, e.info)? }
+    if e.has_jumps() {
+        let if_false = NO_JUMP
+        let if_true = NO_JUMP
+        if p.need_value(e.t) || p.need_value(e.f) {
+            let over = if e.kind == .Jump { NO_JUMP } else { p.jump()? }
+            let _ = p.label()
+            if_false = p.emit_abc(O_LOADBOOL, reg, 0, 1)?
+            let _ = p.label()
+            if_true = p.emit_abc(O_LOADBOOL, reg, 1, 0)?
+            p.patch_here(over)?
+        }
+        let end = p.label()
+        p.patch_list(e.f, end, reg, if_false)?
+        p.patch_list(e.t, end, reg, if_true)?
+    }
+    e.f = NO_JUMP
+    e.t = NO_JUMP
+    e.info = reg.to_i64()
+    e.kind = .Fixed
+}
+
+fn Parser.to_next_reg(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    p.discharge(mut e)?
+    p.free_expr(e)
+    p.reserve(1)?
+    p.to_reg(mut e, p.fun.free - 1)?
+}
+
+fn Parser.to_any_reg(mut p: Parser, mut e: Expr) -> u32 fails { SyntaxError } {
+    p.discharge(mut e)?
+    if e.kind == .Fixed {
+        if !e.has_jumps() { return e.info.to_u32() }
+        if e.info >= p.fun.active.to_i64() {
+            p.to_reg(mut e, e.info.to_u32())?
+            return e.info.to_u32()
+        }
+    }
+    p.to_next_reg(mut e)?
+    e.info.to_u32()
+}
+
+fn Parser.to_reg_or_upval(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    if e.kind != .Upval || e.has_jumps() { let _ = p.to_any_reg(mut e)? }
+}
+
+fn Parser.to_value(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    if e.has_jumps() { let _ = p.to_any_reg(mut e)? } else { p.discharge(mut e)? }
+}
+
+/// A register or, with `K_BIT`, a constant.
+fn Parser.to_rk(mut p: Parser, mut e: Expr) -> u32 fails { SyntaxError } {
+    p.to_value(mut e)?
+    let k: i64 = match e.kind {
+        .True => p.add_constant(.True, .True)?.to_i64()
+        .False => p.add_constant(.False, .False)?.to_i64()
+        // nil can't be a key, so something else stands for it
+        .Nil => p.add_constant(.Table(0), .Nil)?.to_i64()
+        .Int | .Float => p.number_constant(e.number)?.to_i64()
+        .K => e.info
+        _ => -1
+    }
+    if k >= 0 {
+        e.kind = .K
+        e.info = k
+        if k < 256 { return k.to_u32() | K_BIT }
+    }
+    p.to_any_reg(mut e)?
+}
+
+fn Parser.store(mut p: Parser, to: Expr, mut e: Expr) -> () fails { SyntaxError } {
+    if to.kind == .Local {
+        p.free_expr(e)
+        p.to_reg(mut e, to.info.to_u32())?
+        return
+    }
+    if to.kind == .Upval {
+        let r = p.to_any_reg(mut e)?
+        let _ = p.emit_abc(O_SETUPVAL, r, to.info.to_u32(), 0)?
+    } else {
+        let v = p.to_rk(mut e)?
+        let _ = p.emit_abc(if to.in_upval { O_SETTABUP } else { O_SETTABLE }, to.table, to.key, v)?
+    }
+    p.free_expr(e)
+}
+
+fn Parser.to_self(mut p: Parser, mut e: Expr, mut key: Expr) -> () fails { SyntaxError } {
+    let object = p.to_any_reg(mut e)?
+    p.free_expr(e)
+    let to = p.fun.free
+    e.info = to.to_i64()
+    e.kind = .Fixed
+    p.reserve(2)?
+    let k = p.to_rk(mut key)?
+    let _ = p.emit_abc(O_SELF, to, object, k)?
+    p.free_expr(key)
+}
+
+fn Parser.negate(mut p: Parser, e: Expr) {
+    let at = p.control_of(e.info)
+    p.set_code(at, with_a(p.code_at(at), 1 - a_of(p.code_at(at))))
+}
+
+fn Parser.jump_if(mut p: Parser, mut e: Expr, cond: bool) -> i64 fails { SyntaxError } {
+    if e.kind == .Free {
+        let i = p.code_at(e.info)
+        if op_of(i) == O_NOT {
+            p.fun.proto.code.truncate(p.fun.proto.code.len() - 1)
+            p.fun.proto.lines.truncate(p.fun.proto.lines.len() - 1)
+            return p.cond_jump(O_TEST, b_of(i), 0, if cond { 0 } else { 1 })?
+        }
+    }
+    p.discharge_any(mut e)?
+    p.free_expr(e)
+    p.cond_jump(O_TESTSET, NO_REG, e.info.to_u32(), if cond { 1 } else { 0 })?
+}
+
+fn Parser.go_if_true(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    p.discharge(mut e)?
+    let j = match e.kind {
+        .Jump => { p.negate(e); e.info }
+        .K | .Float | .Int | .True => NO_JUMP
+        _ => p.jump_if(mut e, false)?
+    }
+    e.f = p.join(e.f, j)?
+    p.patch_here(e.t)?
+    e.t = NO_JUMP
+}
+
+fn Parser.go_if_false(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    p.discharge(mut e)?
+    let j = match e.kind {
+        .Jump => e.info
+        .Nil | .False => NO_JUMP
+        _ => p.jump_if(mut e, true)?
+    }
+    e.t = p.join(e.t, j)?
+    p.patch_here(e.f)?
+    e.f = NO_JUMP
+}
+
+fn Parser.code_not(mut p: Parser, mut e: Expr) -> () fails { SyntaxError } {
+    p.discharge(mut e)?
+    match e.kind {
+        .Nil | .False => { e.kind = .True }
+        .K | .Float | .Int | .True => { e.kind = .False }
+        .Jump => { p.negate(e) }
+        _ => {
+            p.discharge_any(mut e)?
+            p.free_expr(e)
+            e.info = p.emit_abc(O_NOT, 0, e.info.to_u32(), 0)?
+            e.kind = .Free
+        }
+    }
+    let was = e.f
+    e.f = e.t
+    e.t = was
+    p.drop_values(e.f)
+    p.drop_values(e.t)
+}
+
+fn Parser.index(mut p: Parser, mut t: Expr, mut key: Expr) -> () fails { SyntaxError } {
+    t.table = t.info.to_u32()
+    t.key = p.to_rk(mut key)?
+    t.in_upval = t.kind == .Upval
+    t.kind = .Indexed
+}
+
+/// Computes an operation on two constants now, unless it could raise an error or its result can't be a constant.
+fn Parser.fold(mut p: Parser, op: u32, mut a: Expr, b: Expr) -> bool needs { C } {
+    if !a.is_number() || !b.is_number() { return false }
+    if op == B_DIV || op == B_IDIV || op == B_MOD { if number_of(b.number) == 0.0 { return false } }
+    match arithmetic(op, a.number, b.number) {
+        .Some(.Int(i)) => { a.kind = .Int; a.number = .Int(i) }
+        .Some(.Float(f)) => {
+            if f != f || f == 0.0 { return false }
+            a.kind = .Float
+            a.number = .Float(f)
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn number_of(v: Value) -> f64 { match v { .Int(i) => i.to_f64(), .Float(f) => f, _ => 0.0 } }
+
+fn Parser.code_binary(mut p: Parser, op: u32, mut a: Expr, mut b: Expr, line: i64) -> () fails { SyntaxError } {
+    let y = p.to_rk(mut b)?
+    let x = p.to_rk(mut a)?
+    p.free_exprs(a, b)
+    a.info = p.emit_abc(op, 0, x, y)?
+    a.kind = .Free
+    p.fix_line(line)
+}
+
+/// `-`, `~`, `not` and `#`, as numbers 0 to 3.
+fn Parser.prefix(mut p: Parser, op: u32, mut e: Expr, line: i64) -> () needs { C } fails { SyntaxError } {
+    if op == 2 { p.code_not(mut e)?; return }
+    if op < 2 && p.fold(if op == 0 { A_UNM } else { A_BNOT }, mut e, Expr { kind: .Int, number: .Int(0) }) { return }
+    let r = p.to_any_reg(mut e)?
+    p.free_expr(e)
+    e.info = p.emit_abc(O_UNM + op, 0, r, 0)?
+    e.kind = .Free
+    p.fix_line(line)
+}
+
+/// Prepares the left operand before the right one is read.
+fn Parser.infix(mut p: Parser, op: u32, mut e: Expr) -> () fails { SyntaxError } {
+    if op == B_AND { p.go_if_true(mut e)? }
+    else if op == B_OR { p.go_if_false(mut e)? }
+    else if op == B_CONCAT { p.to_next_reg(mut e)? }
+    else if op > B_SHR || !e.is_number() { let _ = p.to_rk(mut e)? }
+}
+
+fn Parser.postfix(mut p: Parser, op: u32, mut a: Expr, mut b: Expr, line: i64) -> () needs { C } fails { SyntaxError } {
+    if op == B_AND {
+        p.discharge(mut b)?
+        b.f = p.join(b.f, a.f)?
+        a = b
+    } else if op == B_OR {
+        p.discharge(mut b)?
+        b.t = p.join(b.t, a.t)?
+        a = b
+    } else if op == B_CONCAT {
+        p.to_value(mut b)?
+        if b.kind == .Free && op_of(p.code_at(b.info)) == O_CONCAT {
+            p.free_expr(a)
+            p.set_code(b.info, with_b(p.code_at(b.info), a.info.to_u32()))
+            a.kind = .Free
+            a.info = b.info
+        } else {
+            p.to_next_reg(mut b)?
+            p.code_binary(O_CONCAT, mut a, mut b, line)?
+        }
+    } else if op <= B_SHR {
+        if !p.fold(op, mut a, b) { p.code_binary(op + O_ADD, mut a, mut b, line)? }
+    } else {
+        let x = if a.kind == .K { a.info.to_u32() | K_BIT } else { a.info.to_u32() }
+        let y = p.to_rk(mut b)?
+        p.free_exprs(a, b)
+        a.info = if op == B_NE { p.cond_jump(O_EQ, 0, x, y)? }
+            else if op > B_NE { p.cond_jump(op - B_NE + O_EQ, 1, y, x)? }
+            else { p.cond_jump(op - B_EQ + O_EQ, 1, x, y)? }
+        a.kind = .Jump
+    }
+}
+
+/// Stores the last `n` values of a list in the table at `base`; `total` counts all so far.
+fn Parser.set_list(mut p: Parser, base: u32, total: u32, n: i64) -> () fails { SyntaxError } {
+    let c = (total - 1) / 50 + 1
+    let b = if n == MANY { 0 } else { n.to_u32() }
+    if c <= 511 { let _ = p.emit_abc(O_SETLIST, base, b, c)? } else {
+        let _ = p.emit_abc(O_SETLIST, base, b, 0)?
+        let _ = p.emit(O_EXTRAARG | c << 6)?
+    }
+    p.fun.free = base + 1
+}

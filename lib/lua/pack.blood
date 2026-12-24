@@ -1,0 +1,227 @@
+/// `string.pack`, `string.packsize` and `string.unpack`.
+namespace lua
+
+@derive(Copy, Eq)
+enum PackKind { Signed, Unsigned, Float, Bytes, Counted, Ended, Pad, Align, Nothing }
+
+/// Goes through a format.
+struct Packing {
+    form: Vec<u8>
+    at: u64 = 0
+    big: bool = false
+    most: u64 = 1
+    size: u64 = 0
+    /// The bytes to skip before the next value.
+    skip: u64 = 0
+}
+
+fn State.packing(mut l: State, c: Call) -> Packing fails { Raise } {
+    let b = l.strings.get(l.check_string(c, 1)?)
+    Packing { form: b[0..std.bytes.find_byte(b, 0, b.len, 0)].to_vec() }
+}
+
+fn Packing.number(mut p: Packing) -> Option<u64> {
+    if p.at >= p.form.len() || !is_digit(p.form[p.at]) { return .None }
+    let n: u64 = 0
+    loop {
+        n = n * 10 + (p.form[p.at] - '0').to_u64()
+        p.at += 1
+        if p.at >= p.form.len() || !is_digit(p.form[p.at]) || n > (0x7FFFFFFF - 9) / 10 { return .Some(n) }
+    }
+}
+
+fn State.pack_limit(mut l: State, mut p: Packing, other: u64) -> u64 fails { Raise } {
+    let n = p.number() ?? other
+    if n > 16 || n == 0 { l.complain("integral size ($n) out of limits [1,16]")? }
+    n
+}
+
+fn State.pack_option(mut l: State, mut p: Packing) -> PackKind fails { Raise } {
+    let o = p.form[p.at]
+    p.at += 1
+    p.size = 0
+    match o {
+        'b' | 'B' => { p.size = 1 }
+        'h' | 'H' => { p.size = 2 }
+        'l' | 'L' | 'j' | 'J' | 'T' | 'd' | 'n' => { p.size = 8 }
+        'f' => { p.size = 4 }
+        'i' | 'I' => { p.size = l.pack_limit(mut p, 4)? }
+        's' => { p.size = l.pack_limit(mut p, 8)? }
+        'c' => { p.size = p.number() ?? { l.complain("missing size for format option 'c'")?; 0 } }
+        'x' => { p.size = 1 }
+        '<' | '=' => { p.big = false }
+        '>' => { p.big = true }
+        '!' => { p.most = l.pack_limit(mut p, 8)? }
+        'z' | 'X' | ' ' => {}
+        _ => {
+            let m: Vec<u8> = []
+            m.push_bytes("invalid format option '")
+            m.push(o)
+            m.push(39)
+            l.complain(m)?
+        }
+    }
+    match o {
+        'b' | 'h' | 'l' | 'j' | 'i' => .Signed
+        'B' | 'H' | 'L' | 'J' | 'T' | 'I' => .Unsigned
+        'f' | 'd' | 'n' => .Float
+        's' => .Counted
+        'c' => .Bytes
+        'z' => .Ended
+        'x' => .Pad
+        'X' => .Align
+        _ => .Nothing
+    }
+}
+
+/// The next thing in the format, when `total` bytes came before it.
+fn State.pack_next(mut l: State, mut p: Packing, total: u64) -> PackKind fails { Raise } {
+    let o = l.pack_option(mut p)?
+    let align = p.size
+    if o == .Align {
+        let good: bool = false
+        if p.at < p.form.len() {
+            let next = l.pack_option(mut p)?
+            align = p.size
+            good = next != .Bytes && align != 0
+        }
+        if !good { l.bad_argument(1, "invalid next option for option 'X'")? }
+        p.size = 0
+    }
+    p.skip = 0
+    if align > 1 && o != .Bytes && o != .Nothing {
+        if align > p.most { align = p.most }
+        if align & align - 1 != 0 { l.bad_argument(1, "format asks for alignment not power of 2")? }
+        p.skip = align - (total & align - 1) & align - 1
+    }
+    o
+}
+
+@overflow(wrap)
+fn push_packed(mut out: Vec<u8>, n: u64, size: u64, big: bool, fill: u8) {
+    for i in 0..size {
+        let j = if big { size - 1 - i } else { i }
+        out.push(if j < 8 { (n >> j * 8).to_u8() } else { fill })
+    }
+}
+
+fn State.pack_values(mut l: State, c: Call) -> u64 fails { Raise } {
+    let p = l.packing(c)?
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    let total: u64 = 0
+    while p.at < p.form.len() {
+        let o = l.pack_next(mut p, total)?
+        total += p.skip + p.size
+        for _ in 0..p.skip { out.push(0) }
+        i += 1
+        match o {
+            .Signed | .Unsigned => {
+                let n = l.check_int(c, i)?
+                if p.size < 8 {
+                    let bits = (p.size * 8).to_i64()
+                    if o == .Signed { if n < 0 - (1i64 << bits - 1) || n >= 1i64 << bits - 1 { l.bad_argument(i, "integer overflow")? } }
+                    else if n < 0 || n >= 1i64 << bits { l.bad_argument(i, "unsigned overflow")? }
+                }
+                push_packed(mut out, n.to_u64(), p.size, p.big, if o == .Signed && n < 0 { 255 } else { 0 })
+            }
+            .Float => {
+                let f = l.check_float(c, i)?
+                push_packed(mut out, if p.size == 4 { f.to_f32().to_bits().to_u64() } else { f.to_bits() }, p.size, p.big, 0)
+            }
+            .Bytes => {
+                let b = l.strings.get(l.check_string(c, i)?)
+                if b.len > p.size { l.bad_argument(i, "string longer than given size")? }
+                out.push_bytes(l.text(l.arg(c, i)))
+                for _ in l.text(l.arg(c, i)).len..p.size { out.push(0) }
+            }
+            .Counted => {
+                let n = l.strings.len(l.check_string(c, i)?)
+                if p.size < 8 && n >= 1u64 << p.size * 8 { l.bad_argument(i, "string length does not fit in given size")? }
+                push_packed(mut out, n, p.size, p.big, 0)
+                out.push_bytes(l.text(l.arg(c, i)))
+                total += n
+            }
+            .Ended => {
+                let n = l.strings.len(l.check_string(c, i)?)
+                if std.bytes.find_byte(l.text(l.arg(c, i)), 0, n, 0) < n { l.bad_argument(i, "string contains zeros")? }
+                out.push_bytes(l.text(l.arg(c, i)))
+                out.push(0)
+                total += n + 1
+            }
+            .Pad => { out.push(0); i -= 1 }
+            _ => { i -= 1 }
+        }
+    }
+    l.give_made(c, move out)
+}
+
+fn State.packed_size(mut l: State, c: Call) -> u64 fails { Raise } {
+    let p = l.packing(c)?
+    let total: u64 = 0
+    while p.at < p.form.len() {
+        let o = l.pack_next(mut p, total)?
+        let n = p.skip + p.size
+        if total + n > 0x7FFFFFFF { l.bad_argument(1, "format result too large")? }
+        total += n
+        if o is .Counted | .Ended { l.bad_argument(1, "variable-length format")? }
+    }
+    l.give(c, .Int(total.to_i64()))
+}
+
+/// The integer of `size` bytes at a place.
+@overflow(wrap)
+fn State.unpack_int(mut l: State, b: Vec<u8>, at: u64, size: u64, big: bool, signed: bool) -> i64 fails { Raise } {
+    let n: u64 = 0
+    for i in 0..std.num.min(size, 8) { n |= b[at + if big { size - 1 - i } else { i }].to_u64() << i * 8 }
+    if size < 8 {
+        if signed { let top: u64 = 1 << size * 8 - 1; n = (n ^ top) - top }
+        return n.to_i64()
+    }
+    let fill: u8 = if signed && n.to_i64() < 0 { 255 } else { 0 }
+    for i in 8..size { if b[at + if big { size - 1 - i } else { i }] != fill { l.complain("$size-byte integer does not fit into Lua Integer")? } }
+    n.to_i64()
+}
+
+fn State.unpack_values(mut l: State, c: Call) -> u64 fails { Raise } {
+    let p = l.packing(c)?
+    let s = l.check_string(c, 2)?
+    let b = l.strings.get(s).to_vec()
+    let start = from_end(l.opt_int(c, 3, 1)?, b.len())
+    // a place before the first byte wraps around, and is too far then
+    if start < 1 || start.to_u64() - 1 > b.len() { l.bad_argument(3, "initial position out of string")? }
+    let at = start.to_u64() - 1
+    let found: Vec<Value> = []
+    while p.at < p.form.len() {
+        let o = l.pack_next(mut p, at)?
+        if p.skip + p.size > b.len() - at { l.bad_argument(2, "data string too short")? }
+        at += p.skip
+        match o {
+            .Signed | .Unsigned => found.push(.Int(l.unpack_int(b, at, p.size, p.big, o == .Signed)?))
+            .Float => {
+                let n = l.unpack_int(b, at, p.size, p.big, false)?.to_u64()
+                found.push(.Float(if p.size == 4 { std.f32.from_bits(n.to_u32()).to_f64() } else { std.f64.from_bits(n) }))
+            }
+            .Bytes => { let v = l.text_value(b[at..at + p.size]); found.push(v) }
+            .Counted => {
+                let n = l.unpack_int(b, at, p.size, p.big, false)?.to_u64()
+                if n > b.len() - at - p.size { l.bad_argument(2, "data string too short")? }
+                let v = l.text_value(b[at + p.size..at + p.size + n])
+                found.push(v)
+                at += n
+            }
+            .Ended => {
+                let end = std.bytes.find_byte(b, at, b.len(), 0)
+                let v = l.text_value(b[at..end])
+                found.push(v)
+                at = end + 1
+            }
+            _ => {}
+        }
+        at += p.size
+    }
+    l.want_room(c, found.len() + 1, "too many results")?
+    for i in 0..found.len() { l.stack[c.func + i] = found[i] }
+    l.stack[c.func + found.len()] = .Int(at.to_i64() + 1)
+    found.len() + 1
+}

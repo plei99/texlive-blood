@@ -1,0 +1,7 @@
+print(package.path) print(package.cpath)
+print(pcall(require,"nope.x"))
+local names={} for k in pairs(debug) do names[#names+1]=k end table.sort(names) print(table.concat(names," "))
+print(#arg, arg[0]) print(os.selfdir)
+local t=debug.getinfo(1) for _,k in ipairs{"source","short_src","what","currentline","linedefined","lastlinedefined","nups","nparams","isvararg","istailcall","name","namewhat"} do io.write(k,"=",tostring(t[k])," ") end print()
+print(debug.getinfo(print).what, debug.getinfo(print).short_src,debug.getinfo(print).nups, debug.getinfo(tonumber).nups)
+print(pcall(debug.getinfo,1,"X"))

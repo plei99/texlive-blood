@@ -4,7 +4,7 @@
 usage: wide.py [-n MAX] [-j JOBS] [PROGRAM...]
 Fewer kinds of cases than the suites of run.py, but on hundreds of real files. Files that make the reference
 crash are counted apart, the first differences of each program are named."""
-import concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
+import concurrent.futures as cf, os, random, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, 'texlive-release/bin')
@@ -52,6 +52,7 @@ RUNS = {
     'mpost': ('mp', ['-interaction=nonstopmode F', '-interaction=nonstopmode -s prologues=3 F']),
     'pmpost': ('mp', ['-interaction=nonstopmode F']),
     'upmpost': ('mp', ['-interaction=nonstopmode -s prologues=3 F']),
+    'texluac': ('lua', ['-o O F', '-s -o O F', '-l -l -p F']),
     'pk2bm': ('pk', ['-c 65 F', '-b -c 65 F', '-h -c 97 F', '-W80 -H80 -c 65 F']),
 }
 
@@ -111,6 +112,7 @@ def prepare(d, needed=None):
     if 'img' in want: k['img'] = k['eps'] + find('.pbm', '.ppm')
     if 'mf' in want: k['mf'] = find('.mf')
     if 'mp' in want: k['mp'] = find('.mp')
+    if 'lua' in want: k['lua'] = find('.lua')
     if 'tfm' in want: k['tfm'] = find('.tfm')
     if want & {'dvi', 'dt', 'ps'}: k['dvi'] = dvis()
     if 'xdv' in want: k['xdv'] = dvis('.dvi') + dvis('.xdv') + native(d, find('.otf', '.ttf', '.ttc', '.pfb', '.dfont')[::7])
@@ -146,7 +148,8 @@ def one(exe, args, src):
         bdir = os.path.dirname(exe).encode()
         try:
             p = subprocess.run([exe] + a, cwd=w, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-            r = [p.returncode, p.stdout, p.stderr.replace(bdir, b'BIN')]
+            out = re.sub(rb'0x[0-9a-f]+', b'0x', p.stdout) if exe.endswith('texluac') else p.stdout     # addresses
+            r = [p.returncode, out, p.stderr.replace(bdir, b'BIN')]
         except subprocess.TimeoutExpired:
             r = ['timeout', b'', b'']
         for f in sorted(os.listdir(w)):

@@ -1,0 +1,564 @@
+/// Calls, returns, errors and coroutines. None of them nests the machine itself: `pcall`, coroutines and metamethods
+/// are frames like others, and only native code that calls back runs the machine again.
+namespace lua
+
+/// The stack may not grow longer than this, except a little for error handlers.
+const STACK_LIMIT: u64 = 1000000
+const STACK_EXTRA: u64 = 1000
+/// So many nested calls of C functions PUC Lua allows.
+const DEPTH_LIMIT: u32 = 200
+
+/// The arguments of a native function: `count` of them, in the registers after `func`.
+@derive(Copy)
+pub struct Call { pub func: u64, pub count: u64 }
+
+/// Makes sure that registers up to `n` exist.
+@inline(always)
+fn State.need(mut l: State, n: u64) { if n + 256 > l.stack.len() { widen(mut l.stack, n + 256, .Nil) } }
+
+/// Raises an error if the stack would be longer than allowed.
+fn State.check_stack(mut l: State, end: u64) -> () fails { Raise } {
+    if end > STACK_LIMIT {
+        if !l.overflown {
+            l.overflown = true
+            l.trouble("stack overflow")?
+        }
+        if end > STACK_LIMIT + STACK_EXTRA { l.fail_handling()? }
+    }
+    l.need(end)
+}
+
+/// Gives up on an error that its handlers can't handle.
+fn State.fail_handling(mut l: State) -> () fails { Raise } {
+    l.error = l.text_value("error in error handling")
+    l.handled = true
+    fail Raise { }
+}
+
+/// Counts a call that PUC Lua makes from C code.
+fn State.go_deeper(mut l: State) -> () fails { Raise } {
+    l.depth += 1
+    if l.depth >= DEPTH_LIMIT {
+        if l.depth == DEPTH_LIMIT { l.trouble("C stack overflow")? }
+        if l.depth >= DEPTH_LIMIT + DEPTH_LIMIT / 8 { l.fail_handling()? }
+    }
+}
+
+/// Calls what is in register `slot` with the `n` arguments after it.
+@inline(never)
+fn State.begin(mut l: State, slot: u64, n: u64, want: i32, after: After, extra: u32) -> Exit needs { C } fails { Raise } {
+    let count = n
+    let depth = l.depth
+    if after != .Values { l.go_deeper()? }
+    loop {
+        match l.stack[slot] {
+            .Func(id) => {
+                let native = l.closures[id.to_u64()].native
+                if l.closures[id.to_u64()].proto == NONE { return l.begin_native(native, id, slot, count, want, after, extra, depth)? }
+                l.enter(id, slot, count, want, after, extra)?
+                l.frames[l.frames.len() - 1].depth = depth
+                return .Go
+            }
+            .Native(id) => { return l.begin_native(id, NONE, slot, count, want, after, extra, depth)? }
+            v => {
+                let m = l.metamethod(v, E_CALL)
+                if !(m is .Func(_) | .Native(_)) { l.type_error(v, "call", slot)? }
+                l.need(slot + count + 2)
+                l.stack.copy_within(slot + 1, slot, count + 1)
+                l.stack[slot] = m
+                count += 1
+            }
+        }
+    }
+}
+
+/// Pushes a frame for a Lua function.
+fn State.enter(mut l: State, id: u32, slot: u64, n: u64, want: i32, after: After, extra: u32) -> () needs { C } fails { Raise } {
+    let c = id.to_u64()
+    if l.closures[c].entry == NONE {
+        let p = l.closures[c].proto
+        if l.protos[p.to_u64()].ready.entry == NONE { l.lower(p) }
+        l.closures[c].entry = l.protos[p.to_u64()].ready.entry
+        l.closures[c].constants = l.protos[p.to_u64()].ready.constants
+        l.closures[c].size = l.protos[p.to_u64()].ready.size
+    }
+    let g = l.closures[c]
+    let params = g.params.to_u64()
+    let base = slot + 1
+    if g.vararg {
+        base = slot + 1 + n
+        l.check_stack(base + g.size.to_u64())?
+        for i in 0..params {
+            l.stack[base + i] = if i < n { l.stack[slot + 1 + i] } else { .Nil }
+            if i < n { l.stack[slot + 1 + i] = .Nil }
+        }
+    } else {
+        l.check_stack(base + g.size.to_u64())?
+        for i in n..params { l.stack[base + i] = .Nil }
+    }
+    l.frames.push(Frame {
+        kind: .Lua, after, func: slot.to_u32(), base: base.to_u32(), top: base.to_u32() + g.size, pc: g.entry, closure: id, want, extra
+    })
+}
+
+fn State.begin_native(mut l: State, id: u32, closure: u32, slot: u64, n: u64, want: i32, after: After, extra: u32, depth: u32) -> Exit needs { C } fails { Raise } {
+    if id < FIRST_FLOW {
+        let given = l.native(id, slot, n)?
+        if given != DEFER {
+            l.depth = depth
+            return l.deliver(slot, given, slot, want, after, extra)?
+        }
+    }
+    l.check_stack(slot + n + 1)?
+    let f = Frame { kind: .Native, after, func: slot.to_u32(), base: slot.to_u32() + 1, top: (slot + n + 1).to_u32(), pc: id, closure, want, extra, depth }
+    if id < FIRST_FLOW || id >= HOST {
+        l.frames.push(f)
+        return .Native
+    }
+    if id == N_PCALL {
+        if n == 0 { l.framed_error(f, "bad argument #1 to 'pcall' (value expected)")? }
+        f.kind = .Protect
+        l.frames.push(f)
+        return l.begin(slot + 1, n - 1, -1, .Protected, 0)?
+    }
+    if id == N_XPCALL {
+        if !(l.stack[slot + 2] is .Func(_) | .Native(_)) || n < 2 {
+            l.frames.push(f)
+            l.want_type(Call { func: slot, count: n }, 2, "function")?
+        }
+        f.kind = .ProtectWith
+        f.extra = (slot + 1).to_u32()
+        // the handler and the function change places; `extra` of the frame's own `after` is kept in `pc`
+        f.pc = extra
+        let handler = l.stack[slot + 2]
+        l.stack[slot + 2] = l.stack[slot + 1]
+        l.stack[slot + 1] = handler
+        l.frames.push(f)
+        return l.begin(slot + 2, n - 2, -1, .Protected, 0)?
+    }
+    if id == N_DOFILE {
+        l.unframed = true
+        l.running = l.stack[slot]
+        let main: Value = .Nil
+        let good: bool = true
+        main = l.load_for_dofile(Call { func: slot, count: n }) catch { Raise { } => { good = false; .Nil } }
+        l.unframed = false
+        l.frames.push(f)
+        if !good { fail Raise { } }
+        l.stack[slot + 1] = main
+        return l.begin(slot + 1, 0, -1, .Through, 0)?
+    }
+    if id == N_YIELD { return l.yield_values(f, n)? }
+    let co: u32 = if id == N_RESUME {
+        if l.stack[slot + 1] is .Thread(t) && n > 0 { t } else {
+            l.frames.push(f)
+            l.bad_argument(1, "thread expected")?
+            0
+        }
+    } else if l.upvalue(slot, 0) is .Thread(t) { t } else { 0 }
+    f.kind = if id == N_RESUME { .Resume } else { .Wrap }
+    l.resume(co, f, n)?
+}
+
+/// Raises an error in a native function that has to appear in tracebacks.
+fn State.framed_error(mut l: State, f: Frame, message: [u8]) -> () fails { Raise } {
+    l.frames.push(f)
+    l.complain(message)?
+}
+
+/// Runs one of the library's functions that never call back; gives the number of its results, which begin at `slot`.
+@inline(never)
+fn State.native(mut l: State, id: u32, slot: u64, n: u64) -> u64 needs { C } fails { Raise } {
+    l.unframed = true
+    l.running = l.stack[slot]
+    l.need(slot + n + 8)
+    let given: u64 = 0
+    let good: bool = true
+    given = l.library_function(id, Call { func: slot, count: n }) catch { Raise { } => { good = false; 0 } }
+    l.unframed = false
+    if !good {
+        // tracebacks show it
+        l.frames.push(Frame { kind: .Native, func: slot.to_u32(), base: slot.to_u32() + 1, top: (slot + n + 1).to_u32(), pc: id, closure: if l.stack[slot] is .Func(c) { c } else { NONE }, want: 0, depth: l.depth })
+        fail Raise { }
+    }
+    given
+}
+
+/// Brings `given` results from `slot` on to the number wanted.
+@inline(always)
+fn State.settle(mut l: State, slot: u64, given: u64, want: i64) {
+    if want < 0 { l.top = slot + given } else { for i in given..want.to_u64() { l.stack[slot + i] = .Nil } }
+}
+
+/// Ends the function on top; its `n` results are at `src`.
+@inline(never)
+fn State.finish(mut l: State, src: u64, n: u64) -> Exit needs { C } fails { Raise } {
+    let last = l.frames.len() - 1
+    let f = l.frames[last]
+    l.frames.truncate(last)
+    if f.after != .Values { l.depth = f.depth }
+    l.deliver(src, n, f.func.to_u64(), f.want, f.after, f.extra)?
+}
+
+/// Does with the results of a call what its caller wants.
+fn State.deliver(mut l: State, from: u64, count: u64, to: u64, want_of: i32, after_of: After, extra_of: u32) -> Exit needs { C } fails { Raise } {
+    let src = from
+    let n = count
+    let func = to
+    let want = want_of
+    let after = after_of
+    let extra = extra_of
+    loop {
+        match after {
+            .Values => {
+                if src != func { for i in 0..n { l.stack[func + i] = l.stack[src + i] } }
+                l.settle(func, n, want.to_i64())
+                return .Go
+            }
+            .Register => { l.stack[extra.to_u64()] = if n > 0 { l.stack[src] } else { .Nil }; return .Go }
+            .Test => { l.branch(n > 0 && l.stack[src].truthy()); return .Go }
+            .TestNot => { l.branch(!(n > 0 && l.stack[src].truthy())); return .Go }
+            .Nothing => { return .Go }
+            .Hooked => {
+                l.in_hook = false
+                l.top = extra.to_u64()
+                return .Go
+            }
+            .Final => {
+                l.top = extra.to_u64()
+                return l.finalize_next()?
+            }
+            .Join => {
+                l.stack[extra.to_u64()] = if n > 0 { l.stack[src] } else { .Nil }
+                let f = l.frames[l.frames.len() - 1]
+                let i = l.code[f.pc.to_u64() - 1]
+                l.concat(f.base.to_u64() + field(i, 16), extra.to_u64(), f.base.to_u64() + field(i, 8))?
+                return .Go
+            }
+            .Protected | .Through => {
+                let last = l.frames.len() - 1
+                let f = l.frames[last]
+                l.frames.truncate(last)
+                func = f.func.to_u64()
+                l.need(func + n + 2)
+                if after == .Protected {
+                    if src != func + 1 { l.stack.copy_within(func + 1, src, n) }
+                    l.stack[func] = .True
+                    src = func
+                    n += 1
+                }
+                want = f.want
+                after = f.after
+                extra = if f.kind == .ProtectWith { f.pc } else { f.extra }
+                l.depth = f.depth
+            }
+            .Handled => {
+                l.error = if n > 0 { l.stack[src] } else { .Nil }
+                l.handled = true
+                fail Raise { }
+            }
+            .Host => {
+                if src != func { l.stack.copy_within(func, src, n) }
+                l.settle(func, n, want.to_i64())
+                l.given = n
+                return .Done
+            }
+            .Ended => {
+                l.threads[l.thread.to_u64()].status = .Dead
+                let f = l.hand_over(src, n)
+                func = f.func.to_u64()
+                src = func
+                n = l.given
+                want = f.want
+                after = f.after
+                extra = f.extra
+                l.depth = f.depth
+            }
+        }
+    }
+}
+
+/// A call in place of a return.
+fn State.tail_call(mut l: State, slot: u64, n: u64) -> Exit needs { C } fails { Raise } {
+    let id: u32 = NONE
+    if l.stack[slot] is .Func(c) && l.closures[c.to_u64()].proto != NONE { id = c }
+    // a native function returns here, and the return instruction that follows passes its results on
+    if id == NONE || l.hooked { return l.begin(slot, n, -1, .Values, 0)? }
+    let last = l.frames.len() - 1
+    let f = l.frames[last]
+    let func = f.func.to_u64()
+    l.stack.copy_within(func, slot, n + 1)
+    l.frames.truncate(last)
+    l.enter(id, func, n, f.want, f.after, f.extra)?
+    l.frames[last].depth = f.depth
+    l.frames[last].tail = true
+    .Go
+}
+
+/// Takes the running thread off the machine and puts another on.
+fn State.switch_to(mut l: State, t: u32) {
+    let old = l.thread.to_u64()
+    let new = t.to_u64()
+    std.mem.swap(mut l.stack, mut l.threads[old].stack)
+    std.mem.swap(mut l.frames, mut l.threads[old].frames)
+    l.threads[old].hook = l.hook
+    std.mem.swap(mut l.stack, mut l.threads[new].stack)
+    std.mem.swap(mut l.frames, mut l.threads[new].frames)
+    l.hook = l.threads[new].hook
+    l.thread = t
+}
+
+/// Goes back to the thread that resumed this one, with `n` values from `src`. Gives that thread's waiting frame, already
+/// removed; the values, after a `true` if it is `resume` that waits, are where its function was and `given` counts them.
+fn State.hand_over(mut l: State, src: u64, n: u64) -> Frame {
+    let values: Vec<Value> = l.stack[src..src + n].to_vec()
+    let back = l.threads[l.thread.to_u64()].resumer
+    l.switch_to(back)
+    l.threads[back.to_u64()].status = .Running
+    let last = l.frames.len() - 1
+    let f = l.frames[last]
+    l.frames.truncate(last)
+    let at = f.func.to_u64()
+    l.need(at + n + 2)
+    if f.kind == .Resume { l.stack[at] = .True; at += 1 }
+    for i in 0..n { l.stack[at + i] = values[i] }
+    l.given = at + n - f.func.to_u64()
+    f
+}
+
+fn State.yield_values(mut l: State, frame: Frame, n: u64) -> Exit needs { C } fails { Raise } {
+    let f = frame
+    if l.thread == 0 { l.framed_error(f, "attempt to yield from outside a coroutine")? }
+    if l.in_native_call() { l.framed_error(f, "attempt to yield across a C-call boundary")? }
+    f.kind = .Yield
+    l.frames.push(f)
+    l.threads[l.thread.to_u64()].status = .Suspended
+    let g = l.hand_over(f.func.to_u64() + 1, n)
+    l.depth = g.depth
+    l.deliver(g.func.to_u64(), l.given, g.func.to_u64(), g.want, g.after, g.extra)?
+}
+
+/// Whether native code waits for a function of this thread to return.
+fn State.in_native_call(l: State) -> bool {
+    for f in l.frames { if f.after == .Host { return true } }
+    false
+}
+
+/// Why a thread can't be resumed; empty if it can.
+fn State.resume_problem(l: State, co: u32) -> str {
+    match l.threads[co.to_u64()].status {
+        .Dead => "cannot resume dead coroutine"
+        .Suspended => if l.depth >= DEPTH_LIMIT - 1 { "C stack overflow" } else { "" }
+        _ => "cannot resume non-suspended coroutine"
+    }
+}
+
+/// Resumes a thread for the frame `f`, whose function is `resume` or made by `wrap`.
+fn State.resume(mut l: State, co: u32, frame: Frame, n: u64) -> Exit needs { C } fails { Raise } {
+    let f = frame
+    let first: u64 = f.func.to_u64() + if f.kind == .Resume { 2 } else { 1 }
+    let count = f.func.to_u64() + 1 + n - first
+    let problem = l.resume_problem(co)
+    if !problem.is_empty() {
+        if f.kind == .Wrap {
+            f.kind = .Native
+            l.framed_error(f, problem)?
+        }
+        l.stack[f.func.to_u64()] = .False
+        l.stack[f.func.to_u64() + 1] = l.text_value(problem)
+        l.depth = f.depth
+        return l.deliver(f.func.to_u64(), 2, f.func.to_u64(), f.want, f.after, f.extra)?
+    }
+    let values: Vec<Value> = l.stack[first..first + count].to_vec()
+    l.frames.push(f)
+    l.threads[l.thread.to_u64()].status = .Normal
+    let from = l.thread
+    l.switch_to(co)
+    l.threads[co.to_u64()].status = .Running
+    l.threads[co.to_u64()].resumer = from
+    l.depth += 1
+    if l.frames.is_empty() {
+        l.need(count + 2)
+        for i in 0..count { l.stack[1 + i] = values[i] }
+        l.depth -= 1
+        return l.begin(0, count, -1, .Ended, 0)?
+    }
+    let last = l.frames.len() - 1
+    let y = l.frames[last]
+    l.frames.truncate(last)
+    let at = y.func.to_u64()
+    l.need(at + count + 2)
+    for i in 0..count { l.stack[at + i] = values[i] }
+    l.deliver(at, count, at, y.want, y.after, y.extra)?
+}
+
+/// After an error: runs a handler, or goes on where the error is caught. `None` if nothing above frame `floor` of `thread`
+/// catches it.
+fn State.recover(mut l: State, floor: u64, thread: u32) -> Option<Exit> needs { C } {
+    if l.exit is .Some(_) { return .None }
+    l.in_hook = false
+    loop {
+        let low = if l.thread == thread { floor } else { 0 }
+        let guarded = l.thread == l.guard_thread
+        let i = l.protection()
+        if !l.handled {
+            let j = l.frames.len()
+            while j > (if i == NOWHERE { 0 } else { i + 1 }) {
+                j -= 1
+                if l.frames[j].after == .Final { l.say_finalizing(); break }
+            }
+        }
+        if !l.handled && (i != NOWHERE && l.frames[i].kind == .ProtectWith || i == NOWHERE && guarded && !(l.handler is .Nil)) {
+            let slot = if l.frames.is_empty() { 1 } else { l.frames[l.frames.len() - 1].top.to_u64() }
+            l.need(slot + 2)
+            l.stack[slot] = if i == NOWHERE { l.handler } else { l.stack[l.frames[i].extra.to_u64()] }
+            l.stack[slot + 1] = l.error
+            let failed: bool = false
+            let e = l.begin(slot, 1, 1, .Handled, 0) catch { Raise { } => { failed = true; .Go } }
+            if failed { continue }
+            return .Some(e)
+        }
+        if i != NOWHERE && i >= low {
+            let f = l.frames[i]
+            l.frames.truncate(i)
+            l.handled = false
+            l.overflown = false
+            l.depth = f.depth
+            let at = f.func.to_u64()
+            l.need(at + 2)
+            l.stack[at] = .False
+            l.stack[at + 1] = l.error
+            l.error = .Nil
+            let failed: bool = false
+            let e = l.deliver(at, 2, at, f.want, f.after, if f.kind == .ProtectWith { f.pc } else { f.extra }) catch { Raise { } => { failed = true; .Go } }
+            if failed { continue }
+            return .Some(e)
+        }
+        if l.thread == thread { return .None }
+        // the coroutine dies of it
+        l.threads[l.thread.to_u64()].status = .Dead
+        l.handled = false
+        l.overflown = false
+        let back = l.threads[l.thread.to_u64()].resumer
+        l.switch_to(back)
+        l.threads[back.to_u64()].status = .Running
+        let last = l.frames.len() - 1
+        let f = l.frames[last]
+        l.depth = f.depth
+        if f.kind == .Wrap {
+            // the error goes on here, with the position of the call before a text
+            l.frames[last].kind = .Native
+            if l.error is .Str(s) {
+                let m = l.position(1)
+                m.push_bytes(l.strings.get(s))
+                l.error = l.text_value(m)
+            }
+            continue
+        }
+        l.frames.truncate(last)
+        let at = f.func.to_u64()
+        l.need(at + 2)
+        l.stack[at] = .False
+        l.stack[at + 1] = l.error
+        l.error = .Nil
+        let failed: bool = false
+        let e = l.deliver(at, 2, at, f.want, f.after, f.extra) catch { Raise { } => { failed = true; .Go } }
+        if failed { continue }
+        return .Some(e)
+    }
+}
+
+/// Calls the value in register `slot` with the `n` arguments after it, and brings its results to `want` ones, all if -1;
+/// they begin at `slot`, `State.given` counts them. `call` runs the host's native functions.
+@inline(never)
+pub fn State.invoke(mut l: State, slot: u64, n: u64, want: i32, call: (mut State, u32, Call) -> u64) -> () needs { C } fails { Raise } {
+    let floor = l.frames.len()
+    let thread = l.thread
+    let raised: bool = false
+    let e = l.begin(slot, n, want, .Host, 0) catch { Raise { } => { raised = true; .Go } }
+    loop {
+        if raised {
+            raised = false
+            let next = l.recover(floor, thread)
+            if next is .None {
+                l.frames.truncate(floor)
+                l.unframed = false
+                fail Raise { }
+            }
+            e = next ?? .Done
+        }
+        match e {
+            .Done => { return }
+            .Go => { e = l.step(call) catch { Raise { } => { raised = true; .Go } } }
+            .Native => {
+                let f = l.frames[l.frames.len() - 1]
+                let c = Call { func: f.func.to_u64(), count: (f.top - f.func - 1).to_u64() }
+                l.need(f.top.to_u64() + 16)
+                let given: u64 = if f.pc < HOST {
+                    l.calling_function(f.pc, c, call) catch { Raise { } => { raised = true; 0 } }
+                } else { call(mut l, f.pc, c) }
+                if given == RAISED { raised = true }
+                if !raised { e = l.finish(c.func, given) catch { Raise { } => { raised = true; .Go } } }
+            }
+        }
+    }
+}
+
+/// The nearest `pcall` or `xpcall` in this thread, or `NOWHERE`.
+fn State.protection(l: State) -> u64 {
+    let i = l.frames.len()
+    let low = if l.thread == l.guard_thread { l.guard } else { 0 }
+    while i > low {
+        i -= 1
+        if l.frames[i].kind is .Protect | .ProtectWith { return i }
+    }
+    NOWHERE
+}
+
+/// `invoke` for the host: an error goes to `handler`, a function, or nil for none. False if there was one; its value, or
+/// what the handler made of it, is in `State.error`.
+pub fn State.call_protected(mut l: State, slot: u64, n: u64, want: i32, handler: Value, call: (mut State, u32, Call) -> u64) -> bool needs { C } {
+    let (old, guard, thread, depth) = (l.handler, l.guard, l.guard_thread, l.depth)
+    l.handler = handler
+    l.guard = l.frames.len()
+    l.guard_thread = l.thread
+    let good: bool = true
+    l.invoke(slot, n, want, call) catch { Raise { } => { good = false } }
+    l.handler = old
+    l.guard = guard
+    l.guard_thread = thread
+    if !good {
+        l.depth = depth
+        l.handled = false
+        l.overflown = false
+    }
+    good
+}
+
+/// Lets a native function go on after an error in what it called: gives the error's value.
+fn State.take_error(mut l: State, depth: u32) -> Value {
+    let v = l.error
+    l.error = .Nil
+    l.handled = false
+    l.overflown = false
+    l.depth = depth
+    v
+}
+
+/// Puts a function and its arguments above everything in use, for `call_protected`; gives the register.
+pub fn State.push_call(mut l: State, f: Value, args: [Value]) -> u64 {
+    let at = if l.frames.is_empty() { 1 } else { l.frames[l.frames.len() - 1].top.to_u64() }
+    if l.top > at && !l.frames.is_empty() { at = l.top }
+    l.need(at + args.len + 1)
+    l.stack[at] = f
+    for i in 0..args.len { l.stack[at + 1 + i] = args[i] }
+    at
+}
+
+/// Prints the last error as `texlua` does.
+pub fn State.print_error(mut l: State) needs { C } {
+    let b: Vec<u8> = []
+    if l.error is .Str(_) || is_number(l.error) { l.push_text(mut b, l.error) } else { b.push_bytes("(null)") }
+    b.push(10)
+    l.print_text(b)
+}

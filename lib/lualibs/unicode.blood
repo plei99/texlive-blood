@@ -1,0 +1,631 @@
+/// The module `unicode`: slnunicode, the string library for ASCII, Latin 1, UTF-8 and UTF-8 with combining characters.
+namespace lualibs
+
+/// The functions of the four modules, 16 numbers apart.
+const UNICODE: u32 = 1260
+const UNI_NEXT: u32 = 1324
+/// `gsub`, which calls functions.
+const UNI_GSUB: u32 = 1560
+const UNI_NAMES: str = "byte char dump find format gfind gmatch len lower match rep reverse sub upper"
+
+const ASCII: u32 = 0
+const LATIN: u32 = 1
+const UTF8: u32 = 2
+const GRAPHEME: u32 = 3
+
+fn open_unicode(mut l: lua.State) {
+    let t = l.new_table(0, 4)
+    let mode: u32 = 0
+    for name in ["ascii", "latin1", "utf8", "grapheme"] {
+        let m = l.module(UNICODE + 16 * mode, UNI_NAMES)
+        l.set_name(m, "gsub", .Native(UNI_GSUB + mode))
+        l.set_name(t, name, .Table(m))
+        mode += 1
+    }
+    l.publish("unicode", t)
+}
+
+// ---- Characters
+
+fn char_info(c: u32) -> i32 {
+    if c > 0xFFFF { return 0 }
+    let low: u64 = 0
+    let high: u64 = RUNS.len
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if RUNS[middle] >> 16 <= c { low = middle } else { high = middle }
+    }
+    let run = RUNS[low]
+    KINDS[(if (c - (run >> 16)) & 1 == 0 { run >> 8 & 255 } else { run & 255 }).to_u64()]
+}
+
+fn category(c: u32) -> u32 { (char_info(c) & 31).to_u32() }
+
+/// Whether a character belongs to the one before: categories Mn and Me.
+fn extends(c: u32) -> bool { c >= 0x300 && (category(c) == 6 || category(c) == 7) }
+
+fn continues(b: u8) -> bool { b & 0xC0 == 0x80 }
+
+/// The character at `at`, which moves on. A byte that isn't part of proper UTF-8 stands for itself.
+fn char_at(s: [u8], mut at: u64, end: u64) -> u32 {
+    let first = s[at].to_u32()
+    at += 1
+    if first < 0xC2 || at >= end || !continues(s[at]) { return first }
+    let code = (s[at] & 63).to_u32()
+    if first < 0xE0 { at += 1; return code | (first & 31) << 6 }
+    if at + 1 >= end || !continues(s[at + 1]) { return first }
+    code = code << 6 | (s[at + 1] & 63).to_u32()
+    if first < 0xF0 {
+        code |= (first & 15) << 12
+        if code & 0xF800 == 0 { return first }
+        at += 2
+        return code
+    }
+    if at + 2 >= end || !continues(s[at + 2]) { return first }
+    code = (first & 15) << 18 | code << 6 | (s[at + 2] & 63).to_u32()
+    // upstream has 256 characters past the end of Unicode
+    if code >= 0x110100 || code <= 0xFFFF { return first }
+    at += 3
+    code
+}
+
+/// The character before `at`, which moves back, but not before `start`.
+fn char_before(s: [u8], mut at: u64, start: u64) -> u32 {
+    at -= 1
+    let last = s[at].to_u32()
+    if !continues(s[at]) || at == start { return last }
+    let from = at - 1
+    let code = last & 63
+    let b = s[from].to_u32()
+    if b & 0xE0 == 0xC0 {
+        if b >= 0xC2 { at = from; return code | (b & 31) << 6 }
+    } else if b & 0xC0 == 0x80 && from > start {
+        code |= (b & 63) << 6
+        from -= 1
+        let d = s[from].to_u32()
+        if d & 0xF0 == 0xE0 {
+            code |= (d & 15) << 12
+            if code & 0xF800 != 0 { at = from; return code }
+        } else if d & 0xC0 == 0x80 && from > start {
+            let e = s[from - 1].to_u32()
+            code |= (e & 15) << 18 | (d & 63) << 12
+            if code < 0x110100 && code > 0xFFFF { at = from - 1; return code }
+        }
+    }
+    last
+}
+
+fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()); return }
+    if c < 0x800 { out.push((0xC0 | c >> 6).to_u8()) } else {
+        if c < 0x10000 { out.push((0xE0 | c >> 12).to_u8()) } else {
+            out.push((0xF0 | c >> 18).to_u8())
+            out.push((0x80 | c >> 12 & 63).to_u8())
+        }
+        out.push((0x80 | c >> 6 & 63).to_u8())
+    }
+    out.push((0x80 | c & 63).to_u8())
+}
+
+fn skip_extending(s: [u8], mut at: u64, end: u64) {
+    while at < end {
+        let next = at
+        if !extends(char_at(s, mut next, end)) { return }
+        at = next
+    }
+}
+
+/// Goes over at most `most` characters; gives how many there were.
+fn count_chars(s: [u8], mut at: u64, end: u64, clusters: bool, most: i64) -> i64 {
+    let n: i64 = 0
+    while at < end && n != most {
+        let c = char_at(s, mut at, end)
+        n += 1
+        if clusters && n > 1 && extends(c) { n -= 1 }
+    }
+    if clusters && n == most { skip_extending(s, mut at, end) }
+    n
+}
+
+// ---- Patterns
+
+/// What is wrong with a pattern.
+struct BadPattern { text: str }
+
+const OPEN: i64 = -1
+const PLACE: i64 = -2
+
+/// A match in the making.
+struct Trial { mode: u32, open: u64 = 0, from: [u64; 32] = [0; 32], len: [i64; 32] = [0; 32] }
+
+/// A byte of the pattern; its end is a zero, as a zero is its end.
+@inline(always)
+fn byte_of(p: [u8], i: u64) -> u8 { if i < p.len { p[i] } else { 0 } }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether a character is of the class with this letter.
+fn in_class(c: u32, letter: u8, mode: u32) -> bool {
+    let low = letter | 32
+    let yes: bool = false
+    let set: u32 = 0
+    let ascii = mode == ASCII
+    match low {
+        'a' => { set = 0x3E }
+        'c' => { set = 1 << 15 }
+        'd' | 'x' => {
+            yes = low == 'x' && c >= 64 && c < 128 && (c & 31) >= 1 && (c & 31) <= 6
+            set = 1 << 9
+            ascii = true
+        }
+        'l' => { set = 1 << 2 }
+        'n' => { set = 7 << 9 }
+        'p' => { set = 0x7F << 19 }
+        's' => { yes = c >= 9 && c <= 13; set = 7 << 12 }
+        'u' => { set = 2 }
+        'w' => { set = 0x3E | 7 << 9 }
+        'z' => { yes = c == 0 }
+        _ => { return letter.to_u32() == c }
+    }
+    if !yes { yes = set >> category(c) & 1 != 0 && !(ascii && c & 0x80 != 0) }
+    if letter & 32 != 0 { yes } else { !yes }
+}
+
+/// Where the pattern's item at `p` ends.
+fn item_end(mode: u32, pat: [u8], p: u64) -> u64 fails { BadPattern } {
+    let q = p
+    match byte_of(pat, p) {
+        '%' => {
+            if byte_of(pat, p + 1) == 0 { fail BadPattern { text: "malformed pattern (ends with '%')" } }
+            p + 2
+        }
+        '[' => {
+            loop {
+                let b = byte_of(pat, q)
+                if b == 0 { fail BadPattern { text: "malformed pattern (missing ']')" } }
+                q += 1
+                if b == '%' && byte_of(pat, q) != 0 { q += 1 }
+                if byte_of(pat, q) == ']' { break }
+            }
+            q + 1
+        }
+        _ => {
+            if mode < UTF8 { return p + 1 }
+            let _ = char_at(pat, mut q, pat.len)
+            q
+        }
+    }
+}
+
+/// Matches one item from `p` to `end` at `at`; gives where the text goes on.
+fn item_at(mode: u32, s: [u8], at: u64, pat: [u8], p: u64, end: u64) -> Option<u64> {
+    let next = at
+    let c = if mode < UTF8 { next += 1; s[at].to_u32() } else { char_at(s, mut next, s.len) }
+    let first = byte_of(pat, p)
+    if first == '%' || first == '.' {
+        if first == '%' && !in_class(c, byte_of(pat, p + 1), mode) { return .None }
+        if mode == GRAPHEME { skip_extending(s, mut next, s.len) }
+        return .Some(next)
+    }
+    let q = p
+    if first != '[' {
+        let d = if mode < UTF8 { first.to_u32() } else { char_at(pat, mut q, end) }
+        return if c == d { .Some(next) } else { .None }
+    }
+    let last = end - 1
+    q += 1
+    let not = byte_of(pat, q) == '^'
+    if not { q += 1 }
+    while q < last {
+        if pat[q] == '%' {
+            q += 1
+            if in_class(c, byte_of(pat, q), mode) {
+                if not { return .None }
+                if mode == GRAPHEME { skip_extending(s, mut next, s.len) }
+                return .Some(next)
+            }
+            q += 1
+            continue
+        }
+        let low = if mode < UTF8 { q += 1; pat[q - 1].to_u32() } else { char_at(pat, mut q, last) }
+        if q + 1 >= last || pat[q] != '-' {
+            let own = q
+            if mode == GRAPHEME { skip_extending(pat, mut q, last) }
+            if c != low { continue }
+            if mode == GRAPHEME {
+                let after = next
+                skip_extending(s, mut after, s.len)
+                if !std.slice.eq(s[next..after], pat[own..q]) { continue }
+            }
+            return if not { .None } else { .Some(next) }
+        }
+        q += 1
+        let high = if mode < UTF8 { q += 1; pat[q - 1].to_u32() } else { char_at(pat, mut q, last) }
+        if std.num.min(low, high) <= c && c <= std.num.max(low, high) {
+            if not { return .None }
+            if mode == GRAPHEME { skip_extending(s, mut next, s.len) }
+            return .Some(next)
+        }
+    }
+    if not { .Some(next) } else { .None }
+}
+
+/// Matches the pattern from `p` on at `at`; gives where the match ends.
+fn Trial.run(mut t: Trial, s: [u8], at: u64, pat: [u8], p: u64) -> Option<u64> fails { BadPattern } {
+    let i = at
+    let q = p
+    loop {
+        let b = byte_of(pat, q)
+        if b == 0 { return .Some(i) }
+        if b == '(' {
+            let place = byte_of(pat, q + 1) == ')'
+            if t.open >= 32 { fail BadPattern { text: "too many captures" } }
+            t.from[t.open] = i
+            t.len[t.open] = if place { PLACE } else { OPEN }
+            t.open += 1
+            let r = t.run(s, i, pat, if place { q + 2 } else { q + 1 })?
+            if r is .None { t.open -= 1 }
+            return r
+        }
+        if b == ')' {
+            let k = t.open
+            while k > 0 && t.len[k - 1] != OPEN { k -= 1 }
+            if k == 0 { fail BadPattern { text: "invalid pattern capture" } }
+            t.len[k - 1] = (i - t.from[k - 1]).to_i64()
+            let r = t.run(s, i, pat, q + 1)?
+            if r is .None { t.len[k - 1] = OPEN }
+            return r
+        }
+        if b == '%' {
+            let n = byte_of(pat, q + 1)
+            if n == 'b' {
+                let open = byte_of(pat, q + 2)
+                let close = byte_of(pat, q + 3)
+                if open == 0 || close == 0 { fail BadPattern { text: "unbalanced pattern" } }
+                if i >= s.len || s[i] != open { return .None }
+                let depth: u64 = 1
+                i += 1
+                while i < s.len && depth > 0 {
+                    if s[i] == close { depth -= 1 } else if s[i] == open { depth += 1 }
+                    i += 1
+                }
+                if depth > 0 { return .None }
+                q += 4
+                continue
+            }
+            if is_digit(n) {
+                let k = n.to_u64()
+                if k < '1' || k - '1' >= t.open || t.len[k - '1'] == OPEN { fail BadPattern { text: "invalid capture index" } }
+                let from = t.from[k - '1']
+                let len = t.len[k - '1']
+                if len < 0 || s.len - i < len.to_u64() || !std.slice.eq(s[from..from + len.to_u64()], s[i..i + len.to_u64()]) { return .None }
+                i += len.to_u64()
+                q += 2
+                continue
+            }
+        }
+        if b == '$' && byte_of(pat, q + 1) == 0 { return if i == s.len { .Some(i) } else { .None } }
+        let end = item_end(t.mode, pat, q)?
+        let next: Option<u64> = if i < s.len { item_at(t.mode, s, i, pat, q, end) } else { .None }
+        match byte_of(pat, end) {
+            '?' => {
+                if next is .Some(n) { if t.run(s, n, pat, end + 1)? is .Some(r) { return .Some(r) } }
+                q = end + 1
+            }
+            '-' => {
+                loop {
+                    if t.run(s, i, pat, end + 1)? is .Some(r) { return .Some(r) }
+                    if i >= s.len { return .None }
+                    let .Some(n) = item_at(t.mode, s, i, pat, q, end) else { return .None }
+                    i = n
+                }
+            }
+            '*' | '+' => {
+                let far = i
+                if byte_of(pat, end) == '+' {
+                    let .Some(n) = next else { return .None }
+                    far = n
+                    i = n
+                }
+                while far < s.len { if item_at(t.mode, s, far, pat, q, end) is .Some(n) { far = n } else { break } }
+                loop {
+                    if t.run(s, far, pat, end + 1)? is .Some(r) { return .Some(r) }
+                    if far == i { return .None }
+                    if t.mode < UTF8 { far -= 1 } else {
+                        let c = char_before(s, mut far, i)
+                        while t.mode == GRAPHEME && extends(c) && far > i { c = char_before(s, mut far, i) }
+                    }
+                }
+            }
+            _ => {
+                let .Some(n) = next else { return .None }
+                i = n
+                q = end
+            }
+        }
+    }
+}
+
+/// Capture `i` of a match from `from` to `to`.
+fn capture(mut l: lua.State, t: Trial, i: u64, text: lua.Value, from: u64, to: u64) -> lua.Value fails { lua.Raise } {
+    if i >= t.open {
+        if i > 0 { l.complain("invalid capture index")? }
+        return l.text_part(text, from, to)
+    }
+    if t.len[i] == OPEN { l.complain("unfinished capture")? }
+    if t.len[i] == PLACE { return .Int(t.from[i].to_i64() + 1) }
+    l.text_part(text, t.from[i], t.from[i] + t.len[i].to_u64())
+}
+
+/// All captures; the whole match if there are none and `whole` is wanted.
+fn captures(mut l: lua.State, t: Trial, text: lua.Value, from: u64, to: u64, whole: bool) -> Vec<lua.Value> fails { lua.Raise } {
+    let out: Vec<lua.Value> = []
+    let n = if t.open == 0 && whole { 1 } else { t.open }
+    for i in 0..n { out.push(capture(mut l, t, i, text, from, to)?) }
+    move out
+}
+
+fn give_all(mut l: lua.State, c: lua.Call, v: [lua.Value]) -> u64 {
+    for i in 0..v.len { l.give_at(c, i, v[i]) }
+    v.len
+}
+
+fn up_to_zero(b: [u8]) -> Vec<u8> { b[0..std.bytes.find_byte(b, 0, b.len, 0)].to_vec() }
+
+/// Runs a trial at a place; a bad pattern becomes an error.
+fn tried(mut l: lua.State, mut t: Trial, text: lua.Value, at: u64, pat: [u8], p: u64) -> Option<u64> fails { lua.Raise } {
+    t.open = 0
+    let problem: str = ""
+    let r: Option<u64> = t.run(l.text(text), at, pat, p) catch { BadPattern { text } => { problem = text; .None } }
+    if !problem.is_empty() { l.complain(problem)? }
+    r
+}
+
+/// `find` and `match`.
+fn uni_find(mut l: lua.State, c: lua.Call, mode: u32, find: bool) -> u64 fails { lua.Raise } {
+    let text = l.check_text(c, 1)?
+    let pattern = l.check_text(c, 2)?
+    let size = l.text(text).len
+    let from = l.opt_int(c, 3, 1)?
+    if from < 0 { from += size.to_i64() + 1 }
+    let at = std.num.min(std.num.max(from - 1, 0).to_u64(), size)
+    let pat = up_to_zero(l.text(pattern))
+    let plain = true
+    for b in pat { if std.bytes.find_byte("^$$*+?.([%-", 0, 10, b) < 10 { plain = false } }
+    if find && (plain || l.arg(c, 4).truthy()) {
+        let what = l.text(pattern)
+        let s = l.text(text)
+        while at + what.len <= size {
+            if std.slice.eq(s[at..at + what.len], what) { return l.give_two(c, .Int(at.to_i64() + 1), .Int((at + what.len).to_i64())) }
+            if at + 1 >= size { break }
+            at = std.bytes.find_byte(s, at + 1, size, if what.len > 0 { what[0] } else { 0 })
+        }
+        return l.give(c, .Nil)
+    }
+    let anchor = byte_of(pat, 0) == '^'
+    let t = Trial { mode }
+    loop {
+        if tried(mut l, mut t, text, at, pat, if anchor { 1 } else { 0 })? is .Some(end) {
+            let v: Vec<lua.Value> = if find { [.Int(at.to_i64() + 1), .Int(end.to_i64())] } else { [] }
+            for x in captures(mut l, t, text, at, end, !find)? { v.push(x) }
+            return give_all(mut l, c, v)
+        }
+        let s = l.text(text)
+        let b: u8 = if at < size { s[at] } else { 0 }
+        at += if mode < UTF8 || b < 0x80 || b > 0xF7 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        if at >= size || anchor { return l.give(c, .Nil) }
+    }
+}
+
+fn uni_next(mut l: lua.State, c: lua.Call) -> u64 fails { lua.Raise } {
+    let text = l.upvalue(c.func, 0)
+    let pat = up_to_zero(l.text(l.upvalue(c.func, 1)))
+    let at = (l.to_integer(l.upvalue(c.func, 2)) ?? 0).to_u64()
+    // upstream passes on something else for the mode, which makes it this one always
+    let t = Trial { mode: UTF8 }
+    while at <= l.text(text).len {
+        if tried(mut l, mut t, text, at, pat, 0)? is .Some(end) {
+            l.set_upvalue(c.func, 2, .Int(end.to_i64() + (if end == at { 1 } else { 0 })))
+            let v = captures(mut l, t, text, at, end, true)?
+            return give_all(mut l, c, v)
+        }
+        at += 1
+    }
+    0
+}
+
+/// The replacement text of `gsub` with its `%1`.
+fn push_replacement(mut l: lua.State, mut out: Vec<u8>, t: Trial, new: lua.Value, text: lua.Value, from: u64, to: u64) -> () fails { lua.Raise } {
+    let b = l.text(new).to_vec()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' { out.push(b[i]); i += 1; continue }
+        let n = byte_of(b, i + 1)
+        if n == '0' { out.push_bytes(l.text(text)[from..to]) } else if is_digit(n) {
+            let v = capture(mut l, t, n.to_u64() - '1', text, from, to)?
+            if l.text_or_number(v) is .Some(s) { out.push_bytes(l.text(s)) }
+        } else { out.push(n) }
+        i += 2
+    }
+}
+
+fn uni_gsub(mut l: lua.State, c: lua.Call, mode: u32, call: (mut lua.State, u32, lua.Call) -> u64) -> u64 needs { lua.C } fails { lua.Raise } {
+    let text = l.check_text(c, 1)?
+    let pat = up_to_zero(l.text(l.check_text(c, 2)?))
+    let size = l.text(text).len
+    let most = l.opt_int(c, 4, size.to_i64() + 1)?
+    let p: u64 = if byte_of(pat, 0) == '^' { 1 } else { 0 }
+    let new = l.arg(c, 3)
+    let kind = lua.type_name(new)
+    if kind == "number" { new = l.text_or_number(new) ?? new }
+    let t = Trial { mode }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let n: i64 = 0
+    while n < most {
+        let end = tried(mut l, mut t, text, at, pat, p)?
+        if end is .Some(e) {
+            n += 1
+            if kind == "string" || kind == "number" { push_replacement(mut l, mut out, t, new, text, at, e)? } else {
+                let v: lua.Value = .Nil
+                if kind == "function" {
+                    let args = captures(mut l, t, text, at, e, true)?
+                    v = l.call_value(new, args, call)?
+                } else if kind == "table" { v = l.get_calling(new, capture(mut l, t, 0, text, at, e)?, call)? }
+                else { l.bad_argument(3, "string/function/table expected")? }
+                if !v.truthy() { out.push_bytes(l.text(text)[at..e]) } else if l.text_or_number(v) is .Some(s) { out.push_bytes(l.text(s)) }
+                else { l.complain("invalid replacement value (a ${lua.type_name(v)})")? }
+            }
+        }
+        if end is .Some(e) && e > at { at = e } else if at < size { out.push(l.text(text)[at]); at += 1 } else { break }
+        if p == 1 { break }
+    }
+    out.push_bytes(l.text(text)[at..])
+    let v = l.made_text(move out)
+    l.give_two(c, v, .Int(n))
+}
+
+// ---- The other functions
+
+/// A place counted from the end if it is below 0.
+fn from_end(at: i64, size: i64) -> i64 { if at >= 0 { at } else { size + at + 1 } }
+
+fn unicode_function(mut l: lua.State, id: u32, c: lua.Call) -> u64 fails { lua.Raise } {
+    if id == UNI_NEXT { return uni_next(mut l, c)? }
+    let mode = (id - UNICODE) / 16
+    let wide = mode >= UTF8
+    let clusters = mode == GRAPHEME
+    let f = (id - UNICODE) % 16
+    match f {
+        1 => {
+            let out: Vec<u8> = []
+            for i in 1..c.count + 1 {
+                let n = l.check_int(c, i)?
+                if n < 0 || n >= (if wide { 0x110100 } else { 0x100 }) { l.bad_argument(i, "invalid value")? }
+                if wide { push_char(mut out, n.to_u32()) } else { out.push(n.to_u8()) }
+            }
+            return l.give_text(c, out)
+        }
+        2 => {
+            let v = l.check_function(c, 1)?
+            let .Some(b) = l.dumped(v, false) else { l.complain("unable to dump given function")?; return 0 }
+            return l.give_text(c, b)
+        }
+        3 => { return uni_find(mut l, c, mode, true)? }
+        9 => { return uni_find(mut l, c, mode, false)? }
+        4 => { return uni_format(mut l, c)? }
+        5 => l.complain("'string.gfind' was renamed to 'string.gmatch'")?
+        6 => {
+            let s = l.check_text(c, 1)?
+            let p = l.check_text(c, 2)?
+            let v = l.native_closure(UNI_NEXT, [s, p, .Int(0)])
+            return l.give(c, v)
+        }
+        _ => {}
+    }
+    let v = l.check_text(c, 1)?
+    let s = l.text(v).to_vec()
+    let size = s.len()
+    let at: u64 = 0
+    let out: Vec<u8> = []
+    let count = if wide && (f == 0 || f == 7 || f == 12) { count_chars(s, mut at, size, clusters, -1) } else { size.to_i64() }
+    at = 0
+    match f {
+        0 | 12 => {
+            let from = from_end(if f == 0 { l.opt_int(c, 2, 1)? } else { l.check_int(c, 2)? }, count)
+            let to = from_end(l.opt_int(c, 3, if f == 0 { from } else { -1 })?, count)
+            from = std.num.max(from, 1)
+            to = std.num.min(to, count)
+            if from > to { return if f == 0 { 0 } else { l.give_text(c, "") } }
+            let end = to.to_u64()
+            if wide {
+                if from > 1 { let _ = count_chars(s, mut at, size, clusters, from - 1) }
+                end = at
+                let _ = count_chars(s, mut end, size, clusters, to - from + 1)
+            } else { at = from.to_u64() - 1 }
+            if f == 12 {
+                let r = l.text_part(v, at, end)
+                return l.give(c, r)
+            }
+            let n: u64 = 0
+            while at < end {
+                let x = if wide { char_at(s, mut at, end) } else { at += 1; s[at - 1].to_u32() }
+                l.give_at(c, n, .Int(x.to_i64()))
+                n += 1
+            }
+            return n
+        }
+        7 => { return l.give(c, .Int(count)) }
+        8 | 13 => {
+            while at < size {
+                let x = if wide { char_at(s, mut at, size) } else { at += 1; s[at - 1].to_u32() }
+                let info = char_info(x)
+                if info & (if f == 8 { 0x40 } else { 0x80 }) != 0 && (mode != ASCII || x & 0x80 == 0) {
+                    let by = info >> 22
+                    x = (if f == 8 { x.to_i64() + by.to_i64() } else { x.to_i64() - by.to_i64() }).to_u32()
+                }
+                if wide { push_char(mut out, x) } else { out.push((x & 255).to_u8()) }
+            }
+        }
+        10 => {
+            let n = l.check_int(c, 2)?
+            for _ in 0..n { out.push_bytes(s) }
+        }
+        _ => {
+            at = size
+            while at > 0 {
+                let end = at
+                if wide {
+                    let x = char_before(s, mut at, 0)
+                    while clusters && extends(x) && at > 0 { x = char_before(s, mut at, 0) }
+                } else { at -= 1 }
+                out.push_bytes(s[at..end])
+            }
+        }
+    }
+    l.give_text(c, out)
+}
+
+/// Lua 5.1's `string.format`: arguments and format are made ready for the one of 5.3.
+fn uni_format(mut l: lua.State, c: lua.Call) -> u64 fails { lua.Raise } {
+    let b = l.text(l.check_text(c, 1)?).to_vec()
+    let i: u64 = 0
+    let arg: u64 = 1
+    while i < b.len() {
+        i += 1
+        if b[i - 1] != '%' { continue }
+        if byte_of(b, i) == '%' { i += 1; continue }
+        arg += 1
+        while i < b.len() && (is_digit(b[i]) || std.bytes.find_byte("-+ #.", 0, 5, b[i]) < 5) { i += 1 }
+        if i >= b.len() { break }
+        match b[i] {
+            'c' | 'd' | 'i' | 'o' | 'u' | 'x' | 'X' => {
+                let n = l.check_float(c, arg)?
+                l.put(c.func + arg, .Int(n.to_i64()))
+                if b[i] == 'u' { b[i] = 'd' }
+            }
+            // 5.3's headers don't say any more what this looks for
+            'e' | 'E' | 'f' | 'g' | 'G' => l.bad_argument(1, "double formatting not supported")?
+            's' => {
+                let v = l.check_text(c, arg)?
+                l.put(c.func + arg, v)
+            }
+            'q' => {
+                let s = l.text(l.check_text(c, arg)?).to_vec()
+                let out: Vec<u8> = ['"']
+                for x in s {
+                    if x == '"' || x == '\\' || x == 10 { out.push('\\'); out.push(x) } else if x == 13 { out.push_bytes("\\r") } else if x == 0 { out.push_bytes("\\000") } else { out.push(x) }
+                }
+                out.push('"')
+                let v = l.text_value(out)
+                l.put(c.func + arg, v)
+                b[i] = 's'
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    let v = l.text_value(b)
+    l.put(c.func + 1, v)
+    l.format(c)?
+}

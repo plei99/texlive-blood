@@ -1,0 +1,192 @@
+/// Files with buffers, as C's `FILE`: they are read and written in the same order, and only buffered output that C would
+/// still hold at that moment is held here when another program could look.
+namespace lua
+
+const IS_DIRECTORY: i32 = 21
+const BAD_FILE: i32 = 9
+
+struct File {
+    fd: i32
+    /// The process at the other end, for `io.popen`.
+    pid: i32 = 0
+    /// Its C stream then, which only its end needs.
+    stream: u64 = 0
+    open: bool = true
+    /// Standard input, output or error: not closed.
+    standard: bool = false
+    reads: bool = false
+    writes: bool = false
+    input: Vec<u8> = []
+    at: u64 = 0
+    eof: bool = false
+    out: Vec<u8> = []
+    /// So much of `out` C would have written already.
+    due: u64 = 0
+    /// Write at each end of line, or at once.
+    lines: bool = false
+    direct: bool = false
+}
+
+const FILE_BUFFER: u64 = 65536
+
+/// Opens the libraries that reach outside: `io`, `os` and `package`.
+pub fn State.open_standard(mut l: State) needs { C } {
+    l.files.push(File { fd: 0, standard: true, reads: true })
+    l.files.push(File { fd: 1, standard: true, writes: true, lines: C.isatty(1) == 1 })
+    l.files.push(File { fd: 2, standard: true, writes: true, direct: true })
+    l.open_io()
+    l.open_os()
+    l.open_package()
+}
+
+/// Writes everything to a descriptor.
+fn write_fully(fd: i32, bytes: [u8]) -> i32 needs { C } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let failed: i32 = 0
+        let n = C.write(fd, bytes[at..bytes.len]) catch { std.os.Errno { code } => { failed = code; 0 } }
+        if failed == 4 { continue }
+        if failed != 0 { return failed }
+        at += n.to_u64()
+    }
+    0
+}
+
+/// Writes what is in the buffer; gives the error's number or 0.
+fn File.flush(mut f: File) -> i32 needs { C } {
+    if f.out.is_empty() { return 0 }
+    let e = write_fully(f.fd, f.out)
+    f.out.clear()
+    f.due = 0
+    e
+}
+
+/// Writes what C would have written by now, before something else may look at the files.
+fn State.sync(mut l: State) needs { C } {
+    for i in 0..l.files.len() {
+        let n = l.files[i].due
+        if n == 0 { continue }
+        let _ = write_fully(l.files[i].fd, l.files[i].out[0..n])
+        let left = l.files[i].out[n..l.files[i].out.len()].to_vec()
+        l.files[i].out = move left
+        l.files[i].due = 0
+    }
+}
+
+/// Writes all buffers, at the end of the program.
+pub fn State.flush_all(mut l: State) needs { C } { for i in 0..l.files.len() { if l.files[i].open { let _ = l.files[i].flush() } } }
+
+/// Appends to a file; gives the error's number or 0.
+fn State.write_file(mut l: State, i: u64, bytes: [u8]) -> i32 needs { C } {
+    if !l.files[i].writes { return BAD_FILE }
+    if l.files[i].direct {
+        l.sync()
+        return write_fully(l.files[i].fd, bytes)
+    }
+    if l.files[i].at < l.files[i].input.len() {
+        // forget what was read ahead
+        let _ = C.seek(l.files[i].fd, l.files[i].at.to_i64() - l.files[i].input.len().to_i64(), 1) catch { std.os.Errno { .. } => 0 }
+    }
+    l.files[i].input.clear()
+    l.files[i].at = 0
+    l.files[i].out.push_bytes(bytes)
+    if l.files[i].out.len() >= FILE_BUFFER { return l.files[i].flush() }
+    if l.files[i].lines && std.bytes.find_byte(bytes, 0, bytes.len, 10) < bytes.len { return l.files[i].flush() }
+    0
+}
+
+/// Reads on into the buffer; false at the end of the file. An error's number is left in `failed`.
+fn State.fill(mut l: State, i: u64, mut failed: i32) -> bool needs { C } {
+    if !l.files[i].reads { failed = BAD_FILE; return false }
+    if !l.files[i].out.is_empty() { let _ = l.files[i].flush() }
+    if l.files[i].standard || l.files[i].pid != 0 {
+        l.sync()
+        if l.files[1].lines { let _ = l.files[1].flush() }
+    }
+    let f = l.files[i].at
+    if f == l.files[i].input.len() {
+        l.files[i].input.clear()
+        l.files[i].at = 0
+    }
+    let block = Vec.zeroed_u8(FILE_BUFFER)
+    let n: i64 = 0
+    loop {
+        let e: i32 = 0
+        n = C.read(l.files[i].fd, mut block) catch { std.os.Errno { code } => { e = code; 0 } }
+        if e == 4 { continue }
+        failed = e
+        break
+    }
+    if n == 0 { return false }
+    l.files[i].input.push_bytes(block[0..n.to_u64()])
+    true
+}
+
+/// Everything left of standard input.
+fn State.read_all_input(mut l: State) -> Vec<u8> needs { C } {
+    let failed: i32 = 0
+    while l.fill(0, mut failed) {}
+    let b = l.files[0].input[l.files[0].at..l.files[0].input.len()].to_vec()
+    l.files[0].at = l.files[0].input.len()
+    move b
+}
+
+/// The bytes of a file.
+fn read_whole(name: [u8]) -> Vec<u8> needs { C } fails { std.os.Errno } {
+    let fd: i32 = provide { std.mem.Arena } { C.open(c_text(name), 0, 0)? }
+    let out: Vec<u8> = []
+    let bad: i32 = 0
+    loop {
+        let before = out.len()
+        let block = Vec.zeroed_u8(if before == 0 { 32768 } else { 262144 })
+        let n = C.read(fd, mut block) catch { std.os.Errno { code } => { bad = code; 0 } }
+        if n <= 0 { break }
+        out.push_bytes(block[0..n.to_u64()])
+    }
+    let _ = C.close(fd)
+    if bad != 0 { fail std.os.Errno { code: bad } }
+    move out
+}
+
+/// A text for C, up to its first zero byte.
+pub fn c_text(b: [u8]) -> std.ffi.CStr needs { std.mem.Arena } {
+    std.ffi.CStr.from_bytes(b[0..std.bytes.find_byte(b, 0, b.len, 0)]) ?? c""
+}
+
+/// Appends the system's words for an error number.
+pub fn push_error_text(mut out: Vec<u8>, code: i32) needs { C } {
+    let b = Vec.zeroed_u8(256)
+    let _ = C.error_text(code, mut b)
+    out.push_bytes(b[0..std.bytes.find_byte(b, 0, 256, 0)])
+}
+
+/// Text for standard output.
+pub fn State.print_text(mut l: State, b: [u8]) { l.files[1].out.push_bytes(b) }
+
+fn State.print_value(mut l: State, v: Value) needs { C } {
+    if v is .Str(s) {
+        let b = l.strings.get(s)
+        l.files[1].out.push_bytes(b)
+        return
+    }
+    let out = std.mem.replace(mut l.files[1].out, [])
+    l.push_plain(mut out, v)
+    l.files[1].out = move out
+}
+
+/// `print` ends each call by flushing, which here waits until it matters.
+fn State.end_print(mut l: State) needs { C } {
+    l.files[1].out.push(10)
+    if l.files[1].lines || l.files[1].direct || l.files[1].out.len() >= FILE_BUFFER { let _ = l.files[1].flush() } else { l.files[1].due = l.files[1].out.len() }
+}
+
+/// Makes a file with these bytes; gives the error's number or 0, and whether it was opened.
+pub fn save_file(name: [u8], bytes: [u8]) -> (i32, bool) needs { C } {
+    let problem: i32 = 0
+    let fd: i32 = 0
+    provide { std.mem.Arena } { fd = C.open(c_text(name), 0x601, 438) catch { std.os.Errno { code } => { problem = code; -1 } } }
+    if fd < 0 { return (problem, false) }
+    let e = write_fully(fd, bytes)
+    let _ = C.close(fd)
+    (e, true)
+}

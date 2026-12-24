@@ -1,0 +1,542 @@
+/// Makes what the machine runs from the compiler's instructions, at a function's first call.
+///
+/// A machine instruction is 64 bits: the operation in the lowest 7, `FLAG`, then `a`, `b` and `c` of 8 bits each and `d`
+/// of 32. Differences to PUC Lua's code:
+/// - Operands are registers, or constants if `FLAG` is set or the operation says so; so nothing has to be tested when run.
+/// - A comparison or test includes the jump after it.
+/// - A field name is right in the instruction.
+/// - A local variable that an inner function shares moves to a cell when that function is made. Which registers this
+///   can happen to is known here, and only their reads and writes go through `GETCELL` and `SETCELL`.
+/// Jump targets count from the start of the function's segment, see `SEGMENT`.
+namespace lua
+
+const FLAG: u64 = 128
+
+const M_MOVE: u64 = 0
+const M_LOADK: u64 = 1
+const M_LOADKX: u64 = 2
+const M_LOADNIL: u64 = 3
+const M_LOADTRUE: u64 = 4
+const M_LOADFALSE: u64 = 5
+const M_GETUPVAL: u64 = 6
+const M_SETUPVAL: u64 = 7
+const M_GETCELL: u64 = 8
+const M_SETCELL: u64 = 9
+const M_CLOSE: u64 = 10
+const M_GETTABUP: u64 = 11
+const M_GETFIELD: u64 = 12
+const M_GETINT: u64 = 13
+const M_GETINDEX: u64 = 14
+const M_SETTABUP: u64 = 15
+const M_SETFIELD: u64 = 16
+const M_SETINT: u64 = 17
+const M_SETINDEX: u64 = 18
+const M_NEWTABLE: u64 = 19
+const M_SELF: u64 = 20
+/// Arithmetic with the right operand in a register, in the order of the operators.
+const M_ADD: u64 = 21
+const M_SUB: u64 = 22
+const M_MUL: u64 = 23
+const M_MOD: u64 = 24
+const M_POW: u64 = 25
+const M_DIV: u64 = 26
+const M_IDIV: u64 = 27
+const M_BAND: u64 = 28
+const M_BOR: u64 = 29
+const M_BXOR: u64 = 30
+const M_SHL: u64 = 31
+const M_SHR: u64 = 32
+/// The same with a constant on the right.
+const M_ADDK: u64 = 33
+const M_SUBK: u64 = 34
+const M_MULK: u64 = 35
+const M_MODK: u64 = 36
+const M_POWK: u64 = 37
+const M_DIVK: u64 = 38
+const M_IDIVK: u64 = 39
+const M_BANDK: u64 = 40
+const M_BORK: u64 = 41
+const M_BXORK: u64 = 42
+const M_SHLK: u64 = 43
+const M_SHRK: u64 = 44
+const M_UNM: u64 = 45
+const M_BNOT: u64 = 46
+const M_NOT: u64 = 47
+const M_LEN: u64 = 48
+const M_CONCAT: u64 = 49
+const M_JMP: u64 = 50
+/// Comparisons of `a` with `b`: jump to `d` if the outcome is `c`.
+const M_EQ: u64 = 51
+const M_EQK: u64 = 52
+const M_LT: u64 = 53
+const M_LTK: u64 = 54
+/// The constant `b` < `a`.
+const M_GTK: u64 = 55
+const M_LE: u64 = 56
+const M_LEK: u64 = 57
+const M_GEK: u64 = 58
+const M_IF: u64 = 59
+const M_IFNOT: u64 = 60
+/// The same, and if so copies `b` to `a` first.
+const M_IFSET: u64 = 61
+const M_IFNOTSET: u64 = 62
+const M_CALL: u64 = 63
+const M_TAILCALL: u64 = 64
+const M_RETURN0: u64 = 65
+const M_RETURN1: u64 = 66
+const M_RETURN: u64 = 67
+const M_FORLOOP: u64 = 68
+const M_FORPREP: u64 = 69
+const M_TFORCALL: u64 = 70
+const M_TFORLOOP: u64 = 71
+const M_SETLIST: u64 = 72
+const M_CLOSURE: u64 = 73
+const M_VARARG: u64 = 74
+const M_FAR: u64 = 75
+const M_HOOK: u64 = 76
+const M_BAD: u64 = 77
+/// Arithmetic with the small integer `d`; `FLAG` if the program subtracts it.
+const M_ADDI: u64 = 78
+/// Comparisons with nil, with a short string, and with the integer `b` itself.
+const M_EQNIL: u64 = 79
+const M_EQNAME: u64 = 80
+const M_EQI: u64 = 81
+const M_LTI: u64 = 82
+const M_GTI: u64 = 83
+const M_LEI: u64 = 84
+const M_GEI: u64 = 85
+/// `FORLOOP` with the known step `c`, greater than 0.
+const M_FORUP: u64 = 86
+
+/// The machine sees this many instructions at a time. Longer functions are cut in segments; the second half of each
+/// holds jumps that lead out of it.
+const SEGMENT: u64 = 65536
+const NO_ORIGIN: u32 = 0xFFFFFFFF
+
+fn ins(op: u64, a: u32, b: u32, c: u32, d: u32) -> u64 {
+    op | a.to_u64() << 8 | b.to_u64() << 16 | c.to_u64() << 24 | d.to_u64() << 32
+}
+
+struct Lower {
+    out: Vec<u64> = []
+    origins: Vec<u32> = []
+    /// Instructions whose `d` is still the compiler's number of the target.
+    jumps: Vec<u32> = []
+    /// The registers whose variable may have moved to a cell when the instruction `at` begins, a bit for each.
+    shared: [u64; 4] = [0; 4]
+    /// Jumps on the way of which something has to be done: the instruction that jumps, what to do, and the target.
+    detours: Vec<(u32, u64, u32)> = []
+    at: u32 = 0
+    /// The first register for passing values.
+    spare: u32
+    uses_spare: bool = false
+    /// The instructions that a jump leads to.
+    targets: Vec<bool>
+}
+
+fn Lower.put(mut w: Lower, i: u64) {
+    w.out.push(i)
+    w.origins.push(w.at)
+}
+
+fn Lower.put_jump(mut w: Lower, i: u64, target: i64) {
+    w.jumps.push(w.out.len().to_u32())
+    w.put(i | target.to_u64() << 32)
+}
+
+fn Lower.is_shared(w: Lower, r: u32) -> bool { w.shared[(r >> 6 & 3).to_u64()] >> (r & 63).to_u64() & 1 == 1 }
+
+/// A register to read a variable from: itself, or spare register `n` after a copy.
+fn Lower.source(mut w: Lower, r: u32, n: u32) -> u32 {
+    if !w.is_shared(r) { return r }
+    w.uses_spare = true
+    w.put(ins(M_GETCELL, w.spare + n, r, 0, 0))
+    w.spare + n
+}
+
+/// A register for an operand that may be a constant.
+fn Lower.operand(mut w: Lower, rk: u32, n: u32) -> u32 {
+    if rk & K_BIT == 0 { return w.source(rk, n) }
+    w.uses_spare = true
+    w.put(ins(M_LOADK, w.spare + n, 0, 0, rk & 255))
+    w.spare + n
+}
+
+/// Writes an instruction that sets register `a`.
+fn Lower.put_to(mut w: Lower, op: u64, a: u32, b: u32, c: u32, d: u32) {
+    if !w.is_shared(a) { w.put(ins(op, a, b, c, d)); return }
+    w.uses_spare = true
+    w.put(ins(op, w.spare, b, c, d))
+    w.put(ins(M_SETCELL, a, w.spare, 0, 0))
+}
+
+/// Moves the shared variables from register `level` on back out of their cells.
+fn Lower.close_code(w: Lower, level: u32) -> u64 {
+    let first: u32 = 256
+    let last: u32 = 0
+    for r in level..256 { if w.is_shared(r) { first = std.num.min(first, r); last = r } }
+    if first == 256 { 0 } else { ins(M_CLOSE, first, last, 0, 0) }
+}
+
+/// Writes a conditional jump, by way of closing variables if the compiler's jump does that.
+fn Lower.put_branch(mut w: Lower, i: u64, code: Vec<u32>, jump: u64) {
+    let j = code[jump]
+    let target = jump.to_i64() + 1 + jump_of(j)
+    let close = if a_of(j) > 0 { w.close_code(a_of(j) - 1) } else { 0 }
+    if close != 0 {
+        w.detours.push((w.out.len().to_u32(), close, target.to_u32()))
+        w.put(i)
+    } else { w.put_jump(i, target) }
+}
+
+/// For each instruction of a function the registers that may hold a cell before it; nothing if none ever does. The compiler
+/// closes a variable's scope with a jump that says so, and first sets a new variable while its register is no cell.
+fn State.shared_states(l: State, at: u64) -> Vec<[u64; 4]> {
+    let taken: Vec<[u64; 4]> = []
+    let any: bool = false
+    for q in l.protos[at].protos {
+        let set: [u64; 4] = [0; 4]
+        for u in l.protos[q.to_u64()].upvals { if u.in_stack { set[(u.index >> 6 & 3).to_u64()] |= 1 << (u.index & 63).to_u64(); any = true } }
+        taken.push(set)
+    }
+    if !any { return [] }
+    let count = l.protos[at].code.len()
+    let states: Vec<[u64; 4]> = Vec.filled(count, [0; 4])
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let open: Vec<u64> = [0]
+    seen[0] = true
+    while open.try_pop() is .Some(pc) {
+        let i = l.protos[at].code[pc]
+        let s = states[pc]
+        let next: i64 = pc.to_i64() + 1
+        let other: i64 = -1
+        match op_of(i) {
+            O_CLOSURE => {
+                let q = bx_of(i).to_u64()
+                if q < taken.len() { for j in 0u64..4 { s[j] |= taken[q][j] } }
+            }
+            O_JMP | O_FORPREP => {
+                if op_of(i) == O_JMP && a_of(i) > 0 { for r in a_of(i) - 1..256 { s[(r >> 6).to_u64()] &= ~(1 << (r & 63).to_u64()) } }
+                next += jump_of(i)
+            }
+            O_FORLOOP | O_TFORLOOP => { other = next + jump_of(i) }
+            O_EQ | O_LT | O_LE | O_TEST | O_TESTSET => { other = next + 1 }
+            O_LOADBOOL => { if c_of(i) != 0 { next += 1 } }
+            O_RETURN => { continue }
+            _ => {}
+        }
+        for to in [next, other] {
+            if to < 0 || to >= count.to_i64() { continue }
+            let t = to.to_u64()
+            let more = !seen[t]
+            for j in 0u64..4 {
+                if s[j] & ~states[t][j] != 0 { more = true }
+                states[t][j] |= s[j]
+            }
+            seen[t] = true
+            if more { open.push(t) }
+        }
+    }
+    states
+}
+
+fn jump_targets(code: Vec<u32>) -> Vec<bool> {
+    let targets: Vec<bool> = Vec.filled(code.len(), false)
+    for pc in 0..code.len() {
+        if op_of(code[pc]) == O_JMP {
+            let to = (pc.to_i64() + 1 + jump_of(code[pc])).to_u64()
+            if to < targets.len() { targets[to] = true }
+        }
+    }
+    targets
+}
+
+/// The step of the loop that ends at `pc` with instruction `i`, if it is always the same small integer greater than 0; else 0.
+fn known_step(w: Lower, p: Proto, code: Vec<u32>, i: u32, pc: u64) -> u32 {
+    let start = (pc.to_i64() + jump_of(i)).to_u64()
+    if start == 0 || start >= code.len() || op_of(code[start]) != O_FORPREP || w.targets[start] { return 0 }
+    let before = code[start - 1]
+    if op_of(before) != O_LOADK || a_of(before) != a_of(i) + 2 { return 0 }
+    if p.constants[bx_of(before).to_u64()] is .Int(n) && n > 0 && n < 256 { n.to_u32() } else { 0 }
+}
+
+/// Gets a function ready to run.
+@inline(never)
+fn State.lower(mut l: State, id: u32) {
+    let at = id.to_u64()
+    let w = Lower { spare: std.num.min(l.protos[at].max_stack, 250), targets: jump_targets(l.protos[at].code) }
+    let states = l.shared_states(at)
+    let count = l.protos[at].code.len()
+    let starts: Vec<u32> = Vec.filled(count + 1, 0)
+    let pc: u64 = 0
+    if l.hooked { w.put(ins(M_HOOK, 1, 0, 0, 0)) }
+    while pc < count {
+        starts[pc] = w.out.len().to_u32()
+        w.at = pc.to_u32()
+        if pc < states.len() { w.shared = states[pc] }
+        if l.hooked {
+            w.put(ins(M_HOOK, 0, 0, 0, 0))
+            if op_of(l.protos[at].code[pc]) == O_RETURN { w.put(ins(M_HOOK, 2, 0, 0, 0)) }
+        }
+        let used = lower_one(mut w, l.protos[at], l.protos[at].code, pc)
+        for i in 1..used { if pc + i < count { starts[pc + i] = w.out.len().to_u32() } }
+        pc += used
+    }
+    w.put(M_BAD)
+    for i in w.jumps {
+        let j = i.to_u64()
+        let to = w.out[j] >> 32
+        w.out[j] = w.out[j] & 0xFFFFFFFF | (if to < count { starts[to].to_u64() } else { w.out.len() - 1 }) << 32
+    }
+    for (from, code, target) in w.detours {
+        w.at = w.origins[from.to_u64()]
+        w.out[from.to_u64()] = w.out[from.to_u64()] | w.out.len() << 32
+        w.put(code)
+        w.put(ins(M_JMP, 0, 0, 0, if target.to_u64() < count { starts[target.to_u64()] } else { 0 }))
+    }
+    if w.out.len() > SEGMENT { cut_segments(mut w) }
+    let n = w.out.len()
+    let entry = l.code_rooms.take(n)
+    widen(mut l.code, l.code_rooms.used + SEGMENT, 0)
+    let room = l.code.slice_mut(entry.to_u64(), entry.to_u64() + n)
+    let _ = room.copy_from(w.out)
+    let k = l.protos[at].constants.len()
+    let constants = l.constant_rooms.take(k)
+    widen(mut l.constants, l.constant_rooms.used + 256, .Nil)
+    let pool = l.constants.slice_mut(constants.to_u64(), constants.to_u64() + k)
+    let _ = pool.copy_from(l.protos[at].constants)
+    let size = w.spare + if w.uses_spare { 3 } else { 0 }
+    l.protos[at].ready = Ready { entry, length: n.to_u32(), constants, size, origins: std.mem.take(mut w.origins) }
+}
+
+/// Lays the code out in segments; jumps out of one go through a far jump in its second half.
+fn cut_segments(mut w: Lower) {
+    let half = SEGMENT / 2 - 1
+    let count = w.out.len()
+    let segments = (count + half - 1) / half
+    let out: Vec<u64> = Vec.filled(segments * SEGMENT, M_BAD)
+    let origins: Vec<u32> = Vec.filled(segments * SEGMENT, NO_ORIGIN)
+    for s in 0..segments {
+        let base = s * SEGMENT
+        let stub = half + 1
+        for i in 0..half {
+            let from = s * half + i
+            if from >= count { break }
+            let c = w.out[from]
+            let op = c & 127
+            if op == M_JMP || op >= M_EQ && op <= M_IFNOTSET || op >= M_EQNIL && op <= M_FORUP || op == M_FORLOOP || op == M_FORPREP || op == M_TFORCALL || op == M_TFORLOOP {
+                let to = c >> 32
+                let near = to % half
+                if to / half != s {
+                    out[base + stub] = M_FAR | (to / half * SEGMENT + near) << 32
+                    origins[base + stub] = w.origins[from]
+                    near = stub
+                    stub += 1
+                }
+                c = c & 0xFFFFFFFF | near << 32
+            }
+            out[base + i] = c
+            origins[base + i] = w.origins[from]
+        }
+        out[base + half] = M_FAR | ((s + 1) * SEGMENT) << 32
+    }
+    w.out = move out
+    w.origins = move origins
+}
+
+/// Whether a constant can be the name in a field instruction.
+fn field_name(p: Proto, rk: u32) -> Option<u32> {
+    if rk & K_BIT != 0 && p.constants[(rk & 255).to_u64()] is .Str(id) && id < LONG { .Some(id) } else { .None }
+}
+
+/// An integer constant that fits an instruction.
+fn small_int(p: Proto, rk: u32) -> Option<u32> {
+    if rk & K_BIT != 0 && p.constants[(rk & 255).to_u64()] is .Int(i) && i >= 0 && i < 0x7FFFFFFF { .Some(i.to_u32()) } else { .None }
+}
+
+fn is_number(v: Value) -> bool { v is .Int(_) | .Float(_) }
+
+/// Writes the work of the instruction at `pc`; gives how many of the compiler's instructions that covers.
+@overflow(wrap)
+fn lower_one(mut w: Lower, p: Proto, code: Vec<u32>, pc: u64) -> u64 {
+    let i = code[pc]
+    let op = op_of(i)
+    let a = a_of(i)
+    let b = b_of(i)
+    let c = c_of(i)
+    let next: u32 = if pc + 1 < code.len() { code[pc + 1] } else { 0 }
+    match op {
+        O_MOVE => {
+            if w.is_shared(b) && !w.is_shared(a) { w.put(ins(M_GETCELL, a, b, 0, 0)) }
+            else if w.is_shared(a) && !w.is_shared(b) { w.put(ins(M_SETCELL, a, b, 0, 0)) }
+            else {
+                let from = w.source(b, 1)
+                w.put_to(M_MOVE, a, from, 0, 0)
+            }
+        }
+        O_LOADK | O_LOADKX => {
+            let k = if op == O_LOADK { bx_of(i) } else { next >> 6 }
+            w.put_to(M_LOADK, a, 0, 0, k)
+            if op == O_LOADKX { return 2 }
+        }
+        O_LOADBOOL => {
+            w.put_to(if b != 0 { M_LOADTRUE } else { M_LOADFALSE }, a, 0, 0, 0)
+            if c != 0 { w.put_jump(M_JMP, pc.to_i64() + 2) }
+        }
+        O_LOADNIL => {
+            let any = false
+            for r in a..a + b + 1 { if w.is_shared(r & 255) { any = true } }
+            if any { for r in a..a + b + 1 { w.put_to(M_LOADNIL, r & 255, 0, 0, 0) } } else { w.put(ins(M_LOADNIL, a, b & 255, 0, 0)) }
+        }
+        O_GETUPVAL => { w.put_to(M_GETUPVAL, a, b & 255, 0, 0) }
+        O_SETUPVAL => {
+            let from = w.source(a, 1)
+            w.put(ins(M_SETUPVAL, from, b & 255, 0, 0))
+        }
+        O_GETTABUP => {
+            if field_name(p, c) is .Some(id) { w.put_to(M_GETTABUP, a, b & 255, c & 255, id) } else {
+                w.uses_spare = true
+                w.put(ins(M_GETUPVAL, w.spare + 1, b & 255, 0, 0))
+                let key = w.operand(c, 2)
+                w.put_to(M_GETINDEX, a, w.spare + 1, key, 0)
+            }
+        }
+        O_GETTABLE => {
+            let t = w.source(b & 255, 1)
+            if field_name(p, c) is .Some(id) { w.put_to(M_GETFIELD, a, t, c & 255, id) }
+            else if small_int(p, c) is .Some(n) { w.put_to(M_GETINT, a, t, c & 255, n) }
+            else {
+                let key = w.operand(c, 2)
+                w.put_to(M_GETINDEX, a, t, key, 0)
+            }
+        }
+        O_SETTABUP | O_SETTABLE => {
+            let up = op == O_SETTABUP
+            let value = c & 255
+            let flag = FLAG
+            if c & K_BIT == 0 { value = w.source(c, 0); flag = 0 }
+            if up && field_name(p, b) is .Some(id) { w.put(ins(M_SETTABUP | flag, a, value, b & 255, id)); return 1 }
+            let t = w.spare + 1
+            if up {
+                w.uses_spare = true
+                w.put(ins(M_GETUPVAL, t, a, 0, 0))
+            } else { t = w.source(a, 1) }
+            if field_name(p, b) is .Some(id) { w.put(ins(M_SETFIELD | flag, t, value, b & 255, id)) }
+            else if small_int(p, b) is .Some(n) { w.put(ins(M_SETINT | flag, t, value, b & 255, n)) }
+            else {
+                let key = w.operand(b, 2)
+                w.put(ins(M_SETINDEX | flag, t, value, key, 0))
+            }
+        }
+        O_NEWTABLE => { w.put_to(M_NEWTABLE, a, b & 255, c & 255, 0) }
+        O_SELF => {
+            let t = w.source(b & 255, 1)
+            if field_name(p, c) is .Some(id) { w.put(ins(M_SELF, a, t, c & 255, id)) } else {
+                let key = w.operand(c, 2)
+                w.uses_spare = true
+                w.put(ins(M_MOVE, w.spare, t, 0, 0))
+                w.put(ins(M_GETINDEX, a, w.spare, key, 0))
+                w.put(ins(M_MOVE, a + 1, w.spare, 0, 0))
+            }
+        }
+        O_UNM | O_BNOT | O_NOT | O_LEN => {
+            let from = w.source(b & 255, 1)
+            w.put_to(M_UNM + (op - O_UNM).to_u64(), a, from, 0, 0)
+        }
+        O_CONCAT => { w.put_to(M_CONCAT, a, b & 255, c & 255, 0) }
+        O_JMP => {
+            let close = if a > 0 { w.close_code(a - 1) } else { 0 }
+            if close != 0 { w.put(close) }
+            if jump_of(i) != 0 || close == 0 { w.put_jump(M_JMP, pc.to_i64() + 1 + jump_of(i)) }
+        }
+        O_EQ | O_LT | O_LE => {
+            if op_of(next) != O_JMP { w.put(M_BAD); return 1 }
+            let x = b
+            let y = c
+            if op == O_EQ && x & K_BIT != 0 { x = c; y = b }
+            let sense = if a != 0 { 1 } else { 0 }
+            if x & K_BIT == 0 && y & K_BIT != 0 && (op == O_EQ || is_number(p.constants[(y & 255).to_u64()])) {
+                let r = w.source(x, 1)
+                let (kind, other) = compare_constant(p, op, y & 255)
+                w.put_branch(ins(kind, r, other, sense, 0), code, pc + 1)
+            } else if x & K_BIT != 0 && y & K_BIT == 0 && is_number(p.constants[(x & 255).to_u64()]) {
+                let r = w.source(y, 1)
+                if p.constants[(x & 255).to_u64()] is .Int(n) && n >= 0 && n < 256 {
+                    w.put_branch(ins(if op == O_LT { M_GTI } else { M_GEI }, r, n.to_u32(), sense, 0), code, pc + 1)
+                } else { w.put_branch(ins(if op == O_LT { M_GTK } else { M_GEK }, r, x & 255, sense, 0), code, pc + 1) }
+            } else {
+                let r = w.operand(x, 1)
+                let s = w.operand(y, 2)
+                w.put_branch(ins(if op == O_EQ { M_EQ } else if op == O_LT { M_LT } else { M_LE }, r, s, sense, 0), code, pc + 1)
+            }
+            return 2
+        }
+        O_TEST => {
+            if op_of(next) != O_JMP { w.put(M_BAD); return 1 }
+            let r = w.source(a, 1)
+            w.put_branch(ins(if c != 0 { M_IF } else { M_IFNOT }, r, 0, 0, 0), code, pc + 1)
+            return 2
+        }
+        O_TESTSET => {
+            if op_of(next) != O_JMP { w.put(M_BAD); return 1 }
+            let r = w.source(b & 255, 1)
+            if w.is_shared(a) {
+                w.detours.push((w.out.len().to_u32(), ins(M_SETCELL, a, r, 0, 0), (pc.to_i64() + 2 + jump_of(next)).to_u32()))
+                w.put(ins(if c != 0 { M_IF } else { M_IFNOT }, r, 0, 0, 0))
+            } else { w.put_branch(ins(if c != 0 { M_IFSET } else { M_IFNOTSET }, a, r, 0, 0), code, pc + 1) }
+            return 2
+        }
+        O_CALL => { w.put(ins(M_CALL, a, b & 255, c & 255, 0)) }
+        O_TAILCALL => { w.put(ins(M_TAILCALL, a, b & 255, 0, 0)) }
+        O_RETURN => {
+            if b == 1 { w.put(M_RETURN0) }
+            else if b == 2 {
+                let r = w.source(a, 1)
+                w.put(ins(M_RETURN1, r, 0, 0, 0))
+            } else { w.put(ins(M_RETURN, a, b & 255, 0, 0)) }
+        }
+        O_FORLOOP => {
+            let step = known_step(w, p, code, i, pc)
+            w.put_jump(ins(if step != 0 { M_FORUP } else { M_FORLOOP }, a, 0, step, 0), pc.to_i64() + 1 + jump_of(i))
+        }
+        O_FORPREP => { w.put_jump(ins(M_FORPREP, a, 0, 0, 0), pc.to_i64() + 1 + jump_of(i)) }
+        O_TFORCALL => { w.put_jump(ins(M_TFORCALL, a, 0, c & 255, 0), pc.to_i64() + 2 + jump_of(next)) }
+        O_TFORLOOP => { w.put_jump(ins(M_TFORLOOP, a, 0, 0, 0), pc.to_i64() + 1 + jump_of(i)) }
+        O_SETLIST => {
+            let part = if c == 0 { next >> 6 } else { c }
+            w.put(ins(M_SETLIST, a, b & 255, 0, (part - 1) * 50))
+            if c == 0 { return 2 }
+        }
+        O_CLOSURE => { w.put(ins(M_CLOSURE, a, 0, 0, if bx_of(i).to_u64() < p.protos.len() { p.protos[bx_of(i).to_u64()] } else { 0 })) }
+        O_VARARG => {
+            if b == 2 { w.put_to(M_VARARG, a, 2, 0, 0) } else { w.put(ins(M_VARARG, a, b & 255, 0, 0)) }
+        }
+        O_ADD => { lower_binary(mut w, p, op, a, b, c) }
+        _ => { if op > O_ADD && op <= O_SHR { lower_binary(mut w, p, op, a, b, c) } else { w.put(M_BAD) } }
+    }
+    1
+}
+
+/// The operation that compares a register with constant `k`, and its operand.
+fn compare_constant(p: Proto, op: u32, k: u32) -> (u64, u32) {
+    match p.constants[k.to_u64()] {
+        .Int(n) if n >= 0 && n < 256 => { (if op == O_EQ { M_EQI } else if op == O_LT { M_LTI } else { M_LEI }, n.to_u32()) }
+        .Nil if op == O_EQ => { (M_EQNIL, 0) }
+        .Str(id) if op == O_EQ && id < LONG => { (M_EQNAME, k) }
+        _ => { (if op == O_EQ { M_EQK } else if op == O_LT { M_LTK } else { M_LEK }, k) }
+    }
+}
+
+@overflow(wrap)
+fn lower_binary(mut w: Lower, p: Proto, op: u32, a: u32, b: u32, c: u32) {
+    let x = w.operand(b, 1)
+    if c & K_BIT != 0 && (op == O_ADD || op == O_ADD + 1) && p.constants[(c & 255).to_u64()] is .Int(n) && n > -0x7FFFFFFF && n < 0x7FFFFFFF && n != 0 {
+        let d = if op == O_ADD { n } else { 0 - n }
+        w.put_to(if op == O_ADD { M_ADDI } else { M_ADDI | FLAG }, a, x, c & 255, (d.to_u64() & 0xFFFFFFFF).to_u32())
+        return
+    }
+    if c & K_BIT != 0 && is_number(p.constants[(c & 255).to_u64()]) { w.put_to(M_ADDK + (op - O_ADD).to_u64(), a, x, c & 255, 0) } else {
+        let y = w.operand(c, 2)
+        w.put_to(M_ADD + (op - O_ADD).to_u64(), a, x, y, 0)
+    }
+}

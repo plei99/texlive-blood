@@ -1,0 +1,449 @@
+/// Numbers to text and back, digit for digit as the C library does it.
+namespace lua
+
+fn is_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+fn hex_digit(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some((l - 'a').to_u64() + 10) } else { .None }
+}
+
+/// 5^0 to 5^27, all there are below 2^64.
+fn power_of_5(n: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..n { p *= 5 }
+    p
+}
+
+fn power_of_10(n: u64) -> u64 { power_of_5(n) << n }
+
+fn push_unsigned(mut out: Vec<u8>, n: u64) {
+    let room: [u8; 20] = [0; 20]
+    let at: u64 = 20
+    let v = n
+    loop {
+        at -= 1
+        room[at] = '0' + (v % 10).to_u8()
+        v /= 10
+        if v == 0 { break }
+    }
+    out.push_bytes(room[at..20])
+}
+
+pub fn push_int(mut out: Vec<u8>, n: i64) {
+    if n < 0 { out.push('-') }
+    push_unsigned(mut out, n.unsigned_abs())
+}
+
+/// Splits a positive finite float into an integer and a power of two.
+fn parts_of(f: f64) -> (u64, i64) {
+    let bits = f.to_bits()
+    let e = (bits >> 52 & 0x7FF).to_i64()
+    let m = bits & 0xFFFFFFFFFFFFF
+    if e == 0 { (m, -1074) } else { (m | 1 << 52, e - 1075) }
+}
+
+/// `f * 10^k` rounded to an integer, ties to even; `None` if it takes more than 128 bits to find out.
+@overflow(wrap)
+fn scaled(m: u64, q: i64, k: i64) -> Option<u64> {
+    if k >= 0 {
+        if k > 27 { return .None }
+        let p = m.mul_wide(power_of_5(k.to_u64()))
+        let shift = 0 - (q + k)
+        if shift <= 0 {
+            let up = (0 - shift).to_u64()
+            if p.hi != 0 || up > 63 || p.lo.leading_zeros() < up { return .None }
+            return .Some(p.lo << up)
+        }
+        let s = shift.to_u64()
+        if s >= 128 { return .Some(0) }
+        let whole: u64 = 0
+        let above: bool = false
+        let tie: bool = false
+        if s < 64 {
+            if p.hi >> s != 0 { return .None }
+            whole = p.lo >> s | p.hi << 64 - s
+            let rest = p.lo & (1 << s) - 1
+            let half: u64 = 1 << s - 1
+            above = rest > half
+            tie = rest == half
+        } else if s == 64 {
+            whole = p.hi
+            above = p.lo > 1 << 63
+            tie = p.lo == 1 << 63
+        } else {
+            whole = p.hi >> s - 64
+            let rest = p.hi & (1 << s - 64) - 1
+            let half: u64 = 1 << s - 65
+            above = rest > half || rest == half && p.lo != 0
+            tie = rest == half && p.lo == 0
+        }
+        return .Some(if above || tie && whole & 1 == 1 { whole + 1 } else { whole })
+    }
+    let j = (0 - k).to_u64()
+    let up = q + k
+    if j > 27 || up < 0 || up > 74 { return .None }
+    let den = power_of_5(j)
+    let u = up.to_u64()
+    let hi = if u == 0 { 0 } else if u < 64 { m >> 64 - u } else { m << u - 64 }
+    let lo = if u < 64 { m << u } else { 0 }
+    if hi >= den { return .None }
+    let (whole, rest) = std.u64.div_rem_wide(std.u64.Wide { hi, lo }, den) catch { _ => return .None }
+    let gap = den - rest
+    .Some(if rest > gap || rest == gap && whole & 1 == 1 { whole + 1 } else { whole })
+}
+
+/// All the digits of `m * 2^q`; gives the power of ten of the last one.
+fn all_digits(m: u64, q: i64, mut out: Vec<u8>) -> i64 {
+    let limbs: Vec<u64> = [m % 1000000000, m / 1000000000 % 1000000000, m / 1000000000000000000]
+    let left = q.unsigned_abs()
+    let step: u64 = if q < 0 { 12 } else { 29 }
+    while left > 0 {
+        let n = std.num.min(left, step)
+        let by: u64 = if q < 0 { power_of_5(n) } else { 1 << n }
+        let carry: u64 = 0
+        for x in mut limbs {
+            let v = x * by + carry
+            x = v % 1000000000
+            carry = v / 1000000000
+        }
+        if carry > 0 { limbs.push(carry) }
+        left -= n
+    }
+    while limbs.len() > 1 && limbs[limbs.len() - 1] == 0 { limbs.truncate(limbs.len() - 1) }
+    let i = limbs.len() - 1
+    push_unsigned(mut out, limbs[i])
+    while i > 0 {
+        i -= 1
+        let by: u64 = 100000000
+        while by > 0 {
+            out.push('0' + (limbs[i] / by % 10).to_u8())
+            by /= 10
+        }
+    }
+    if q < 0 { q } else { 0 }
+}
+
+/// Cuts a digit string to `n` digits, rounding to nearest and ties to even; says whether it carried into a new digit.
+fn round_digits(mut d: Vec<u8>, n: u64) -> bool {
+    if n >= d.len() { return false }
+    let up = d[n] > '5'
+    if d[n] == '5' {
+        up = n > 0 && d[n - 1] & 1 == 1
+        for i in n + 1..d.len() { if d[i] != '0' { up = true; break } }
+    }
+    d.truncate(n)
+    if !up { return false }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if d[i] != '9' { d[i] += 1; return false }
+        d[i] = '0'
+    }
+    d.push('0')
+    d[0] = '1'
+    true
+}
+
+/// Appends the first `n` digits of a positive finite float (or 0), rounded; gives the power of ten of the first.
+fn digits(f: f64, n: u64, mut out: Vec<u8>) -> i64 {
+    if f == 0.0 {
+        for _ in 0..n { out.push('0') }
+        return 0
+    }
+    let (m, q) = parts_of(f)
+    if n <= 17 {
+        let e = (q + 63 - m.leading_zeros().to_i64()) * 1233 >> 12
+        for _ in 0..3 {
+            let .Some(v) = scaled(m, q, n.to_i64() - 1 - e) else { break }
+            if v >= power_of_10(n) { e += 1; continue }
+            if v < power_of_10(n - 1) { e -= 1; continue }
+            push_unsigned(mut out, v)
+            return e
+        }
+    }
+    let d: Vec<u8> = []
+    let e = all_digits(m, q, mut d) + d.len().to_i64() - 1
+    if round_digits(mut d, n) { e += 1; d.truncate(n) }
+    let had = d.len()
+    out.push_bytes(d)
+    for _ in had..n { out.push('0') }
+    e
+}
+
+/// `%.{n}f` of a positive finite float.
+fn push_fixed(mut out: Vec<u8>, f: f64, n: u64, point: bool) {
+    let d: Vec<u8> = []
+    let (m, q) = parts_of(f)
+    let quick: Option<u64> = if n <= 18 { scaled(m, q, n.to_i64()) } else { .None }
+    if quick is .Some(v) { push_unsigned(mut d, v) } else {
+        let e = all_digits(m, q, mut d)
+        let keep = d.len().to_i64() + e + n.to_i64()
+        if keep < 0 { d.clear() } else {
+            let _ = round_digits(mut d, keep.to_u64())
+            if e + n.to_i64() > 0 { for _ in 0..(e + n.to_i64()).to_u64() { d.push('0') } }
+        }
+    }
+    if d.len() <= n {
+        out.push('0')
+        if n > 0 || point { out.push('.') }
+        for _ in d.len()..n { out.push('0') }
+        out.push_bytes(d)
+        return
+    }
+    let whole = d.len() - n
+    out.push_bytes(d[..whole])
+    if n > 0 || point { out.push('.') }
+    out.push_bytes(d[whole..])
+}
+
+fn push_exponent(mut out: Vec<u8>, e: i64, letter: u8) {
+    out.push(letter)
+    out.push(if e < 0 { '-' } else { '+' })
+    if e.unsigned_abs() < 10 { out.push('0') }
+    push_unsigned(mut out, e.unsigned_abs())
+}
+
+/// `%.{n}e` of a positive finite float.
+fn push_scientific(mut out: Vec<u8>, f: f64, n: u64, point: bool, letter: u8) {
+    let d: Vec<u8> = []
+    let e = digits(f, n + 1, mut d)
+    out.push(d[0])
+    if n > 0 || point { out.push('.') }
+    out.push_bytes(d[1..])
+    push_exponent(mut out, e, letter)
+}
+
+/// `%.{n}g` of a positive finite float.
+fn push_general(mut out: Vec<u8>, f: f64, n: u64, keep_zeros: bool, letter: u8) {
+    let p = if n == 0 { 1 } else { n }
+    let d: Vec<u8> = Vec.with_capacity<u8>(24)
+    let e = digits(f, p, mut d)
+    if !keep_zeros {
+        let used = d.len()
+        while used > 1 && d[used - 1] == '0' { used -= 1 }
+        d.truncate(used)
+    }
+    if e < -4 || e >= p.to_i64() {
+        out.push(d[0])
+        if d.len() > 1 || keep_zeros { out.push('.') }
+        out.push_bytes(d[1..])
+        push_exponent(mut out, e, letter)
+    } else if e < 0 {
+        out.push_bytes("0.")
+        for _ in 1..(0 - e).to_u64() { out.push('0') }
+        out.push_bytes(d)
+    } else {
+        let whole = e.to_u64() + 1
+        if d.len() <= whole {
+            out.push_bytes(d)
+            for _ in d.len()..whole { out.push('0') }
+            if keep_zeros { out.push('.') }
+        } else {
+            out.push_bytes(d[..whole])
+            out.push('.')
+            out.push_bytes(d[whole..])
+        }
+    }
+}
+
+/// `%a` of a positive finite float, with `n` hex digits if given.
+fn push_hex(mut out: Vec<u8>, f: f64, n: Option<u64>, point: bool, upper: bool) {
+    let shown: [u8] = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    out.push_bytes(if upper { "0X" } else { "0x" })
+    let bits = f.to_bits()
+    let m = bits & 0xFFFFFFFFFFFFF
+    let e = (bits >> 52).to_i64() - 1023
+    let lead: u64 = 1
+    if e == -1023 {
+        if m == 0 { lead = 0; e = 0 } else {
+            // Apple's library shows subnormal numbers with a leading 1 too
+            let up = m.leading_zeros() - 11
+            m = m << up & 0xFFFFFFFFFFFFF
+            e = -1022 - up.to_i64()
+        }
+    }
+    let count: u64 = 13
+    if n is .Some(want) {
+        if want < 13 {
+            let cut = (13 - want) * 4
+            let all = lead << 52 | m
+            let rest = all & (1 << cut) - 1
+            let half: u64 = 1 << cut - 1
+            all = all >> cut
+            if rest > half || rest == half && all & 1 == 1 { all += 1 }
+            all = all << cut
+            lead = all >> 52
+            m = all & 0xFFFFFFFFFFFFF
+        }
+        count = want
+    } else { while count > 0 && m >> (13 - count) * 4 & 15 == 0 { count -= 1 } }
+    out.push(shown[lead])
+    if count > 0 || point { out.push('.') }
+    for i in 0..count { out.push(if i < 13 { shown[m >> (12 - i) * 4 & 15] } else { '0' }) }
+    out.push(if upper { 'P' } else { 'p' })
+    out.push(if e < 0 { '-' } else { '+' })
+    push_unsigned(mut out, e.unsigned_abs())
+}
+
+/// A float as `tostring` shows it.
+pub fn push_float(mut out: Vec<u8>, f: f64) {
+    if f != f { out.push_bytes("nan"); return }
+    if f.to_bits() >> 63 == 1 { out.push('-') }
+    let a = f.abs()
+    if a > 1.7976931348623157e308 { out.push_bytes("inf"); return }
+    if a < 1.0e14 {
+        let whole = a.to_u64()
+        if whole.to_f64() == a {
+            push_unsigned(mut out, whole)
+            out.push_bytes(".0")
+            return
+        }
+    }
+    let from = out.len()
+    push_general(mut out, a, 14, false, 'e')
+    for i in from..out.len() { if !is_digit(out[i]) { return } }
+    out.push_bytes(".0")
+}
+
+/// The number a text stands for, by the rules for numbers in a program.
+@overflow(wrap)
+fn parse_number(b: [u8]) -> Option<Value> {
+    let from: u64 = 0
+    let to = b.len
+    while from < to && is_space(b[from]) { from += 1 }
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    let s = b[from..to]
+    let at: u64 = 0
+    let minus = s.len > 0 && s[0] == '-'
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') { at = 1 }
+    if at >= s.len { return .None }
+    if s[at] == '0' && at + 1 < s.len && s[at + 1] | 32 == 'x' { return parse_hex(s[at + 2..], minus) }
+    let n: u64 = 0
+    let i = at
+    let whole: bool = true
+    while i < s.len {
+        if !is_digit(s[i]) { whole = false; break }
+        let d = (s[i] - '0').to_u64()
+        if n > 922337203685477580 || n == 922337203685477580 && d > (if minus { 8 } else { 7 }) { whole = false; break }
+        n = n * 10 + d
+        i += 1
+    }
+    if whole { return .Some(.Int(if minus { (0 - n).to_i64() } else { n.to_i64() })) }
+    // digits [. digits] [e [sign] digits]
+    i = at
+    let seen: u64 = 0
+    while i < s.len && is_digit(s[i]) { i += 1; seen += 1 }
+    if i < s.len && s[i] == '.' {
+        i += 1
+        while i < s.len && is_digit(s[i]) { i += 1; seen += 1 }
+    }
+    if seen == 0 { return .None }
+    if i < s.len && s[i] | 32 == 'e' {
+        i += 1
+        if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+        if i >= s.len || !is_digit(s[i]) { return .None }
+        while i < s.len && is_digit(s[i]) { i += 1 }
+    }
+    if i != s.len { return .None }
+    let f = std.num.parse_f64_bytes(s[at..]) ?? 0.0
+    .Some(.Float(if minus { -f } else { f }))
+}
+
+@overflow(wrap)
+fn parse_hex(s: [u8], minus: bool) -> Option<Value> {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let .Some(d) = hex_digit(s[i]) else { break }
+        n = n << 4 | d
+        i += 1
+    }
+    if i > 0 && i == s.len { return .Some(.Int(if minus { (0 - n).to_i64() } else { n.to_i64() })) }
+    // a hex float: keep 60 bits and whether anything was lost below them
+    let m: u64 = 0
+    let e: i64 = 0
+    let seen = false
+    let after = false
+    i = 0
+    while i < s.len {
+        if s[i] == '.' && !after { after = true; i += 1; continue }
+        let .Some(d) = hex_digit(s[i]) else { break }
+        seen = true
+        if m >> 60 == 0 { m = m << 4 | d; if after { e -= 4 } } else {
+            if d != 0 { m |= 1 }
+            if !after { e += 4 }
+        }
+        i += 1
+    }
+    if !seen { return .None }
+    if i < s.len && s[i] | 32 == 'p' {
+        i += 1
+        let down = i < s.len && s[i] == '-'
+        if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+        if i >= s.len || !is_digit(s[i]) { return .None }
+        let x: i64 = 0
+        while i < s.len && is_digit(s[i]) {
+            if x < 100000 { x = x * 10 + (s[i] - '0').to_i64() }
+            i += 1
+        }
+        e += if down { 0 - x } else { x }
+    }
+    if i != s.len { return .None }
+    let f = times_power(m, e)
+    .Some(.Float(if minus { -f } else { f }))
+}
+
+/// `m * 2^e`, rounded once.
+@overflow(wrap)
+fn times_power(m: u64, e: i64) -> f64 {
+    if m == 0 { return 0.0 }
+    let top = 63 - m.leading_zeros().to_i64()
+    let x = top + e
+    if x > 1023 { return std.f64.from_bits(0x7FF << 52) }
+    // bits below the last one a float of this size has
+    let keep = if x >= -1022 { 52 } else { x + 1074 }
+    if keep < -1 { return 0.0 }
+    let cut = top - keep
+    let whole = m
+    if cut > 0 {
+        let c = cut.to_u64()
+        let rest = if c > 63 { m } else { m & (1 << c) - 1 }
+        let half: u64 = 1 << c - 1
+        whole = if c > 63 { 0 } else { m >> c }
+        if rest > half || rest == half && whole & 1 == 1 { whole += 1 }
+    } else { whole = m << (0 - cut).to_u64() }
+    // `whole` counts in units of the last place; carrying into the exponent comes out right by itself
+    if x >= -1022 { std.f64.from_bits(((x + 1022).to_u64() << 52) + whole) } else { std.f64.from_bits(whole) }
+}
+
+/// The integer a value stands for, if it is a number or a text that is exactly one.
+fn State.to_int(l: State, v: Value) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i)
+        .Float(f) => exact_int(f)
+        .Str(s) => match parse_number(l.strings.get(s)) {
+            .Some(.Int(i)) => .Some(i)
+            .Some(.Float(f)) => exact_int(f)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// The float a value stands for, if it is a number or a text that is one.
+fn State.to_float(l: State, v: Value) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64())
+        .Float(f) => .Some(f)
+        .Str(s) => match parse_number(l.strings.get(s)) {
+            .Some(.Int(i)) => .Some(i.to_f64())
+            .Some(.Float(f)) => .Some(f)
+            _ => .None
+        }
+        _ => .None
+    }
+}

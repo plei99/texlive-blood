@@ -1,0 +1,281 @@
+namespace lua
+
+/// A Lua value: small and copied freely. Everything bigger lives in one of the `State`'s arenas and is named by its place there.
+@derive(Copy)
+pub enum Value {
+    Nil
+    False
+    True
+    Int(i64)
+    Float(f64)
+    /// A string; see `Strings`.
+    Str(u32)
+    Table(u32)
+    /// A closure, of a Lua function or of a native one with values of its own.
+    Func(u32)
+    /// A native function without values of its own: one of the library's or, from `HOST` on, the host's.
+    Native(u32)
+    /// A full userdata.
+    User(u32)
+    /// A light userdata: just a number.
+    Light(u64)
+    Thread(u32)
+    /// Only in registers: the local variable lives in a cell because a closure shares it.
+    Cell(u32)
+}
+
+pub fn Value.of_bool(b: bool) -> Value { if b { .True } else { .False } }
+
+@inline(always)
+pub fn Value.truthy(v: Value) -> bool { !(v is .Nil | .False) }
+
+pub fn Value.is_nil(v: Value) -> bool { v is .Nil }
+
+/// Raw equality. Long strings are compared by their text, so this needs the strings.
+@inline(always)
+fn Strings.same(s: Strings, a: Value, b: Value) -> bool {
+    match a {
+        .Nil => b is .Nil
+        .False => b is .False
+        .True => b is .True
+        .Int(x) => match b { .Int(y) => x == y, .Float(y) => int_is_float(x, y), _ => false }
+        .Float(x) => match b { .Float(y) => x == y, .Int(y) => int_is_float(y, x), _ => false }
+        .Str(x) => match b { .Str(y) => x == y || s.same_long(x, y), _ => false }
+        .Table(x) => match b { .Table(y) => x == y, _ => false }
+        .Func(x) => match b { .Func(y) => x == y, _ => false }
+        .Native(x) => match b { .Native(y) => x == y, _ => false }
+        .User(x) => match b { .User(y) => x == y, _ => false }
+        .Light(x) => match b { .Light(y) => x == y, _ => false }
+        .Thread(x) => match b { .Thread(y) => x == y, _ => false }
+        .Cell(_) => false
+    }
+}
+
+/// Whether a float is exactly this integer.
+fn int_is_float(i: i64, f: f64) -> bool { if exact_int(f) is .Some(n) { n == i } else { false } }
+
+/// The integer a float stands for, if it is one that fits.
+@inline(always)
+fn exact_int(f: f64) -> Option<i64> {
+    if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+        let n = f.to_i64()
+        if n.to_f64() == f { return .Some(n) }
+    }
+    .None
+}
+
+/// The strings: short ones are kept once each, so that equal ones have equal numbers; long ones as they come.
+struct Strings {
+    /// `SHORT` bytes for each short string, zeros after its end.
+    text: Vec<u8>
+    size: Vec<u8>
+    hash: Vec<u32>
+    /// The next one in the same bucket, or the next free place.
+    next: Vec<u32>
+    mark: Vec<u8>
+    buckets: Vec<u32>
+    count: u64 = 0
+    free: u32 = 0xFFFFFFFF
+    long: Vec<Vec<u8>>
+    long_hash: Vec<u32>
+    long_mark: Vec<u8>
+    long_free: Vec<u32>
+    /// The mark that means "in use" now.
+    live: u8 = 1
+    /// Bytes taken since the last collection.
+    spent: u64 = 0
+}
+
+/// Longest string that is kept only once.
+const SHORT: u64 = 40
+const LONG: u32 = 0x80000000
+const NONE: u32 = 0xFFFFFFFF
+/// The mark of what is never freed.
+const FIXED: u8 = 3
+
+fn Strings.new() -> Strings {
+    Strings { text: [], size: [], hash: [], next: [], mark: [], buckets: Vec.filled(1024, NONE), long: [], long_hash: [], long_mark: [], long_free: [] }
+}
+
+@overflow(wrap) @inline(always)
+fn mix(a: u64, b: u64) -> u64 {
+    let x = (a ^ b) * 0x9E3779B97F4A7C15
+    x ^ x >> 32
+}
+
+@overflow(wrap)
+fn hash_of(b: [u8]) -> u32 {
+    let h = mix(b.len, 0x51AFD7ED558CCD)
+    if b.len >= 8 {
+        let at: u64 = 0
+        while at + 8 < b.len {
+            h = mix(h, std.bytes.load_u64_le(b, at))
+            at += 8
+        }
+        h = mix(h, std.bytes.load_u64_le(b, b.len - 8))
+    } else {
+        let w: u64 = 0
+        for c in b { w = w << 8 | c.to_u64() }
+        h = mix(h, w)
+    }
+    h.to_u32()
+}
+
+/// The text of a string.
+@inline(always)
+fn Strings.get(s: Strings, id: u32) -> [u8] {
+    if id < LONG {
+        let i = id.to_u64()
+        let at = i * SHORT
+        s.text[at..at + s.size[i].to_u64()]
+    } else { s.long[(id - LONG).to_u64()] }
+}
+
+fn Strings.len(s: Strings, id: u32) -> u64 { if id < LONG { s.size[id.to_u64()].to_u64() } else { s.long[(id - LONG).to_u64()].len() } }
+
+@inline(always)
+fn Strings.same_long(s: Strings, a: u32, b: u32) -> bool { a >= LONG && b >= LONG && s.equal_long(a, b) }
+
+@inline(never)
+fn Strings.equal_long(s: Strings, a: u32, b: u32) -> bool {
+    let x: [u8] = s.long[(a - LONG).to_u64()]
+    let y: [u8] = s.long[(b - LONG).to_u64()]
+    x.len == y.len && std.bytes.eq(x, y)
+}
+
+/// The string with this text.
+fn Strings.make(mut s: Strings, b: [u8]) -> u32 {
+    if b.len <= SHORT { return s.intern(b) }
+    let v: Vec<u8> = Vec.with_capacity<u8>(b.len)
+    v.push_bytes(b)
+    s.keep(move v)
+}
+
+/// The string with this text; takes the buffer over if the string is long.
+fn Strings.make_from(mut s: Strings, move v: Vec<u8>) -> u32 { if v.len() <= SHORT { s.intern(v) } else { s.keep(move v) } }
+
+fn Strings.keep(mut s: Strings, move v: Vec<u8>) -> u32 {
+    s.spent += v.len() + 64
+    if s.long_free.try_pop() is .Some(i) {
+        let at = i.to_u64()
+        s.long[at] = move v
+        s.long_hash[at] = 0
+        s.long_mark[at] = s.live
+        return i + LONG
+    }
+    s.long.push(move v)
+    s.long_hash.push(0)
+    s.long_mark.push(s.live)
+    (s.long.len() - 1).to_u32() + LONG
+}
+
+fn Strings.hash_long(mut s: Strings, id: u32) -> u32 {
+    let i = (id - LONG).to_u64()
+    if s.long_hash[i] == 0 { s.long_hash[i] = hash_of(s.long[i]) | 1 }
+    s.long_hash[i]
+}
+
+@overflow(wrap)
+fn Strings.intern(mut s: Strings, b: [u8]) -> u32 {
+    let h = hash_of(b)
+    let bucket = h.to_u64() & s.buckets.len() - 1
+    let i = s.buckets[bucket]
+    while i != NONE {
+        let at = i.to_u64()
+        if s.hash[at] == h && s.size[at].to_u64() == b.len && std.bytes.eq(s.text[at * SHORT..at * SHORT + b.len], b) { return i }
+        i = s.next[at]
+    }
+    s.add_short(b, h)
+}
+
+/// The short string with this text, if there is one already.
+fn Strings.find(s: Strings, b: [u8]) -> Option<u32> {
+    if b.len > SHORT { return .None }
+    let h = hash_of(b)
+    let i = s.buckets[h.to_u64() & s.buckets.len() - 1]
+    while i != NONE {
+        let at = i.to_u64()
+        if s.hash[at] == h && std.bytes.eq(s.get(i), b) { return .Some(i) }
+        i = s.next[at]
+    }
+    .None
+}
+
+@inline(never)
+fn Strings.add_short(mut s: Strings, b: [u8], h: u32) -> u32 {
+    if s.count >= s.buckets.len() { s.widen() }
+    s.count += 1
+    s.spent += 64
+    let bucket = h.to_u64() & s.buckets.len() - 1
+    let first = s.buckets[bucket]
+    let id = s.free
+    if id != NONE {
+        let at = id.to_u64()
+        s.free = s.next[at]
+        let room = s.text.slice_mut(at * SHORT, at * SHORT + SHORT)
+        for j in 0..SHORT { room[j] = 0 }
+        let _ = room.copy_from(b)
+        s.size[at] = b.len.to_u8()
+        s.hash[at] = h
+        s.next[at] = first
+        s.mark[at] = s.live
+    } else {
+        id = s.size.len().to_u32()
+        s.text.push_bytes(b)
+        for _ in b.len..SHORT { s.text.push(0) }
+        s.size.push(b.len.to_u8())
+        s.hash.push(h)
+        s.next.push(first)
+        s.mark.push(s.live)
+    }
+    s.buckets[bucket] = id
+    id
+}
+
+fn Strings.widen(mut s: Strings) {
+    let n = s.buckets.len() * 2
+    let wide: Vec<u32> = Vec.filled(n, NONE)
+    for b in 0..s.buckets.len() {
+        let i = s.buckets[b]
+        while i != NONE {
+            let at = i.to_u64()
+            let after = s.next[at]
+            let to = s.hash[at].to_u64() & n - 1
+            s.next[at] = wide[to]
+            wide[to] = i
+            i = after
+        }
+    }
+    s.buckets = move wide
+}
+
+/// Frees the short strings that were not marked, and says how many bytes the ones left take.
+fn Strings.sweep(mut s: Strings) -> u64 {
+    let live = s.live
+    for b in 0..s.buckets.len() {
+        let i = s.buckets[b]
+        let last = NONE
+        while i != NONE {
+            let at = i.to_u64()
+            let after = s.next[at]
+            if s.mark[at] == live || s.mark[at] == FIXED { last = i } else {
+                if last == NONE { s.buckets[b] = after } else { s.next[last.to_u64()] = after }
+                s.mark[at] = 0
+                s.next[at] = s.free
+                s.free = i
+                s.count -= 1
+            }
+            i = after
+        }
+    }
+    let kept = s.count * 64
+    for i in 0..s.long.len() {
+        if s.long_mark[i] == live || s.long_mark[i] == FIXED { kept += s.long[i].len() + 64 }
+        else if s.long_mark[i] != 0 {
+            s.long[i] = []
+            s.long_mark[i] = 0
+            s.long_free.push(i.to_u32())
+        }
+    }
+    kept
+}

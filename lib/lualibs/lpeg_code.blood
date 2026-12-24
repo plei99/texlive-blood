@@ -1,0 +1,404 @@
+/// LPeg: from trees to instructions for the matcher.
+///
+/// An instruction is one word: the operation in 8 bits, a character, capture kind and length, or distance (8), a key (16),
+/// and the number of another instruction (32). The 4 words of a set follow the instructions that have one.
+namespace lualibs
+
+const I_ANY: u64 = 0
+const I_CHAR: u64 = 1
+const I_SET: u64 = 2
+/// Tests jump if the next character is another one, and take none.
+const I_TESTANY: u64 = 3
+const I_TESTCHAR: u64 = 4
+const I_TESTSET: u64 = 5
+const I_SPAN: u64 = 6
+const I_BEHIND: u64 = 7
+const I_RET: u64 = 8
+const I_END: u64 = 9
+/// Keeps the place, to go on from there at the target if something fails.
+const I_CHOICE: u64 = 10
+const I_JMP: u64 = 11
+const I_CALL: u64 = 12
+const I_OPENCALL: u64 = 13
+const I_COMMIT: u64 = 14
+const I_PARTIAL: u64 = 15
+const I_BACK: u64 = 16
+const I_FAILTWICE: u64 = 17
+const I_FAIL: u64 = 18
+const I_GIVEUP: u64 = 19
+const I_FULLCAPTURE: u64 = 20
+const I_OPENCAPTURE: u64 = 21
+const I_CLOSECAPTURE: u64 = 22
+const I_CLOSERUNTIME: u64 = 23
+const CODE_NAMES: str = "any char set testany testchar testset span behind ret end choice jmp call open_call commit partial_commit back_commit failtwice fail giveup fullcapture opencapture closecapture closeruntime"
+
+/// No test before this code.
+const NOTHING: u64 = 0xFFFFFFFFFFFFFFFF
+
+fn op_of(i: u64) -> u64 { i & 255 }
+fn with_target(i: u64, to: u64) -> u64 { i & 0xFFFFFFFF | to << 32 }
+
+/// How many words an instruction takes.
+fn words_of(i: u64) -> u64 { if op_of(i) == I_SET || op_of(i) == I_SPAN || op_of(i) == I_TESTSET { 5 } else { 1 } }
+
+enum SetKind {
+    Nothing
+    One(u64)
+    Full
+    Some
+}
+
+fn kind_of(s: [u64; 4]) -> SetKind {
+    let n: u64 = 0
+    for w in s { n += w.popcount() }
+    if n == 0 { return .Nothing }
+    if n == 256 { return .Full }
+    if n > 1 { return .Some }
+    for i in 0u64..4 { if s[i] != 0 { return .One(i * 64 + s[i].trailing_zeros()) } }
+    .Nothing
+}
+
+fn disjoint(a: [u64; 4], b: [u64; 4]) -> bool { a[0] & b[0] | a[1] & b[1] | a[2] & b[2] | a[3] & b[3] == 0 }
+
+/// The characters a match can begin with, if `follow` holds those that can come after it. The number: 1 is set if nothing
+/// has to be matched, 2 if a function decides, so that no test may skip it.
+fn first_set(mut t: Vec<u64>, at: u64, after: [u64; 4]) -> ([u64; 4], u32) {
+    let i = at
+    let follow = after
+    loop {
+        match tag_of(t[i]) {
+            0 | 1 | 2 => { return (set_of(t, i) ?? FULL, 0) }
+            3 => { return (follow, 1) }
+            4 => { return ([0; 4], 0) }
+            7 => {
+                let (a, e) = first_set(mut t, i + 1, follow)
+                let (b, f) = first_set(mut t, second(t, i), follow)
+                return (union(a, b), e | f)
+            }
+            6 => {
+                if !accepts_nothing(t, i + 1, false) {
+                    i += 1
+                    follow = FULL
+                } else {
+                    let (b, f) = first_set(mut t, second(t, i), follow)
+                    let (a, e) = first_set(mut t, i + 1, b)
+                    return (a, if e == 0 { 0 } else if (e | f) & 2 != 0 { 2 } else { f })
+                }
+            }
+            5 => {
+                let (a, _) = first_set(mut t, i + 1, follow)
+                return (union(a, follow), 1)
+            }
+            16 => {
+                let (a, e) = first_set(mut t, i + 1, FULL)
+                return (a, if e != 0 { 2 } else { 0 })
+            }
+            10 => { i = second(t, i) }
+            9 => {
+                let (a, e) = first_set(mut t, i + 1, follow)
+                return ([a[0] & follow[0], a[1] & follow[1], a[2] & follow[2], a[3] & follow[3]], e)
+            }
+            8 | 14 => {
+                if tag_of(t[i]) == T_NOT && set_of(t, i + 1) is .Some(s) { return ([~s[0], ~s[1], ~s[2], ~s[3]], 1) }
+                let (_, e) = first_set(mut t, i + 1, follow)
+                return (follow, e | 1)
+            }
+            _ => { i += 1 }
+        }
+    }
+}
+
+fn union(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]] }
+
+/// Whether a pattern fails only for its next character.
+fn fails_at_head(t: [u64], at: u64) -> bool {
+    let i = at
+    loop {
+        match tag_of(t[i]) {
+            0 | 1 | 2 | 4 => { return true }
+            3 | 5 | 16 | 8 | 14 => { return false }
+            10 => { i = second(t, i) }
+            6 => {
+                if !accepts_nothing(t, second(t, i), true) { return false }
+                i += 1
+            }
+            7 => {
+                if !fails_at_head(t, i + 1) { return false }
+                i = second(t, i)
+            }
+            _ => { i += 1 }
+        }
+    }
+}
+
+/// Whether the code for a pattern depends on what follows.
+fn needs_follow(t: [u64], at: u64) -> bool {
+    let i = at
+    loop {
+        match tag_of(t[i]) {
+            7 | 5 => { return true }
+            15 => { i += 1 }
+            6 => { i = second(t, i) }
+            _ => { return false }
+        }
+    }
+}
+
+struct Coder {
+    tree: Vec<u64>
+    out: Vec<u64> = []
+    /// Where the rules of the grammar begin: in the tree and in the code.
+    rules: Vec<(u32, u32)> = []
+}
+
+fn Coder.add(mut w: Coder, op: u64, aux: u32, key: u32) -> u64 {
+    w.out.push(op | aux.to_u64() << 8 | key.to_u64() << 16)
+    w.out.len() - 1
+}
+
+fn Coder.aim(mut w: Coder, i: u64, to: u64) { if i != NOTHING { w.out[i] = with_target(w.out[i], to) } }
+
+fn Coder.aim_here(mut w: Coder, i: u64) { w.aim(i, w.out.len()) }
+
+fn Coder.char(mut w: Coder, c: u64, guard: u64) -> u64 {
+    let sure = guard != NOTHING && op_of(w.out[guard]) == I_TESTCHAR && w.out[guard] >> 8 & 255 == c
+    if sure { w.add(I_ANY, 0, 0) } else { w.add(I_CHAR, c.to_u32(), 0) }
+}
+
+fn Coder.set(mut w: Coder, s: [u64; 4], guard: u64) {
+    let _ = match kind_of(s) {
+        .Nothing => w.add(I_FAIL, 0, 0)
+        .Full => w.add(I_ANY, 0, 0)
+        .One(c) => w.char(c, guard)
+        .Some => {
+            let sure = guard != NOTHING && op_of(w.out[guard]) == I_TESTSET && w.out[guard + 1] == s[0] && w.out[guard + 2] == s[1] && w.out[guard + 3] == s[2] && w.out[guard + 4] == s[3]
+            let i = w.add(if sure { I_ANY } else { I_SET }, 0, 0)
+            if !sure { for x in s { w.out.push(x) } }
+            i
+        }
+    }
+}
+
+/// A test for a set of characters, unless nothing at all would do too.
+fn Coder.test_for(mut w: Coder, s: [u64; 4], empty: bool) -> u64 {
+    if empty { return NOTHING }
+    match kind_of(s) {
+        .Nothing => w.add(I_JMP, 0, 0)
+        .Full => w.add(I_TESTANY, 0, 0)
+        .One(c) => w.add(I_TESTCHAR, c.to_u32(), 0)
+        .Some => {
+            let i = w.add(I_TESTSET, 0, 0)
+            for x in s { w.out.push(x) }
+            i
+        }
+    }
+}
+
+/// Writes the code of a node. `opt`: it is the last thing in an optional pattern, whose choice it may use. `test`: a test
+/// that this code comes after.
+fn Coder.code(mut w: Coder, at: u64, opt: bool, before: u64, follow: [u64; 4]) {
+    let i = at
+    let guard = before
+    while tag_of(w.tree[i]) == T_SEQ {
+        let next = second(w.tree, i)
+        let after = FULL
+        if needs_follow(w.tree, i + 1) { after = first_set(mut w.tree, next, follow).0 }
+        w.code(i + 1, false, guard, after)
+        if fixed_length(mut w.tree, i + 1) != 0 { guard = NOTHING }
+        i = next
+    }
+    let n = w.tree[i]
+    match tag_of(n) {
+        0 => { let _ = w.char(number_of(n).to_u64(), guard) }
+        1 => { w.set(set_of(w.tree, i) ?? FULL, guard) }
+        2 => { let _ = w.add(I_ANY, 0, 0) }
+        4 => { let _ = w.add(I_FAIL, 0, 0) }
+        7 => { w.choice(i + 1, second(w.tree, i), opt, follow) }
+        5 => { w.repeat(i + 1, opt, follow) }
+        14 => {
+            if number_of(n) > 0 { let _ = w.add(I_BEHIND, number_of(n).to_u32(), 0) }
+            w.code(i + 1, false, NOTHING, FULL)
+        }
+        8 => {
+            let (s, e) = first_set(mut w.tree, i + 1, FULL)
+            let skip = w.test_for(s, e != 0)
+            if fails_at_head(w.tree, i + 1) { let _ = w.add(I_FAIL, 0, 0) } else {
+                let choice = w.add(I_CHOICE, 0, 0)
+                w.code(i + 1, false, NOTHING, FULL)
+                let _ = w.add(I_FAILTWICE, 0, 0)
+                w.aim_here(choice)
+            }
+            w.aim_here(skip)
+        }
+        9 => {
+            let length = fixed_length(mut w.tree, i + 1)
+            if length >= 0 && length <= 255 && !has_captures(mut w.tree, i + 1) {
+                w.code(i + 1, false, guard, FULL)
+                if length > 0 { let _ = w.add(I_BEHIND, length.to_u32(), 0) }
+            } else {
+                let choice = w.add(I_CHOICE, 0, 0)
+                w.code(i + 1, false, guard, FULL)
+                let commit = w.add(I_BACK, 0, 0)
+                w.aim_here(choice)
+                let _ = w.add(I_FAIL, 0, 0)
+                w.aim_here(commit)
+            }
+        }
+        15 => {
+            let length = fixed_length(mut w.tree, i + 1)
+            if length >= 0 && length <= 15 && !has_captures(mut w.tree, i + 1) {
+                w.code(i + 1, false, guard, follow)
+                let _ = w.add(I_FULLCAPTURE, cap_of(n) | length.to_u32() << 4, key_of(n))
+            } else {
+                let _ = w.add(I_OPENCAPTURE, cap_of(n), key_of(n))
+                w.code(i + 1, false, guard, follow)
+                let _ = w.add(I_CLOSECAPTURE, C_CLOSE, 0)
+            }
+        }
+        16 => {
+            let _ = w.add(I_OPENCAPTURE, C_GROUP, key_of(n))
+            w.code(i + 1, false, guard, FULL)
+            let _ = w.add(I_CLOSERUNTIME, C_CLOSE, 0)
+        }
+        13 => { w.grammar(i) }
+        10 => {
+            let c = w.add(I_OPENCALL, 0, 0)
+            w.aim(c, second(w.tree, i))
+        }
+        _ => {}
+    }
+}
+
+fn Coder.choice(mut w: Coder, p: u64, q: u64, opt: bool, follow: [u64; 4]) {
+    let q_empty = tag_of(w.tree[q]) == T_TRUE
+    let (s, e) = first_set(mut w.tree, p, FULL)
+    if fails_at_head(w.tree, p) || e == 0 && disjoint(s, first_set(mut w.tree, q, follow).0) {
+        // a character decides
+        let guard = w.test_for(s, false)
+        w.code(p, false, guard, follow)
+        let jump = if q_empty { NOTHING } else { w.add(I_JMP, 0, 0) }
+        w.aim_here(guard)
+        w.code(q, opt, NOTHING, follow)
+        w.aim_here(jump)
+    } else if opt && q_empty {
+        let i = w.add(I_PARTIAL, 0, 0)
+        w.aim_here(i)
+        w.code(p, true, NOTHING, FULL)
+    } else {
+        let guard = w.test_for(s, e != 0)
+        let choice = w.add(I_CHOICE, 0, 0)
+        w.code(p, q_empty, guard, FULL)
+        let commit = w.add(I_COMMIT, 0, 0)
+        w.aim_here(choice)
+        w.aim_here(guard)
+        w.code(q, opt, NOTHING, follow)
+        w.aim_here(commit)
+    }
+}
+
+fn Coder.repeat(mut w: Coder, p: u64, opt: bool, follow: [u64; 4]) {
+    if set_of(w.tree, p) is .Some(s) {
+        let _ = w.add(I_SPAN, 0, 0)
+        for x in s { w.out.push(x) }
+        return
+    }
+    let (s, e) = first_set(mut w.tree, p, FULL)
+    if fails_at_head(w.tree, p) || e == 0 && disjoint(s, follow) {
+        let guard = w.test_for(s, false)
+        w.code(p, false, guard, FULL)
+        let jump = w.add(I_JMP, 0, 0)
+        w.aim_here(guard)
+        w.aim(jump, guard)
+        return
+    }
+    let guard = w.test_for(s, e != 0)
+    let choice = NOTHING
+    if opt {
+        let i = w.add(I_PARTIAL, 0, 0)
+        w.aim_here(i)
+    } else { choice = w.add(I_CHOICE, 0, 0) }
+    let start = w.out.len()
+    w.code(p, false, NOTHING, FULL)
+    let commit = w.add(I_PARTIAL, 0, 0)
+    w.aim(commit, start)
+    w.aim_here(choice)
+    w.aim_here(guard)
+}
+
+/// Follows jumps to where they end.
+fn Coder.landing(w: Coder, at: u64) -> u64 {
+    let i = at
+    while op_of(w.out[i]) == I_JMP { i = w.out[i] >> 32 }
+    i
+}
+
+fn Coder.grammar(mut w: Coder, i: u64) {
+    let outer = std.mem.take(mut w.rules)
+    let call = w.add(I_CALL, 0, 0)
+    let jump = w.add(I_JMP, 0, 0)
+    let start = w.out.len()
+    w.aim(call, start)
+    let r = i + 1
+    while tag_of(w.tree[r]) == T_RULE {
+        w.rules.push((r.to_u32(), w.out.len().to_u32()))
+        w.code(r + 1, false, NOTHING, FULL)
+        let _ = w.add(I_RET, 0, 0)
+        r = second(w.tree, r)
+    }
+    w.aim_here(jump)
+    let end = w.out.len()
+    let j = start
+    while j < end {
+        if op_of(w.out[j]) == I_OPENCALL {
+            let rule = (w.out[j] >> 32).to_u32()
+            // the rules are in order
+            let (low, high) = (0u64, w.rules.len())
+            while low < high {
+                let middle = (low + high) / 2
+                if w.rules[middle].0 < rule { low = middle + 1 } else { high = middle }
+            }
+            let to = w.rules[low].1.to_u64()
+            // a call before a return is a jump
+            let op = if op_of(w.out[w.landing(j + 1)]) == I_RET { I_JMP } else { I_CALL }
+            w.out[j] = with_target(op, to)
+        }
+        j += words_of(w.out[j])
+    }
+    w.rules = move outer
+}
+
+/// Lets jumps lead to where they end, and jumps to a return or the like be one.
+fn Coder.shorten(mut w: Coder) {
+    let i: u64 = 0
+    while i < w.out.len() {
+        loop {
+            let op = op_of(w.out[i])
+            if op == I_CHOICE || op == I_CALL || op == I_COMMIT || op == I_PARTIAL || op == I_BACK || op >= I_TESTANY && op <= I_TESTSET {
+                w.aim(i, w.landing(w.out[i] >> 32))
+                break
+            }
+            if op != I_JMP { break }
+            let to = w.landing(i)
+            let there = op_of(w.out[to])
+            if there == I_RET || there == I_FAIL || there == I_FAILTWICE || there == I_END {
+                w.out[i] = w.out[to] | WAS_JUMP
+                break
+            }
+            if there != I_COMMIT && there != I_PARTIAL && there != I_BACK { w.aim(i, to); break }
+            let last = w.landing(w.out[to] >> 32)
+            w.out[i] = with_target(w.out[to], last)
+        }
+        i += words_of(w.out[i])
+    }
+}
+
+/// Marks an instruction that was a jump: `pcode` shows that upstream leaves something behind it.
+const WAS_JUMP: u64 = 65536
+
+fn compile_tree(move tree: Vec<u64>) -> Vec<u64> {
+    let w = Coder { tree: move tree }
+    w.code(0, false, NOTHING, FULL)
+    let _ = w.add(I_END, 0, 0)
+    w.shorten()
+    move w.out
+}

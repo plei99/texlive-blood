@@ -32,6 +32,7 @@ NAMES = {
     'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
+    'lua': 'texlua texluac'.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev'''.split(),
 }
@@ -61,6 +62,11 @@ RUNS = {'engine': [
     ('mpost', ['-interaction=batchmode', '-numbersystem=double', 'figures']),
     ('mpost', ['-interaction=batchmode', 'connections']),
     ('mpost', ['-interaction=batchmode', 'garrigues']),
+], 'lua': [
+    ('texlua', ['lua_code.lua']),
+    ('texlua', ['lua_data.lua']),
+    ('texlua', ['lua_libs.lua']),
+    ('texluac', ['-p', 'lua_code.lua']),
 ]}
 
 

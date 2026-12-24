@@ -1,0 +1,447 @@
+/// The `io` library.
+namespace lua
+
+const N_IO: u32 = 256
+const IO: str = "close flush input lines open output popen read tmpfile type write"
+const N_FILE: u32 = 272
+const FILE: str = "close flush lines read seek setvbuf write __gc __tostring"
+/// What `lines` gives: its own values are the file, whether to close it at the end, and the formats.
+const N_LINES_STEP: u32 = 284
+/// What userdata of files are.
+const KIND_FILE: u32 = 1
+
+fn State.open_io(mut l: State) {
+    let m = l.new_table(0, 0)
+    l.set_name(m, "__index", .Table(m))
+    l.set_name(m, "__name", l.text_value("FILE*"))
+    l.add_functions(m, N_FILE, FILE)
+    l.set_name(l.registry, "FILE*", .Table(m))
+    l.file_meta = m
+    let t = l.module(N_IO, IO)
+    for (i, name) in [(0u64, "stdin"), (1, "stdout"), (2, "stderr")] {
+        let u = l.new_user(KIND_FILE, i, m)
+        l.set_name(t, name, u)
+        if i == 0 { l.input = u } else if i == 1 { l.output = u }
+        // it may not be freed, whatever the program does with its name
+        l.anchors.push(u)
+    }
+    l.publish("io", t)
+}
+
+/// The number of the file that an argument is; an error if it is something else.
+fn State.any_file(mut l: State, c: Call, i: u64) -> u64 fails { Raise } {
+    if l.user_data(l.arg(c, i), KIND_FILE) is .Some(f) { return f }
+    l.want_type(c, i, "FILE*")?
+    0
+}
+
+/// The same for a file that must be open.
+fn State.check_file(mut l: State, c: Call, i: u64) -> u64 fails { Raise } {
+    let f = l.any_file(c, i)?
+    if !l.files[f].open { l.complain("attempt to use a closed file")? }
+    f
+}
+
+/// The default input or output file.
+fn State.current_file(mut l: State, output: bool) -> u64 fails { Raise } {
+    let f = l.user_data(if output { l.output } else { l.input }, KIND_FILE) ?? 0
+    if !l.files[f].open { l.complain(if output { "standard output file is closed" } else { "standard input file is closed" })? }
+    f
+}
+
+fn State.add_file(mut l: State, move f: File) -> Value {
+    let at = l.files.len()
+    if l.free_files.try_pop() is .Some(i) { at = i.to_u64(); l.files[at] = move f } else { l.files.push(move f) }
+    l.new_user(KIND_FILE, at, l.file_meta)
+}
+
+/// Opens a file as `fopen` does; its descriptor and what it can do.
+fn open_file(name: [u8], mode: [u8]) -> File needs { C } fails { std.os.Errno } {
+    let both = std.bytes.find_byte(mode, 0, mode.len, '+') < mode.len
+    let m: u8 = if mode.len > 0 { mode[0] } else { 'r' }
+    // read, write or both; append, create, cut to nothing; close when another program is run
+    let flags: i32 = (if both { 2 } else if m == 'r' { 0 } else { 1 }) + (if m == 'a' { 0x208 } else if m == 'w' { 0x600 } else { 0 })
+    let fd: i32 = provide { std.mem.Arena } { C.open(c_text(name), flags, 438)? }
+    if m == 'a' { let _ = C.seek(fd, 0, 2) catch { std.os.Errno { .. } => 0 } }
+    File { fd, reads: both || m == 'r', writes: both || m != 'r' }
+}
+
+fn State.close_file(mut l: State, i: u64) -> (i32, i32) needs { C } {
+    let e = l.files[i].flush()
+    l.files[i].open = false
+    if l.files[i].pid != 0 {
+        l.sync()
+        let status = C.pclose(l.files[i].stream)
+        l.files[i].pid = 0
+        return (e, status)
+    }
+    let _ = C.close(l.files[i].fd)
+    (e, 0)
+}
+
+/// `true`, or nil, the error's text after `name` if there is one, and its number.
+fn State.give_result(mut l: State, c: Call, code: i32, name: [u8]) -> u64 needs { C } {
+    if code == 0 { return l.give(c, .True) }
+    let m: Vec<u8> = []
+    if name.len > 0 { m.push_bytes(name); m.push_bytes(": ") }
+    push_error_text(mut m, code)
+    l.need(c.func + 4)
+    l.give_failure(c, m, code.to_i64())
+}
+
+/// How a program ended, from what `waitpid` tells.
+fn State.give_ending(mut l: State, c: Call, status: i32) -> u64 needs { C } {
+    if status == -1 { return l.give_result(c, 10, "") }
+    let signal = status & 127
+    let code = if signal == 0 { status >> 8 & 255 } else if signal == 127 { status } else { signal }
+    l.need(c.func + 4)
+    let what = l.text_value(if signal == 0 || signal == 127 { "exit" } else { "signal" })
+    l.stack[c.func] = if status == 0 { .True } else { .Nil }
+    l.stack[c.func + 1] = what
+    l.stack[c.func + 2] = .Int(code.to_i64())
+    3
+}
+
+fn State.give_closed(mut l: State, c: Call, i: u64) -> u64 needs { C } {
+    if l.files[i].standard {
+        l.need(c.func + 4)
+        return l.give_failure(c, "cannot close standard file", 0)
+    }
+    let piped = l.files[i].pid != 0
+    let (e, status) = l.close_file(i)
+    if piped { l.give_ending(c, status) } else { l.give_result(c, e, "") }
+}
+
+/// Opens a file for reading or raises an error.
+fn State.must_open(mut l: State, name: u32, mode: str) -> Value needs { C } fails { Raise } {
+    let shown = l.strings.get(name).to_vec()
+    let problem: i32 = 0
+    let f = open_file(shown, mode) catch { std.os.Errno { code } => { problem = code; File { fd: -1 } } }
+    if problem != 0 {
+        let m: Vec<u8> = []
+        m.push_bytes("cannot open file '")
+        m.push_bytes(shown)
+        m.push_bytes("' (")
+        push_error_text(mut m, problem)
+        m.push(')')
+        l.complain(m)?
+    }
+    l.add_file(move f)
+}
+
+/// `io.input` and `io.output`.
+fn State.choose_file(mut l: State, c: Call, output: bool) -> u64 needs { C } fails { Raise } {
+    let v = l.arg(c, 1)
+    if !(v is .Nil) {
+        if v is .Str(_) || is_number(v) { v = l.must_open(l.check_string(c, 1)?, if output { "w" } else { "r" })? } else { let _ = l.check_file(c, 1)? }
+        if output { l.output = v } else { l.input = v }
+    }
+    l.give(c, if output { l.output } else { l.input })
+}
+
+/// `popen`, after which the file reads or writes the other program.
+fn State.open_pipe(mut l: State, c: Call, command: u32, mode: u32) -> u64 needs { C } fails { Raise } {
+    let m: u8 = 'r'
+    if mode != NONE {
+        let b = l.strings.get(mode)
+        m = if b.len == 1 { b[0] } else { 0 }
+    }
+    if m != 'r' && m != 'w' { l.bad_argument(2, "invalid mode")? }
+    // C flushes everything here
+    for i in 0..l.files.len() { if l.files[i].open { let _ = l.files[i].flush() } }
+    let stream: u64 = 0
+    provide { std.mem.Arena } { stream = C.popen(c_text(l.strings.get(command)), if m == 'r' { c"r" } else { c"w" }) }
+    if stream == 0 {
+        let name = l.strings.get(command).to_vec()
+        return l.give_result(c, 35, name)
+    }
+    let v = l.add_file(File { fd: C.fileno(stream), stream, pid: 1, reads: m == 'r', writes: m == 'w' })
+    l.give(c, v)
+}
+
+fn State.io_function(mut l: State, id: u32, c: Call) -> u64 needs { C } fails { Raise } {
+    match id - N_IO {
+        0 => {
+            if c.count == 0 { let f = l.current_file(true)?; return l.give_closed(c, f) }
+            let f = l.check_file(c, 1)?
+            l.give_closed(c, f)
+        }
+        1 => {
+            let f = l.current_file(true)?
+            let e = l.files[f].flush()
+            l.give_result(c, e, "")
+        }
+        2 => l.choose_file(c, false)?
+        3 => {
+            let v = l.arg(c, 1)
+            let own = !(v is .Nil)
+            if own { v = l.must_open(l.check_string(c, 1)?, "r")? } else { v = l.input; let _ = l.current_file(false)? }
+            l.give_lines(c, v, own)
+        }
+        4 => {
+            let name = l.strings.get(l.check_string(c, 1)?).to_vec()
+            let mode = l.opt_bytes(c, 2, "r")?
+            let i: u64 = 1
+            let good = mode.len() > 0 && (mode[0] == 'r' || mode[0] == 'w' || mode[0] == 'a')
+            if good {
+                if i < mode.len() && mode[i] == '+' { i += 1 }
+                while i < mode.len() && mode[i] == 'b' { i += 1 }
+            }
+            if !good || i < mode.len() { l.bad_argument(2, "invalid mode")? }
+            let problem: i32 = 0
+            let f = open_file(name, mode) catch { std.os.Errno { code } => { problem = code; File { fd: -1 } } }
+            if problem != 0 { return l.give_result(c, problem, name) }
+            let v = l.add_file(move f)
+            l.give(c, v)
+        }
+        5 => l.choose_file(c, true)?
+        6 => {
+            let command = l.check_string(c, 1)?
+            l.open_pipe(c, command, l.opt_text(c, 2)?)?
+        }
+        7 => { let f = l.current_file(false)?; l.read_values(c, f, 1)? }
+        8 => {
+            // a file without a name
+            let name: Vec<u8> = []
+            let f = temporary(mut name, "/tmp/lua_XXXXXX")
+            if f < 0 { return l.give_result(c, 2, "") }
+            provide { std.mem.Arena } { let _ = C.unlink(c_text(name)) catch { std.os.Errno { .. } => 0 } }
+            let v = l.add_file(File { fd: f, reads: true, writes: true })
+            l.give(c, v)
+        }
+        9 => {
+            l.check_any(c, 1)?
+            let f = l.user_data(l.arg(c, 1), KIND_FILE) ?? return l.give(c, .Nil)
+            l.give_text(c, if l.files[f].open { "file" } else { "closed file" })
+        }
+        10 => { let f = l.current_file(true)?; l.write_values(c, f, 1, l.output)? }
+        16 => { let f = l.check_file(c, 1)?; l.give_closed(c, f) }
+        17 => {
+            let f = l.check_file(c, 1)?
+            let e = l.files[f].flush()
+            l.give_result(c, e, "")
+        }
+        18 => { let _ = l.check_file(c, 1)?; l.give_lines(c, l.arg(c, 1), false) }
+        19 => { let f = l.check_file(c, 1)?; l.read_values(c, f, 2)? }
+        20 => l.seek_file(c)?
+        21 => {
+            let f = l.check_file(c, 1)?
+            let how = l.check_option(c, 2, "", "no full line")?
+            let _ = l.opt_int(c, 3, 0)?
+            let _ = l.files[f].flush()
+            l.files[f].direct = how == 0
+            l.files[f].lines = how == 2
+            l.give(c, .True)
+        }
+        22 => { let f = l.check_file(c, 1)?; l.write_values(c, f, 2, l.arg(c, 1))? }
+        23 => {
+            let f = l.any_file(c, 1)?
+            if l.files[f].open && !l.files[f].standard { let _ = l.close_file(f) }
+            0
+        }
+        24 => {
+            let f = l.any_file(c, 1)?
+            if !l.files[f].open { return l.give_text(c, "file (closed)") }
+            let m: Vec<u8> = []
+            m.push_bytes("file (")
+            push_address(mut m, .Light(0x1F8C6C188 + f * 152))
+            m.push(')')
+            l.give_text(c, m)
+        }
+        _ => l.next_line(c)?
+    }
+}
+
+fn State.give_lines(mut l: State, c: Call, file: Value, own: bool) -> u64 {
+    let values: Vec<Value> = [file, Value.of_bool(own)]
+    for i in 2..c.count + 1 { values.push(l.arg(c, i)) }
+    let f = l.native_closure(N_LINES_STEP, values)
+    l.give(c, f)
+}
+
+fn State.next_line(mut l: State, c: Call) -> u64 needs { C } fails { Raise } {
+    let file = l.upvalue(c.func, 0)
+    let own = l.upvalue(c.func, 1).truthy()
+    let f = l.user_data(file, KIND_FILE) ?? return 0
+    if !l.files[f].open { l.complain("file is already closed")? }
+    let formats: u64 = if l.stack[c.func] is .Func(id) { l.closures[id.to_u64()].count.to_u64() - 2 } else { 0 }
+    if formats == 0 {
+        // a plain line, as almost always
+        let problem: i32 = 0
+        let v = l.read_line(f, true, mut problem)
+        if problem == 0 {
+            if v is .Nil && own { let _ = l.close_file(f) }
+            return l.give(c, v)
+        }
+    }
+    l.need(c.func + formats + 8)
+    let call = Call { func: c.func, count: formats + 1 }
+    let values: Vec<Value> = [ l.upvalue(c.func, 2 + i) for i in 0..formats]
+    for i in 0..formats { l.stack[c.func + 2 + i] = values[i] }
+    let function = l.stack[c.func]
+    let n = l.read_values(call, f, 2)?
+    if l.stack[c.func].truthy() { return n }
+    if n > 1 {
+        let m = l.text(l.stack[c.func + 1]).to_vec()
+        l.stack[c.func] = function
+        l.complain(m)?
+    }
+    if own { let _ = l.close_file(f) }
+    0
+}
+
+fn State.seek_file(mut l: State, c: Call) -> u64 needs { C } fails { Raise } {
+    let f = l.check_file(c, 1)?
+    let from = l.check_option(c, 2, "cur", "set cur end")?
+    let by = l.opt_int(c, 3, 0)?
+    let _ = l.files[f].flush()
+    if from == 1 { by -= (l.files[f].input.len() - l.files[f].at).to_i64() }
+    let problem: i32 = 0
+    let at = C.seek(l.files[f].fd, by, from.to_i32()) catch { std.os.Errno { code } => { problem = code; 0 } }
+    if problem != 0 { return l.give_result(c, problem, "") }
+    l.files[f].input.clear()
+    l.files[f].at = 0
+    l.give(c, .Int(at))
+}
+
+fn State.write_values(mut l: State, c: Call, f: u64, first: u64, file: Value) -> u64 needs { C } fails { Raise } {
+    let problem: i32 = 0
+    for i in first..c.count + 1 {
+        let v = l.arg(c, i)
+        let e: i32 = 0
+        if v is .Str(s) {
+            if l.files[f].writes && !l.files[f].direct && !l.files[f].lines && l.files[f].input.is_empty() && l.files[f].out.len() < FILE_BUFFER {
+                l.files[f].out.push_bytes(l.strings.get(s))
+                continue
+            }
+            let b = l.strings.get(s).to_vec()
+            e = l.write_file(f, b)
+        } else if is_number(v) {
+            let b: Vec<u8> = []
+            if v is .Float(x) { push_shaped_float(mut b, x, Shape { precision: .Some(14) }, 'g') } else { l.push_text(mut b, v) }
+            e = l.write_file(f, b)
+        } else { let _ = l.check_text(c, i)? }
+        if e != 0 { problem = e }
+    }
+    if problem != 0 { l.give_result(c, problem, "") } else { l.give(c, file) }
+}
+
+/// A line, with or without its end; nil if there is nothing left.
+fn State.read_line(mut l: State, f: u64, chop: bool, mut problem: i32) -> Value needs { C } {
+    let from = l.files[f].at
+    let seen = from
+    loop {
+        let end = std.bytes.find_byte(l.files[f].input, seen, l.files[f].input.len(), 10)
+        if end < l.files[f].input.len() {
+            l.files[f].at = end + 1
+            let s = l.strings.make(l.files[f].input[from..if chop { end } else { end + 1 }])
+            return .Str(s)
+        }
+        seen = end - from
+        // keep only what belongs to this line, or the buffer never stops growing
+        if from > 0 {
+            let rest = l.files[f].input[from..end].to_vec()
+            l.files[f].input = move rest
+            l.files[f].at = 0
+            from = 0
+        }
+        if !l.fill(f, mut problem) { break }
+        from = l.files[f].at
+    }
+    let end = l.files[f].input.len()
+    if problem != 0 || from >= end { return .Nil }
+    l.files[f].at = end
+    let s = l.strings.make(l.files[f].input[from..end])
+    .Str(s)
+}
+
+/// The next byte without taking it, or 256 at the end.
+fn State.peek(mut l: State, f: u64, mut problem: i32) -> u32 needs { C } {
+    if l.files[f].at >= l.files[f].input.len() && !l.fill(f, mut problem) { return 256 }
+    l.files[f].input[l.files[f].at].to_u32()
+}
+
+/// Takes the next byte into a number's text if it is one of a set.
+fn State.take_byte(mut l: State, f: u64, set: str, mut text: Vec<u8>, mut problem: i32) -> bool needs { C } {
+    if text.len() >= 200 { text.clear(); text.push('?'); return false }
+    let c = l.peek(f, mut problem)
+    if c == 256 || std.bytes.find_byte(set, 0, set.len(), c.to_u8()) == set.len() { return false }
+    text.push(c.to_u8())
+    l.files[f].at += 1
+    true
+}
+
+fn State.read_number(mut l: State, f: u64, mut problem: i32) -> Value needs { C } {
+    loop {
+        let c = l.peek(f, mut problem)
+        if c == 256 || !is_space(c.to_u8()) { break }
+        l.files[f].at += 1
+    }
+    let text: Vec<u8> = []
+    let digits: str = "0123456789"
+    let count: u64 = 0
+    let hex: bool = false
+    let _ = l.take_byte(f, "-+", mut text, mut problem)
+    if l.take_byte(f, "0", mut text, mut problem) {
+        if l.take_byte(f, "xX", mut text, mut problem) { hex = true; digits = "0123456789abcdefABCDEF" } else { count = 1 }
+    }
+    while l.take_byte(f, digits, mut text, mut problem) { count += 1 }
+    if l.take_byte(f, ".", mut text, mut problem) { while l.take_byte(f, digits, mut text, mut problem) { count += 1 } }
+    if count > 0 && l.take_byte(f, if hex { "pP" } else { "eE" }, mut text, mut problem) {
+        let _ = l.take_byte(f, "-+", mut text, mut problem)
+        while l.take_byte(f, "0123456789", mut text, mut problem) {}
+    }
+    parse_number(text) ?? .Nil
+}
+
+/// Reads what the arguments from `first` on ask for.
+fn State.read_values(mut l: State, c: Call, f: u64, first: u64) -> u64 needs { C } fails { Raise } {
+    let problem: i32 = 0
+    let found: Vec<Value> = []
+    if c.count < first { found.push(l.read_line(f, true, mut problem)) }
+    for i in first..c.count + 1 {
+        let v = l.arg(c, i)
+        if is_number(v) {
+            let n = l.check_int(c, i)?.to_u64()
+            if n == 0 {
+                found.push(if l.peek(f, mut problem) == 256 { .Nil } else { l.text_value("") })
+            } else {
+                while l.files[f].input.len() - l.files[f].at < n && l.fill(f, mut problem) {}
+                let from = l.files[f].at
+                let to = std.num.min(l.files[f].input.len() - from, n) + from
+                l.files[f].at = to
+                found.push(if to == from { .Nil } else { .Str(l.strings.make(l.files[f].input[from..to])) })
+            }
+        } else {
+            let s = l.strings.get(l.check_string(c, i)?)
+            let letter: u8 = if s.len > 1 && s[0] == '*' { s[1] } else if s.len > 0 { s[0] } else { 0 }
+            match letter {
+                'n' => found.push(l.read_number(f, mut problem))
+                'l' => found.push(l.read_line(f, true, mut problem))
+                'L' => found.push(l.read_line(f, false, mut problem))
+                'a' => {
+                    while l.fill(f, mut problem) {}
+                    let from = l.files[f].at
+                    l.files[f].at = l.files[f].input.len()
+                    found.push(.Str(l.strings.make(l.files[f].input[from..l.files[f].input.len()])))
+                }
+                _ => l.bad_argument(i, "invalid format")?
+            }
+        }
+        if found[found.len() - 1] is .Nil { break }
+    }
+    if problem != 0 { return l.give_result(c, problem, "") }
+    l.need(c.func + found.len() + 1)
+    for i in 0..found.len() { l.stack[c.func + i] = found[i] }
+    found.len()
+}
+
+/// Makes a file with a new name of a form; gives its descriptor, or -1.
+fn temporary(mut name: Vec<u8>, form: [u8]) -> i32 needs { C } {
+    name.clear()
+    name.push_bytes(form)
+    name.push(0)
+    let fd = C.mkstemp(mut name)
+    name.truncate(form.len)
+    fd
+}

@@ -60,3 +60,5 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 - `xdvipsk`: Lua callbacks, OpenType and CID fonts, PNG, JPEG and TIFF images.
 - `ttf2pk`: hinted glyphs may differ by single pixels.
 - `xdvipdfmx`: `--kpathsea-debug` does nothing.
+- `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
+  LuaTeX engine. `collectgarbage("step")` always finishes a cycle, and count and line hooks may run a few times more or less.

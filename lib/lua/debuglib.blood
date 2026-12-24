@@ -1,0 +1,358 @@
+/// The `debug` library. Hooks for calls and returns see Lua functions only.
+namespace lua
+
+const N_DEBUG: u32 = 384
+const DEBUG: str = "debug getuservalue gethook getinfo getlocal getregistry getmetatable getupvalue upvaluejoin upvalueid setuservalue sethook setlocal setmetatable setupvalue traceback"
+const N_SETHOOK: u32 = 395
+
+fn State.open_debug(mut l: State) {
+    let t = l.module(N_DEBUG, DEBUG)
+    l.publish("debug", t)
+}
+
+/// Exchanges the stack with another thread's, to look at that; the second time puts it back.
+fn State.look_into(mut l: State, t: u32) {
+    if t == l.thread { return }
+    std.mem.swap(mut l.stack, mut l.threads[t.to_u64()].stack)
+    std.mem.swap(mut l.frames, mut l.threads[t.to_u64()].frames)
+}
+
+/// What `getinfo` tells of a function.
+struct Story {
+    function: Value
+    name: Option<Naming> = .None
+    line: i64 = -1
+    tail: bool = false
+}
+
+fn State.tell(mut l: State, s: Story, options: [u8]) -> Value {
+    let t = l.new_table(0, 0)
+    let p: u32 = NONE
+    let nups: u32 = 0
+    if s.function is .Func(c) {
+        p = l.closures[c.to_u64()].proto
+        nups = l.closures[c.to_u64()].count
+    }
+    if s.function is .Native(3) { nups = 1 }
+    for o in options {
+        match o {
+            'S' => {
+                if p == NONE {
+                    l.set_text(t, "source", "=[C]")
+                    l.set_text(t, "short_src", "[C]")
+                    l.set_text(t, "what", "C")
+                } else {
+                    let i = p.to_u64()
+                    let source: Vec<u8> = if l.protos[i].source == NONE { bytes_of("=?") } else { l.strings.get(l.protos[i].source).to_vec() }
+                    l.set_text(t, "source", source)
+                    let short: Vec<u8> = []
+                    l.push_source(mut short, l.protos[i].source)
+                    l.set_text(t, "short_src", short)
+                    l.set_text(t, "what", if l.protos[i].line == 0 { "main" } else { "Lua" })
+                }
+                let from: i64 = if p == NONE { -1 } else { l.protos[p.to_u64()].line }
+                let to: i64 = if p == NONE { -1 } else { l.protos[p.to_u64()].last_line }
+                l.set_name(t, "linedefined", .Int(from))
+                l.set_name(t, "lastlinedefined", .Int(to))
+            }
+            'l' => l.set_name(t, "currentline", .Int(s.line))
+            'u' => {
+                l.set_name(t, "nups", .Int(nups.to_i64()))
+                let params: i64 = if p == NONE { 0 } else { l.protos[p.to_u64()].params.to_i64() }
+                l.set_name(t, "nparams", .Int(params))
+                l.set_name(t, "isvararg", Value.of_bool(p == NONE || l.protos[p.to_u64()].vararg))
+            }
+            'n' => {
+                if s.name is .Some(n) {
+                    l.set_text(t, "name", n.name)
+                    l.set_text(t, "namewhat", n.what)
+                } else { l.set_text(t, "namewhat", "") }
+            }
+            't' => l.set_name(t, "istailcall", Value.of_bool(s.tail))
+            'f' => l.set_name(t, "func", s.function)
+            'L' => {
+                if p != NONE {
+                    let lines = l.new_table(0, 0)
+                    for i in 0..l.protos[p.to_u64()].lines.len() { l.raw_set(lines, .Int(l.protos[p.to_u64()].lines[i].to_i64()), .True) }
+                    l.set_name(t, "activelines", .Table(lines))
+                }
+            }
+            _ => {}
+        }
+    }
+    .Table(t)
+}
+
+fn State.set_text(mut l: State, t: u32, name: str, b: [u8]) {
+    let v = l.text_value(b)
+    l.set_name(t, name, v)
+}
+
+fn State.give_info(mut l: State, c: Call, t: u32, first: u64) -> u64 fails { Raise } {
+    let options = l.opt_bytes(c, first + 1, "flnStu")?
+    let s = Story { function: l.arg(c, first) }
+    let known = is_function(s.function)
+    if !known {
+        let level = l.check_int(c, first)? & 0xFFFFFFFF
+        let own = l.unframed
+        l.look_into(t)
+        if t != l.thread { l.unframed = false }
+        let there = level.to_u64() < l.levels()
+        if there {
+            let at = level.to_u64()
+            s = Story { function: l.function_at(at), name: l.name_at(at) }
+            if l.frame_at(at) is .Some(f) { s.line = l.line_of(f); s.tail = f.tail }
+        }
+        l.look_into(t)
+        l.unframed = own
+        if !there { return l.give(c, .Nil) }
+    }
+    for o in options {
+        if std.bytes.find_byte("SlnrutLf", 0, 8, o) == 8 || o == 'r' { l.bad_argument(first + 1, "invalid option")? }
+    }
+    let v = l.tell(s, options)
+    l.give(c, v)
+}
+
+/// The register of variable `n` of the function at a level, and its name; other values have made-up names.
+fn State.find_local(l: State, level: u64, n: i64, end: u64) -> Option<(u64, Vec<u8>)> {
+    let f = l.frame_at(level) ?? return .None
+    let base = f.base.to_u64()
+    if f.kind == .Lua {
+        let p = l.proto_of(f)
+        if n < 0 {
+            let params = l.protos[p].params.to_i64()
+            if 0 - n >= f.base.to_i64() - f.func.to_i64() - params { return .None }
+            return .Some(((f.func.to_i64() + params - n).to_u64(), bytes_of("(*vararg)")))
+        }
+        if n > 0 && l.local_name(p, (n - 1).to_u64(), l.origin_of(f)) is .Some(id) { return .Some((base + (n - 1).to_u64(), l.name_or_mark(id))) }
+    }
+    let limit = if level > 0 && l.frame_at(level - 1) is .Some(above) { above.func.to_u64() } else if end > base { end } else { f.top.to_u64() }
+    if n > 0 && base + n.to_u64() <= limit { .Some((base + (n - 1).to_u64(), bytes_of("(*temporary)"))) } else { .None }
+}
+
+fn State.local_value(mut l: State, c: Call, t: u32, first: u64, sets: bool) -> u64 fails { Raise } {
+    let n: i64 = 0
+    if !sets {
+        n = l.check_int(c, first + 1)?
+        if l.arg(c, first) is .Func(id) && l.closures[id.to_u64()].proto != NONE {
+            let name: Option<u32> = if n > 0 { l.local_name(l.closures[id.to_u64()].proto.to_u64(), (n - 1).to_u64(), 0) } else { .None }
+            return l.give(c, if name is .Some(s) && s != NONE { .Str(s) } else { .Nil })
+        }
+        if is_function(l.arg(c, first)) { return l.give(c, .Nil) }
+    }
+    let level = l.check_int(c, first)?
+    if sets { n = l.check_int(c, first + 1)? }
+    let own = l.unframed
+    let v = l.arg(c, first + 2)
+    if sets && c.count < first + 2 { l.check_any(c, first + 2)? }
+    l.look_into(t)
+    if t != l.thread { l.unframed = false }
+    let there = level >= 0 && level.to_u64() < l.levels()
+    let found: Option<(u64, Vec<u8>)> = if there { l.find_local(level.to_u64(), n, if t == l.thread { c.func } else { 0 }) } else { .None }
+    let value: Value = .Nil
+    if found is .Some((at, _)) {
+        value = l.stack[at]
+        if value is .Cell(cell) {
+            value = l.cells[cell.to_u64()]
+            if sets { l.cells[cell.to_u64()] = v }
+        } else if sets { l.stack[at] = v }
+    }
+    l.look_into(t)
+    l.unframed = own
+    if !there { l.bad_argument(first, "level out of range")? }
+    let .Some((_, name)) = found else { return l.give(c, .Nil) }
+    let s = l.text_value(name)
+    if sets { l.give(c, s) } else { l.give_two(c, s, value) }
+}
+
+/// The cell of a function's upvalue `n`, from 1, and its name.
+fn State.find_upvalue(l: State, f: Value, n: i64) -> Option<(u64, Vec<u8>)> {
+    let .Func(id) = f else { return .None }
+    let g = l.closures[id.to_u64()]
+    if n < 1 || n > g.count.to_i64() { return .None }
+    let at = g.links.to_u64() + (n - 1).to_u64()
+    if g.proto == NONE { return .Some((at, [])) }
+    let name = l.protos[g.proto.to_u64()].upvals[(n - 1).to_u64()].name
+    .Some((at, if name == NONE { bytes_of("(*no name)") } else { l.strings.get(name).to_vec() }))
+}
+
+/// The same for arguments that must be right.
+fn State.check_upvalue(mut l: State, c: Call, i: u64) -> u64 fails { Raise } {
+    let n = l.check_int(c, i + 1)?
+    let f = l.check_function(c, i)?
+    if l.find_upvalue(f, n) is .Some((at, _)) { return at }
+    l.bad_argument(i + 1, "invalid upvalue index")?
+    0
+}
+
+fn State.debug_function(mut l: State, id: u32, c: Call) -> u64 needs { C } fails { Raise } {
+    let t = l.thread
+    let first: u64 = 1
+    if l.arg(c, 1) is .Thread(x) { t = x; first = 2 }
+    match id - N_DEBUG {
+        0 | 11 => DEFER
+        1 => l.give(c, if l.arg(c, 1) is .User(u) { l.users[u.to_u64()].value } else { .Nil })
+        2 => {
+            let h = if t == l.thread { l.hook } else { l.threads[t.to_u64()].hook }
+            let m: Vec<u8> = []
+            if h.events & 1 != 0 { m.push('c') }
+            if h.events & 2 != 0 { m.push('r') }
+            if h.events & 4 != 0 { m.push('l') }
+            let mask = l.text_value(m)
+            let _ = l.give_two(c, h.function, mask)
+            l.stack[c.func + 2] = .Int(h.count.to_i64())
+            3
+        }
+        3 => l.give_info(c, t, first)?
+        4 => l.local_value(c, t, first, false)?
+        5 => l.give(c, .Table(l.registry))
+        6 => {
+            l.check_any(c, 1)?
+            let m = l.meta_of(l.arg(c, 1))
+            l.give(c, if m == NONE { .Nil } else { .Table(m) })
+        }
+        7 => {
+            let n = l.check_int(c, 2)?
+            let f = l.check_function(c, 1)?
+            let .Some((at, name)) = l.find_upvalue(f, n) else { return 0 }
+            let s = l.text_value(name)
+            l.give_two(c, s, l.cells[l.links[at].to_u64()])
+        }
+        8 => {
+            let to = l.check_upvalue(c, 1)?
+            let from = l.check_upvalue(c, 3)?
+            for i in [1u64, 3] { if l.arg(c, i) is .Func(f) && l.closures[f.to_u64()].proto == NONE { l.bad_argument(i, "Lua function expected")? } }
+            l.links[to] = l.links[from]
+            0
+        }
+        9 => {
+            let at = l.check_upvalue(c, 1)?
+            l.give(c, .Light(0x600000000000 + l.links[at].to_u64() * 32))
+        }
+        10 => {
+            let .User(u) = l.arg(c, 1) else { l.want_type(c, 1, "userdata")?; return 0 }
+            l.check_any(c, 2)?
+            l.users[u.to_u64()].value = l.arg(c, 2)
+            l.give(c, .User(u))
+        }
+        12 => l.local_value(c, t, first, true)?
+        13 => {
+            let v = l.arg(c, 2)
+            if !(v is .Nil | .Table(_)) || c.count < 2 { l.bad_argument(2, "nil or table expected")? }
+            l.set_meta(l.arg(c, 1), if v is .Table(m) { m } else { NONE })
+            l.give(c, l.arg(c, 1))
+        }
+        14 => {
+            l.check_any(c, 3)?
+            let n = l.check_int(c, 2)?
+            let f = l.check_function(c, 1)?
+            let .Some((at, name)) = l.find_upvalue(f, n) else { return 0 }
+            l.cells[l.links[at].to_u64()] = l.arg(c, 3)
+            l.give_text(c, name)
+        }
+        _ => {
+            let m = l.arg(c, first)
+            if !(m is .Nil | .Str(_)) && !is_number(m) { return l.give(c, m) }
+            let level = l.opt_int(c, first + 1, if t == l.thread { 1 } else { 0 })?
+            let b: Vec<u8> = []
+            if !(m is .Nil) { l.push_text(mut b, m); b.push(10) }
+            let own = l.unframed
+            l.look_into(t)
+            if t != l.thread { l.unframed = false }
+            if level < 0 { b.push_bytes("stack traceback:") } else { l.push_traceback(mut b, level.to_u64()) }
+            l.look_into(t)
+            l.unframed = own
+            l.give_text(c, b)
+        }
+    }
+}
+
+fn State.set_hook(mut l: State, c: Call) -> u64 needs { C } fails { Raise } {
+    let t = l.thread
+    let first: u64 = 1
+    if l.arg(c, 1) is .Thread(x) { t = x; first = 2 }
+    let h = Hook { }
+    if !(l.arg(c, first) is .Nil) {
+        for b in l.strings.get(l.check_string(c, first + 1)?) { h.events |= if b == 'c' { 1 } else if b == 'r' { 2 } else if b == 'l' { 4 } else { 0 } }
+        h.function = l.check_function(c, first)?
+        let count = l.opt_int(c, first + 2, 0)?
+        if count > 0 { h.events |= 8; h.count = count.to_u32() }
+        if h.events == 0 { h = Hook { } }
+    }
+    if t == l.thread { l.hook = h } else { l.threads[t.to_u64()].hook = h }
+    l.hook_left = h.count
+    l.hook_mark = -1
+    l.hook_line = -1
+    let any = l.hook.events != 0
+    for i in 0..l.threads.len() { if i != l.thread.to_u64() && l.threads[i].hook.events != 0 { any = true } }
+    if any != l.hooked { l.change_code(any) }
+    0
+}
+
+/// Makes the machine code of all functions again, with calls of hooks or without; functions that run go on where they are.
+fn State.change_code(mut l: State, hooked: bool) {
+    l.hooked = hooked
+    let old: Vec<Ready> = []
+    for i in 0..l.protos.len() { old.push(std.mem.replace(mut l.protos[i].ready, Ready { })) }
+    for i in 0..old.len() { if old[i].entry != NONE { l.lower(i.to_u32()) } }
+    for i in 0..l.closures.len() {
+        let p = l.closures[i].proto
+        if p == NONE || l.closures[i].entry == NONE { continue }
+        l.closures[i].entry = l.protos[p.to_u64()].ready.entry
+        l.closures[i].constants = l.protos[p.to_u64()].ready.constants
+        l.closures[i].size = l.protos[p.to_u64()].ready.size
+    }
+    for t in 0..l.threads.len() + 1 {
+        let own = t == l.threads.len()
+        let count = if own { l.frames.len() } else { l.threads[t].frames.len() }
+        for i in 0..count {
+            let f = if own { l.frames[i] } else { l.threads[t].frames[i] }
+            if f.kind != .Lua { continue }
+            let p = l.closures[f.closure.to_u64()].proto.to_u64()
+            let pc = same_place(old[p], l.protos[p].ready, f.pc)
+            if own { l.frames[i].pc = pc } else { l.threads[t].frames[i].pc = pc }
+        }
+    }
+    for r in old {
+        if r.entry == NONE { continue }
+        l.code_rooms.give_back(r.entry, r.length.to_u64())
+    }
+}
+
+/// The place in new code that `pc` was in the old one: as far from the end of the same instruction of the compiler's.
+fn same_place(old: Ready, new: Ready, pc: u32) -> u32 {
+    if pc <= old.entry { return new.entry }
+    let at = (pc - old.entry - 1).to_u64()
+    let origin = old.origins[at]
+    let end = at
+    while end + 1 < old.origins.len() && old.origins[end + 1] == origin { end += 1 }
+    let to: u64 = 0
+    while to < new.origins.len() && new.origins[to] != origin { to += 1 }
+    while to + 1 < new.origins.len() && new.origins[to + 1] == origin { to += 1 }
+    new.entry + (to - (end - at)).to_u32() + 1
+}
+
+/// `debug.debug`: runs lines from the standard input until "cont".
+fn State.talk(mut l: State, call: (mut State, u32, Call) -> u64) needs { C } {
+    loop {
+        let _ = l.write_file(2, "lua_debug> ")
+        let problem: i32 = 0
+        let line = l.read_line(0, false, mut problem)
+        let text = l.text(line).to_vec()
+        let done: [u8] = "cont\n"
+        if line is .Nil || std.slice.eq(text, done) { return }
+        let name = l.strings.make("=(debug command)")
+        let depth = l.depth
+        let failed: bool = false
+        let f = l.load_text(move text, name, NONE) catch { Raise { } => { failed = true; .Nil } }
+        if !failed { let _ = l.call_value(f, [], call) catch { Raise { } => { failed = true; .Nil } } }
+        if failed {
+            let v = l.take_error(depth)
+            let m: Vec<u8> = []
+            if v is .Str(_) || is_number(v) { l.push_text(mut m, v) } else { m.push_bytes("(null)") }
+            m.push(10)
+            let _ = l.write_file(2, m)
+        }
+    }
+}

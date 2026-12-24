@@ -1,0 +1,466 @@
+namespace lua
+
+/// A Lua error was raised; its value is in the state.
+pub struct Raise { }
+
+/// Something a program can call.
+@derive(Copy)
+struct Closure {
+    /// The function's code, or `NONE` for a native one.
+    proto: u32
+    /// The native function's number.
+    native: u32 = 0
+    /// Where its shared variables' cells are listed, in `State.links`, and how many there are.
+    links: u32 = 0
+    count: u32 = 0
+    /// Copied from the code when it is ready to run, to be at hand for calls.
+    entry: u32 = 0xFFFFFFFF
+    constants: u32 = 0
+    size: u32 = 0
+    params: u8 = 0
+    vararg: bool = false
+    mark: u8 = 0
+}
+
+/// What a function's machine code is and needs.
+struct Ready {
+    entry: u32 = 0xFFFFFFFF
+    length: u32 = 0
+    constants: u32 = 0
+    /// How many registers a call takes.
+    size: u32 = 0
+    /// For each instruction, the one of the compiler's it does the work of.
+    origins: Vec<u32> = []
+}
+
+@derive(Copy, Eq)
+enum FrameKind {
+    Lua
+    /// A native function: `pc` is its number.
+    Native
+    /// `pcall`, and `xpcall` with its handler in register `extra`, waiting for the function they protect.
+    Protect
+    ProtectWith
+    /// `coroutine.yield`, waiting to be resumed.
+    Yield
+    /// `coroutine.resume` and a function from `coroutine.wrap`, waiting for the other thread.
+    Resume
+    Wrap
+}
+
+/// What to do with the results of a call.
+@derive(Copy, Eq)
+enum After {
+    /// Put them where the function was, as many as wanted.
+    Values
+    /// Put the first in register `extra`.
+    Register
+    /// Decide the comparison the caller is at; `TestNot` with the opposite.
+    Test
+    TestNot
+    Nothing
+    /// Go on joining strings: put the first in register `extra`, which is also the last one to join.
+    Join
+    /// Hand them to the `pcall` below.
+    Protected
+    /// Hand them to the native function below, whose results they are too.
+    Through
+    /// They are the message `xpcall`'s handler made of an error.
+    Handled
+    /// Hand them to the native code that called.
+    Host
+    /// The coroutine is done; hand them to who resumed it.
+    Ended
+    /// Nothing, and go on with the next object to be finalized, or after a hook; `extra` is the state's `top` before.
+    Final
+    Hooked
+}
+
+/// A call in progress.
+@derive(Copy)
+struct Frame {
+    kind: FrameKind
+    after: After = .Values
+    tail: bool = false
+    /// The register, counted from the stack's start, that the function is in; arguments come after it.
+    func: u32
+    base: u32
+    /// The registers in use end here.
+    top: u32
+    /// The next instruction, while another function runs.
+    pc: u32 = 0
+    closure: u32 = 0xFFFFFFFF
+    /// How many results are wanted; -1 for all.
+    want: i32
+    extra: u32 = 0
+    /// How deep PUC Lua's C code would be nested around this call.
+    depth: u32 = 0
+}
+
+@derive(Copy, Eq)
+enum Status { Suspended, Running, Normal, Dead }
+
+/// A coroutine. While it runs its stack is in the state itself.
+struct Thread {
+    stack: Vec<Value>
+    frames: Vec<Frame>
+    status: Status
+    /// Who resumed it.
+    resumer: u32 = 0
+    mark: u8 = 0
+    hook: Hook = Hook { }
+}
+
+struct UserData {
+    meta: u32 = 0xFFFFFFFF
+    /// The Lua value that belongs to it.
+    value: Value = .Nil
+    /// What kind of object it is: numbers below 100 are this library's, the others the host's.
+    kind: u32
+    /// The object itself, or its number in a list of the host's.
+    data: u64
+    /// Room for objects that are only numbers or bytes.
+    words: Vec<u64> = []
+    bytes: Vec<u8> = []
+    mark: u8 = 0
+    watched: bool = false
+}
+
+@derive(Copy)
+struct Hook {
+    function: Value = .Nil
+    /// Bits: 1 calls, 2 returns, 4 lines, 8 every `count` instructions.
+    events: u8 = 0
+    count: u32 = 0
+}
+
+/// Places in a list, handed out in ranges.
+struct Rooms {
+    used: u64 = 0
+    /// Free ranges by size class.
+    free: Vec<Vec<u32>> = []
+}
+
+/// The class of a range and its real size: exact up to 64, then in steps of an eighth.
+fn room_class(n: u64) -> (u64, u64) {
+    if n <= 64 { return (n, n) }
+    let e: u64 = 61 - (n - 1).leading_zeros()
+    let units = (n + (1 << e) - 1) >> e
+    (64 + e * 8 + units - 4, units << e)
+}
+
+fn Rooms.take(mut r: Rooms, n: u64) -> u32 {
+    let (class, size) = room_class(n)
+    if class < r.free.len() && r.free[class].try_pop() is .Some(at) { return at }
+    let at = r.used
+    r.used += size
+    at.to_u32()
+}
+
+fn Rooms.give_back(mut r: Rooms, at: u32, n: u64) {
+    if n == 0 { return }
+    let (class, _) = room_class(n)
+    while r.free.len() <= class { r.free.push([]) }
+    r.free[class].push(at)
+}
+
+/// Lengthens a list to at least `n`.
+fn widen<T: std.Copy>(mut v: Vec<T>, n: u64, move x: T) {
+    if v.len() >= n { return }
+    let w = Vec.filled(std.num.max(n, v.len() * 2), move x)
+    let old = w.slice_mut(0, v.len())
+    let _ = old.copy_from(v)
+    v = move w
+}
+
+/// Everything a Lua program can reach.
+pub struct State {
+    strings: Strings
+    tables: Vec<Table> = []
+    free_tables: Vec<u32> = []
+    closures: Vec<Closure> = []
+    free_closures: Vec<u32> = []
+    /// Variables shared between functions.
+    cells: Vec<Value> = []
+    cell_marks: Vec<u8> = []
+    free_cells: Vec<u32> = []
+    /// The cells of closures, a range for each.
+    links: Vec<u32> = []
+    link_rooms: Rooms = Rooms { }
+    protos: Vec<Proto> = []
+    free_protos: Vec<u32> = []
+    users: Vec<UserData> = []
+    free_users: Vec<u32> = []
+    threads: Vec<Thread> = []
+    free_threads: Vec<u32> = []
+    /// Machine code and constants of all functions. Both are longer than what is used, so that a window of fixed size
+    /// can be taken anywhere.
+    code: Vec<u64> = []
+    code_rooms: Rooms = Rooms { }
+    constants: Vec<Value> = []
+    constant_rooms: Rooms = Rooms { }
+
+    /// The running thread's.
+    stack: Vec<Value> = []
+    frames: Vec<Frame> = []
+    thread: u32 = 0
+    hook: Hook = Hook { }
+    /// The end of a list of values of open length: results of a call or `...`.
+    top: u64 = 0
+    /// How deep PUC Lua's C code would be nested here.
+    depth: u32 = 0
+    /// Set while a hook runs.
+    in_hook: bool = false
+    /// Whether the machine code calls hooks.
+    hooked: bool = false
+    /// The line the line hook was last told of, and where that was.
+    hook_line: i64 = -1
+    hook_mark: i64 = -1
+    hook_left: u32 = 0
+
+    /// The value of the error being raised, and whether a handler has seen it.
+    pub error: Value = .Nil
+    handled: bool = false
+    /// Set from a stack overflow until something catches the error: handlers get a little more room.
+    overflown: bool = false
+    /// Whether a native function runs that has no frame of its own.
+    unframed: bool = false
+    /// That function.
+    running: Value = .Nil
+    /// How many results the last call by native code gave.
+    pub given: u64 = 0
+    /// Set by `os.exit`: nothing catches this error, the program ends.
+    pub exit: Option<u8> = .None
+    pub exit_closes: bool = false
+    /// The status of the last unwinding: a syntax error, or an error in a handler.
+    pub globals: u32 = 0
+    registry: u32 = 0
+    loaded: u32 = 0
+    /// Metatables of the types that share one each, by type number.
+    type_meta: [u32; 10] = [0xFFFFFFFF; 10]
+    /// Handles errors that no function of the program catches, in calls of the host above frame `guard` of a thread.
+    handler: Value = .Nil
+    guard: u64 = 0
+    guard_thread: u32 = 0
+    /// Values native code holds on to.
+    anchors: Vec<Value> = []
+
+    /// Bytes taken since the last collection, besides the strings'.
+    spent: u64 = 0
+    /// Bytes in use after the last collection.
+    kept: u64 = 0
+    /// When to collect again.
+    limit: u64 = 1048576
+    pause: u64 = 200
+    /// Only kept to be told again.
+    step_size: i64 = 200
+    stopped: bool = false
+    /// Objects left to look at while marking.
+    gray: Vec<Value> = []
+    /// Weak tables found while marking.
+    weak: Vec<u32> = []
+    /// Tables and userdata with a `__gc`, in the order they got it, and those of them to be finalized.
+    watched: Vec<Value> = []
+    dying: Vec<Value> = []
+    /// Freed userdata, kind and data, for whom it belongs to; the host may empty this.
+    pub released: Vec<(u32, u64)> = []
+
+    /// Patterns used lately, each in the place its string's number gives.
+    patterns: Vec<Pattern> = []
+    pattern_ids: Vec<u32> = []
+    /// Files opened with the `io` library.
+    files: Vec<File> = []
+    free_files: Vec<u32> = []
+    file_meta: u32 = 0
+    /// The files `io.read` and `io.write` use.
+    input: Value = .Nil
+    output: Value = .Nil
+    /// The tables `package` and `package.preload`.
+    package: u32 = 0
+    preload: u32 = 0
+    /// Text on its way out, kept to save memory allocations.
+    buffer: Vec<u8> = []
+    /// The format `string.format` is at.
+    form: Vec<u8> = []
+}
+
+/// The names of events come first among the strings, in PUC Lua's order; so an event's number is its name's.
+const E_INDEX: u32 = 0
+const E_NEWINDEX: u32 = 1
+const E_GC: u32 = 2
+const E_MODE: u32 = 3
+const E_LEN: u32 = 4
+const E_EQ: u32 = 5
+/// The arithmetic ones follow in the order of the operators.
+const E_ADD: u32 = 6
+const E_LT: u32 = 20
+const E_LE: u32 = 21
+const E_CONCAT: u32 = 22
+const E_CALL: u32 = 23
+const E_METATABLE: u32 = 24
+const E_TOSTRING: u32 = 25
+const E_NAME: u32 = 26
+const E_PAIRS: u32 = 27
+const E_IPAIRS: u32 = 28
+const EVENTS: str = "__index __newindex __gc __mode __len __eq __add __sub __mul __mod __pow __div __idiv __band __bor __bxor __shl __shr __unm __bnot __lt __le __concat __call __metatable __tostring __name __pairs __ipairs string number table"
+
+/// Type numbers, as in PUC Lua.
+const TYPES: str = "nil boolean userdata number string table function userdata thread"
+
+fn type_number(v: Value) -> u64 {
+    match v {
+        .Nil | .Cell(_) => 0
+        .False | .True => 1
+        .Light(_) => 2
+        .Int(_) | .Float(_) => 3
+        .Str(_) => 4
+        .Table(_) => 5
+        .Func(_) | .Native(_) => 6
+        .User(_) => 7
+        .Thread(_) => 8
+    }
+}
+
+pub fn type_name(v: Value) -> str { word_at(TYPES, type_number(v).to_u32()) }
+
+pub fn State.new() -> State {
+    let s = Strings.new()
+    for w in EVENTS.split(" ") { let _ = s.make(w) }
+    for w in WORDS.split(" ") { let _ = s.make(w) }
+    let _ = s.make("_ENV")
+    for i in 0..s.mark.len() { s.mark[i] = FIXED }
+    let l = State { strings: move s }
+    l.stack = Vec.filled(1024, .Nil)
+    l.threads.push(Thread { stack: [], frames: [], status: .Running })
+    l.registry = l.new_table(0, 0)
+    l.globals = l.new_table(0, 0)
+    l.loaded = l.new_table(0, 0)
+    l.set_name(l.registry, "_LOADED", .Table(l.loaded))
+    widen(mut l.constants, 512, .Nil)
+    widen(mut l.links, 512, 0)
+    l.open_base()
+    l.open_table()
+    l.open_string()
+    l.open_math()
+    l.open_debug()
+    move l
+}
+
+/// Makes an empty table with room for some items and fields.
+pub fn State.new_table(mut l: State, array: u64, hash: u64) -> u32 {
+    let t = Table { array: [], nodes: [], mark: l.strings.live }
+    l.spent += 96
+    if array > 0 || hash > 0 { l.spent += t.resize(l.strings, array, hash) }
+    if l.free_tables.try_pop() is .Some(i) {
+        l.tables[i.to_u64()] = move t
+        return i
+    }
+    l.tables.push(move t)
+    (l.tables.len() - 1).to_u32()
+}
+
+fn State.new_cell(mut l: State, v: Value) -> u32 {
+    l.spent += 24
+    if l.free_cells.try_pop() is .Some(i) {
+        l.cells[i.to_u64()] = v
+        l.cell_marks[i.to_u64()] = l.strings.live
+        return i
+    }
+    l.cells.push(v)
+    l.cell_marks.push(l.strings.live)
+    (l.cells.len() - 1).to_u32()
+}
+
+fn State.add_closure(mut l: State, c: Closure) -> u32 {
+    let made = c
+    made.mark = l.strings.live
+    made.links = l.link_rooms.take(c.count.to_u64())
+    widen(mut l.links, l.link_rooms.used + 256, 0)
+    l.spent += 48
+    if l.free_closures.try_pop() is .Some(i) {
+        l.closures[i.to_u64()] = made
+        return i
+    }
+    l.closures.push(made)
+    (l.closures.len() - 1).to_u32()
+}
+
+fn State.add_proto(mut l: State, move p: Proto) -> u32 {
+    p.mark = l.strings.live
+    l.spent += 200 + p.code.len() * 24
+    if l.free_protos.try_pop() is .Some(i) {
+        l.protos[i.to_u64()] = move p
+        return i
+    }
+    l.protos.push(move p)
+    (l.protos.len() - 1).to_u32()
+}
+
+/// Makes a native function with values of its own; `upvalue` reads them.
+pub fn State.native_closure(mut l: State, id: u32, values: [Value]) -> Value {
+    let c = l.add_closure(Closure { proto: NONE, native: id, count: values.len.to_u32() })
+    for i in 0..values.len {
+        let cell = l.new_cell(values[i])
+        l.links[l.closures[c.to_u64()].links.to_u64() + i] = cell
+    }
+    .Func(c)
+}
+
+/// The string with this text, as a value.
+pub fn State.text_value(mut l: State, b: [u8]) -> Value { .Str(l.strings.make(b)) }
+
+/// The text of a string value; empty for anything else.
+pub fn State.text(l: State, v: Value) -> [u8] { if v is .Str(id) { l.strings.get(id) } else { l.strings.get(NAME_ENV)[0..0] } }
+
+/// Sets a field of a table, without metamethods.
+pub fn State.set_name(mut l: State, t: u32, name: [u8], v: Value) {
+    let key = l.strings.make(name)
+    l.raw_set(t, .Str(key), v)
+}
+
+pub fn State.get_name(mut l: State, t: u32, name: [u8]) -> Value {
+    match l.strings.find(name) {
+        .Some(id) => l.tables[t.to_u64()].get_name(id)
+        .None => .Nil
+    }
+}
+
+/// The metatable of a value, or `NONE`.
+fn State.meta_of(l: State, v: Value) -> u32 {
+    match v {
+        .Table(t) => l.tables[t.to_u64()].meta
+        .User(u) => l.users[u.to_u64()].meta
+        _ => l.type_meta[type_number(v)]
+    }
+}
+
+/// What a value's metatable has under an event.
+fn State.metamethod(l: State, v: Value, event: u32) -> Value {
+    let m = l.meta_of(v)
+    if m == NONE { .Nil } else { l.tables[m.to_u64()].get_name(event) }
+}
+
+/// Compiles a program; gives the number of its main function.
+fn State.compile(mut l: State, move text: Vec<u8>, name: u32) -> u32 needs { C } fails { Raise } {
+    let strings = std.mem.replace(mut l.strings, Strings { text: [], size: [], hash: [], next: [], mark: [], buckets: [], long: [], long_hash: [], long_mark: [], long_free: [] })
+    let p = Parser { strings: move strings, text: move text, at: 0, token: sign(0), ahead: sign(T_EOS), source: name, fun: Function.new(name, 0, 0), known: Table { array: [], nodes: [] }, depth: l.depth }
+    let good = true
+    p.main_function() catch { SyntaxError { } => good = false }
+    let Parser { strings, message, done, .. } = move p
+    l.strings = move strings
+    if !good {
+        l.error = l.text_value(message)
+        fail Raise { }
+    }
+    l.add_protos(move done)
+}
+
+/// Takes finished functions over, the main one last.
+fn State.add_protos(mut l: State, move done: Vec<Proto>) -> u32 {
+    let ids: Vec<u32> = []
+    for f in move done {
+        for i in mut f.protos { i = ids[i.to_u64()] }
+        ids.push(l.add_proto(move f))
+    }
+    ids[ids.len() - 1]
+}

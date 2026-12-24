@@ -1,0 +1,37 @@
+local lpeg=require"lpeg"
+local P,S,R,C,Cs,Ct,Cc,Cp,Cg,Cb,Cf,Cmt,V,B,Carg=lpeg.P,lpeg.S,lpeg.R,lpeg.C,lpeg.Cs,lpeg.Ct,lpeg.Cc,lpeg.Cp,lpeg.Cg,lpeg.Cb,lpeg.Cf,lpeg.Cmt,lpeg.V,lpeg.B,lpeg.Carg
+local function show(v,d) if type(v)=="table" and (d or 0)<4 then local r={} for i=1,#v do r[#r+1]=show(v[i],(d or 0)+1) end local k={} for n in pairs(v) do if type(n)~="number" then k[#k+1]=tostring(n) end end table.sort(k) for _,n in ipairs(k) do r[#r+1]=n.."="..show(v[n],(d or 0)+1) end return "{"..table.concat(r,",").."}" end return type(v)=="string" and ("%q"):format(v) or tostring(v) end
+local function p(...) local r={} for i=1,select("#",...) do r[i]=show((select(i,...))) end print(table.concat(r," ")) end
+local function m(pat,...) p(pcall(lpeg.match,pat,...)) end
+p(lpeg.version(),lpeg.type(P"a"),lpeg.type("a"),lpeg.type(nil))
+m("abc","abcd") m("abc","abd") m(3,"abc") m(3,"ab") m(-1,"") m(-1,"a") m(true,"") m(false,"") m(-3,"ab") m(-3,"abc") m(0,"x")
+m(S"abc"^1,"cabd") m(S"abc"^0,"d") m(S"abc"^-2,"abc") m(S"abc"^3,"ab") m(R("az","09")^1,"a1b2-") m(R"za","b") m(S"","")
+m(C(R"az"^1)*P" "*C(P(1)^0),"hello world") m(C"a"^0,"aaa") m(Ct(C"a"^0),"aaa") m(Ct(Cc(1,nil,2)),"") m(Cc(),"") m(Cc(nil),"x") m(Cp()*P"a"^1*Cp(),"aaab",1) m(P"a",("ba"),2) m(P"a","ba",-1) m(P"a","ba",-10) m(P"a","ba",10)
+m(Cs((P"a"/"b"+1)^0),"banana") m(Cs((P"a"/"[%0%%]"+1)^0),"banana") m(Cs((C(1)*C(1)/"%2%1")^0),"abcdef") m(Cs((P"x"/{x="y"}+1)^0),"axbx") m(Cs((P"x"/{}+1)^0),"axbx") m(Cs((P"x"/function() end+1)^0),"axbx") m(Cs((P"x"/function() return 12 end+1)^0),"axbx") m(Cs((P"x"/function() return {} end+1)^0),"axbx")
+m(C(C"a"*C"b")/2,"ab") m(C(C"a"*C"b")/0,"ab") m(C(C"a"*C"b")/4,"ab") m(C(C"a"*C"b")/"%3-%2-%1-%0","ab") m(C"a"/"%2","a") m(Cp()/"%1","a") m(Cc(nil)/"%1","a") m(C"a"/"%x%","a")
+m(Ct(Cg(C"a","x")*Cg(C"b","y")*C"c"),"abc") m(Cg(C"a","x")*C"b"*Cb"x","ab") m(Cb"q","") m(Cg(Cc(1,2,3),"x")*Cb"x"*Ct(Cb"x"),"") m(Ct(Cg(Cc(7,8),1)),"")
+m(Cf(C(R"09")*(","*C(R"09"))^0,function(a,b) return a+b end),"1,2,3,4") m(Cf(P"a",function() end),"a") m(Cf(Ct""*Cg(C"a"*C"b")^0,rawset),"abab") m(Cf(P"a"^20,print),"aaaaaaaaaaaaaaaaaaaaaaaa")
+m(Carg(1)*Carg(2),"",1,"x",{1}) m(Carg(3),"",1,1)
+m(Cmt("a",function(s,i,c) return true end),"ab") m(Cmt(C"a"*C"b",function(s,i,a,b) return i,b,a end),"abc") m(Cmt("a",function() return false end)+"a","a") m(Cmt("a",function() return 1 end),"ba",2) m(Cmt("a",function() return 0 end),"a") m(Cmt("a",function() return 10 end),"a") m(Cmt("a",function() return true,1,2,3 end)*Cp(),"a") m(Cmt("a",function() end),"a")
+m((Cmt(1,function(s,i,c) return i,c,i end)*(-P"c"))^0*"cx"+C(P(1)^0),"abc") m(Ct((Cmt(1,function(s,i,c) return i,c,i end)*(-P"c"))^0),"abcx") m(Cmt(Cmt(1,function(s,i,c) return i,c,i end)*Cmt(1,function(s,i,c) return i,c,i end),function(s,i,...) return i,select("#",...),... end),"ab")
+m(P(function(s,i) return i+1 end)*C(1),"abc") m(Cmt("a",function() error"boom" end),"a") m(C"a"/function() error("bam",0) end,"a")
+local G=P{"S",S=C(V"A"*V"B"),A="a"+V"C",B=P"b"^1,C="c"*V"A"} m(G,"ccabb") m(G,"cc")
+m(P{ "(" * ((1 - S"()") + V(1))^0 * ")" },"(a(b)c)d") m(P{ "(" * ((1 - S"()") + V(1))^0 * ")" },"(a(b)c") m({P"a"*V(1)+P"b"},"aaab") m({C"a"*V(1)+P"b"*Cp()},"aaab")
+local num=C(R"09"^1)/tonumber
+local expr=P{"E",E=Cf(V"T"*Cg(C(S"+-")*V"T")^0,function(a,o,b) return o=="+" and a+b or a-b end),T=Cf(V"F"*Cg(C(S"*/")*V"F")^0,function(a,o,b) return o=="*" and a*b or a/b end),F=num+"("*V"E"*")"} m(expr,"1+2*(3-4)*5-6/4")
+print(pcall(function() return lpeg.type(P({})) end)) print(pcall(function() return lpeg.type(P({"x"})) end)) print(pcall(function() return lpeg.type(P({"x",x=1})) end)) print(pcall(function() return lpeg.type(P({P"a",b=2})) end)) print(pcall(function() return lpeg.type(P({V"zz"})) end)) print(pcall(function() return lpeg.type(P({V(1)})) end)) print(pcall(function() return lpeg.type(P({V"a",a=V"b",b=V"a"*"x"})) end)) print(pcall(function() return lpeg.type(P({P""^0})) end)) print(pcall(function() return lpeg.type(P({(P"a"^0)^0})) end))
+print(pcall(function() return lpeg.type(P({V"a"^0,a=P"b"^0})) end)) print(pcall(function() return lpeg.type(P({[1]=P"a"*V(true),[true]=V(true)})) end)) print(pcall(P)) print(pcall(function() return lpeg.type(P(print)) end)) print(pcall(function() return lpeg.type(P(io.stdout)) end)) print(pcall(function() return lpeg.type(P(coroutine.create(print))) end)) print(pcall(lpeg.match,V"x","a")) print(pcall(lpeg.match,P"a")) print(pcall(lpeg.match,P"a",{})) print(pcall(lpeg.match,P"a",12))
+print(pcall(function() return lpeg.type(B(P"a"^0)) end)) print(pcall(function() return lpeg.type(B(C"a")) end)) print(pcall(function() return lpeg.type(B(P(300))) end)) print(pcall(B,"")) m(P"ab"*B"b"*C"c","abc") m(P"ab"*B"a"*C"c","abc") m(P(2)*B(P"a"*P"b"+"cd"),"abc") m(B"a","a")
+print(pcall(function() return P"a"/true end)) print(pcall(function() return P"a"/-1 end)) print(pcall(function() return P"a"^"x" end)) print(pcall(function() return P"a"+{} end)) print(pcall(R,"abc")) print(pcall(S)) print(pcall(Carg,0)) print(pcall(V)) print(pcall(Cf,"a")) print(pcall(Cmt,"a",1)) print(pcall(lpeg.setmaxstack,0)) print(pcall(lpeg.locale,1))
+m(#P"a"*C(1),"ab") m(#C"a"*C(1),"ab") m(-P"a"*C(1),"ab") m(-P"a"*C(1),"b") m(-(P"a"*"b")*C(1),"ac") m(#(P"a"^1*"b")*C(1),"aab") m((P"ab"+"ac"+"ad"),"ad") m((P"ab"+P"cd")^1,"abcdab") m((P"a"*"b"+P"a"*"c")^0*Cp(),"abacad") m((C(P"a"^1)*(P","+-1))^0,"a,aa,aaa") m(P"a"-"ab","ab") m((P(1)-"c")^0,"abc") m(R"az"-S"aeiou","b") m(R"az"-S"aeiou","a")
+local rec=P{P"x"*V(1)*"y"+""} m(rec,("x"):rep(100)..("y"):rep(100)) m(rec,("x"):rep(500)..("y"):rep(500)) lpeg.setmaxstack(2000) m(rec,("x"):rep(500)..("y"):rep(500)) lpeg.setmaxstack(100) m(rec,("x"):rep(300)..("y"):rep(300)) m(rec,("x"):rep(500))
+m(P{V"b"*V(1)+"z",b=P"x"},("x"):rep(5000).."z") lpeg.setmaxstack(400)
+m(C(P"a"^300),("a"):rep(300)) m(C(P(1)^254),("a"):rep(254)) m(C(P(1)^255),("a"):rep(255)) m(Ct(C(1)^0)/function(t) return #t end,("a"):rep(5000)) m(C(P"a"^15),("a"):rep(20)) m(C(P(16)),("a"):rep(20)) m(Cs((P"ab"/"x"+1)^0),("ab"):rep(400))
+local loc=lpeg.locale() for _,n in ipairs{"alnum","alpha","cntrl","digit","graph","lower","print","punct","space","upper","xdigit"} do local r={} for i=0,255 do if lpeg.match(loc[n],string.char(i)) then r[#r+1]=i end end print(n,#r,r[1],r[#r]) end
+local t={} print(lpeg.locale(t)==t,t.alpha~=nil) print(getmetatable(P"a").__index==lpeg,(P"a"):match("a"),(P"a"*1):match("ab"))
+for _,x in ipairs{P"a",P"ab"^2,S"abc"-P"b",R"az"^0*-1,P"a"^-2,(P"ab"+P"cd")^0,C(P"a"^0)*Cc(1,"x",{}),Cmt(C"a",function() return true end),#P"ab"*B"x",-(P"a"*"b"),#C"a",P{P"a"*V(1)+P"b"},Cs((P"a"/"b"+1)^0),Ct(Cg(P"a","n"))/2,(P"a"+"")^-1,P"\1"+"\2ab",(P"if"+P"then"+P"else")*-R"az",P(false)+1,P(true)*Carg(1)*Cb"x"} do lpeg.pcode(x) lpeg.ptree(x) lpeg.ptree(x,true) end
+print(tostring(P"a"):match"^userdata") print(pcall(lpeg.pcode,"a")) print(pcall(function() return #P"a" end))
+m(P"a"+P"b"*Cc"x"+Cc"else","b") m((P"a"+Cc"d")*C(1),"zz") m(Cc"n"*Cs(Cc"z"*C"a"),"a") m(Cs(Cc"z"*C"a"),"a") m(Cs(C(C"a"*"b")),"ab") m(Ct(Cs"a"*Cp()),"a") m(C(Cg(C"a","z")),"a") m(Cg(C"a"*C"b"),"ab") m(Ct(Cg(C"a"*C"b","k")),"ab")
+for w in ("a,b,,c"):gmatch"" do end
+local co=coroutine.wrap(function() return lpeg.match(Cmt("a",function() return pcall(coroutine.yield,1) end),"a") end) print(co())
+do local n=0 local pat=(Cmt(C(1),function(s,i,c) n=n+1 if n%7==0 then collectgarbage() end return i,c:rep(50),{c} end))^0 local r=table.pack(lpeg.match(Ct(pat),("abcdefg"):rep(20))) print(#r[1],r[1][1],r[1][2][1],r[1][279]) end

@@ -1,0 +1,374 @@
+/// The garbage collector: marks what can be reached and frees the rest, in one go.
+///
+/// It runs only between instructions (`safepoint`), never while native code works; so natives may hold on to anything they
+/// just made or were given, until they call back into Lua. Over that, only what is on the stack or in `anchors` stays.
+namespace lua
+
+/// Collects if enough was made since the last time; the registers from `top` on hold nothing of the running function's.
+@inline(never)
+fn State.safepoint(mut l: State, top: u64) -> () needs { C } fails { Raise } {
+    if l.stopped {
+        l.limit = l.spent + l.strings.spent + 1048576
+        return
+    }
+    l.collect(top)
+    l.set_limit()
+    if !l.dying.is_empty() { let _ = l.start_finalizing(std.num.max(l.top, top))? }
+}
+
+/// Decides when to collect again.
+fn State.set_limit(mut l: State) { l.limit = std.num.max(l.kept / 100 * (std.num.max(l.pause, 110) - 100), 1048576) }
+
+/// Calls the finalizers of what the last collection found.
+fn State.start_finalizing(mut l: State, _top: u64) -> Exit needs { C } fails { Raise } {
+    for f in l.frames { if f.after == .Final { return .Go } }
+    l.finalize_next()?
+}
+
+/// Calls the finalizer of one object, from above everything in use; its return calls the next.
+fn State.finalize_next(mut l: State) -> Exit needs { C } fails { Raise } {
+    while l.dying.try_pop() is .Some(v) {
+        let m = l.about_to_finalize(v)
+        if !is_function(m) { continue }
+        let slot = std.num.max(l.top, if l.frames.is_empty() { 1 } else { l.frames[l.frames.len() - 1].top.to_u64() })
+        l.need(slot + 4)
+        l.stack[slot] = m
+        l.stack[slot + 1] = v
+        return l.begin(slot, 1, 0, .Final, l.top.to_u32())?
+    }
+    .Go
+}
+
+/// The finalizer of an object, which won't be called again unless it gets a metatable anew.
+fn State.about_to_finalize(mut l: State, v: Value) -> Value {
+    match v {
+        .Table(t) => { l.tables[t.to_u64()].watched = false }
+        .User(u) => { l.users[u.to_u64()].watched = false }
+        _ => {}
+    }
+    l.metamethod(v, E_GC)
+}
+
+/// Raises an error that a finalizer had, as such; no handler sees it.
+fn State.fail_finalizing(mut l: State) -> () fails { Raise } {
+    l.say_finalizing()
+    fail Raise { }
+}
+
+fn State.say_finalizing(mut l: State) {
+    let m: Vec<u8> = []
+    m.push_bytes("error in __gc metamethod (")
+    m.push_bytes(if l.error is .Str(s) { l.strings.get(s) } else { "no message" })
+    m.push(')')
+    l.error = l.text_value(m)
+    l.handled = true
+}
+
+/// Marks a value as in use; what it refers to is looked at later.
+@inline(always)
+fn State.mark(mut l: State, v: Value) {
+    let live = l.strings.live
+    match v {
+        .Str(id) => {
+            if id < LONG { if l.strings.mark[id.to_u64()] != FIXED { l.strings.mark[id.to_u64()] = live } }
+            else { l.strings.long_mark[(id - LONG).to_u64()] = live }
+        }
+        .Table(t) => {
+            if l.tables[t.to_u64()].mark != live {
+                l.tables[t.to_u64()].mark = live
+                l.gray.push(v)
+            }
+        }
+        .Func(c) => {
+            if l.closures[c.to_u64()].mark != live {
+                l.closures[c.to_u64()].mark = live
+                l.gray.push(v)
+            }
+        }
+        .User(u) => {
+            if l.users[u.to_u64()].mark != live {
+                l.users[u.to_u64()].mark = live
+                l.gray.push(v)
+            }
+        }
+        .Thread(t) => {
+            if l.threads[t.to_u64()].mark != live {
+                l.threads[t.to_u64()].mark = live
+                l.gray.push(v)
+            }
+        }
+        .Cell(c) => {
+            if l.cell_marks[c.to_u64()] != live {
+                l.cell_marks[c.to_u64()] = live
+                match l.cells[c.to_u64()] {
+                    // the value itself is still to be marked
+                    .Str(id) => l.mark(.Str(id))
+                    .Nil | .False | .True | .Int(_) | .Float(_) | .Light(_) | .Native(_) => {}
+                    x => l.gray.push(.Cell(c))
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn State.mark_name(mut l: State, id: u32) { if id != NONE { l.mark(.Str(id)) } }
+
+/// Whether an object that only a weak table refers to is gone. Strings count as values and never are.
+fn State.is_dead(l: State, v: Value) -> bool {
+    let live = l.strings.live
+    match v {
+        .Table(t) => l.tables[t.to_u64()].mark != live
+        .Func(c) => l.closures[c.to_u64()].mark != live
+        .User(u) => l.users[u.to_u64()].mark != live
+        .Thread(t) => l.threads[t.to_u64()].mark != live
+        _ => false
+    }
+}
+
+/// How a table refers to its contents: bit 1 weak keys, bit 2 weak values.
+fn State.weakness(l: State, t: u64) -> u8 {
+    let m = l.tables[t].meta
+    if m == NONE { return 0 }
+    let v = l.tables[m.to_u64()].get_name(E_MODE)
+    if !(v is .Str(_)) { return 0 }
+    let text = l.text(v)
+    (if std.bytes.find_byte(text, 0, text.len, 'k') < text.len { 1 } else { 0 }) | (if std.bytes.find_byte(text, 0, text.len, 'v') < text.len { 2 } else { 0 })
+}
+
+/// Marks what the marked objects refer to, until nothing is left.
+fn State.spread_marks(mut l: State) {
+    while l.gray.try_pop() is .Some(v) {
+        match v {
+            .Table(id) => {
+                let t = id.to_u64()
+                if l.tables[t].meta != NONE { l.mark(.Table(l.tables[t].meta)) }
+                let weak = l.weakness(t)
+                if weak != 0 {
+                    l.weak.push(id)
+                    if weak == 2 { for i in 0..l.tables[t].nodes.len() { if !(l.tables[t].nodes[i].value is .Nil) { l.mark(l.tables[t].nodes[i].key) } } }
+                    if weak == 1 { for i in 0..l.tables[t].array.len() { l.mark(l.tables[t].array[i]) } }
+                    continue
+                }
+                for i in 0..l.tables[t].array.len() { l.mark(l.tables[t].array[i]) }
+                for i in 0..l.tables[t].nodes.len() {
+                    let n = l.tables[t].nodes[i]
+                    if !(n.value is .Nil) {
+                        l.mark(n.key)
+                        l.mark(n.value)
+                    }
+                }
+            }
+            .Func(c) => {
+                let g = l.closures[c.to_u64()]
+                for i in 0..g.count.to_u64() { l.mark(.Cell(l.links[g.links.to_u64() + i])) }
+                if g.proto != NONE { l.mark_proto(g.proto) }
+            }
+            .User(u) => {
+                let i = u.to_u64()
+                if l.users[i].meta != NONE { l.mark(.Table(l.users[i].meta)) }
+                l.mark(l.users[i].value)
+            }
+            .Thread(t) => {
+                let i = t.to_u64()
+                l.mark(l.threads[i].hook.function)
+                if t == l.thread { continue }
+                let end: u64 = if l.threads[i].frames.is_empty() { std.num.min(l.threads[i].stack.len(), 1) } else { l.threads[i].frames[l.threads[i].frames.len() - 1].top.to_u64() }
+                for j in 0..l.threads[i].stack.len() { if j < end { l.mark(l.threads[i].stack[j]) } else { l.threads[i].stack[j] = .Nil } }
+            }
+            .Cell(c) => { let x = l.cells[c.to_u64()]; l.mark(x) }
+            _ => {}
+        }
+    }
+}
+
+fn State.mark_proto(mut l: State, id: u32) {
+    let p = id.to_u64()
+    if l.protos[p].mark == l.strings.live { return }
+    l.protos[p].mark = l.strings.live
+    l.mark_name(l.protos[p].source)
+    for i in 0..l.protos[p].constants.len() { l.mark(l.protos[p].constants[i]) }
+    for i in 0..l.protos[p].upvals.len() { l.mark_name(l.protos[p].upvals[i].name) }
+    for i in 0..l.protos[p].locals.len() { l.mark_name(l.protos[p].locals[i].name) }
+    for i in 0..l.protos[p].protos.len() { l.mark_proto(l.protos[p].protos[i]) }
+}
+
+/// Marks the values of weak-keyed tables whose keys are in use, until that finds nothing new.
+fn State.mark_ephemerons(mut l: State) {
+    loop {
+        let found: bool = false
+        for w in 0..l.weak.len() {
+            let t = l.weak[w].to_u64()
+            if l.weakness(t) != 1 { continue }
+            for i in 0..l.tables[t].nodes.len() {
+                let n = l.tables[t].nodes[i]
+                if n.value is .Nil || l.is_dead(n.key) { continue }
+                let before = l.gray.len()
+                l.mark(n.key)
+                l.mark(n.value)
+                if l.gray.len() > before { found = true }
+            }
+        }
+        l.spread_marks()
+        if !found { return }
+    }
+}
+
+/// Removes the entries of weak tables whose keys, or whose values, are gone.
+fn State.clear_weak(mut l: State, keys: bool, from: u64) {
+    for w in from..l.weak.len() {
+        let t = l.weak[w].to_u64()
+        let weak = l.weakness(t)
+        if !keys && weak & 2 != 0 {
+            for i in 0..l.tables[t].array.len() { if l.is_dead(l.tables[t].array[i]) { l.tables[t].array[i] = .Nil } }
+        }
+        if weak & (if keys { 1 } else { 2 }) == 0 { continue }
+        for i in 0..l.tables[t].nodes.len() {
+            let n = l.tables[t].nodes[i]
+            if n.value is .Nil { continue }
+            if l.is_dead(if keys { n.key } else { n.value }) { l.tables[t].nodes[i].value = .Nil } else {
+                l.mark(n.key)
+                l.mark(n.value)
+            }
+        }
+    }
+}
+
+/// Marks everything and frees the rest. Objects with a `__gc` are kept once more and put on the list to be finalized.
+@inline(never)
+fn State.collect(mut l: State, top: u64) needs { C } {
+    l.strings.live = 3 - l.strings.live
+    l.gray.clear()
+    l.weak.clear()
+    l.mark(.Table(l.registry))
+    l.mark(.Table(l.globals))
+    l.mark(.Table(l.loaded))
+    for i in 0..10u64 { if l.type_meta[i] != NONE { l.mark(.Table(l.type_meta[i])) } }
+    for i in 0..l.anchors.len() { l.mark(l.anchors[i]) }
+    for i in 0..l.dying.len() { l.mark(l.dying[i]) }
+    l.mark(l.error)
+    l.mark(l.running)
+    l.mark(l.handler)
+    l.mark(l.input)
+    l.mark(l.output)
+    l.mark(l.hook.function)
+    for i in 0..l.stack.len() { if i < top { l.mark(l.stack[i]) } else { l.stack[i] = .Nil } }
+    // the running coroutine and those that wait for it
+    let t = l.thread
+    while t != 0 {
+        l.mark(.Thread(t))
+        t = l.threads[t.to_u64()].resumer
+    }
+    l.mark(.Thread(0))
+    l.spread_marks()
+    l.mark_ephemerons()
+    l.clear_weak(false, 0)
+    let before = l.weak.len()
+    // the newest first, which `dying` keeps for its end
+    let i: u64 = 0
+    let kept: u64 = 0
+    let gone: Vec<Value> = []
+    while i < l.watched.len() {
+        let v = l.watched[i]
+        if l.is_dead(v) { gone.push(v) } else { l.watched[kept] = v; kept += 1 }
+        i += 1
+    }
+    l.watched.truncate(kept)
+    for v in gone { l.mark(v); l.dying.push(v) }
+    l.spread_marks()
+    l.mark_ephemerons()
+    l.clear_weak(true, 0)
+    l.clear_weak(false, before)
+    for i in mut l.pattern_ids { i = NONE }
+    l.sweep()
+}
+
+fn State.sweep(mut l: State) needs { C } {
+    let live = l.strings.live
+    let kept = l.strings.sweep()
+    for i in 0..l.tables.len() {
+        let m = l.tables[i].mark
+        if m == live { kept += 96 + l.tables[i].array.len() * 16 + l.tables[i].nodes.len() * 40 }
+        else if m != 0 {
+            l.tables[i] = Table { array: [], nodes: [] }
+            l.free_tables.push(i.to_u32())
+        }
+    }
+    for i in 0..l.protos.len() {
+        let m = l.protos[i].mark
+        if m == live {
+            kept += 200 + l.protos[i].code.len() * 24
+            let c = l.protos[i].last_closure
+            if c != NONE && l.closures[c.to_u64()].mark != live { l.protos[i].last_closure = NONE }
+        } else if m != 0 {
+            let r = l.protos[i].ready.entry
+            if r != NONE {
+                l.code_rooms.give_back(r, l.protos[i].ready.length.to_u64())
+                l.constant_rooms.give_back(l.protos[i].ready.constants, l.protos[i].constants.len())
+            }
+            l.protos[i] = Proto.new()
+            l.free_protos.push(i.to_u32())
+        }
+    }
+    for i in 0..l.closures.len() {
+        let c = l.closures[i]
+        if c.mark == live { kept += 48 + c.count.to_u64() * 4 }
+        else if c.mark != 0 {
+            l.link_rooms.give_back(c.links, c.count.to_u64())
+            l.closures[i].mark = 0
+            l.free_closures.push(i.to_u32())
+        }
+    }
+    for i in 0..l.cells.len() {
+        if l.cell_marks[i] == live { kept += 24 }
+        else if l.cell_marks[i] != 0 {
+            l.cell_marks[i] = 0
+            l.cells[i] = .Nil
+            l.free_cells.push(i.to_u32())
+        }
+    }
+    for i in 0..l.users.len() {
+        if l.users[i].mark == live { kept += 104 + l.users[i].bytes.len() + l.users[i].words.len() * 8 }
+        else if l.users[i].mark != 0 {
+            if l.users[i].kind == KIND_FILE {
+                let f = l.users[i].data
+                if l.files[f].open { let _ = l.close_file(f) }
+                l.files[f] = File { fd: -1, open: false }
+                l.free_files.push(f.to_u32())
+            } else { l.released.push((l.users[i].kind, l.users[i].data)) }
+            l.users[i] = UserData { kind: 0, data: 0 }
+            l.free_users.push(i.to_u32())
+        }
+    }
+    for i in 1..l.threads.len() {
+        if l.threads[i].mark == live { kept += 200 + l.threads[i].stack.len() * 16 }
+        else if l.threads[i].mark != 0 {
+            l.threads[i] = Thread { stack: [], frames: [], status: .Dead }
+            l.free_threads.push(i.to_u32())
+        }
+    }
+    l.kept = kept
+    l.spent = 0
+    l.strings.spent = 0
+}
+
+/// Bytes in use, about.
+pub fn State.in_use(l: State) -> u64 { l.kept + l.spent + l.strings.spent }
+
+/// Gives a value a metatable, and notes if it is to be finalized.
+fn State.set_meta(mut l: State, v: Value, m: u32) {
+    match v {
+        .Table(t) => {
+            l.tables[t.to_u64()].meta = m
+            if m == NONE || l.tables[t.to_u64()].watched || l.tables[m.to_u64()].get_name(E_GC) is .Nil { return }
+            l.tables[t.to_u64()].watched = true
+        }
+        .User(u) => {
+            l.users[u.to_u64()].meta = m
+            if m == NONE || l.users[u.to_u64()].watched || l.tables[m.to_u64()].get_name(E_GC) is .Nil { return }
+            l.users[u.to_u64()].watched = true
+        }
+        _ => { l.type_meta[type_number(v)] = m; return }
+    }
+    l.watched.push(v)
+}

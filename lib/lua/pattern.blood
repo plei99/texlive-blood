@@ -1,0 +1,364 @@
+/// Lua's patterns. A pattern is taken apart once, and kept for the next time it is used.
+///
+/// What is wrong in a pattern is an error only when matching gets there; so it is an item like others.
+namespace lua
+
+const MAX_CAPTURES: u64 = 32
+/// How deep PUC Lua lets matching nest.
+const MATCH_DEPTH: u32 = 200
+
+@derive(Copy, Eq)
+enum ItemKind {
+    Byte
+    Any
+    Set
+    Open
+    /// `()`
+    Place
+    Close
+    /// `$` at the end
+    End
+    Balance
+    Frontier
+    Back
+    Wrong
+}
+
+@derive(Copy, Eq)
+enum Repeat { Once, Optional, Star, Plus, Shortest }
+
+@derive(Copy)
+struct Item {
+    kind: ItemKind
+    repeat: Repeat = .Once
+    a: u8 = 0
+    b: u8 = 0
+    /// Its place in `Pattern.sets`.
+    set: u32 = 0
+}
+
+struct Pattern {
+    items: Vec<Item> = []
+    /// 256 bits for each class of bytes.
+    sets: Vec<[u64; 4]> = []
+    problem: str = ""
+    /// Whether it is just a text to look for.
+    plain: bool = true
+}
+
+/// A pattern is malformed, or something about its captures is; says what.
+struct Malformed { problem: str }
+
+@derive(Copy)
+struct Capture {
+    from: u64
+    /// The length, or one of these.
+    size: u64
+}
+const UNFINISHED: u64 = 0xFFFFFFFFFFFFFFFF
+const PLACE: u64 = 0xFFFFFFFFFFFFFFFE
+
+struct Match {
+    level: u64 = 0
+    captures: [Capture; 32] = [Capture { from: 0, size: 0 }; 32]
+    left: u32 = 200
+}
+
+/// The bits of a class like `%a`.
+fn class_bits(letter: u8) -> [u64; 4] {
+    let low = letter | 32
+    let set: [u64; 4] = [0; 4]
+    for i in 0u64..128 {
+        let c = i.to_u8()
+        let within = match low {
+            'a' => is_letter(c)
+            'c' => c < 32 || c == 127
+            'd' => is_digit(c)
+            'g' => c > 32 && c < 127
+            'l' => c >= 'a' && c <= 'z'
+            'p' => c > 32 && c < 127 && !is_letter(c) && !is_digit(c)
+            's' => is_space(c)
+            'u' => c >= 'A' && c <= 'Z'
+            'w' => is_letter(c) || is_digit(c)
+            'x' => hex_digit(c) is .Some(_)
+            _ => c == 0
+        }
+        if within { set[i >> 6] |= 1 << (i & 63) }
+    }
+    if letter == low { return set }
+    [~set[0], ~set[1], ~set[2], ~set[3]]
+}
+
+fn is_class(letter: u8) -> bool { is_letter(letter) && std.bytes.find_byte("acdglpsuwxz", 0, 11, letter | 32) < 11 }
+
+fn has_bit(set: [u64; 4], c: u8) -> bool { set[(c >> 6).to_u64()] >> (c & 63).to_u64() & 1 == 1 }
+
+fn Pattern.read(p: [u8]) -> Pattern {
+    let r = Pattern { plain: true }
+    for c in p { if std.bytes.find_byte("^$*+?.([%-", 0, 10, c) < 10 { r.plain = false } }
+    let i: u64 = 0
+    while i < p.len {
+        let c = p[i]
+        let item = Item { kind: .Byte, a: c }
+        i += 1
+        match c {
+            '(' => {
+                item.kind = if i < p.len && p[i] == ')' { .Place } else { .Open }
+                if item.kind == .Place { i += 1 }
+                r.add(item)
+                continue
+            }
+            ')' => { item.kind = .Close; r.add(item); continue }
+            '$' if i == p.len => { item.kind = .End; r.add(item); continue }
+            '.' => { item.kind = .Any }
+            '%' => {
+                if i == p.len { return r.wrong("malformed pattern (ends with '%')") }
+                let e = p[i]
+                i += 1
+                if e == 'b' {
+                    if i + 1 >= p.len { return r.wrong("malformed pattern (missing arguments to '%b')") }
+                    r.add(Item { kind: .Balance, a: p[i], b: p[i + 1] })
+                    i += 2
+                    continue
+                }
+                if e == 'f' {
+                    if i >= p.len || p[i] != '[' { return r.wrong("missing '[' after '%f' in pattern") }
+                    i += 1
+                    let set = r.read_set(p, mut i)
+                    if set == NONE { return move r }
+                    r.add(Item { kind: .Frontier, set })
+                    continue
+                }
+                if is_digit(e) { r.add(Item { kind: .Back, a: e }); continue }
+                if is_class(e) {
+                    item.kind = .Set
+                    item.set = r.sets.len().to_u32()
+                    r.sets.push(class_bits(e))
+                } else { item.a = e }
+            }
+            '[' => {
+                item.set = r.read_set(p, mut i)
+                if item.set == NONE { return move r }
+                item.kind = .Set
+            }
+            _ => {}
+        }
+        if i < p.len {
+            item.repeat = match p[i] { '?' => .Optional, '*' => .Star, '+' => .Plus, '-' => .Shortest, _ => .Once }
+            if item.repeat != .Once { i += 1 }
+        }
+        r.add(item)
+    }
+    move r
+}
+
+fn Pattern.add(mut r: Pattern, item: Item) { r.items.push(item) }
+
+fn Pattern.wrong(move r: Pattern, problem: str) -> Pattern {
+    r.set_wrong(problem)
+    move r
+}
+
+fn Pattern.set_wrong(mut r: Pattern, problem: str) {
+    r.problem = problem.clone()
+    r.add(Item { kind: .Wrong })
+}
+
+/// Reads a class from after its `[`; gives its number, or `NONE` if it doesn't end.
+fn Pattern.read_set(mut r: Pattern, p: [u8], mut at: u64) -> u32 {
+    let i = at
+    let negated = i < p.len && p[i] == '^'
+    if negated { i += 1 }
+    // find the end first, which goes by other rules than what is in it
+    let first = i
+    let end = i
+    loop {
+        if end >= p.len { r.set_wrong("malformed pattern (missing ']')"); return NONE }
+        let c = p[end]
+        end += 1
+        if c == '%' && end < p.len { end += 1 }
+        if end < p.len && p[end] == ']' { break }
+    }
+    let set: [u64; 4] = [0; 4]
+    i = first
+    while i < end {
+        let c = p[i]
+        if c == '%' {
+            i += 1
+            let e = p[i]
+            if is_class(e) {
+                let s = class_bits(e)
+                for j in 0u64..4 { set[j] |= s[j] }
+            } else { set[(e >> 6).to_u64()] |= 1 << (e & 63).to_u64() }
+        } else if i + 2 < end && p[i + 1] == '-' {
+            let x = c.to_u64()
+            while x <= p[i + 2].to_u64() { set[x >> 6] |= 1 << (x & 63); x += 1 }
+            i += 2
+        } else { set[(c >> 6).to_u64()] |= 1 << (c & 63).to_u64() }
+        i += 1
+    }
+    if negated { set = [~set[0], ~set[1], ~set[2], ~set[3]] }
+    at = end + 1
+    r.sets.push(set)
+    (r.sets.len() - 1).to_u32()
+}
+
+@inline(always)
+fn Pattern.takes(r: Pattern, item: Item, c: u8) -> bool {
+    match item.kind {
+        .Byte => c == item.a
+        .Any => true
+        _ => has_bit(r.sets[item.set.to_u64()], c)
+    }
+}
+
+/// Matches the items from `item` on at `from`; gives where the match ends, or `NOWHERE`.
+fn Match.run(mut m: Match, r: Pattern, s: [u8], from: u64, item: u64) -> u64 fails { Malformed } {
+    if m.left == 0 { fail Malformed { problem: "pattern too complex" } }
+    m.left -= 1
+    let end = m.steps(r, s, from, item)?
+    m.left += 1
+    end
+}
+
+fn Match.steps(mut m: Match, r: Pattern, s: [u8], from: u64, item: u64) -> u64 fails { Malformed } {
+    let i = from
+    let at = item
+    while at < r.items.len() {
+        let x = r.items[at]
+        match x.kind {
+            .Open | .Place => {
+                if m.level >= MAX_CAPTURES { fail Malformed { problem: "too many captures" } }
+                m.captures[m.level] = Capture { from: i, size: if x.kind == .Place { PLACE } else { UNFINISHED } }
+                m.level += 1
+                let e = m.run(r, s, i, at + 1)?
+                if e == NOWHERE { m.level -= 1 }
+                return e
+            }
+            .Close => {
+                let l = m.level
+                loop {
+                    if l == 0 { fail Malformed { problem: "invalid pattern capture" } }
+                    l -= 1
+                    if m.captures[l].size == UNFINISHED { break }
+                }
+                m.captures[l].size = i - m.captures[l].from
+                let e = m.run(r, s, i, at + 1)?
+                if e == NOWHERE { m.captures[l].size = UNFINISHED }
+                return e
+            }
+            .End => { return if i == s.len { i } else { NOWHERE } }
+            .Balance => {
+                if i >= s.len || s[i] != x.a { return NOWHERE }
+                let open: u64 = 1
+                i += 1
+                while i < s.len {
+                    if s[i] == x.b { open -= 1; if open == 0 { break } }
+                    else if s[i] == x.a { open += 1 }
+                    i += 1
+                }
+                if i >= s.len { return NOWHERE }
+                i += 1
+                at += 1
+            }
+            .Frontier => {
+                let before: u8 = if i == 0 { 0 } else { s[i - 1] }
+                let here: u8 = if i < s.len { s[i] } else { 0 }
+                let set = r.sets[x.set.to_u64()]
+                if has_bit(set, before) || !has_bit(set, here) { return NOWHERE }
+                at += 1
+            }
+            .Back => {
+                let l = x.a.to_u64().wrapping_sub(49)
+                if l >= m.level || m.captures[l].size == UNFINISHED {
+                    let n = l.wrapping_add(1)
+                    fail Malformed { problem: "invalid capture index %$n" }
+                }
+                let c = m.captures[l]
+                // a place counts as endless, so nothing is like it
+                if c.size > s.len - i || !std.bytes.eq(s[c.from..c.from + c.size], s[i..i + c.size]) { return NOWHERE }
+                i += c.size
+                at += 1
+            }
+            .Wrong => { fail Malformed { problem: r.problem.clone() } }
+            _ => match x.repeat {
+                .Once => {
+                    if i >= s.len || !r.takes(x, s[i]) { return NOWHERE }
+                    i += 1
+                    at += 1
+                }
+                .Optional => {
+                    if i < s.len && r.takes(x, s[i]) {
+                        let e = m.run(r, s, i + 1, at + 1)?
+                        if e != NOWHERE { return e }
+                    }
+                    at += 1
+                }
+                .Shortest => {
+                    loop {
+                        let e = m.run(r, s, i, at + 1)?
+                        if e != NOWHERE { return e }
+                        if i >= s.len || !r.takes(x, s[i]) { return NOWHERE }
+                        i += 1
+                    }
+                }
+                _ => {
+                    let last = r.span(x, s, i)
+                    if x.repeat == .Plus {
+                        if last == i { return NOWHERE }
+                        i += 1
+                    }
+                    if at + 1 == r.items.len() {
+                        if m.left == 0 { fail Malformed { problem: "pattern too complex" } }
+                        return last
+                    }
+                    // a byte that must come next rules out most places
+                    let next = r.items[at + 1]
+                    let sure = next.kind == .Byte && next.repeat is .Once | .Plus
+                    loop {
+                        if !sure || last < s.len && s[last] == next.a {
+                            let e = m.run(r, s, last, at + 1)?
+                            if e != NOWHERE { return e }
+                        }
+                        if last == i { return NOWHERE }
+                        last -= 1
+                    }
+                }
+            }
+        }
+    }
+    i
+}
+
+/// Where the run of bytes that an item takes ends.
+fn Pattern.span(r: Pattern, x: Item, s: [u8], from: u64) -> u64 {
+    let i = from
+    match x.kind {
+        .Any => { return s.len }
+        .Byte => { while i < s.len && s[i] == x.a { i += 1 } }
+        _ => {
+            let set = r.sets[x.set.to_u64()]
+            while i < s.len && has_bit(set, s[i]) { i += 1 }
+        }
+    }
+    i
+}
+
+/// Finds the first match from `from` on; its start and end.
+fn Match.search(mut m: Match, r: Pattern, s: [u8], from: u64, anchored: bool) -> Option<(u64, u64)> fails { Malformed } {
+    let first: u64 = if anchored { 1 } else { 0 }
+    let i = from
+    let sure = !anchored && r.items.len() > 0 && r.items[0].kind == .Byte && r.items[0].repeat is .Once | .Plus
+    loop {
+        if sure {
+            i = std.bytes.find_byte(s, i, s.len, r.items[0].a)
+            if i >= s.len { return .None }
+        }
+        m.level = 0
+        m.left = MATCH_DEPTH
+        let e = m.run(r, s, i, first)?
+        if e != NOWHERE { return .Some((i, e)) }
+        i += 1
+        if anchored || i > s.len { return .None }
+    }
+}
