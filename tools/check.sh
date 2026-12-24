@@ -1,15 +1,16 @@
 #!/opt/homebrew/bin/bash
-# Swap every built Blood binary into a clone of the native build tree and run upstream's own tests.
+# Swap the hand-written programs (tools/make.py; with BIN=build/bin the translated ones) into a clone of the native build tree and run upstream's own tests.
+# Programs that BIN does not have stay native, and are not tested here.
 # usage: check.sh [make-dir...]   e.g. check.sh texk/web2c ; the whole tree when no dir is given
 # A binary that `make` relinks during the run would test the native program, so that is an error.
-cd "$(dirname "$0")/.."; T=$PWD/vendor/build-check; export LC_ALL=C
+cd "$(dirname "$0")/.."; T=$PWD/vendor/build-check; export LC_ALL=C BIN=${BIN:-texlive-release/bin/new}
 rm -rf "$T"; cp -Rc vendor/build-ref "$T"
 install() { python3 - "$T" "$1" <<'P'
 import filecmp, json, os, shutil, sys
 tree, mode = sys.argv[1:]
 progs = json.load(open('tools/c2b/programs.json')); n = bad = 0
 for name, rel in progs.items():
-    src, dst, ref = 'build/bin/' + name, os.path.join(tree, rel), os.path.join('vendor/build-ref', rel)
+    src, dst, ref = os.path.join(os.environ['BIN'], name), os.path.join(tree, rel), os.path.join('vendor/build-ref', rel)
     if not os.path.exists(src):
         continue
     if mode == 'install':

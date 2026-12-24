@@ -25,6 +25,7 @@ these groups.
 | `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
 | `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. |
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. |
+| `dvips` | A message about a missing figure cuts its name off after 500 characters. |
 | `histretch` | One case reads uninitialised memory. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. |
 
