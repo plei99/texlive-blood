@@ -1,0 +1,474 @@
+/// Shaping: from characters in a buffer to placed glyphs, the way HarfBuzz does it.
+namespace shape
+
+/// Shapes the text in a buffer. `script` is an ISO 15924 tag such as `tag("Latn")`, `language` a BCP 47 name or "".
+/// The clusters must not decrease along the text.
+pub fn Font.shape(mut f: Font, mut b: Buffer, script: u32, language: str = "", features: [Feature] = []) {
+    let wanted = b.direction
+    let i = f.plan(script, language, wanted, features)
+    b.start()
+    if b.len == 0 { return }
+    std.mem.swap(mut b.pairs, mut f.pairs)
+    f.run_plan(f.plans[i], mut b, features)
+    std.mem.swap(mut b.pairs, mut f.pairs)
+    b.direction = wanted
+}
+
+/// The script of a text: that of the first character that has one.
+pub fn Buffer.guess_script(b: Buffer) -> u32 {
+    for i in 0..b.len {
+        let s = ucd.script(b.glyphs[i].id)
+        if s != tag("Zyyy") && s != tag("Zinh") && s != tag("Zzzz") { return s }
+    }
+    0
+}
+
+fn Font.run_plan(f: Font, p: Plan, mut b: Buffer, features: [Feature]) {
+    let wanted = b.direction
+    b.describe_all(p.everywhere)
+    f.insert_dotted_circle(p, mut b)
+    b.form_clusters()
+    b.turn_native(p.script)
+    p.model.prepare(f, p, mut b)
+    f.mirror(p, mut b, wanted)
+    b.normalize(f, p)
+    p.set_masks(mut b, features)
+    if p.place_marks { b.regroup_marks() }
+    if p.use_morx { f.substitute_apple(p, mut b, features) } else { f.substitute(p, mut b) }
+    f.position(p, mut b)
+    if p.use_morx && !p.use_gpos { b.remove_deleted() }
+    b.replace_selectors()
+    f.hide_ignorables(mut b)
+    if p.model is .Arabic { stretch(f, mut b) }
+    b.spread_flags()
+}
+
+/// What a script needs done with the characters before anything else.
+fn Model.prepare(m: Model, f: Font, p: Plan, mut b: Buffer) {
+    match m {
+        .Hangul => f.prepare_hangul(mut b)
+        .Thai => f.prepare_thai(p, mut b)
+        .Indic | .Use => b.part_vowels(p.script)
+        _ => {}
+    }
+}
+
+fn Model.set_masks(m: Model, p: Plan, mut b: Buffer) {
+    match m {
+        .Arabic => p.set_forms(mut b)
+        .Hangul => for i in 0..b.len { let place = b.glyphs[i].place; if place != 0 { b.glyphs[i].mask |= p.own[place.to_u64() - 1] } }
+        .Indic | .Khmer | .Myanmar => for i in 0..b.len {
+            let kind = indic_kind(b.glyphs[i].id)
+            b.glyphs[i].kind = (kind & 0xFF).to_u8()
+            b.glyphs[i].place = (kind >> 8).to_u8()
+        }
+        .Use => {
+            if has_joining(p.script) { p.set_forms(mut b) }
+            for i in 0..b.len { b.glyphs[i].kind = use_kind(b.glyphs[i].id) }
+        }
+        _ => {}
+    }
+}
+
+fn Model.pause(m: Model, what: Pause, f: Font, p: Plan, mut b: Buffer) {
+    match what {
+        .RecordStretch => if p.one("stch") != 0 { record_stretch(mut b) }
+        .ArabicFallback => p.spare.run(f, p, mut b)
+        .FindSyllables => {
+            b.find_syllables(match m {
+                .Indic => Finder { columns: INDIC_COLUMNS, states: INDIC_STATES, width: INDIC_WIDTH, broken: 4 }
+                .Khmer => Finder { columns: KHMER_COLUMNS, states: KHMER_STATES, width: KHMER_WIDTH, broken: 1 }
+                .Myanmar => Finder { columns: MYANMAR_COLUMNS, states: MYANMAR_STATES, width: MYANMAR_WIDTH, broken: 1 }
+                _ => Finder { columns: USE_COLUMNS, states: USE_STATES, width: USE_WIDTH, broken: 7, skips: true }
+            })
+            if m is .Use { p.mask_syllables(mut b) }
+        }
+        .Arrange => match m {
+            .Indic => f.arrange_indic(p, mut b)
+            .Khmer => f.arrange_khmer(p, mut b)
+            .Myanmar => f.arrange_myanmar(mut b)
+            _ => f.arrange_universal(mut b)
+        }
+        .Finish => p.finish_indic(mut b)
+        .ForgetChanges => for i in 0..b.len { b.glyphs[i].class &= ~SUBSTITUTED }
+        .NoteReph => if p.own[USE_RPHF] != 0 { p.note_changed(mut b, true) }
+        .NotePref => p.note_changed(mut b, false)
+        .None => {}
+    }
+}
+
+@inline fn is_regional(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
+
+/// Does the same as `describe_all` up to the first character that may be a mark or invisible.
+fn describe_plain(mut glyphs: [Glyph], start: u64, mask: u32) -> u64 {
+    for i in start..glyphs.len {
+        let c = glyphs[i].id
+        if c >= 0x300 && !(c >= 0x370 && c < 0x483) || c == 0xAD { return i }
+        glyphs[i].mask = mask
+        glyphs[i].uni = ucd.Props.of(c).category().to_u16()
+    }
+    glyphs.len
+}
+
+/// Notes the properties of all characters, and which of them go on with the character before.
+fn Buffer.describe_all(mut b: Buffer, mask: u32) {
+    let has: u32 = 0
+    let i: u64 = 0
+    while i < b.len {
+        i = describe_plain(mut b.glyphs[0..b.len], i, mask)
+        if i == b.len { break }
+        let c = b.glyphs[i].id
+        b.glyphs[i].mask = mask
+        let uni = describe(c, mut has)
+        b.glyphs[i].uni = uni
+        i += 1
+        if c < 0x80 { continue }
+        let goes_on = false
+        if c >= 0x1F3FB && c <= 0x1F3FF { goes_on = true } else if is_regional(c) {
+            goes_on = i > 1 && is_regional(b.glyphs[i - 2].id) && b.glyphs[i - 2].uni & CONTINUATION == 0
+        } else if uni & ZWJ != 0 && uni & CATEGORY == ucd.CF.to_u16() {
+            goes_on = true
+            if i < b.len && ucd.Props.of(b.glyphs[i].id).is_pictographic() {
+                b.glyphs[i].mask = mask
+                b.glyphs[i].uni = describe(b.glyphs[i].id, mut has) | CONTINUATION
+                i += 1
+                b.glyphs[i - 2].uni |= CONTINUATION
+                has |= HAS_CONTINUATIONS
+                continue
+            }
+        } else if c == 0xFF9E || c == 0xFF9F || c >= 0xE0020 && c <= 0xE007F { goes_on = true } else if c == 0x2044 { has |= HAS_FRACTION }
+        if goes_on { b.glyphs[i - 1].uni |= CONTINUATION; has |= HAS_CONTINUATIONS }
+    }
+    b.has |= has
+}
+
+/// A mark at the very beginning gets a base to stand on.
+fn Font.insert_dotted_circle(f: Font, p: Plan, mut b: Buffer) {
+    if b.options & NO_DOTTED_CIRCLE != 0 || b.options & TEXT_BEGINS == 0 || b.before.len() > 0 || !b.glyphs[0].is_letter_mark() { return }
+    if f.glyph(0x25CC) == 0 { return }
+    let has = b.has
+    let g = Glyph { id: 0x25CC, mask: b.glyphs[0].mask, cluster: b.glyphs[0].cluster, uni: describe(0x25CC, mut has) }
+    b.has = has
+    b.rewrite()
+    b.insert_glyph(g)
+    b.finish()
+}
+
+fn Buffer.form_clusters(mut b: Buffer) {
+    if b.has & HAS_CONTINUATIONS == 0 { return }
+    let start: u64 = 0
+    while start < b.len {
+        let end = b.grapheme_end(start)
+        if b.clusters is .Graphemes | .UnorderedGraphemes { b.merge(start, end) } else { b.unsafe_to_break(start, end) }
+        start = end
+    }
+}
+
+/// Turns the text into the direction that the script has by nature; numbers run to the right in all of them.
+fn Buffer.turn_native(mut b: Buffer, script: u32) {
+    let natural = script_direction(script)
+    if natural is .Some(.Rtl) && b.direction is .Ltr {
+        let (letters, numbers) = (false, false)
+        for i in 0..b.len {
+            let g = b.glyphs[i]
+            if g.category().to_u8() is 1 | 2 | 3 | 4 | 5 { letters = true; break }
+            if g.category() == 9 || is_regional(g.id) { numbers = true }
+        }
+        if numbers && !letters { natural = .Some(.Ltr) }
+    }
+    let turn = if b.direction.horizontal() { if natural is .Some(d) { d != b.direction } else { false } } else { b.direction != .Ttb }
+    if turn { b.reverse_graphemes(); b.direction = b.direction.opposite() }
+}
+
+/// Replaces characters by their mirror images or by forms for vertical text, unless the font has features for that.
+fn Font.mirror(f: Font, p: Plan, mut b: Buffer, wanted: Direction) {
+    if wanted.backward() {
+        for i in 0..b.len {
+            let c = ucd.mirror(b.glyphs[i].id)
+            if c != b.glyphs[i].id && f.glyph(c) != 0 { b.glyphs[i].id = c } else { b.glyphs[i].mask |= p.rtlm }
+        }
+    }
+    if !wanted.horizontal() && !p.has_vert {
+        for i in 0..b.len {
+            let c = upright(b.glyphs[i].id)
+            if c != b.glyphs[i].id && f.glyph(c) != 0 { b.glyphs[i].id = c }
+        }
+    }
+}
+
+/// The form of a punctuation mark for vertical text.
+fn upright(c: u32) -> u32 {
+    match c {
+        0x2013 => 0xFE32
+        0x2014 => 0xFE31
+        0x2025 => 0xFE30
+        0x2026 => 0xFE19
+        0x3001 | 0x3002 => c - 0x3001 + 0xFE11
+        0x3008 | 0x3009 => c - 0x3008 + 0xFE3F
+        0x300A | 0x300B => c - 0x300A + 0xFE3D
+        0x300C | 0x300D | 0x300E | 0x300F => c - 0x300C + 0xFE41
+        0x3010 | 0x3011 => c - 0x3010 + 0xFE3B
+        0x3014 | 0x3015 => c - 0x3014 + 0xFE39
+        0x3016 | 0x3017 => c - 0x3016 + 0xFE17
+        0xFE4F => 0xFE34
+        0xFF01 => 0xFE15
+        0xFF08 | 0xFF09 => c - 0xFF08 + 0xFE35
+        0xFF0C => 0xFE10
+        0xFF1A | 0xFF1B => c - 0xFF1A + 0xFE13
+        0xFF1F => 0xFE16
+        0xFF3B => 0xFE47
+        0xFF3D => 0xFE48
+        0xFF3F => 0xFE33
+        0xFF5B => 0xFE37
+        0xFF5D => 0xFE38
+        _ => c
+    }
+}
+
+fn Plan.set_masks(p: Plan, mut b: Buffer, features: [Feature]) {
+    if b.has & HAS_FRACTION != 0 && (p.frac != 0 || p.numr != 0 && p.dnom != 0) { p.mask_fractions(mut b) }
+    p.model.set_masks(p, mut b)
+    for x in features {
+        if x.is_global() { continue }
+        let place = p.find(x.tag) ?? continue
+        if place.mask == 0 { continue }
+        for i in 0..b.len {
+            let g = b.glyphs[i]
+            if x.from <= g.cluster && g.cluster < x.to { b.glyphs[i].mask = g.mask & ~place.mask | x.value << place.shift & place.mask }
+        }
+    }
+}
+
+/// Turns digits around a fraction slash into a fraction.
+fn Plan.mask_fractions(p: Plan, mut b: Buffer) {
+    let (before, after) = if b.direction.backward() { (p.frac | p.dnom, p.numr | p.frac) } else { (p.numr | p.frac, p.frac | p.dnom) }
+    let i: u64 = 0
+    while i < b.len {
+        if b.glyphs[i].id != 0x2044 { i += 1; continue }
+        let (start, end) = (i, i + 1)
+        while start > 0 && b.glyphs[start - 1].category() == 9 { start -= 1 }
+        while end < b.len && b.glyphs[end].category() == 9 { end += 1 }
+        if start == i || end == i + 1 {
+            if start == i { b.unsafe_to_concat(start, start + 1) }
+            if end == i + 1 { b.unsafe_to_concat(end - 1, end) }
+            i += 1
+            continue
+        }
+        b.unsafe_to_break(start, end)
+        for j in start..i { b.glyphs[j].mask |= before }
+        b.glyphs[i].mask |= p.frac
+        for j in i + 1..end { b.glyphs[j].mask |= after }
+        i = end
+    }
+}
+
+/// Turns characters into the glyphs found for them and applies the lookups of GSUB.
+fn Font.substitute(f: Font, p: Plan, mut b: Buffer) {
+    let r: view Rows = p.sub.rows
+    f.to_glyphs(mut b, r)
+    let e = Engine { d: f.table(f.gsub_span), l: f.gsub, font: f, rows: r, nexts: p.sub.nexts, gpos: false, direction: b.direction }
+    e.run_all(mut b, p, p.sub)
+}
+
+@inline fn Font.to_glyphs(f: Font, mut b: Buffer, r: Rows) {
+    let classes = f.gdef.has_classes
+    if classes { start_glyphs(mut b.glyphs[0..b.len], r.of, f.gdef.classes); return }
+    for i in 0..b.len {
+        let g = b.glyphs[i]
+        g.id = g.row
+        g.row = r.row(g.id)
+        g.lig = 0
+        g.class = if g.category() == ucd.MN.to_u16() && g.uni & IGNORABLE == 0 { MARK } else { BASE }
+        b.glyphs[i] = g
+    }
+}
+
+fn start_glyphs(mut glyphs: [Glyph], rows: [u16], classes: [u16]) {
+    for i in 0..glyphs.len {
+        let id = glyphs[i].row
+        glyphs[i].id = id
+        glyphs[i].row = if id.to_u64() < rows.len { rows[id.to_u64()].to_u32() } else { 0 }
+        glyphs[i].lig = 0
+        glyphs[i].class = if id.to_u64() < classes.len { classes[id.to_u64()] } else { 0 }
+    }
+}
+
+/// The same with Apple's tables.
+fn Font.substitute_apple(f: Font, p: Plan, mut b: Buffer, features: [Feature]) {
+    f.to_glyphs(mut b, f.morx.rows)
+    let plain = true
+    for x in features { plain = plain && x.is_global() }
+    let own: Vec<Switches> = if plain { [] } else { f.apple_ranges(plain_language(p.language), features) }
+    let a = Apple { d: f.table(f.morx.span), s: f.morx, font: f, ranges: if plain { p.ranges } else { own } }
+    a.substitute(mut b)
+    if p.use_gpos { b.remove_deleted() }
+}
+
+fn Buffer.remove_deleted(mut b: Buffer) { if b.has & HAS_DELETED != 0 { b.delete_all() { g => g.is_deleted() } } }
+
+@inline fn all_bits(glyphs: [Glyph], bits: [u64], words: u64, k: u64) -> u64 {
+    let all: u64 = 0
+    for i in 0..glyphs.len { all |= bits[glyphs[i].row.to_u64() * words + k] }
+    all
+}
+
+/// The same for pairs of glyphs, as most rules need two; `free` are the lookups that don't.
+fn pair_bits(glyphs: [Glyph], r: Rows, nexts: Rows, free: u64, k: u64) -> u64 {
+    let (bits, then, of): ([u64], [u64], [u16]) = (r.bits, nexts.bits, nexts.of)
+    let words = r.words
+    let all: u64 = 0
+    let before: u64 = 0
+    for g in glyphs {
+        let row = if g.id.to_u64() < of.len { of[g.id.to_u64()].to_u64() } else { 0 }
+        all |= before & then[row * words + k]
+        before = bits[g.row.to_u64() * words + k]
+        all |= before & free
+    }
+    all
+}
+
+/// Works out which lookups the glyphs in the buffer can start.
+fn Buffer.find_live(mut b: Buffer, g: Group) {
+    let r: view Rows = g.rows
+    b.live.clear()
+    b.pairwise = g.free.len() > 0 && b.has & HAS_IGNORABLES == 0 && b.options & PRODUCE_CONCAT == 0
+    if b.pairwise { for i in 0..b.len { if b.glyphs[i].class & MARK != 0 { b.pairwise = false; break } } }
+    if b.pairwise {
+        for k in 0..r.words { b.live.push(pair_bits(b.glyphs[0..b.len], r, g.nexts, g.free[k], k)) }
+        return
+    }
+    for k in 0..r.words { b.live.push(all_bits(b.glyphs[0..b.len], r.bits, r.words, k)) }
+}
+
+fn set_rows(mut glyphs: [Glyph], rows: [u16]) {
+    for i in 0..glyphs.len { let id = glyphs[i].id.to_u64(); glyphs[i].row = if id < rows.len { rows[id].to_u32() } else { 0 } }
+}
+
+fn Engine.run_all(mut e: Engine, mut b: Buffer, p: Plan, g: Group) {
+    b.find_live(g)
+    let k: u64 = 0
+    for stage in g.stages {
+        while k < stage.end.to_u64() {
+            if b.live[k >> 6] >> (k & 63) & 1 != 0 && b.ok {
+                let u = g.uses[k]
+                e.mask = u.mask
+                e.auto_zwnj = u.zwnj
+                e.auto_zwj = u.zwj
+                e.random = u.random
+                e.per_syllable = u.per_syllable
+                e.run(mut b, u.index, k)
+            }
+            k += 1
+        }
+        if stage.pause is .None { continue }
+        p.model.pause(stage.pause, e.font, p, mut b)
+        for i in 0..b.len { b.glyphs[i].row = g.rows.row(b.glyphs[i].id) }
+        b.find_live(g)
+    }
+}
+
+fn Font.position(f: Font, p: Plan, mut b: Buffer) {
+    while b.places.len() < b.len { b.places.push(Pos {}) }
+    let flat = b.direction.horizontal()
+    if flat {
+        f.advance_all(mut b)
+    } else {
+        for i in 0..b.len {
+            let g = b.glyphs[i].id
+            let (x, y) = f.vertical_origin(g)
+            b.places[i] = Pos { y_advance: f.down(g), x_offset: -x, y_offset: -y }
+        }
+    }
+    if b.has & HAS_SPACES != 0 { f.fallback_spaces(mut b) }
+    let adjust = p.adjust_marks && !b.direction.backward()
+    if p.zero_marks && p.model.zero_marks() is .Early { b.zero_marks(adjust) }
+    if p.use_gpos {
+        let r: view Rows = p.pos.rows
+        set_rows(mut b.glyphs[0..b.len], r.of)
+        let e = Engine { d: f.table(f.gpos_span), l: f.gpos, font: f, rows: r, nexts: r, gpos: true, direction: b.direction }
+        e.run_all(mut b, p, p.pos)
+    }
+    // A plan can have both GPOS and `kerx`, which then only turns some corrections off.
+    if p.use_kerx && !p.use_gpos || p.use_kern {
+        let m: view Subtables = if !p.use_kern { f.kerx } else { f.kern }
+        let a = Apple { d: f.table(m.span), s: m, font: f, kern: p.kern, ranges: [] }
+        a.position(mut b)
+    }
+    if p.use_trak { f.track(mut b) }
+    if p.zero_marks && p.model.zero_marks() is .Late { b.zero_marks(adjust) }
+    if b.has & HAS_IGNORABLES != 0 && b.options & (KEEP_IGNORABLES | REMOVE_IGNORABLES) == 0 {
+        for i in 0..b.len {
+            if !b.glyphs[i].is_ignorable() { continue }
+            b.places[i].x_advance = 0
+            b.places[i].y_advance = 0
+            if flat { b.places[i].x_offset = 0 } else { b.places[i].y_offset = 0 }
+        }
+    }
+    finish_places(mut b)
+    if p.place_marks { f.place_marks(p, mut b, adjust) }
+    if b.direction.backward() { b.reverse_range(0, b.len, true) }
+}
+
+fn Buffer.zero_marks(mut b: Buffer, adjust: bool) {
+    for i in 0..b.len {
+        if !b.glyphs[i].is_mark() { continue }
+        if adjust {
+            b.places[i].x_offset -= b.places[i].x_advance
+            b.places[i].y_offset -= b.places[i].y_advance
+        }
+        b.places[i].x_advance = 0
+        b.places[i].y_advance = 0
+    }
+}
+
+/// Variation selectors that the font doesn't know get the glyph that the user chose for them.
+fn Buffer.replace_selectors(mut b: Buffer) {
+    if b.has & HAS_SELECTOR_FALLBACK == 0 { return }
+    let glyph = b.not_found_selector ?? { return }
+    for i in 0..b.len {
+        if b.glyphs[i].is_selector() {
+            b.glyphs[i].id = glyph
+            b.glyphs[i].set_category(ucd.MN)
+            b.places[i] = Pos {}
+        }
+    }
+}
+
+/// Invisible characters become spaces without width, or go away.
+fn Font.hide_ignorables(f: Font, mut b: Buffer) {
+    if b.has & HAS_IGNORABLES == 0 || b.options & KEEP_IGNORABLES != 0 { return }
+    let glyph = if b.invisible != 0 { b.invisible } else { f.glyph(0x20) }
+    if b.options & REMOVE_IGNORABLES == 0 && glyph != 0 {
+        for i in 0..b.len { if b.glyphs[i].is_ignorable() { b.glyphs[i].id = glyph } }
+    } else { b.delete_all() { g => g.is_ignorable() } }
+}
+
+/// Takes flags away that nobody asked for, up to the first cluster of several glyphs.
+fn keep_flags(mut glyphs: [Glyph], start: u64, keep: u32) -> u64 {
+    if start == glyphs.len { return start }
+    for i in start + 1..glyphs.len {
+        if glyphs[i].cluster == glyphs[i - 1].cluster { return i - 1 }
+        glyphs[i - 1].mask &= keep
+    }
+    glyphs[glyphs.len - 1].mask &= keep
+    glyphs.len
+}
+
+/// Gives all glyphs of a cluster the same flags, and leaves only those that the user asked for.
+fn Buffer.spread_flags(mut b: Buffer) {
+    let keep = UNSAFE_TO_BREAK | (if b.options & PRODUCE_CONCAT != 0 { UNSAFE_TO_CONCAT } else { 0 }) | (if b.options & PRODUCE_TATWEEL != 0 { SAFE_TO_INSERT_TATWEEL } else { 0 })
+    let start: u64 = 0
+    let simple = b.options & PRODUCE_TATWEEL == 0
+    while start < b.len {
+        if simple { start = keep_flags(mut b.glyphs[0..b.len], start, keep); if start == b.len { break } }
+        let end = b.cluster_end(start)
+        let all: u32 = 0
+        for i in start..end { all |= b.glyphs[i].mask }
+        if b.options & PRODUCE_TATWEEL != 0 {
+            if all & UNSAFE_TO_BREAK != 0 { all &= ~SAFE_TO_INSERT_TATWEEL }
+            if all & SAFE_TO_INSERT_TATWEEL != 0 { all |= UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT }
+        }
+        for i in start..end { b.glyphs[i].mask = all & keep }
+        start = end
+    }
+}

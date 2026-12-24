@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Where a benchmark case spends its time.
 
-usage: profile.py CASE BINARY [N]     BINARY needs symbols (blood build --symbols, or a clang build)
+usage: profile.py CASE BINARY [N [RUNS]]     BINARY needs symbols (blood build --symbols, or a clang build)
 """
 import bisect
 import collections
@@ -46,7 +46,8 @@ def main():
     def name(pc):
         i = bisect.bisect(at, pc) - 1
         return syms[i][1] if 0 <= i and pc - at[i] < 1 << 20 else None
-    rows = sample(case, exe, 'blood' if '/build/bin/' in exe or '/build/sym/' in exe else 'ref')
+    runs = int((sys.argv[4:] or [1])[0])
+    rows = sum((sample(case, exe, 'blood' if '/build/bin/' in exe or '/build/sym/' in exe else 'ref' if '/ref/' in exe else 'new') for _ in range(runs)), [])
     c = collections.Counter(name(p) or '%s < %s' % (s, name(l) or '(system)') for p, l, s in rows)
     print('%d samples' % len(rows))
     for k, v in c.most_common(n):

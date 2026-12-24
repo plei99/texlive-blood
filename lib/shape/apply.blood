@@ -1,0 +1,1015 @@
+/// Applies the lookups of GSUB and GPOS to a text.
+namespace shape
+
+// Lookup flags.
+const RIGHT_TO_LEFT: u32 = 1
+const IGNORE: u32 = 0xE
+const IGNORE_MARKS: u32 = 8
+const USE_MARK_SET: u32 = 0x10
+const MARK_CLASS: u32 = 0xFF00
+
+const MOST_NESTED: u64 = 64
+const LONGEST: u64 = 64
+
+/// Tells for each glyph which lookups of a plan can start at it.
+struct Rows {
+    /// The row of each glyph; row 0 is empty.
+    of: Vec<u16> = []
+    /// Bits for the lookups, `words` numbers for each row.
+    bits: Vec<u64> = [0]
+    words: u64 = 1
+}
+
+@inline fn Rows.row(r: Rows, glyph: u32) -> u32 { if glyph.to_u64() < r.of.len() { r.of[glyph.to_u64()].to_u32() } else { 0 } }
+@inline fn Rows.has(r: Rows, row: u32, k: u64) -> bool { r.bits[row.to_u64() * r.words + (k >> 6)] >> (k & 63) & 1 != 0 }
+
+/// The state of lookups at work on a buffer.
+struct Engine {
+    d: [u8]
+    l: view Layout
+    font: view Font
+    rows: view Rows
+    nexts: view Rows
+    gpos: bool
+    direction: Direction
+    /// The feature bits of the current lookup, and its flags.
+    mask: u32 = 0
+    flags: u32 = 0
+    auto_zwnj: bool = true
+    auto_zwj: bool = true
+    per_syllable: bool = false
+    random: bool = false
+    depth: u64 = 0
+    /// The last base glyph that a mark could hang on, and how far the search for it went.
+    last_base: Option<u64> = .None
+    searched: u64 = 0
+    /// How many characters the glyphs of the last match stand for.
+    components: u32 = 0
+}
+
+/// What a search for the next glyph passes over, and which feature bits it asks for.
+@derive(Copy) struct Skip { flags: u32, mask: u32, zwnj: bool, zwj: bool, hidden: bool, syllable: u8 }
+
+/// How the glyphs of a rule are given: as glyphs, as classes, or as charts; `Any` takes what isn't skipped.
+@derive(Copy, Eq) enum By { Any, Always, Glyph, Class, Charts }
+
+/// A list of what to look for: numbers at a place of the table, or charts from a place in `Layout.charts`.
+@derive(Copy) struct Want { by: By, chart: Chart = NO_CHART, at: u64 = 0 }
+
+@derive(Copy, Eq) enum Verdict { Match, Stop, Pass }
+
+/// Marks the result of a search that failed; the rest of the number tells where it ended.
+const MISS: u64 = 0x8000000000000000
+
+/// Skipping for the glyphs that a lookup works on.
+@inline fn Engine.input(e: Engine, b: Buffer) -> Skip {
+    Skip { flags: e.flags, mask: e.mask, zwnj: e.gpos, zwj: e.auto_zwj, hidden: e.gpos, syllable: if e.per_syllable && b.at < b.len { b.glyphs[b.at].syllable } else { 0 } }
+}
+
+/// Skipping for the glyphs around them.
+@inline fn Engine.context(e: Engine, b: Buffer) -> Skip {
+    Skip { flags: e.flags, mask: 0xFFFFFFFF, zwnj: e.gpos || e.auto_zwnj, zwj: true, hidden: e.gpos, syllable: if e.per_syllable && b.at < b.len { b.glyphs[b.at].syllable } else { 0 } }
+}
+
+/// Whether a lookup with some flags passes over a glyph because of its class.
+@inline fn Engine.passes_over(e: Engine, g: Glyph, flags: u32) -> bool {
+    let class = g.class.to_u32()
+    if class & flags & IGNORE != 0 { return true }
+    if class & MARK.to_u32() == 0 || flags & (USE_MARK_SET | MARK_CLASS) == 0 { return false }
+    if flags & USE_MARK_SET != 0 { !e.font.gdef.in_mark_set(flags >> 16, g.id) } else { flags & MARK_CLASS != class & MARK_CLASS }
+}
+
+/// Whether an invisible character can be passed over if it doesn't match.
+@inline fn Skip.invisible(k: Skip, g: Glyph) -> bool {
+    g.is_ignorable() && (k.zwnj || !g.is_zwnj()) && (k.zwj || !g.is_zwj()) && (k.hidden || g.uni & HIDDEN == 0)
+}
+
+@inline fn Engine.wanted(e: Engine, w: Want, i: u64, glyph: u32) -> bool {
+    match w.by {
+        .Any | .Always => true
+        .Glyph => glyph == u16_at(e.d, w.at + 2 * i)
+        .Class => e.l.pages.get(w.chart, glyph) == u16_at(e.d, w.at + 2 * i)
+        .Charts => e.l.pages.get(e.l.charts[w.at + i], glyph) != 0
+    }
+}
+
+@inline fn Engine.judge(e: Engine, k: Skip, w: Want, i: u64, g: Glyph) -> Verdict {
+    if e.passes_over(g, k.flags) { return .Pass }
+    let maybe = g.uni & IGNORABLE != 0 && k.invisible(g)
+    if g.mask & k.mask != 0 && (k.syllable == 0 || k.syllable == g.syllable) {
+        if w.by is .Any { if !maybe { return .Match } } else if e.wanted(w, i, g.id) { return .Match }
+    }
+    if maybe { .Pass } else { .Stop }
+}
+
+/// The next glyph after `from` that matches the `i`th wanted one.
+@inline fn Engine.next(e: Engine, b: Buffer, k: Skip, w: Want, i: u64, from: u64) -> u64 {
+    let j = from + 1
+    while j < b.len {
+        match e.judge(k, w, i, b.glyphs[j]) {
+            .Match => return j
+            .Stop => return MISS | j + 1
+            .Pass => j += 1
+        }
+    }
+    MISS | b.len
+}
+
+@inline fn Engine.previous(e: Engine, b: Buffer, k: Skip, w: Want, i: u64, from: u64) -> u64 {
+    let j = from
+    while j > 0 {
+        j -= 1
+        match e.judge(k, w, i, b.glyphs[j]) {
+            .Match => return j
+            .Stop => return MISS | std.num.max(j, 1) - 1
+            .Pass => {}
+        }
+    }
+    MISS
+}
+
+/// Matches `count` glyphs from the current one on; `w` has those from the second. Notes their places, returns the end.
+fn Engine.match_input(mut e: Engine, mut b: Buffer, count: u64, w: Want) -> u64 {
+    let slot = e.depth * LONGEST
+    while b.slots.len() < slot + LONGEST { b.slots.push(0) }
+    let first = b.glyphs[b.at]
+    b.slots[slot] = b.at.to_u32()
+    e.components = first.components()
+    if count == 1 { return b.at + 1 }
+    let k = e.input(b)
+    let (id, comp) = (first.lig_id(), first.component())
+    let checked = false
+    let j = b.at
+    for i in 1..count {
+        let next = e.next(b, k, w, i - 1, j)
+        if next & MISS != 0 { return next }
+        j = next
+        b.slots[slot + i] = j.to_u32()
+        let g = b.glyphs[j]
+        if id != 0 && comp != 0 {
+            // A mark of a ligature only goes with marks of the same component, unless the ligature is skipped.
+            if (g.lig_id() != id || g.component() != comp) && !checked {
+                checked = true
+                let m = b.out_len
+                let found = false
+                while m > 0 && b.glyphs[m - 1].lig_id() == id {
+                    m -= 1
+                    if b.glyphs[m].component() == 0 { found = true; break }
+                }
+                if !(found && e.passes_over(b.glyphs[m], k.flags)) { return MISS }
+            }
+        } else if g.lig_id() != 0 && g.component() != 0 && g.lig_id() != id { return MISS }
+        e.components += g.components()
+    }
+    j + 1
+}
+
+fn Engine.match_before(e: Engine, b: Buffer, count: u64, w: Want) -> u64 {
+    let j = b.done()
+    if count == 0 { return j }
+    let k = e.context(b)
+    for i in 0..count {
+        j = e.previous(b, k, w, i, j)
+        if j & MISS != 0 { return j }
+    }
+    j
+}
+
+fn Engine.match_after(e: Engine, b: Buffer, count: u64, w: Want, from: u64) -> u64 {
+    if count == 0 { return from }
+    let k = e.context(b)
+    let j = from - 1
+    for i in 0..count {
+        j = e.next(b, k, w, i, j)
+        if j & MISS != 0 { return j }
+    }
+    j + 1
+}
+
+// ---- running lookups
+
+/// Applies one lookup to the whole buffer; `k` is its bit in the rows.
+fn Engine.run(mut e: Engine, mut b: Buffer, index: u32, k: u64) {
+    let look = e.l.lookups[index.to_u64()]
+    e.flags = look.flags
+    e.last_base = .None
+    e.searched = 0
+    if look.backwards {
+        b.at = b.len
+        while b.at > 0 {
+            b.at -= 1
+            let g = b.glyphs[b.at]
+            if e.starts(g, k) { let _ = e.steps(mut b, look) }
+        }
+        return
+    }
+    if look.pairs && !e.per_syllable && e.direction.horizontal() { e.run_pairs(mut b, look, index, k); return }
+    if e.gpos { b.at = 0 } else { b.rewrite() }
+    while b.ok {
+        let j = b.at
+        while j < b.len {
+            j = first_start(b.glyphs[0..b.len], j, e.rows, k, e.mask)
+            if j >= b.len || !e.passes_over(b.glyphs[j], e.flags) { break }
+            j += 1
+        }
+        b.advance(j - b.at)
+        if j >= b.len { break }
+        if !e.steps(mut b, look) { b.next() }
+    }
+    if !e.gpos { b.finish() }
+}
+
+/// The first glyph from a place on that can start a lookup.
+@inline fn first_start(glyphs: [Glyph], from: u64, r: Rows, k: u64, mask: u32) -> u64 {
+    let bits: [u64] = r.bits
+    let (words, word, bit) = (r.words, k >> 6, 1u64 << (k & 63))
+    for i in from..glyphs.len {
+        if bits[glyphs[i].row.to_u64() * words + word] & bit != 0 && glyphs[i].mask & mask != 0 { return i }
+    }
+    glyphs.len
+}
+
+@inline fn Engine.starts(e: Engine, g: Glyph, k: u64) -> bool {
+    e.rows.has(g.row, k) && g.mask & e.mask != 0 && !e.passes_over(g, e.flags)
+}
+
+/// Tries the subtables of a lookup at the current glyph.
+@inline fn Engine.steps(mut e: Engine, mut b: Buffer, look: Lookup) -> bool {
+    let id = b.glyphs[b.at].id
+    // The glyph that a rule has to go on with, if that is certain; most rules fail there.
+    let next = NONE
+    if b.at + 1 < b.len {
+        let g = b.glyphs[b.at + 1]
+        if g.uni & IGNORABLE == 0 && !e.passes_over(g, e.flags) && b.options & PRODUCE_CONCAT == 0 { next = g.id }
+    }
+    for i in look.first..look.end {
+        let index = e.l.pages.get(e.l.steps[i.to_u64()].cover, id)
+        if index == 0 { continue }
+        let second = e.l.steps[i.to_u64()].second
+        if next != NONE && second.n != 0 && e.l.pages.get(second, next) == 0 { continue }
+        if e.apply(mut b, e.l.steps[i.to_u64()], index - 1) { return true }
+    }
+    false
+}
+
+/// Applies a lookup at the current glyph from within a rule.
+fn Engine.nested(mut e: Engine, mut b: Buffer, index: u32) -> bool {
+    if e.depth + 1 >= MOST_NESTED { b.ok = false; return false }
+    b.spend(1)
+    if !b.ok || index.to_u64() >= e.l.lookups.len() || b.at >= b.len { return false }
+    let look = e.l.lookups[index.to_u64()]
+    let flags = e.flags
+    e.flags = look.flags
+    e.depth += 1
+    let done = e.steps(mut b, look)
+    e.depth -= 1
+    e.flags = flags
+    done
+}
+
+fn Engine.apply(mut e: Engine, mut b: Buffer, s: Step, index: u32) -> bool {
+    let at = s.at.to_u64()
+    let d = e.d
+    match s.act {
+        .PairClasses => return e.pair_classes(mut b, s)
+        .PairGlyphs => return e.pair_glyphs(mut b, s, index)
+        .Ligate => return e.ligate(mut b, item16(d, at, at + 4, index), s)
+        .AddDelta => e.replace(mut b, b.glyphs[b.at].id + u16_at(d, at + 4) & 0xFFFF)
+        .ReplaceEach => {
+            if index >= u16_at(d, at + 4) { return false }
+            e.replace(mut b, u16_at(d, at + 6 + 2 * index.to_u64()))
+        }
+        .Multiply => e.multiply(mut b, item16(d, at, at + 4, index))
+        .Alternate => return e.alternate(mut b, item16(d, at, at + 4, index))
+        .ReplaceBackwards => return e.replace_backwards(mut b, s, index)
+        .MoveAll => {
+            let _ = e.move_by(mut b, b.at, u16_at(d, at + 4), at, at + 6)
+            b.at += 1
+        }
+        .MoveEach => {
+            if index >= u16_at(d, at + 6) { return false }
+            let _ = e.move_by(mut b, b.at, u16_at(d, at + 4), at, at + 8 + 2 * s.len1.to_u64() * index.to_u64())
+            b.at += 1
+        }
+        .Cursive => return e.cursive(mut b, s, index)
+        .MarkToBase | .MarkToLigature => return e.mark_to_base(mut b, s, index)
+        .MarkToMark => return e.mark_to_mark(mut b, s, index)
+        .ContextGlyphs => return e.rules(mut b, item16(d, at, at + 4, index), false, .Glyph, s)
+        .ContextClasses => return e.rules(mut b, item16(d, at, at + 6, e.l.pages.get(s.a, b.glyphs[b.at].id)), false, .Class, s)
+        .ChainGlyphs => return e.rules(mut b, item16(d, at, at + 4, index), true, .Glyph, s)
+        .ChainClasses => return e.rules(mut b, item16(d, at, at + 10, e.l.pages.get(s.b, b.glyphs[b.at].id)), true, .Class, s)
+        .ContextCharts => {
+            let n = u16_at(d, at + 2).to_u64()
+            return e.rule(mut b, n, Want { by: .Charts, at: s.charts.to_u64() + 1 }, u16_at(d, at + 4), at + 6 + 2 * n)
+        }
+        .ChainCharts => {
+            let c = s.charts.to_u64()
+            let before = u16_at(d, at + 2).to_u64()
+            let p = at + 4 + 2 * before
+            let n = u16_at(d, p).to_u64()
+            p += 2 + 2 * n
+            let after = u16_at(d, p).to_u64()
+            p += 2 + 2 * after
+            return e.chain_rule(mut b, before, Want { by: .Charts, at: c }, n, Want { by: .Charts, at: c + before + 1 },
+                after, Want { by: .Charts, at: c + before + n }, u16_at(d, p), p + 2)
+        }
+        .Nothing => return false
+    }
+    true
+}
+
+/// An offset from a counted list of 16-bit offsets, as a place in the table; 0 if there is none.
+@inline fn item16(d: [u8], base: u64, list: u64, i: u32) -> u64 {
+    if i < u16_at(d, list) { off16(d, base, list + 2 + 2 * i.to_u64()) } else { 0 }
+}
+
+// ---- substitution
+
+/// Gives the current glyph the class and row that it will have as another glyph.
+fn Engine.become(mut e: Engine, mut b: Buffer, id: u32, guess: u16, history: u16) {
+    let g = b.glyphs[b.at]
+    let class = g.class | SUBSTITUTED | history
+    if history & LIGATED != 0 { class &= ~MULTIPLIED }
+    if e.font.gdef.has_classes { class = class & HISTORY | e.font.gdef.class(id) } else if guess != 0 { class = class & HISTORY | guess }
+    b.glyphs[b.at].class = class
+    let row = e.rows.row(id)
+    b.glyphs[b.at].row = row
+    for k in 0..e.rows.words { b.live[k] |= e.rows.bits[row.to_u64() * e.rows.words + k] }
+    if b.pairwise { let next = e.nexts.row(id); for k in 0..e.rows.words { b.live[k] |= e.nexts.bits[next.to_u64() * e.rows.words + k] } }
+}
+
+@inline fn Engine.replace(mut e: Engine, mut b: Buffer, id: u32) { e.become(mut b, id, 0, 0); b.replace(id) }
+
+fn Engine.multiply(mut e: Engine, mut b: Buffer, set: u64) {
+    let n = if set == 0 { 0 } else { u16_at(e.d, set).to_u64() }
+    if n == 0 {
+        // Its neighbours come together, so any lookup can match now.
+        for k in 0..b.live.len() { b.live[k] = ~0u64 }
+        b.delete()
+        return
+    }
+    if n == 1 { e.replace(mut b, u16_at(e.d, set + 2)); return }
+    let first = b.glyphs[b.at]
+    let guess = if first.class & LIGATURE != 0 { BASE } else { 0 }
+    for i in 0..n {
+        if !b.ok { return }
+        if first.lig_id() == 0 { b.glyphs[b.at].lig = (i & 15).to_u8() }
+        let id = u16_at(e.d, set + 2 + 2 * i)
+        e.become(mut b, id, guess, MULTIPLIED)
+        b.insert(id)
+    }
+    b.at += 1
+}
+
+fn Engine.alternate(mut e: Engine, mut b: Buffer, set: u64) -> bool {
+    let n = if set == 0 { 0 } else { u16_at(e.d, set) }
+    if n == 0 { return false }
+    let which = (e.mask & b.glyphs[b.at].mask) >> e.mask.trailing_zeros()
+    if which == MOST_VALUE && e.random {
+        b.flag_inside(UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT, 0, if b.len > 255 { 0 } else { b.len })
+        b.random = (b.random.to_u64() * 48271 % 2147483647).to_u32()
+        which = b.random % n + 1
+    }
+    if which > n || which == 0 { return false }
+    e.replace(mut b, u16_at(e.d, set + 2 * which.to_u64()))
+    true
+}
+
+fn Engine.replace_backwards(mut e: Engine, mut b: Buffer, s: Step, index: u32) -> bool {
+    if e.depth != 0 { return false }
+    let d = e.d
+    let p = s.at.to_u64() + 4
+    let before = u16_at(d, p).to_u64()
+    p += 2 + 2 * before
+    let after = u16_at(d, p).to_u64()
+    p += 2 + 2 * after
+    if index >= u16_at(d, p) { return false }
+    let start = e.match_before(b, before, Want { by: .Charts, at: s.charts.to_u64() })
+    let end: u64 = 0
+    if start & MISS == 0 { end = e.match_after(b, after, Want { by: .Charts, at: s.charts.to_u64() + before }, b.at + 1) }
+    if start & MISS != 0 || end & MISS != 0 { b.unsafe_to_concat_across(start & ~MISS, end & ~MISS); return false }
+    b.unsafe_to_break_across(start, end)
+    let id = u16_at(d, p + 2 + 2 * index.to_u64())
+    e.become(mut b, id, 0, 0)
+    b.glyphs[b.at].id = id
+    true
+}
+
+/// Tries the ligatures that start with the current glyph.
+fn Engine.ligate(mut e: Engine, mut b: Buffer, set: u64, s: Step) -> bool {
+    if set == 0 { return false }
+    let seconds = s.a
+    let n = u16_at(e.d, set).to_u64()
+    // Look at the second glyph first: it rules out nearly everything.
+    let second = NONE
+    let end: u64 = 0
+    if n > 1 || seconds.n > 0 {
+        let k = e.context(b)
+        let j = e.next(b, k, Want { by: .Always }, 0, b.at)
+        if j & MISS == 0 && !k.invisible(b.glyphs[j]) {
+            second = b.glyphs[j].id
+            end = j + 1
+            if n > 1 && seconds.n > 0 && e.l.pages.get(seconds, second) == 0 {
+                if b.options & PRODUCE_CONCAT != 0 && e.l.digests[s.charts.to_u64()].may_have(second) { b.unsafe_to_concat(b.at, end) }
+                return false
+            }
+        }
+    }
+    let skipped = false
+    for i in 0..n {
+        let lig = off16(e.d, set, set + 2 + 2 * i)
+        if lig == 0 { continue }
+        let count = u16_at(e.d, lig + 2).to_u64()
+        if n > 1 && count > 1 && second != NONE && second != u16_at(e.d, lig + 4) { skipped = true; continue }
+        if count == 0 { continue }
+        if count == 1 { e.replace(mut b, u16_at(e.d, lig)) } else {
+            if count > LONGEST { continue }
+            let to = e.match_input(mut b, count, Want { by: .Glyph, at: lig + 4 })
+            if to & MISS != 0 { b.unsafe_to_concat(b.at, to & ~MISS); continue }
+            e.make_ligature(mut b, count, to, u16_at(e.d, lig), e.components)
+        }
+        if skipped { b.unsafe_to_concat(b.at, end) }
+        return true
+    }
+    if skipped { b.unsafe_to_concat(b.at, end) }
+    false
+}
+
+/// Replaces the matched glyphs by a ligature. Marks between them stay and remember which component they belong to.
+fn Engine.make_ligature(mut e: Engine, mut b: Buffer, count: u64, end: u64, id: u32, total: u32) {
+    b.merge(b.at, end)
+    let slot = e.depth * LONGEST
+    let first = b.glyphs[b.at]
+    let marks_only = true
+    for i in 1..count { if !b.glyphs[b.slots[slot + i].to_u64()].is_mark() { marks_only = false; break } }
+    // Marks that join each other or their base don't make a ligature that other marks could hang on.
+    let on_mark = marks_only && first.is_mark()
+    let real = !(marks_only && (first.class & BASE != 0 || first.is_mark()))
+    let lig = if real { b.new_ligature() } else { 0u8 }
+    let last_id = first.lig_id()
+    let last_count = first.components()
+    let so_far = last_count
+    if real {
+        b.glyphs[b.at].lig = lig << 5 | LIG_BASE | (total & 15).to_u8()
+        if first.category() == ucd.MN.to_u16() { b.glyphs[b.at].set_category(ucd.LO) }
+    }
+    e.become(mut b, id, if real { LIGATURE } else { 0 }, LIGATED)
+    b.replace(id)
+    for i in 1..count {
+        let place = b.slots[slot + i].to_u64()
+        while b.at < place && b.ok {
+            if real {
+                let comp = b.glyphs[b.at].component().to_u32()
+                if comp == 0 { comp = last_count }
+                b.glyphs[b.at].lig = lig << 5 | (so_far - last_count + std.num.min(comp, last_count) & 15).to_u8()
+            }
+            b.next()
+        }
+        last_id = b.glyphs[b.at].lig_id()
+        last_count = b.glyphs[b.at].components()
+        so_far += last_count
+        b.at += 1
+    }
+    if !on_mark && last_id != 0 {
+        // Marks after the last glyph, which was a ligature itself.
+        let i = b.at
+        while i < b.len && b.glyphs[i].lig_id() == last_id {
+            let comp = b.glyphs[i].component().to_u32()
+            if comp == 0 { break }
+            b.glyphs[i].lig = lig << 5 | (so_far - last_count + std.num.min(comp, last_count) & 15).to_u8()
+            i += 1
+        }
+    }
+}
+
+// ---- rules in context
+
+/// Tries the rules of a set, by glyphs or by classes.
+fn Engine.rules(mut e: Engine, mut b: Buffer, set: u64, chain: bool, by: By, s: Step) -> bool {
+    if set == 0 { return false }
+    let n = u16_at(e.d, set).to_u64()
+    // The next two glyphs, if it is certain that no rule passes over them.
+    let known: u64 = 0
+    let first: u32 = 0
+    let second: u32 = 0
+    let ends: (u64, u64) = (0, 0)
+    let alone = false
+    if n > 4 {
+        let k = if chain { e.context(b) } else { e.input(b) }
+        let j = e.next(b, k, Want { by: .Always }, 0, b.at)
+        if j & MISS != 0 { alone = true } else if !k.invisible(b.glyphs[j]) {
+            known = 1
+            first = b.glyphs[j].id
+            ends.0 = j + 1
+            let j2 = e.next(b, k, Want { by: .Always }, 0, j)
+            if j2 & MISS == 0 {
+                if k.invisible(b.glyphs[j2]) { known = 0 } else { known = 2; second = b.glyphs[j2].id; ends.1 = j2 + 1 }
+            }
+        }
+    }
+    let input = Want { by, chart: if chain { s.b } else { s.a } }
+    let after = Want { by, chart: s.c }
+    let concat: Option<u64> = .None
+    for i in 0..n {
+        let rule = off16(e.d, set, set + 2 + 2 * i)
+        if rule == 0 { continue }
+        if !chain {
+            let count = u16_at(e.d, rule).to_u64()
+            input.at = rule + 4
+            if alone && count > 1 { continue }
+            if known > 0 && count > 1 && !e.wanted(input, 0, first) { if concat is .None { concat = .Some(ends.0) }; continue }
+            if known > 1 && count > 2 && !e.wanted(input, 1, second) { concat = .Some(ends.1); continue }
+            if count == 0 { continue }
+            if e.rule(mut b, count, input, u16_at(e.d, rule + 2), rule + 2 + 2 * count) {
+                if concat is .Some(to) { b.unsafe_to_concat(b.at, to) }
+                return true
+            }
+            continue
+        }
+        let before = u16_at(e.d, rule).to_u64()
+        let p = rule + 2 + 2 * before
+        let count = u16_at(e.d, p).to_u64()
+        input.at = p + 2
+        p += 2 * std.num.max(count, 1)
+        let look = u16_at(e.d, p).to_u64()
+        after.at = p + 2
+        if alone && (count > 1 || look > 0) { continue }
+        if known > 0 && !(if count > 1 { e.wanted(input, 0, first) } else { look == 0 || e.wanted(after, 0, first) }) {
+            if concat is .None { concat = .Some(ends.0) }
+            continue
+        }
+        if known > 1 {
+            let c = std.num.max(count, 1)
+            if !(if c > 2 { e.wanted(input, 1, second) } else { look <= 2 - c || e.wanted(after, 2 - c, second) }) { concat = .Some(ends.1); continue }
+        }
+        if count == 0 { continue }
+        p += 2 + 2 * look
+        if e.chain_rule(mut b, before, Want { by, chart: s.a, at: rule + 2 }, count, input, look, after, u16_at(e.d, p), p + 2) {
+            if concat is .Some(to) { b.unsafe_to_concat(b.at, to) }
+            return true
+        }
+    }
+    if concat is .Some(to) { b.unsafe_to_concat(b.at, to) }
+    false
+}
+
+fn Engine.rule(mut e: Engine, mut b: Buffer, count: u64, input: Want, n: u32, records: u64) -> bool {
+    if count > LONGEST { return false }
+    let end = e.match_input(mut b, count, input)
+    if end & MISS != 0 { b.unsafe_to_concat(b.at, end & ~MISS); return false }
+    b.unsafe_to_break(b.at, end)
+    e.apply_records(mut b, count, end, n, records)
+    true
+}
+
+fn Engine.chain_rule(mut e: Engine, mut b: Buffer, before: u64, back: Want, count: u64, input: Want, after: u64, ahead: Want, n: u32, records: u64) -> bool {
+    if count > LONGEST { return false }
+    let end = e.match_input(mut b, count, input)
+    let to = if end & MISS != 0 { MISS | b.at } else { e.match_after(b, after, ahead, end) }
+    if to & MISS != 0 { b.unsafe_to_concat(b.at, to & ~MISS); return false }
+    let from = e.match_before(b, before, back)
+    if from & MISS != 0 { b.unsafe_to_concat_across(from & ~MISS, to); return false }
+    b.unsafe_to_break_across(from, to)
+    e.apply_records(mut b, count, end, n, records)
+    true
+}
+
+/// Applies the lookups that a rule asks for at the matched places, which move as glyphs come and go.
+fn Engine.apply_records(mut e: Engine, mut b: Buffer, matched: u64, match_end: u64, n: u32, records: u64) {
+    let slot = e.depth * LONGEST
+    let count = matched
+    // From here on places count what is done and what comes.
+    let done = b.done()
+    let end = (done + match_end - b.at).to_i64()
+    if done != b.at { for j in 0..count { b.slots[slot + j] = (b.slots[slot + j].to_u64() + done - b.at).to_u32() } }
+    for i in 0..n.to_u64() {
+        if !b.ok { break }
+        let index = u16_at(e.d, records + 4 * i).to_u64()
+        if index >= count { continue }
+        let old = b.done() + b.len - b.at
+        let place = b.slots[slot + index].to_u64()
+        if place >= old { continue }
+        if !b.move_to(place) || b.ops <= 0 { break }
+        if !e.nested(mut b, u16_at(e.d, records + 4 * i + 2)) { continue }
+        let delta = (b.done() + b.len - b.at).to_i64() - old.to_i64()
+        if delta == 0 { continue }
+        end += delta
+        if end < place.to_i64() {
+            // Fewer glyphs are left than the match had after this place.
+            delta += place.to_i64() - end
+            end = place.to_i64()
+        }
+        let next = (index + 1).to_i64()
+        if delta > 0 {
+            if delta.to_u64() + count > LONGEST { break }
+        } else {
+            delta = std.num.max(delta, next - count.to_i64())
+            next -= delta
+        }
+        // Move the places behind, and fill in those between.
+        let tail = count.to_i64() - next
+        if tail > 0 { b.slots.copy_within(slot + (next + delta).to_u64(), slot + next.to_u64(), tail.to_u64()) }
+        next += delta
+        count = (count.to_i64() + delta).to_u64()
+        for j in index + 1..std.num.max(next.to_u64(), index + 1) { b.slots[slot + j] = b.slots[slot + j - 1] + 1 }
+        for j in next.to_u64()..count { b.slots[slot + j] = (b.slots[slot + j].to_i64() + delta).to_u32() }
+    }
+    let _ = b.move_to(std.num.max(end, 0).to_u64())
+}
+
+// ---- positioning
+
+/// Moves a glyph by a value record. Returns whether the record had anything in it.
+@inline fn Engine.move_by(e: Engine, mut b: Buffer, i: u64, format: u32, base: u64, at: u64) -> bool {
+    if format == 4 {
+        let v = i16_at(e.d, at)
+        if v == 0 || !e.direction.horizontal() { return false }
+        b.places[i].x_advance += v
+        return true
+    }
+    e.move_by_record(mut b, i, format, base, at)
+}
+
+fn Engine.move_by_record(e: Engine, mut b: Buffer, i: u64, format: u32, base: u64, at: u64) -> bool {
+    let p = at
+    let d = e.d
+    let some = false
+    let flat = e.direction.horizontal()
+    if format & 1 != 0 { let v = i16_at(d, p); b.places[i].x_offset += v; some = some || v != 0; p += 2 }
+    if format & 2 != 0 { let v = i16_at(d, p); b.places[i].y_offset += v; some = some || v != 0; p += 2 }
+    if format & 4 != 0 { if flat { let v = i16_at(d, p); b.places[i].x_advance += v; some = some || v != 0 }; p += 2 }
+    if format & 8 != 0 { if !flat { let v = i16_at(d, p); b.places[i].y_advance -= v; some = some || v != 0 }; p += 2 }
+    if format & 0xF0 == 0 || !e.font.varied { return some }
+    for bit in [0x10u32, 0x20, 0x40, 0x80] {
+        if format & bit == 0 { continue }
+        let device = off16(d, base, p)
+        p += 2
+        if bit == 0x40 && !flat || bit == 0x80 && flat || device == 0 { continue }
+        some = true
+        let v = e.font.device_delta(d, device)
+        match bit {
+            0x10 => b.places[i].x_offset += v
+            0x20 => b.places[i].y_offset += v
+            0x40 => b.places[i].x_advance += v
+            _ => b.places[i].y_advance -= v
+        }
+    }
+    some
+}
+
+// What is known of a pair: whether a subtable took it, whether it moved the glyph, and whether it only might have.
+const TAKEN: u64 = 1
+const MOVED: u64 = 2
+const TRIED: u64 = 4
+/// How many results are kept.
+const PAIRS: u64 = 1024
+/// The numbers from here on, up to 0x2000, stand for subtables of `kern` and `kerx` instead of lookups.
+const KERN_TABLES: u32 = 0x1F00
+
+fn Buffer.keep_pairs(mut b: Buffer) { while b.pairs.len() < PAIRS { b.pairs.push(0) } }
+
+/// Applies a lookup that only does kerning. The same pairs come again and again, so their results are kept: the two
+/// glyphs, the lookup with the bits above, and the value, 16 bits each.
+fn Engine.run_pairs(mut e: Engine, mut b: Buffer, look: Lookup, index: u32, k: u64) {
+    b.keep_pairs()
+    let i: u64 = 0
+    let simple = b.options & PRODUCE_CONCAT == 0 && e.flags & (USE_MARK_SET | MARK_CLASS) == 0
+    while i < b.len {
+        if simple {
+            i = kern_known(mut b.glyphs[0..b.len], mut b.places[0..b.len], b.pairs, e.rows, k, e.mask, e.flags, index, i)
+            if i + 1 >= b.len { break }
+        }
+        if !e.starts(b.glyphs[i], k) { i += 1; continue }
+        let j = i + 1
+        if j == b.len || b.glyphs[j].uni & IGNORABLE != 0 || b.glyphs[j].mask & e.mask == 0 || e.passes_over(b.glyphs[j], e.flags) {
+            j = e.next(b, e.input(b), Want { by: .Any }, 0, i)
+            if j & MISS != 0 { b.unsafe_to_concat(i, j & ~MISS); i += 1; continue }
+        }
+        let (one, two) = (b.glyphs[i].id.to_u64(), b.glyphs[j].id.to_u64())
+        let key = one | two << 16 | index.to_u64() << 35
+        let slot = (one.wrapping_mul(0x9E5) ^ two) & PAIRS - 1
+        let known = b.pairs[slot]
+        if known & 0xFFF8FFFFFFFF != key || known == 0 {
+            let (state, value) = e.kerning(look, one.to_u32(), two.to_u32())
+            known = key | state << 32 | (value & 0xFFFF).to_u64() << 48
+            if index < KERN_TABLES && value == value.to_i16().to_i32() { b.pairs[slot] = known } else {
+                b.places[i].x_advance += value - (value & 0xFFFF).to_i16().to_i32()
+            }
+        }
+        if known >> 32 & TRIED != 0 { b.unsafe_to_concat(i, j + 1) }
+        if known >> 32 & MOVED != 0 {
+            b.places[i].x_advance += (known >> 48).to_i16().to_i32()
+            b.unsafe_to_break(i, j + 1)
+        }
+        i = if known >> 32 & TAKEN != 0 { j } else { i + 1 }
+    }
+}
+
+/// Kerns from `start` on as long as nothing is between two glyphs and their result is known; returns where it stops.
+fn kern_known(mut glyphs: [Glyph], mut places: [Pos], pairs: [u64], r: Rows, k: u64, mask: u32, flags: u32, index: u32, start: u64) -> u64 {
+    let bits: [u64] = r.bits
+    let (words, word, bit) = (r.words, k >> 6, k & 63)
+    if pairs.len != PAIRS || places.len != glyphs.len { return start }
+    let skipped = (flags & IGNORE).to_u16()
+    for i in start + 1..glyphs.len {
+        let g = glyphs[i - 1]
+        if bits[g.row.to_u64() * words + word] >> bit & 1 == 0 || g.mask & mask == 0 || g.class & skipped != 0 { continue }
+        let h = glyphs[i]
+        if h.uni & IGNORABLE != 0 || h.mask & mask == 0 || h.class & skipped != 0 { return i - 1 }
+        let (one, two) = (g.id.to_u64(), h.id.to_u64())
+        let known = pairs[(one.wrapping_mul(0x9E5) ^ two) & PAIRS - 1]
+        if known & 0xFFF8FFFFFFFF != (one | two << 16 | index.to_u64() << 35) || known == 0 { return i - 1 }
+        if known >> 32 & MOVED == 0 { continue }
+        places[i - 1].x_advance += (known >> 48).to_i16().to_i32()
+        if g.cluster != h.cluster { glyphs[if g.cluster < h.cluster { i } else { i - 1 }].mask |= UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT }
+    }
+    std.num.max(glyphs.len, start + 1) - 1
+}
+
+/// Looks up the kerning of a pair.
+fn Engine.kerning(e: Engine, look: Lookup, one: u32, two: u32) -> (u64, i32) {
+    let state: u64 = 0
+    let d = e.d
+    for i in look.first..look.end {
+        let s = e.l.steps[i.to_u64()]
+        let index = e.l.pages.get(s.cover, one)
+        if index == 0 { continue }
+        let at = s.at.to_u64()
+        let size = 2 * s.len1.to_u64()
+        let (base, v) = (at, 0u64)
+        if s.act is .PairGlyphs {
+            let set = item16(d, at, at + 8, index - 1)
+            let (lo, hi) = (0u64, if set == 0 { 0 } else { u16_at(d, set).to_u64() })
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let g = u16_at(d, set + 2 + mid * (size + 2))
+                if g == two { v = set + 4 + mid * (size + 2); break }
+                if g < two { lo = mid + 1 } else { hi = mid }
+            }
+            base = set
+        } else {
+            let (c, n) = (e.l.pages.get(s.a, one), u16_at(d, at + 14))
+            let c2 = e.l.pages.get(s.b, two)
+            if c < u16_at(d, at + 12) && c2 < n { v = at + 16 + size * (c * n + c2).to_u64() }
+        }
+        if v == 0 { state |= TRIED; continue }
+        state |= TAKEN
+        let format = u16_at(d, at + 4)
+        let value = if format & 4 != 0 { i16_at(d, v) } else { 0 }
+        let moved = value != 0
+        if format & 0x40 != 0 && e.font.varied {
+            let device = off16(d, base, v + size - 2)
+            if device != 0 { value += e.font.device_delta(d, device); moved = true }
+        }
+        if moved { state |= MOVED } else if s.act is .PairClasses { state |= TRIED }
+        return (state, value)
+    }
+    (state, 0)
+}
+
+fn Engine.pair_glyphs(mut e: Engine, mut b: Buffer, s: Step, index: u32) -> bool {
+    let d = e.d
+    let j = e.next(b, e.input(b), Want { by: .Any }, 0, b.at)
+    if j & MISS != 0 { b.unsafe_to_concat(b.at, j & ~MISS); return false }
+    let at = s.at.to_u64()
+    let set = item16(d, at, at + 8, index)
+    let id = b.glyphs[j].id
+    let size = 2 + 2 * (s.len1 + s.len2).to_u64()
+    let lo: u64 = 0
+    let hi = if set == 0 { 0 } else { u16_at(d, set).to_u64() }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = u16_at(d, set + 2 + mid * size)
+        if g == id {
+            let v = set + 4 + mid * size
+            let one = s.len1 > 0 && e.move_by(mut b, b.at, u16_at(d, at + 4), set, v)
+            let two = s.len2 > 0 && e.move_by(mut b, j, u16_at(d, at + 6), set, v + 2 * s.len1.to_u64())
+            if one || two { b.unsafe_to_break(b.at, j + 1) }
+            if s.len2 > 0 { b.unsafe_to_break(b.at, j + 2); b.at = j + 1 } else { b.at = j }
+            return true
+        }
+        if g < id { lo = mid + 1 } else { hi = mid }
+    }
+    b.unsafe_to_concat(b.at, j + 1)
+    false
+}
+
+fn Engine.pair_classes(mut e: Engine, mut b: Buffer, s: Step) -> bool {
+    let d = e.d
+    let j = e.next(b, e.input(b), Want { by: .Any }, 0, b.at)
+    if j & MISS != 0 { b.unsafe_to_concat(b.at, j & ~MISS); return false }
+    let at = s.at.to_u64()
+    let one = e.l.pages.get(s.a, b.glyphs[b.at].id)
+    let two = e.l.pages.get(s.b, b.glyphs[j].id)
+    let count2 = u16_at(d, at + 14)
+    if one >= u16_at(d, at + 12) || two >= count2 { b.unsafe_to_concat(b.at, j + 1); return false }
+    let v = at + 16 + 2 * (s.len1 + s.len2).to_u64() * (one * count2 + two).to_u64()
+    let moved = s.len1 > 0 && e.move_by(mut b, b.at, u16_at(d, at + 4), at, v)
+    if s.len2 > 0 && e.move_by(mut b, j, u16_at(d, at + 6), at, v + 2 * s.len1.to_u64()) { moved = true }
+    if moved { b.unsafe_to_break(b.at, j + 1) } else { b.unsafe_to_concat(b.at, j + 1) }
+    if s.len2 > 0 { b.unsafe_to_break(b.at, j + 2); b.at = j + 1 } else { b.at = j }
+    true
+}
+
+/// The point of an anchor table.
+fn Engine.anchor(e: Engine, at: u64) -> (i32, i32) {
+    if at == 0 { return (0, 0) }
+    let format = u16_at(e.d, at)
+    if format < 1 || format > 3 { return (0, 0) }
+    let (x, y) = (i16_at(e.d, at + 2), i16_at(e.d, at + 4))
+    if format == 3 && e.font.varied {
+        x += e.font.device_delta(e.d, off16(e.d, at, at + 6))
+        y += e.font.device_delta(e.d, off16(e.d, at, at + 8))
+    }
+    (x, y)
+}
+
+/// Joins the exit of the glyph before with the entry of the current one.
+fn Engine.cursive(mut e: Engine, mut b: Buffer, s: Step, index: u32) -> bool {
+    let d = e.d
+    let at = s.at.to_u64()
+    let count = u16_at(d, at + 4)
+    let entry = if index < count { off16(d, at, at + 6 + 4 * index.to_u64()) } else { 0 }
+    if entry == 0 { return false }
+    let i = e.previous(b, e.input(b), Want { by: .Any }, 0, b.at)
+    if i & MISS != 0 { b.unsafe_to_concat_across(i & ~MISS, b.at + 1); return false }
+    let other = e.l.pages.get(s.cover, b.glyphs[i].id)
+    let exit = if other > 0 && other <= count { off16(d, at, at + 8 + 4 * (other - 1).to_u64()) } else { 0 }
+    if exit == 0 { b.unsafe_to_concat_across(i, b.at + 1); return false }
+    let j = b.at
+    b.unsafe_to_break(i, j + 1)
+    let (exit_x, exit_y) = e.anchor(exit)
+    let (entry_x, entry_y) = e.anchor(entry)
+    match e.direction {
+        .Ltr => {
+            b.places[i].x_advance = exit_x + b.places[i].x_offset
+            let n = entry_x + b.places[j].x_offset
+            b.places[j].x_advance -= n
+            b.places[j].x_offset -= n
+        }
+        .Rtl => {
+            let n = exit_x + b.places[i].x_offset
+            b.places[i].x_advance -= n
+            b.places[i].x_offset -= n
+            b.places[j].x_advance = entry_x + b.places[j].x_offset
+        }
+        .Ttb => {
+            b.places[i].y_advance = exit_y + b.places[i].y_offset
+            let n = entry_y + b.places[j].y_offset
+            b.places[j].y_advance -= n
+            b.places[j].y_offset -= n
+        }
+        .Btt => {
+            let n = exit_y + b.places[i].y_offset
+            b.places[i].y_advance -= n
+            b.places[i].y_offset -= n
+            b.places[j].y_advance = entry_y
+        }
+    }
+    // One of the two hangs on the other across the line.
+    let (child, parent) = (i, j)
+    let (x, y) = (entry_x - exit_x, entry_y - exit_y)
+    if e.flags & RIGHT_TO_LEFT == 0 { child = j; parent = i; x = -x; y = -y }
+    let flat = e.direction.horizontal()
+    turn_chain(mut b, child, flat, parent)
+    let chain = parent.to_i64() - child.to_i64()
+    if chain < -32768 || chain > 32767 { b.places[child].chain = 0; b.at += 1; return true }
+    b.places[child].chain = chain.to_i16()
+    b.places[child].how = ATTACH_CURSIVE
+    b.has |= HAS_ATTACHMENTS
+    if flat { b.places[child].y_offset = y } else { b.places[child].x_offset = x }
+    if b.places[parent].chain.to_i64() == -chain {
+        b.places[parent].chain = 0
+        if flat { b.places[parent].y_offset = 0 } else { b.places[parent].x_offset = 0 }
+    }
+    b.at += 1
+    true
+}
+
+/// Makes the glyphs that `i` hangs on hang on it instead, so that it is free to hang on another.
+fn turn_chain(mut b: Buffer, from: u64, flat: bool, new_parent: u64) {
+    let p = b.places[from]
+    if p.chain == 0 || p.how & ATTACH_CURSIVE == 0 { return }
+    b.places[from].chain = 0
+    let j = (from.to_i64() + p.chain.to_i64()).to_u64()
+    if j == new_parent || j >= b.len { return }
+    turn_chain(mut b, j, flat, new_parent)
+    if flat { b.places[j].y_offset = -b.places[from].y_offset } else { b.places[j].x_offset = -b.places[from].x_offset }
+    b.places[j].chain = -p.chain
+    b.places[j].how = p.how
+}
+
+/// Whether a mark can hang on a glyph: of the glyphs that a multiple substitution made, only on the first.
+fn is_base(b: Buffer, i: u64) -> bool {
+    let g = b.glyphs[i]
+    if g.class & MULTIPLIED == 0 || g.component() == 0 || i == 0 { return true }
+    let p = b.glyphs[i - 1]
+    p.is_mark() || p.class & MULTIPLIED == 0 || g.lig_id() != p.lig_id() || g.component() != p.component() + 1
+}
+
+fn Engine.mark_to_base(mut e: Engine, mut b: Buffer, s: Step, index: u32) -> bool {
+    let to_ligature = s.act is .MarkToLigature
+    let k = e.input(b)
+    k.flags = IGNORE_MARKS
+    if e.searched > b.at { e.searched = 0; e.last_base = .None }
+    let j = b.at
+    while j > e.searched {
+        j -= 1
+        if e.judge(k, Want { by: .Any }, 0, b.glyphs[j]) is .Match && (to_ligature || is_base(b, j) || e.l.pages.get(s.a, b.glyphs[j].id) != 0) {
+            e.last_base = .Some(j)
+            break
+        }
+    }
+    e.searched = b.at
+    let base = e.last_base ?? { b.unsafe_to_concat_across(0, b.at + 1); return false }
+    let at = s.at.to_u64()
+    let place = e.l.pages.get(s.a, b.glyphs[base].id)
+    let matrix = if place == 0 { 0 } else if to_ligature { let list = off16(e.d, at, at + 10); if list == 0 { 0 } else { item16(e.d, list, list, place - 1) } } else { off16(e.d, at, at + 10) }
+    let row = place.wrapping_sub(1)
+    if to_ligature && matrix != 0 {
+        let count = u16_at(e.d, matrix)
+        if count == 0 { matrix = 0 } else {
+            // The component that the mark belonged to, or else the last.
+            let (l, m) = (b.glyphs[base], b.glyphs[b.at])
+            row = (if l.lig_id() != 0 && l.lig_id() == m.lig_id() && m.component() > 0 { std.num.min(count, m.component().to_u32()) } else { count }) - 1
+        }
+    }
+    if matrix == 0 { b.unsafe_to_concat_across(base, b.at + 1); return false }
+    e.attach(mut b, at, index, matrix, row, base)
+}
+
+fn Engine.mark_to_mark(mut e: Engine, mut b: Buffer, s: Step, index: u32) -> bool {
+    let k = e.input(b)
+    k.flags = e.flags & ~IGNORE
+    let j = e.previous(b, k, Want { by: .Any }, 0, b.at)
+    if j & MISS != 0 { b.unsafe_to_concat_across(j & ~MISS, b.at + 1); return false }
+    let (m, o) = (b.glyphs[b.at], b.glyphs[j])
+    let (id1, id2) = (m.lig_id(), o.lig_id())
+    // Both must belong to the same base or component, or one of them be a ligature itself.
+    let together = if id1 == id2 { id1 == 0 || m.component() == o.component() } else { id1 > 0 && m.component() == 0 || id2 > 0 && o.component() == 0 }
+    let place = if o.is_mark() && together { e.l.pages.get(s.a, o.id) } else { 0 }
+    let at = s.at.to_u64()
+    let matrix = off16(e.d, at, at + 10)
+    if place == 0 || matrix == 0 { b.unsafe_to_concat_across(j, b.at + 1); return false }
+    e.attach(mut b, at, index, matrix, place - 1, j)
+}
+
+/// Hangs the current mark on a glyph, by the anchors of a subtable.
+fn Engine.attach(mut e: Engine, mut b: Buffer, at: u64, index: u32, matrix: u64, row: u32, to: u64) -> bool {
+    let d = e.d
+    let marks = off16(d, at, at + 8)
+    let known = marks != 0 && index < u16_at(d, marks)
+    let record = marks + 2 + 4 * index.to_u64()
+    let class = if known { u16_at(d, record) } else { 0 }
+    let classes = u16_at(d, at + 6)
+    if row >= u16_at(d, matrix) || class >= classes { return false }
+    let anchor = off16(d, matrix, matrix + 2 + 2 * (row * classes + class).to_u64())
+    if anchor == 0 { return false }
+    b.unsafe_to_break(to, b.at + 1)
+    let (mark_x, mark_y) = e.anchor(if known { off16(d, marks, record + 2) } else { 0 })
+    let (x, y) = e.anchor(anchor)
+    let chain = to.to_i64() - b.at.to_i64()
+    if chain < -32768 { b.places[b.at].chain = 0 } else {
+        b.places[b.at].chain = chain.to_i16()
+        b.places[b.at].how = ATTACH_MARK
+        b.places[b.at].x_offset = x - mark_x
+        b.places[b.at].y_offset = y - mark_y
+        b.has |= HAS_ATTACHMENTS
+    }
+    b.at += 1
+    true
+}
+
+/// Adds up the positions of glyphs that hang on others.
+fn finish_places(mut b: Buffer) {
+    if b.has & HAS_ATTACHMENTS == 0 { return }
+    let forward = !b.direction.backward()
+    for k in 0..b.len {
+        let i = if forward { k } else { b.len - 1 - k }
+        if b.places[i].chain != 0 { settle(mut b, i, forward, MOST_NESTED) }
+    }
+}
+
+fn settle(mut b: Buffer, i: u64, forward: bool, depth: u64) {
+    let p = b.places[i]
+    b.places[i].chain = 0
+    let j = (i.to_i64() + p.chain.to_i64()).to_u64()
+    if j >= b.len || depth == 0 { return }
+    if b.places[j].chain != 0 { settle(mut b, j, forward, depth - 1) }
+    let o = b.places[j]
+    if p.how & ATTACH_CURSIVE != 0 {
+        if b.direction.horizontal() { b.places[i].y_offset += o.y_offset } else { b.places[i].x_offset += o.x_offset }
+        return
+    }
+    let (x, y) = (o.x_offset, o.y_offset)
+    // The way from the start of one glyph to that of the other.
+    let from = if forward { std.num.min(i, j) } else { std.num.min(i, j) + 1 }
+    let to = if forward { std.num.max(i, j) } else { std.num.max(i, j) + 1 }
+    let back = (j < i) == forward
+    for k in from..to {
+        let q = b.places[k]
+        if back { x -= q.x_advance; y -= q.y_advance } else { x += q.x_advance; y += q.y_advance }
+    }
+    b.places[i].x_offset += x
+    b.places[i].y_offset += y
+}

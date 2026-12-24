@@ -65,3 +65,4 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 - `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` always finishes a cycle, and count and line hooks may run a few times more or less.
 - `bibtex8`, `bibtexu`: `--trace` and most of `--debug` do nothing.
+- Text shaping (`lib/shape`): Graphite fonts, dictionary-based line breaks for Thai, Lao, Khmer and Burmese, extents of colour glyphs.

@@ -1,0 +1,294 @@
+/// Finds glyphs for the characters: takes them apart or puts them together as the font needs it, and orders marks.
+namespace shape
+
+/// Combining classes as the shaper orders them, from 10 on. Unicode's own order of Hebrew and Arabic marks is not the
+/// one in which fonts expect them.
+const MARK_ORDER: [u8; 27] = [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26, 28, 29, 30, 31, 32, 33, 27, 34, 35, 36]
+
+fn combining_of(c: u32, p: ucd.Props) -> u32 {
+    let n = p.combining().to_u32()
+    if n == 0 { return 0 }
+    match c {
+        0x1A60 | 0x0FC6 => return 254
+        0x0F39 => return 127
+        _ => {}
+    }
+    if n >= 10 && n <= 36 { return MARK_ORDER[(n - 10).to_u64()].to_u32() }
+    match n { 84 => 4, 91 => 5, 103 => 3, 130 => 132, 132 => 131, _ => n }
+}
+
+/// Characters that are invisible unless a rule uses them. It isn't quite Unicode's list.
+fn is_invisible(c: u32) -> bool {
+    match c >> 8 {
+        0x00 => c == 0xAD
+        0x03 => c == 0x34F
+        0x06 => c == 0x61C
+        0x17 => c == 0x17B4 || c == 0x17B5
+        0x18 => c >= 0x180B && c <= 0x180E
+        0x20 => c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F
+        0xFE => c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF
+        0xFF => c >= 0xFFF0 && c <= 0xFFF8
+        0x1D1 => c >= 0x1D173 && c <= 0x1D17A
+        0xE00 | 0xE01 | 0xE02 | 0xE03 | 0xE04 | 0xE05 | 0xE06 | 0xE07 | 0xE08 | 0xE09 | 0xE0A | 0xE0B | 0xE0C | 0xE0D | 0xE0E | 0xE0F => true
+        _ => false
+    }
+}
+
+@inline fn is_selector(c: u32) -> bool { c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0100 && c <= 0xE01EF }
+
+/// What `Glyph.uni` says of a character; notes in `has` what the text has.
+fn describe(c: u32, mut has: u32) -> u16 {
+    let p = ucd.Props.of(c)
+    let uni = p.category().to_u16()
+    if c < 0x80 { return uni }
+    if is_invisible(c) {
+        has |= HAS_IGNORABLES
+        uni |= IGNORABLE
+        if c == 0x200C { uni |= ZWNJ } else if c == 0x200D { uni |= ZWJ } else if c >= 0x180B && c <= 0x180F && c != 0x180E || c >= 0xE0020 && c <= 0xE007F { uni |= HIDDEN } else if c == 0x34F {
+            has |= HAS_CGJ
+            uni |= HIDDEN
+        }
+    }
+    if 0x1C0u32 >> (uni & CATEGORY).to_u32() & 1 != 0 {
+        has |= HAS_CONTINUATIONS
+        uni |= CONTINUATION | (combining_of(c, p) << 8).to_u16()
+    }
+    uni
+}
+
+/// Whether a model takes characters apart even if the font has them whole.
+fn Model.takes_apart(m: Model) -> bool { m is .Indic | .Khmer | .Myanmar | .Use }
+/// Whether characters are only looked up.
+fn Model.leaves_alone(m: Model) -> bool { m is .Hangul | .Zawgyi }
+
+fn Model.decompose(m: Model, c: u32) -> Option<(u32, u32)> {
+    if m is .Indic && (c == 0x931 || c == 0x9DC || c == 0x9DD || c == 0xB94) { return .None }
+    if m is .Khmer && c is 0x17BE | 0x17BF | 0x17C0 | 0x17C4 | 0x17C5 { return .Some((0x17C1, c)) }
+    ucd.decompose(c)
+}
+
+fn Model.compose(m: Model, p: Plan, a: u32, b: u32) -> Option<u32> {
+    if m is .Indic | .Khmer | .Use {
+        let kind = ucd.category(a)
+        if kind == ucd.MN || kind == ucd.MC || kind == ucd.ME { return .None }
+        if m is .Indic && a == 0x9AF && b == 0x9BC { return .Some(0x9DF) }
+    }
+    let whole = ucd.compose(a, b)
+    if whole is .None && m is .Hebrew && !p.has_mark { let c = hebrew_pair(a, b); if c != 0 { return .Some(c) } }
+    whole
+}
+
+fn Model.reorder_marks(m: Model, mut b: Buffer, from: u64, to: u64) {
+    match m { .Arabic => reorder_arabic(mut b, from, to), .Hebrew => reorder_hebrew(mut b, from, to), _ => {} }
+}
+
+fn Buffer.glyph_or(b: Buffer, f: Font, c: u32) -> u32 { let g = f.glyph(c); if g == 0 { b.not_found } else { g } }
+
+/// Moves the current character on, with its glyph.
+@inline fn Buffer.pass(mut b: Buffer, glyph: u32) { b.glyphs[b.at].row = glyph; b.next() }
+
+/// Puts out a part of the current character.
+fn Buffer.emit(mut b: Buffer, c: u32, glyph: u32) {
+    b.glyphs[b.at].row = glyph
+    b.insert(c)
+    if b.out_len > 0 { let has = b.has; b.glyphs[b.out_len - 1].uni = describe(c, mut has); b.has = has }
+}
+
+/// Puts out the parts of a character as far as the font has them; returns how many there are.
+fn take_apart(m: Model, f: Font, mut b: Buffer, c: u32, shortest: bool) -> u64 {
+    let (first, second) = m.decompose(c) ?? { return 0 }
+    let mark = if second != 0 { f.glyph(second) } else { 0 }
+    if second != 0 && mark == 0 { return 0 }
+    let base = f.glyph(first)
+    let n: u64 = 0
+    if !shortest || base == 0 { n = take_apart(m, f, mut b, first, shortest) }
+    if n == 0 {
+        if base == 0 { return 0 }
+        b.emit(first, base)
+        n = 1
+    }
+    if second != 0 { b.emit(second, mark); n += 1 }
+    n
+}
+
+fn find_current(m: Model, f: Font, mut b: Buffer, shortest: bool) {
+    let c = b.glyphs[b.at].id
+    let glyph = f.glyph(c)
+    if shortest && glyph != 0 { b.pass(glyph); return }
+    if take_apart(m, f, mut b, c, shortest) > 0 { b.at += 1; return }
+    if glyph != 0 { b.pass(glyph); return }
+    if b.glyphs[b.at].category() == ucd.ZS.to_u16() {
+        let kind = space_kind(c)
+        let space = f.glyph(0x20)
+        if space == 0 { space = b.invisible }
+        if kind != 0 && space != 0 {
+            b.glyphs[b.at].uni = b.glyphs[b.at].uni & 0xFF | kind << 8
+            b.pass(space)
+            b.has |= HAS_SPACES
+            return
+        }
+    }
+    if c == 0x2011 && f.glyph(0x2010) != 0 { b.pass(f.glyph(0x2010)); return }
+    b.pass(b.not_found)
+}
+
+// Widths of spaces that aren't a part of the em.
+const PLAIN_SPACE: u16 = 32
+const MATH_SPACE: u16 = 17
+const FIGURE_SPACE: u16 = 18
+const PERIOD_SPACE: u16 = 19
+const NARROW_SPACE: u16 = 20
+
+/// How wide a space is that the font lacks: a number of them make an em, or one of the kinds above.
+fn space_kind(c: u32) -> u16 {
+    match c {
+        0x20 | 0xA0 => PLAIN_SPACE
+        0x2000 | 0x2002 => 2
+        0x2001 | 0x2003 | 0x3000 => 1
+        0x2004 => 3
+        0x2005 => 4
+        0x2006 => 6
+        0x2007 => FIGURE_SPACE
+        0x2008 => PERIOD_SPACE
+        0x2009 => 5
+        0x200A => 16
+        0x202F => NARROW_SPACE
+        0x205F => MATH_SPACE
+        _ => 0
+    }
+}
+
+/// Finds glyphs up to `end`, where the font may have own ones for characters with a variation selector.
+fn find_variants(f: Font, mut b: Buffer, end: u64) {
+    while b.at + 1 < end && b.ok {
+        let c = b.glyphs[b.at].id
+        if !is_selector(b.glyphs[b.at + 1].id) { b.pass(b.glyph_or_none(f)); continue }
+        let g = f.variant(c, b.glyphs[b.at + 1].id)
+        if g != 0 {
+            b.glyphs[b.at].row = g
+            b.join(2, c)
+        } else {
+            b.pass(b.glyph_or_none(f))
+            b.has |= HAS_SELECTOR_FALLBACK
+            b.glyphs[b.at].set_category(ucd.CF)
+            b.glyphs[b.at].uni |= SELECTOR
+            if b.not_found_selector is .Some(_) { b.glyphs[b.at].uni &= ~IGNORABLE }
+            b.pass(b.glyph_or_none(f))
+        }
+        while b.at < end && b.ok && is_selector(b.glyphs[b.at].id) { b.pass(b.glyph_or_none(f)) }
+    }
+    if b.at < end { b.pass(b.glyph_or_none(f)) }
+}
+
+@inline fn Buffer.glyph_or_none(b: Buffer, f: Font) -> u32 { f.glyph(b.glyphs[b.at].id) }
+
+/// Finds the glyphs of all characters, or returns false if there is one without.
+fn find_all(mut glyphs: [Glyph], map: Cmap) -> bool {
+    let (starts, cells): ([u32], [u16]) = (map.pages.starts, map.pages.cells)
+    let (at, n) = (map.chart.at, map.chart.n)
+    for i in 0..glyphs.len {
+        let c = glyphs[i].id
+        if c >> 6 >= n { return false }
+        let glyph = cells[(starts[(at + (c >> 6)).to_u64()] + (c & 63)).to_u64()]
+        if glyph == 0 { return false }
+        glyphs[i].row = glyph.to_u32()
+    }
+    true
+}
+
+/// Turns characters into glyphs, which go to `Glyph.row` for now.
+fn Buffer.normalize(mut b: Buffer, f: Font, p: Plan) {
+    if b.len == 0 { return }
+    let m = p.model
+    let shortest = !m.takes_apart()
+    if shortest && b.has & HAS_CONTINUATIONS == 0 {
+        // Without marks there is nothing to do if the font has all characters.
+        if find_all(mut b.glyphs[0..b.len], f.cmap) { return }
+    }
+    let simple = true
+    b.rewrite()
+    while b.at < b.len && b.ok {
+        // Characters without marks; the last one before a mark goes with the mark.
+        let end = b.at + 1
+        while end < b.len && !b.glyphs[end].is_letter_mark() { end += 1 }
+        let stop = b.len
+        if end < stop { end -= 1 }
+        // Taking a character apart can move the text, so count from its end.
+        let left = b.len - end
+        while b.at < b.len - left && b.ok { find_current(m, f, mut b, shortest) }
+        if b.at >= b.len || !b.ok { break }
+        simple = false
+        end = b.at + 1
+        while end < b.len && b.glyphs[end].is_letter_mark() { end += 1 }
+        let variants = false
+        for i in b.at..end { if is_selector(b.glyphs[i].id) { variants = true; break } }
+        left = b.len - end
+        if variants { find_variants(f, mut b, end) } else {
+            while b.at < b.len - left && b.ok { find_current(m, f, mut b, m.leaves_alone()) }
+        }
+    }
+    b.finish()
+    if !simple { b.order_marks(m) }
+    if b.has & HAS_CGJ != 0 {
+        for i in 1..std.num.max(b.len, 2) - 1 {
+            if b.glyphs[i].id == 0x34F && (b.glyphs[i + 1].combining() == 0 || b.glyphs[i - 1].combining() <= b.glyphs[i + 1].combining()) {
+                b.glyphs[i].uni &= ~HIDDEN
+            }
+        }
+    }
+    if !simple && b.ok && !m.leaves_alone() { b.put_together(f, p) }
+}
+
+fn Buffer.order_marks(mut b: Buffer, m: Model) {
+    let i: u64 = 0
+    while i < b.len {
+        if b.glyphs[i].combining() == 0 { i += 1; continue }
+        let end = i + 1
+        while end < b.len && b.glyphs[end].combining() != 0 { end += 1 }
+        if end - i > 32 { i = end + 1; continue }
+        b.sort(i, end) { g => g.combining() }
+        m.reorder_marks(mut b, i, end)
+        i = end + 1
+    }
+}
+
+/// Sorts a few glyphs by a number and joins the clusters of those that change places.
+fn Buffer.sort(mut b: Buffer, from: u64, to: u64, key: (Glyph) -> u32) {
+    for i in from + 1..std.num.max(to, from + 1) {
+        let j = i
+        while j > from && key(b.glyphs[j - 1]) > key(b.glyphs[i]) { j -= 1 }
+        if i == j { continue }
+        b.merge(j, i + 1)
+        let g = b.glyphs[i]
+        b.glyphs.copy_within(j + 1, j, i - j)
+        b.glyphs[j] = g
+    }
+}
+
+fn Buffer.put_together(mut b: Buffer, f: Font, p: Plan) {
+    b.rewrite()
+    let starter: u64 = 0
+    b.next()
+    while b.at < b.len && b.ok {
+        let g = b.glyphs[b.at]
+        if g.is_letter_mark() && (starter == b.out_len - 1 || b.glyphs[b.out_len - 1].combining() < g.combining()) {
+            if p.model.compose(p, b.glyphs[starter].id, g.id) is .Some(whole) {
+                let glyph = f.glyph(whole)
+                if glyph != 0 {
+                    b.next()
+                    b.merge_done(starter, b.out_len)
+                    b.out_len -= 1
+                    b.glyphs[starter].id = whole
+                    b.glyphs[starter].row = glyph
+                    let has = b.has
+                    b.glyphs[starter].uni = describe(whole, mut has)
+                    b.has = has
+                    continue
+                }
+            }
+        }
+        b.next()
+        if b.glyphs[b.out_len - 1].combining() == 0 { starter = b.out_len - 1 }
+    }
+    b.finish()
+}

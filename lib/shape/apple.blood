@@ -1,0 +1,1182 @@
+/// Apple's tables: state machines that substitute (`morx`, `mort`) and kern (`kerx`, `kern`), anchors, tracking.
+/// `kern` tables in the format of Microsoft go the same way.
+namespace shape
+
+/// What a subtable does.
+@derive(Copy, Eq) enum Work { Nothing, Rearrange, Context, Ligate, Replace, Insert, KernPairs, KernStates, KernClasses, KernBytes, KernAnchors, KernLookups }
+
+/// A subtable, with its classes spread out.
+@derive(Copy) struct Subtable {
+    work: Work = .Nothing
+    /// Where the part that offsets count from begins, and where reading has to stop.
+    at: u64 = 0
+    end: u64 = 0
+    /// The newer format, with wider numbers.
+    wide: bool = false
+    /// Bits for the features that turn the subtable on.
+    features: u32 = 0
+    vertical: bool = false
+    any_direction: bool = false
+    backwards: bool = false
+    /// Backwards and forwards mean the order of the text, not the direction of writing.
+    logical: bool = false
+    /// Moves glyphs across the line.
+    cross: bool = false
+    varies: bool = false
+    classes: u32 = 0
+    states: u64 = 0
+    entries: u64 = 0
+    /// Classes plus one, or for kerning the slots for the left glyph.
+    chart: Chart = NO_CHART
+    right: Chart = NO_CHART
+    slots: u32 = 0
+    /// Whether glyphs that can't start anything may be passed over.
+    can_skip: bool = false
+    /// Where the bits for pairs of classes that lead nowhere begin in `dull`, plus one; 0 if there are none.
+    dull: u32 = 0
+}
+
+/// The subtables of one table.
+struct Subtables {
+    span: Span = NO_SPAN
+    all: Vec<Subtable> = []
+    /// Chains of `morx`: where each begins, and the first machine after it.
+    chains: Vec<(u64, u32)> = []
+    /// Which machines a glyph can start.
+    rows: Rows = Rows {}
+    /// The row of glyph 0xFFFF, which stands for a deleted one.
+    deleted: u32 = 0
+    pages: Pages = Pages {}
+    slots: Vec<u32> = []
+    dull: Vec<u64> = []
+    ready: bool = false
+}
+
+/// Bits of a chain that are on for the clusters `from` up to and including `to`.
+@derive(Copy) struct Switches { bits: u32, from: u32, to: u32 }
+
+const DELETED_GLYPH: u32 = 0xFFFF
+const HAS_DELETED: u32 = 256
+
+// ---- lookup tables of glyphs
+
+/// Where the value of a glyph is, 0 if it has none. Values have `size` bytes.
+fn find_value(d: [u8], at: u64, size: u64, glyph: u32, glyphs: u32) -> u64 {
+    let format = u16_at(d, at)
+    match format {
+        0 => if glyph < glyphs { at + 2 + size * glyph.to_u64() } else { 0 }
+        2 | 4 | 6 => {
+            let step = u16_at(d, at + 2).to_u64()
+            let (lo, hi) = (0u64, u16_at(d, at + 4).to_u64())
+            // The end can be marked by 0xFFFF, which isn't meant for the deleted glyph.
+            let end = at + 12 + step * std.num.max(hi, 1) - step
+            if hi > 0 && u16_at(d, end) == 0xFFFF && (format == 6 || u16_at(d, end + 2) == 0xFFFF) { hi -= 1 }
+            while lo < hi {
+                let mid = (lo + hi - 1) / 2
+                let r = at + 12 + step * mid
+                let last = u16_at(d, r)
+                let first = if format == 6 { last } else { u16_at(d, r + 2) }
+                if glyph < first { hi = mid } else if glyph > last { lo = mid + 1 } else {
+                    return match format {
+                        2 => r + 4
+                        4 => at + u16_at(d, r + 4).to_u64() + size * (glyph - first).to_u64()
+                        _ => r + 2
+                    }
+                }
+            }
+            0
+        }
+        8 => {
+            let first = u16_at(d, at + 2)
+            if glyph >= first && glyph - first < u16_at(d, at + 4) { at + 6 + size * (glyph - first).to_u64() } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+/// Lists all glyphs that have a value, with it.
+fn list_values(d: [u8], at: u64, size: u64, glyphs: u32, mut out: Vec<(u32, u32)>) {
+    out.clear()
+    let format = u16_at(d, at)
+    match format {
+        0 => for g in 0..glyphs { out.push((g, number_at(d, at + 2 + size * g.to_u64(), size))) }
+        2 | 4 | 6 => {
+            let step = u16_at(d, at + 2).to_u64()
+            for i in 0..u16_at(d, at + 4).to_u64() {
+                let r = at + 12 + step * i
+                let last = u16_at(d, r)
+                if format == 6 { if last != DELETED_GLYPH { out.push((last, number_at(d, r + 2, size))) }; continue }
+                let first = u16_at(d, r + 2)
+                if first == DELETED_GLYPH || first > last { continue }
+                for g in first..last + 1 {
+                    let p = if format == 2 { r + 4 } else { at + u16_at(d, r + 4).to_u64() + size * (g - first).to_u64() }
+                    out.push((g, number_at(d, p, size)))
+                }
+            }
+        }
+        8 => for i in 0..u16_at(d, at + 4) { out.push((u16_at(d, at + 2) + i, number_at(d, at + 6 + size * i.to_u64(), size))) }
+        10 => {
+            let n = u16_at(d, at + 2).to_u64()
+            for i in 0..u16_at(d, at + 6) {
+                let v: u32 = 0
+                for k in 0..std.num.min(n, 4) { v = v << 8 | u8_at(d, at + 8 + n * i.to_u64() + k) }
+                out.push((u16_at(d, at + 4) + i, v))
+            }
+        }
+        _ => {}
+    }
+}
+
+fn number_at(d: [u8], at: u64, size: u64) -> u32 { if size == 4 { u32_at(d, at) } else { u16_at(d, at) } }
+
+// ---- reading the tables
+
+/// Collects which glyphs start which of many machines or lookups, so that glyphs that start the same ones share a row.
+struct RowMaker { rows: Rows, count: u32 = 1, fresh: u32 = 1, k: u64 = 0, split: Vec<u32> = [0], stamp: Vec<u32> = [0] }
+
+fn RowMaker.new(glyphs: u64, things: u64) -> RowMaker {
+    let words = std.num.max(1, things + 63 >> 6)
+    RowMaker { rows: Rows { of: Vec.filled(glyphs, 0), bits: Vec.filled(words, 0), words } }
+}
+/// From here on the glyphs are those that start thing `k`.
+fn RowMaker.begin(mut m: RowMaker, k: u64) { m.k = k; m.fresh = m.count }
+fn RowMaker.add(mut m: RowMaker, glyph: u32) {
+    let g = glyph.to_u64()
+    if g >= m.rows.of.len() { return }
+    let old = m.rows.of[g].to_u32()
+    if old >= m.fresh { return }
+    let now = m.k.to_u32() + 1
+    let words = m.rows.words
+    if m.stamp[old.to_u64()] != now {
+        if m.count == 0xFFFF { return }
+        m.stamp[old.to_u64()] = now
+        m.split[old.to_u64()] = m.count
+        for w in 0..words { let bits = m.rows.bits[old.to_u64() * words + w]; m.rows.bits.push(bits) }
+        m.rows.bits[m.count.to_u64() * words + (m.k >> 6)] |= 1u64 << (m.k & 63)
+        m.split.push(0)
+        m.stamp.push(0)
+        m.count += 1
+    }
+    m.rows.of[g] = m.split[old.to_u64()].to_u16()
+}
+
+/// Reads the state table of a machine.
+fn Subtable.open(mut m: Subtable, d: [u8]) {
+    let at = m.at
+    if m.wide {
+        m.classes = u32_at(d, at)
+        m.states = at + u32_at(d, at + 8).to_u64()
+        m.entries = at + u32_at(d, at + 12).to_u64()
+    } else {
+        m.classes = u16_at(d, at)
+        m.states = at + u16_at(d, at + 4).to_u64()
+        m.entries = at + u16_at(d, at + 6).to_u64()
+    }
+}
+
+/// The classes of glyphs in the old format.
+fn list_classes(d: [u8], at: u64, size: u64, mut out: Vec<(u32, u32)>) {
+    out.clear()
+    let first = u16_at(d, at)
+    for i in 0..u16_at(d, at + 2) {
+        let p = at + 4 + size * i.to_u64()
+        out.push((first + i, if size == 1 { u8_at(d, p) } else { u16_at(d, p) }))
+    }
+}
+
+/// Spreads out the classes of a machine and notes the glyphs that can start it.
+fn Subtables.add_states(mut s: Subtables, d: [u8], mut m: Subtable, glyphs: u32, mut cells: Vec<(u32, u32)>, mut starts: Vec<(u32, u32)>, k: u32) {
+    m.open(d)
+    if m.wide { list_values(d, m.at + u32_at(d, m.at + 4).to_u64(), 2, glyphs, mut cells) } else { list_classes(d, m.at + u16_at(d, m.at + 2).to_u64(), 1, mut cells) }
+    let most: u32 = 0
+    for (g, _) in cells { most = std.num.max(most, g) }
+    m.chart = s.pages.begin(most + 1)
+    let small = m.classes <= 512
+    let live: Vec<bool> = []
+    if small {
+        for c in 0..m.classes {
+            let e = m.entry(d, 0, c)
+            live.push(m.next_state(d, e) != 0 || m.begins(d, e) || m.acts(d, e))
+        }
+        if m.classes > 2 && live[2] { starts.push((DELETED_GLYPH, k)) }
+    }
+    for (g, class) in cells {
+        s.pages.set(m.chart, g, class + 1)
+        if if small { class < m.classes && live[class.to_u64()] } else { m.wide || class != 1 } { starts.push((g, k)) }
+    }
+    m.can_skip = small && m.classes > 1 && !live[1] && !m.acts(d, m.entry(d, 0, 0))
+    if m.can_skip && m.classes <= 128 && m.work is .Context | .Ligate | .Insert {
+        m.dull = s.dull.len().to_u32() + 1
+        for a in 0..m.classes {
+            let row: [u64; 2] = [0, 0]
+            for b in 0..m.classes { if live[a.to_u64()] && m.is_dull(d, a, b) { row[(b >> 6).to_u64()] |= 1u64 << (b & 63) } }
+            s.dull.push(row[0])
+            s.dull.push(row[1])
+        }
+    }
+}
+
+/// Whether a machine that starts at a glyph of class `a` has forgotten it after the next one, of class `b`.
+fn Subtable.is_dull(m: Subtable, d: [u8], a: u32, b: u32) -> bool {
+    let first = m.entry(d, 0, a)
+    let state = m.next_state(d, first)
+    if u16_at(d, first + 2) & STAY != 0 || m.acts(d, first) || m.acts(d, m.entry(d, state, 0)) { return false }
+    let marks = m.begins(d, first) && !(m.work is .Ligate)
+    if b == 0 { return true }
+    let second = m.entry(d, state, b)
+    if m.acts(d, second) { return false }
+    let (next, flags) = (m.next_state(d, second), u16_at(d, second + 2) & (STAY | SET_MARK))
+    if flags == STAY && next == 0 { return !marks }
+    let other = m.entry(d, 0, b)
+    !m.acts(d, other) && next == m.next_state(d, other) && flags == u16_at(d, other + 2) & (STAY | SET_MARK) && (!marks || flags & SET_MARK != 0)
+}
+
+/// Spreads out row or column numbers for kerning; equal ones share a slot.
+fn Subtables.add_slots(mut s: Subtables, cells: [(u32, u32)]) -> Chart {
+    let most: u32 = 0
+    for (g, _) in cells { most = std.num.max(most, g) }
+    let c = s.pages.begin(most + 1)
+    let known: Map<u32, u32> = Map.new()
+    for (g, v) in cells {
+        let slot = known.get(v) ?? s.slots.len().to_u32()
+        if slot.to_u64() == s.slots.len() { s.slots.push(v); known.insert(v, slot) }
+        if slot < 0xFFFF { s.pages.set(c, g, slot) }
+    }
+    c
+}
+
+fn Subtables.finish(mut s: Subtables, starts: [(u32, u32)]) {
+    let most: u32 = 0
+    for (g, _) in starts { if g != DELETED_GLYPH { most = std.num.max(most, g) } }
+    let rows = RowMaker.new(most.to_u64() + 2, s.all.len())
+    // The last place stands for deleted glyphs.
+    let last = NONE
+    for (g, k) in starts {
+        if k != last { rows.begin(k.to_u64()); last = k }
+        rows.add(if g == DELETED_GLYPH { most + 1 } else { g })
+    }
+    s.deleted = rows.rows.of[most.to_u64() + 1].to_u32()
+    rows.rows.of[most.to_u64() + 1] = 0
+    s.rows = rows.rows
+    s.ready = true
+}
+
+@inline fn Subtables.row(s: Subtables, glyph: u32) -> u32 { if glyph == DELETED_GLYPH { s.deleted } else { s.rows.row(glyph) } }
+
+/// Reads `morx` or `mort`.
+fn load_chains(d: [u8], span: Span, wide: bool, glyphs: u32) -> Subtables {
+    let s = Subtables { span }
+    let cells: Vec<(u32, u32)> = []
+    let starts: Vec<(u32, u32)> = []
+    let chain: u64 = 8
+    for _ in 0..std.num.min(u32_at(d, 4).to_u64(), d.len / 12) {
+        let (features, count, at) = if wide { (u32_at(d, chain + 8), u32_at(d, chain + 12), chain + 16) } else { (u16_at(d, chain + 8), u16_at(d, chain + 10), chain + 12) }
+        at += 12 * features.to_u64()
+        for _ in 0..std.num.min(count.to_u64(), d.len / 8) {
+            let head: u64 = if wide { 12 } else { 8 }
+            let coverage = if wide { u32_at(d, at + 4) } else { u16_at(d, at + 2) << 16 | u16_at(d, at + 2) & 0xFF }
+            let m = Subtable {
+                at: at + head, end: d.len, wide, features: u32_at(d, at + head - 4)
+                vertical: coverage >> 31 != 0, backwards: coverage >> 30 & 1 != 0, any_direction: coverage >> 29 & 1 != 0, logical: coverage >> 28 & 1 != 0
+                work: match coverage & 0xFF { 0 => .Rearrange, 1 => .Context, 2 => .Ligate, 4 => .Replace, 5 => .Insert, _ => .Nothing }
+            }
+            let k = s.all.len().to_u32()
+            if m.work is .Replace {
+                list_values(d, m.at, 2, glyphs, mut cells)
+                for (g, _) in cells { starts.push((g, k)) }
+            } else if !(m.work is .Nothing) { s.add_states(d, mut m, glyphs, mut cells, mut starts, k) }
+            s.all.push(m)
+            at += (if wide { u32_at(d, at) } else { u16_at(d, at) }).to_u64()
+        }
+        s.chains.push((chain, s.all.len().to_u32()))
+        chain += u32_at(d, chain + 4).to_u64()
+    }
+    s.finish(starts)
+    s
+}
+
+/// Reads `kerx` or `kern`.
+fn load_kerning(d: [u8], span: Span, wide: bool, glyphs: u32) -> Subtables {
+    let s = Subtables { span, slots: [0] }
+    let cells: Vec<(u32, u32)> = []
+    let starts: Vec<(u32, u32)> = []
+    let apple = !wide && u16_at(d, 0) == 1
+    let (count, at, head) = if wide { (u32_at(d, 4), 8u64, 12u64) } else if apple { (u32_at(d, 4), 8u64, 8u64) } else { (u16_at(d, 2), 4u64, 6u64) }
+    for i in 0..std.num.min(count, 0xFFFF) {
+        let m = Subtable { wide, end: d.len }
+        let kind: u32 = 0
+        let size: u64 = 0
+        if wide {
+            let c = u32_at(d, at + 4)
+            size = u32_at(d, at).to_u64()
+            kind = c & 0xFF
+            m.vertical = c >> 31 != 0
+            m.cross = c >> 30 & 1 != 0
+            m.backwards = c >> 28 & 1 != 0
+            m.varies = u32_at(d, at + 8) != 0
+        } else if apple {
+            let c = u8_at(d, at + 4)
+            size = u32_at(d, at).to_u64()
+            kind = u8_at(d, at + 5)
+            m.vertical = c & 0x80 != 0
+            m.cross = c & 0x40 != 0
+            if c & 0x20 != 0 { kind = NONE }
+        } else {
+            let c = u8_at(d, at + 5)
+            size = u16_at(d, at + 2).to_u64()
+            kind = u8_at(d, at + 4)
+            m.vertical = c & 1 == 0
+            m.cross = c & 4 != 0
+        }
+        if i + 1 < count { m.end = std.num.min(d.len, at + size) }
+        let k = s.all.len().to_u32()
+        let body = at + head
+        m.at = body
+        match kind {
+            0 => { m.work = .KernPairs; if !s.add_pairs(d, mut m, k, mut cells, mut starts) { s.all.clear(); break } }
+            1 => { m.work = .KernStates; s.add_states(d, mut m, glyphs, mut cells, mut starts, k) }
+            2 => {
+                // Offsets count from the start of the subtable.
+                m.work = .KernClasses
+                m.at = at
+                let n: u64 = if wide { 4 } else { 2 }
+                for side in 0..2u64 {
+                    let table = at + number_at(d, body + n * (side + 1), n).to_u64()
+                    if wide { list_values(d, table, 2, glyphs, mut cells) } else { list_classes(d, table, 2, mut cells) }
+                    if side == 0 { m.chart = s.add_slots(cells) } else { m.right = s.add_slots(cells) }
+                    if side == 0 { for (g, v) in cells { if wide || v != 1 { starts.push((g, k)) } } }
+                }
+                m.states = at + number_at(d, body + 3 * n, n).to_u64()
+            }
+            3 if !wide => {
+                m.work = .KernBytes
+                if u16_at(d, body) != 0 { for g in 0..glyphs { starts.push((g, k)) } }
+            }
+            4 if wide => { m.work = .KernAnchors; s.add_states(d, mut m, glyphs, mut cells, mut starts, k) }
+            6 if wide => {
+                m.work = .KernLookups
+                m.at = at
+                let n: u64 = if u32_at(d, body) & 1 != 0 { 4 } else { 2 }
+                for side in 0..2u64 {
+                    list_values(d, at + u32_at(d, body + 8 + 4 * side).to_u64(), n, glyphs, mut cells)
+                    if side == 0 { m.chart = s.add_slots(cells) } else { m.right = s.add_slots(cells) }
+                    if side == 0 { for (g, _) in cells { starts.push((g, k)) } }
+                }
+                m.states = at + u32_at(d, body + 16).to_u64()
+                m.entries = at + u32_at(d, body + 20).to_u64()
+                m.classes = n.to_u32()
+            }
+            _ => {}
+        }
+        s.all.push(m)
+        at += size
+    }
+    s.finish(starts)
+    s
+}
+
+/// Notes the run of pairs for each left glyph. False if the table is cut short.
+fn Subtables.add_pairs(mut s: Subtables, d: [u8], mut m: Subtable, k: u32, mut cells: Vec<(u32, u32)>, mut starts: Vec<(u32, u32)>) -> bool {
+    let n = number_at(d, m.at, if m.wide { 4 } else { 2 })
+    m.states = m.at + (if m.wide { 16 } else { 8 })
+    m.classes = n
+    if m.states + 6 * n.to_u64() > d.len { return false }
+    cells.clear()
+    let last = NONE
+    let before: u32 = 0
+    let sorted = true
+    for i in 0..n {
+        let pair = u32_at(d, m.states + 6 * i.to_u64())
+        if i > 0 && pair <= before { sorted = false }
+        before = pair
+        if pair >> 16 != last { last = pair >> 16; cells.push((last, i)); starts.push((last, k)) }
+    }
+    // Without order there is one run of everything.
+    if !sorted { for i in 0..cells.len() { cells[i] = (cells[i].0, 0) } }
+    m.any_direction = !sorted
+    m.slots = s.slots.len().to_u32()
+    let most: u32 = 0
+    for (g, _) in cells { most = std.num.max(most, g) }
+    m.chart = s.pages.begin(most + 1)
+    for (g, from) in cells {
+        if s.slots.len() >= 0xFFFF { return false }
+        s.pages.set(m.chart, g, s.slots.len().to_u32())
+        s.slots.push(from)
+    }
+    s.slots.push(n)
+    true
+}
+
+fn Font.has_morx(f: Font) -> bool {
+    let d = f.table(f.span("morx"))
+    // One font has a table that is known to be wrong.
+    let broken = d.len == 19892 && f.gsub_span.len == 2794 && f.gdef_span.len == 340
+    u16_at(d, 0) != 0 && !broken || u16_at(f.table(f.span("mort")), 0) != 0
+}
+
+fn Font.has_old_kern(f: Font) -> bool { u32_at(f.table(f.span("kern")), 0) != 0 }
+
+fn Font.read_morx(mut f: Font) {
+    if f.morx.ready { return }
+    f.morx_wide = u16_at(f.table(f.span("morx")), 0) != 0
+    let span = f.span(if f.morx_wide { "morx" } else { "mort" })
+    f.morx = load_chains(f.table(span), span, f.morx_wide, f.glyphs)
+}
+
+/// Reads `kerx` or `kern`.
+fn Font.read_kern(mut f: Font, wide: bool) {
+    if if wide { f.kerx.ready } else { f.kern.ready } { return }
+    let span = f.span(if wide { "kerx" } else { "kern" })
+    let m = load_kerning(f.table(span), span, wide, f.glyphs)
+    if wide { f.kerx = m } else { f.kern = m }
+}
+
+// ---- the parts of a state table
+
+@inline fn Subtable.entry_size(m: Subtable) -> u64 {
+    match m.work {
+        .Context | .Insert => 8
+        .Ligate | .KernStates => if m.wide { 6 } else { 4 }
+        .KernAnchors => 6
+        _ => 4
+    }
+}
+
+/// Where the entry for a state and class is.
+@inline fn Subtable.entry(m: Subtable, d: [u8], state: i64, class: u32) -> u64 {
+    let c = if class >= m.classes { 1 } else { class.to_i64() }
+    let cell = state * m.classes.to_i64() + c
+    let index = if m.wide { u16_at(d, (m.states.to_i64() + 2 * cell).to_u64()) } else { u8_at(d, (m.states.to_i64() + cell).to_u64()) }
+    m.entries + m.entry_size() * index.to_u64()
+}
+
+@inline fn Subtable.next_state(m: Subtable, d: [u8], entry: u64) -> i64 {
+    let n = u16_at(d, entry).to_i64()
+    if m.wide { n } else if m.classes == 0 { 0 } else { (n - (m.states - m.at).to_i64()) / m.classes.to_i64() }
+}
+
+const SET_MARK: u32 = 0x8000
+const STAY: u32 = 0x4000
+
+/// Whether an entry marks a glyph for later.
+@inline fn Subtable.begins(m: Subtable, d: [u8], entry: u64) -> bool { u16_at(d, entry + 2) & SET_MARK != 0 }
+
+/// Whether an entry changes something.
+@inline fn Subtable.acts(m: Subtable, d: [u8], entry: u64) -> bool {
+    let flags = u16_at(d, entry + 2)
+    match m.work {
+        .Rearrange => flags & 15 != 0
+        .Context => u32_at(d, entry + 4) != 0xFFFFFFFF
+        .Ligate => if m.wide { flags & 0x2000 != 0 } else { flags & 0x3FFF != 0 }
+        .Insert => flags & 0x3FF != 0 && u32_at(d, entry + 4) != 0xFFFFFFFF
+        .KernStates => if m.wide { u16_at(d, entry + 4) != 0xFFFF } else { flags & 0x3FFF != 0 }
+        .KernAnchors => u16_at(d, entry + 4) != 0xFFFF
+        _ => false
+    }
+}
+
+// ---- running
+
+/// A table at work on a buffer.
+struct Apple {
+    d: [u8]
+    s: view Subtables
+    font: view Font
+    /// The glyphs that take part in kerning, 0 if it is off.
+    kern: u32 = 0
+    /// Bits for the machines that some glyph seen so far can start.
+    live: [u64; 4] = [0; 4]
+    reversed: bool = false
+    /// The bits of all chains, `each` ranges for every one; those of the chain at hand start at `first`.
+    ranges: [Switches]
+    first: u64 = 0
+    each: u64 = 0
+    // What a machine remembers.
+    mark: u64 = 0
+    end: u64 = 0
+    marked: bool = false
+    depth: u64 = 0
+    stack: [u32; 64] = [0; 64]
+}
+
+fn Apple.reverse(mut a: Apple, mut b: Buffer, places: bool) { b.reverse_range(0, b.len, places); a.reversed = !a.reversed }
+
+fn Apple.start(mut a: Apple, mut b: Buffer) {
+    if b.options & PRODUCE_CONCAT != 0 { for i in 0..b.len { b.glyphs[i].mask |= UNSAFE_TO_CONCAT } }
+    for i in 0..b.len {
+        let row = a.s.row(b.glyphs[i].id)
+        b.glyphs[i].row = row
+        a.note(row)
+    }
+}
+
+@inline fn Apple.note(mut a: Apple, row: u32) {
+    if row == 0 { return }
+    let at = row.to_u64() * a.s.rows.words
+    for w in 0..std.num.min(a.s.rows.words, 4) { a.live[w] |= a.s.rows.bits[at + w] }
+}
+
+/// Whether some glyph can start machine `k`.
+fn Apple.has_start(a: Apple, b: Buffer, k: u64) -> bool {
+    if b.len >= 4 && k < 256 { return a.live[k >> 6] >> (k & 63) & 1 != 0 }
+    for i in 0..b.len { if a.s.rows.has(b.glyphs[i].row, k) { return true } }
+    false
+}
+
+/// Applies the chains of `morx`.
+fn Apple.substitute(mut a: Apple, mut b: Buffer) {
+    a.start(mut b)
+    let k: u64 = 0
+    let n = a.s.chains.len()
+    if n == 0 { return }
+    a.each = a.ranges.len / n
+    for c in 0..n {
+        a.first = c * a.each
+        while k < a.s.chains[c].1.to_u64() {
+            let m = a.s.all[k]
+            k += 1
+            let on = false
+            for i in a.first..a.first + a.each { on = on || a.ranges[i].bits & m.features != 0 }
+            if !on || !m.any_direction && b.direction.horizontal() == m.vertical || !a.has_start(b, k - 1) { continue }
+            let reverse = if m.logical { m.backwards } else { m.backwards != b.direction.backward() }
+            if reverse != a.reversed { a.reverse(mut b, false) }
+            if m.work is .Replace { a.replace_all(mut b, m) } else { a.drive(mut b, m, k - 1) }
+            if !b.ok { return }
+        }
+        if a.reversed { a.reverse(mut b, false) }
+    }
+}
+
+/// Applies `kerx` or `kern`.
+fn Apple.position(mut a: Apple, mut b: Buffer) {
+    a.start(mut b)
+    let crossed = false
+    for k in 0..a.s.all.len() {
+        let m = a.s.all[k]
+        if m.work is .Nothing || b.direction.horizontal() == m.vertical || !a.has_start(b, k) { continue }
+        if m.cross && !crossed {
+            // Everything hangs on the glyph before, so that a shift goes on until the next.
+            crossed = true
+            let step: i16 = if b.direction.backward() { 1 } else { -1 }
+            for i in 0..b.len { b.places[i].how = ATTACH_CURSIVE; b.places[i].chain = step }
+        }
+        if (m.backwards != b.direction.backward()) != a.reversed { a.reverse(mut b, true) }
+        match m.work {
+            .KernStates => if a.kern != 0 || m.cross { a.drive(mut b, m, k) }
+            .KernAnchors => a.drive(mut b, m, k)
+            _ => if a.kern != 0 && !m.backwards { a.kern_pairs(mut b, m, k) }
+        }
+    }
+    if a.reversed { a.reverse(mut b, true) }
+}
+
+/// Puts another glyph in place of glyph `i`.
+fn Apple.set(mut a: Apple, mut b: Buffer, i: u64, id: u32) {
+    let row = a.s.row(id)
+    a.note(row)
+    b.glyphs[i].id = id
+    b.glyphs[i].row = row
+    a.classify(mut b, i, id)
+}
+
+@inline fn Apple.classify(a: Apple, mut b: Buffer, i: u64, id: u32) { if a.font.gdef.has_classes { b.glyphs[i].class = a.font.gdef.class(id) } }
+
+/// The bits for a cluster; `at` is where the search starts and becomes the range found.
+fn Apple.bits_for(a: Apple, cluster: u32, mut at: u64) -> u32 {
+    while at > 0 && cluster < a.ranges[a.first + at].from { at -= 1 }
+    while at + 1 < a.each && cluster > a.ranges[a.first + at].to { at += 1 }
+    a.ranges[a.first + at].bits
+}
+
+fn Apple.replace_all(mut a: Apple, mut b: Buffer, m: Subtable) {
+    let range: u64 = 0
+    for i in 0..b.len {
+        let g = b.glyphs[i]
+        if a.each > 1 && a.bits_for(g.cluster, mut range) & m.features == 0 { continue }
+        let at = find_value(a.d, m.at, 2, g.id, a.font.glyphs)
+        if at != 0 { a.set(mut b, i, u16_at(a.d, at)) }
+    }
+}
+
+/// The next glyph from `at` on that can start machine `k`.
+fn next_start(glyphs: [Glyph], at: u64, bits: [u64], words: u64, k: u64) -> u64 {
+    let (w, bit) = (k >> 6, 1u64 << (k & 63))
+    for i in at..glyphs.len { if bits[glyphs[i].row.to_u64() * words + w] & bit != 0 { return i } }
+    glyphs.len
+}
+
+@inline fn Subtables.class(s: Subtables, m: Subtable, id: u32) -> u32 {
+    let c = if id == DELETED_GLYPH { 3 } else { s.pages.get(m.chart, id) }
+    if c == 0 { 1 } else { c - 1 }
+}
+
+@inline fn Apple.leads_nowhere(a: Apple, b: Buffer, m: Subtable, i: u64) -> bool {
+    let first = a.s.class(m, b.glyphs[i].id)
+    let next = if i + 1 < b.len { a.s.class(m, b.glyphs[i + 1].id) } else { 0 }
+    if first >= m.classes { first = 1 }
+    if next >= m.classes { next = 1 }
+    a.s.dull[(m.dull - 1 + 2 * first + (next >> 6)).to_u64()] >> (next & 63) & 1 != 0
+}
+
+/// Runs a state machine over the text.
+fn Apple.drive(mut a: Apple, mut b: Buffer, m: Subtable, k: u64) {
+    let rewrites = m.work is .Ligate | .Insert
+    if rewrites { b.rewrite() } else { b.output = false; b.at = 0; b.out_len = 0 }
+    a.mark = 0
+    a.end = 0
+    a.marked = false
+    a.depth = 0
+    let state: i64 = 0
+    let range: u64 = 0
+    let ranged = a.each > 1
+    let skip = m.can_skip && !ranged
+    let can_pass = m.work is .Context | .Ligate | .Insert
+    while b.ok {
+        if skip && state == 0 {
+            let i = next_start(b.glyphs[0..b.len], b.at, a.s.rows.bits[0..], a.s.rows.words, k)
+            while m.dull != 0 && i < b.len && a.leads_nowhere(b, m, i) { i = next_start(b.glyphs[0..b.len], i + 1, a.s.rows.bits[0..], a.s.rows.words, k) }
+            b.advance(i - b.at)
+            if b.at >= b.len { break }
+        }
+        let class: u32 = 0
+        if b.at < b.len {
+            class = a.s.class(m, b.glyphs[b.at].id)
+        }
+        let e = m.entry(a.d, state, class)
+        let next = m.next_state(a.d, e)
+        let acts = m.acts(a.d, e)
+        if ranged {
+            let cluster = if b.at < b.len { b.glyphs[b.at].cluster } else { a.ranges[a.first + range].from }
+            if a.bits_for(cluster, mut range) & m.features == 0 {
+                if b.at >= b.len { break }
+                state = 0
+                b.next()
+                continue
+            }
+        }
+        if b.at < b.len && b.done() > 0 && !m.is_safe(a.d, state, class, e, next, acts) { b.unsafe_to_break_across(b.done() - 1, b.at + 1) }
+        // Many entries do nothing but go to another state.
+        if can_pass && !acts && b.at < b.len && u16_at(a.d, e + 2) & (SET_MARK | STAY) == 0 {
+            state = next
+            b.next()
+            continue
+        }
+        match m.work {
+            .Rearrange => a.rearrange(mut b, e)
+            .Context => a.contextual(mut b, m, e)
+            .Ligate => a.ligate(mut b, m, e, acts)
+            .Insert => a.insert(mut b, m, e)
+            .KernStates => a.kern_state(mut b, m, e)
+            _ => a.kern_anchor(mut b, m, e)
+        }
+        state = next
+        if b.at >= b.len { break }
+        if u16_at(a.d, e + 2) & STAY != 0 {
+            let spent = b.ops <= 0
+            b.ops -= 1
+            if !spent { continue }
+        }
+        b.next()
+    }
+    if rewrites { b.finish() }
+}
+
+/// Whether the text could be cut before the current glyph: the machine would go on in the same way from its start.
+fn Subtable.is_safe(m: Subtable, d: [u8], state: i64, class: u32, entry: u64, next: i64, acts: bool) -> bool {
+    if acts || m.acts(d, m.entry(d, state, 0)) { return false }
+    if state == 0 { return true }
+    let stay = u16_at(d, entry + 2) & STAY
+    if stay != 0 && next == 0 { return true }
+    let other = m.entry(d, 0, class)
+    !m.acts(d, other) && next == m.next_state(d, other) && stay == u16_at(d, other + 2) & STAY
+}
+
+/// How many glyphs at the start and end change places; 3 means two that turn around as well.
+const TURNS: [u8; 16] = [0x00, 0x10, 0x01, 0x11, 0x20, 0x30, 0x02, 0x03, 0x12, 0x13, 0x21, 0x31, 0x22, 0x32, 0x23, 0x33]
+
+fn Apple.rearrange(mut a: Apple, mut b: Buffer, entry: u64) {
+    let flags = u16_at(a.d, entry + 2)
+    if flags & SET_MARK != 0 { a.mark = b.at }
+    if flags & 0x2000 != 0 { a.end = std.num.min(b.at + 1, b.len) }
+    let (start, end) = (a.mark, a.end)
+    let turn = TURNS[(flags & 15).to_u64()].to_u64()
+    if turn == 0 || start >= end { return }
+    let (left, right) = (std.num.min(turn >> 4, 2), std.num.min(turn & 15, 2))
+    if end - start < left + right || end - start > 64 { return }
+    b.merge(start, std.num.min(b.at + 1, b.len))
+    b.merge(start, end)
+    let head = [b.glyphs[start], b.glyphs[std.num.min(start + 1, end - 1)]]
+    let tail = [b.glyphs[end - std.num.max(right, 1)], b.glyphs[end - 1]]
+    if left != right { b.glyphs.copy_within(start + right, start + left, end - start - left - right) }
+    for i in 0..right { b.glyphs[start + i] = tail[i] }
+    for i in 0..left { b.glyphs[end - left + i] = head[i] }
+    if turn >> 4 == 3 { b.glyphs.swap(end - 1, end - 2) }
+    if turn & 15 == 3 { b.glyphs.swap(start, start + 1) }
+}
+
+/// The glyph that a contextual subtable puts in the place of another, if any.
+fn Apple.exchange(a: Apple, m: Subtable, index: u32, glyph: u32) -> Option<u32> {
+    let d = a.d
+    if m.wide {
+        if index == 0xFFFF { return .None }
+        let list = m.at + u32_at(d, m.at + 16).to_u64()
+        let at = find_value(d, list + u32_at(d, list + 4 * index.to_u64()).to_u64(), 2, glyph, a.font.glyphs)
+        return if at != 0 && at + 2 <= m.end { .Some(u16_at(d, at)) } else { .None }
+    }
+    let at = m.at + 2 * (index + glyph).to_u64()
+    if at < m.at + u16_at(d, m.at + 8).to_u64() { return .None }
+    let id = u16_at(d, at)
+    if id != 0 { .Some(id) } else { .None }
+}
+
+fn Apple.contextual(mut a: Apple, mut b: Buffer, m: Subtable, entry: u64) {
+    if b.at >= b.len && !a.marked || b.len == 0 { return }
+    if a.exchange(m, u16_at(a.d, entry + 4), b.glyphs[a.mark].id) is .Some(id) {
+        b.unsafe_to_break(a.mark, std.num.min(b.at + 1, b.len))
+        a.set(mut b, a.mark, id)
+    }
+    let i = std.num.min(b.at, b.len - 1)
+    if a.exchange(m, u16_at(a.d, entry + 6), b.glyphs[i].id) is .Some(id) { a.set(mut b, i, id) }
+    if u16_at(a.d, entry + 2) & SET_MARK != 0 { a.marked = true; a.mark = b.at }
+}
+
+/// Takes out the current glyph, which has become part of a ligature. A mark still counts as one.
+fn Apple.swallow(mut a: Apple, mut b: Buffer) {
+    let class = b.glyphs[b.at].class
+    a.put(mut b, DELETED_GLYPH)
+    b.glyphs[b.out_len - 1].class = class
+}
+
+/// Replaces the current glyph and goes on.
+fn Apple.put(mut a: Apple, mut b: Buffer, id: u32) {
+    if id == DELETED_GLYPH { b.has |= HAS_DELETED; b.glyphs[b.at].set_deleted() }
+    a.set(mut b, b.at, id)
+    b.next()
+}
+
+fn Apple.ligate(mut a: Apple, mut b: Buffer, m: Subtable, entry: u64, acts: bool) {
+    let flags = u16_at(a.d, entry + 2)
+    if flags & SET_MARK != 0 {
+        if a.depth > 0 && a.stack[(a.depth - 1) % 64].to_u64() == b.out_len { a.depth -= 1 }
+        a.stack[a.depth % 64] = b.out_len.to_u32()
+        a.depth += 1
+    }
+    if !acts { return }
+    let end = b.out_len
+    if a.depth == 0 || b.at >= b.len { return }
+    let cursor = a.depth
+    let (actions, parts, ligatures) = if m.wide {
+        (m.at + u32_at(a.d, m.at + 16).to_u64(), m.at + u32_at(a.d, m.at + 20).to_u64(), m.at + u32_at(a.d, m.at + 24).to_u64())
+    } else { (m.at + u16_at(a.d, m.at + 8).to_u64(), m.at + u16_at(a.d, m.at + 10).to_u64(), m.at + u16_at(a.d, m.at + 12).to_u64()) }
+    // Old tables count from the start of the subtable, new ones from that of the list.
+    let act = if m.wide { actions + 4 * u16_at(a.d, entry + 4).to_u64() } else { m.at + (flags & 0x3FFF).to_u64() }
+    let sum: u32 = 0
+    loop {
+        if cursor == 0 { a.depth = 0; break }
+        cursor -= 1
+        if !b.move_to(a.stack[cursor % 64].to_u64()) { return }
+        if act + 4 > a.d.len { break }
+        let action = u32_at(a.d, act)
+        act += 4
+        // The offset has 30 bits and a sign.
+        let offset = (action & 0x3FFFFFFF ^ 0x20000000).to_i64() - 0x20000000
+        let part = b.glyphs[b.at].id.to_i64() + offset
+        let at = (if m.wide { parts.to_i64() } else { m.at.to_i64() }) + 2 * part
+        if at < 0 || at.to_u64() + 2 > a.d.len { break }
+        sum += u16_at(a.d, at.to_u64())
+        let last = action >> 31 != 0
+        if last || action & 0x40000000 != 0 {
+            let from = if m.wide { ligatures + 2 * sum.to_u64() } else { m.at + sum.to_u64() }
+            if from < ligatures || from + 2 > a.d.len { break }
+            if !m.wide { sum = ((from - ligatures) / 2).to_u32() }
+            a.put(mut b, u16_at(a.d, from))
+            let end = a.stack[(a.depth - 1) % 64].to_u64() + 1
+            while a.depth - 1 > cursor {
+                a.depth -= 1
+                if !b.move_to(a.stack[a.depth % 64].to_u64()) { return }
+                a.swallow(mut b)
+            }
+            if !b.move_to(end) { return }
+            b.merge_done(a.stack[cursor % 64].to_u64(), b.out_len)
+        }
+        if last { break }
+    }
+    let _ = b.move_to(end)
+}
+
+/// Puts new glyphs next to the current one. Returns whether there was room, and how many they are.
+fn Apple.add_glyphs(mut a: Apple, mut b: Buffer, m: Subtable, index: u32, wanted: u32, before: bool) -> (bool, u64) {
+    let list = m.at + (if m.wide { u32_at(a.d, m.at + 16) } else { u16_at(a.d, m.at + 8) }).to_u64() + 2 * index.to_u64()
+    let count = if list + 2 * wanted.to_u64() > a.d.len { 0 } else { wanted.to_u64() }
+    let after = b.at < b.len && !before
+    if after { let g = b.glyphs[b.at]; b.insert_glyph(g) }
+    for i in 0..count {
+        let id = u16_at(a.d, list + 2 * i)
+        // The current glyph takes on the class of the new one, as it does in HarfBuzz.
+        if b.at < b.len {
+            if id == DELETED_GLYPH { b.has |= HAS_DELETED; b.glyphs[b.at].set_deleted() } else { a.classify(mut b, b.at, id) }
+        }
+        let row = a.s.row(id)
+        a.note(row)
+        b.insert(id)
+        if !b.ok { return (false, 0) }
+        b.glyphs[b.out_len - 1].row = row
+    }
+    if after { b.at += 1 }
+    (b.ok, count)
+}
+
+fn Apple.insert(mut a: Apple, mut b: Buffer, m: Subtable, entry: u64) {
+    let flags = u16_at(a.d, entry + 2)
+    let here = b.out_len
+    let index = u16_at(a.d, entry + 6)
+    if index != 0xFFFF {
+        let count = flags & 31
+        b.ops -= count.to_i64()
+        if b.ops <= 0 { return }
+        let end = b.out_len
+        if !b.move_to(a.mark) { return }
+        let (ok, added) = a.add_glyphs(mut b, m, index, count, flags & 0x400 != 0)
+        if !ok || !b.move_to(end + added) { return }
+        b.unsafe_to_break_across(a.mark, std.num.min(b.at + 1, b.len))
+    }
+    if flags & SET_MARK != 0 { a.mark = here }
+    index = u16_at(a.d, entry + 4)
+    if index != 0xFFFF {
+        let count = flags >> 5 & 31
+        b.ops -= count.to_i64()
+        if b.ops <= 0 { return }
+        let end = b.out_len
+        let (ok, added) = a.add_glyphs(mut b, m, index, count, flags & 0x800 != 0)
+        if ok { let _ = b.move_to(if flags & STAY != 0 { end } else { end + added }) }
+    }
+}
+
+// ---- kerning
+
+/// The kerning of two glyphs.
+fn Apple.pair(a: Apple, m: Subtable, left: u32, right: u32) -> i32 {
+    let d = a.d
+    let at: u64 = 0
+    match m.work {
+        .KernPairs => {
+            let slot = a.s.pages.get(m.chart, left).to_u64()
+            if slot == 0 { return 0 }
+            let key = left << 16 | right
+            let (lo, hi) = (a.s.slots[slot], a.s.slots[slot + 1])
+            if m.any_direction { hi = m.classes }
+            while lo < hi {
+                let mid = (lo + hi - 1) / 2
+                let p = m.states + 6 * mid.to_u64()
+                let v = u32_at(d, p)
+                if key < v { hi = mid } else if key > v { lo = mid + 1 } else { at = p + 4; break }
+            }
+            if at == 0 { return 0 }
+        }
+        .KernBytes => {
+            let p = m.at
+            let (glyphs, values, rows, columns) = (u16_at(d, p), u8_at(d, p + 2), u8_at(d, p + 3), u8_at(d, p + 4))
+            let classes = p + 6 + 2 * values.to_u64()
+            let l = if left < glyphs { u8_at(d, classes + left.to_u64()) } else { 0 }
+            let r = if right < glyphs { u8_at(d, classes + glyphs.to_u64() + right.to_u64()) } else { 0 }
+            if l >= rows || r >= columns { return 0 }
+            let v = u8_at(d, classes + 2 * glyphs.to_u64() + (l * columns + r).to_u64())
+            return if v < values { i16_at(d, p + 6 + 2 * v.to_u64()) } else { 0 }
+        }
+        _ => {
+            let (l, r) = (a.s.pages.get(m.chart, left), a.s.pages.get(m.right, right))
+            if l == 0 || r == 0 { return 0 }
+            let sum = a.s.slots[l.to_u64()].to_u64() + a.s.slots[r.to_u64()].to_u64()
+            if m.work is .KernLookups {
+                at = m.states + sum * m.classes.to_u64()
+                if at + m.classes.to_u64() > m.end { return 0 }
+                if m.classes == 4 {
+                    let v = u32_at(d, at)
+                    return if m.varies { i16_at(part(d, 0, m.end), m.entries + v.to_u64()) } else { v.to_i32() }
+                }
+            } else if m.wide { at = m.states + 2 * sum } else {
+                // Class 1 of either glyph means that it takes no part.
+                if a.s.slots[l.to_u64()] == 1 || a.s.slots[r.to_u64()] == 1 || m.at + sum < m.states { return 0 }
+                at = m.at + sum - (m.at + sum - m.states) % 2
+            }
+            if at + 2 > m.end { return 0 }
+        }
+    }
+    let v = i16_at(d, at)
+    if !m.varies || !m.wide { return v }
+    // The value is the place of values for each kind of variation, of which the first counts.
+    let base = if m.work is .KernLookups { m.entries } else if m.work is .KernPairs { m.at - 12 } else { m.at }
+    let p = base.to_i64() + v.to_i64()
+    if p < 0 || p.to_u64() + 2 > m.end { 0 } else { i16_at(d, p.to_u64()) }
+}
+
+/// Kerns pairs of glyphs, marks between them left out.
+fn Apple.kern_pairs(mut a: Apple, mut b: Buffer, m: Subtable, k: u64) {
+    let flat = b.direction.horizontal()
+    let all = m.work is .KernBytes
+    b.keep_pairs()
+    let i: u64 = 0
+    while i < b.len {
+        let g = b.glyphs[i]
+        if g.mask & a.kern == 0 { i += 1; continue }
+        let j = i + 1
+        while j < b.len && (b.glyphs[j].is_mark() || b.glyphs[j].is_ignorable()) { j += 1 }
+        if j >= b.len { i += 1; continue }
+        if b.glyphs[j].mask & a.kern == 0 { i += 1; continue }
+        let v: i32 = 0
+        if all || a.s.rows.has(g.row, k) {
+            // Kept like the results of `Engine.run_pairs`.
+            let right = b.glyphs[j].id
+            let key = g.id.to_u64() | right.to_u64() << 16 | TAKEN << 32 | (KERN_TABLES.to_u64() + k) << 35
+            let slot = (g.id.to_u64().wrapping_mul(0x9E5) ^ right.to_u64()) & PAIRS - 1
+            let known = b.pairs[slot]
+            if known & 0xFFFFFFFFFFFF == key { v = (known >> 48).to_i16().to_i32() } else {
+                v = a.pair(m, g.id, right)
+                if k < 0x100 && v == v.to_i16().to_i32() { b.pairs[slot] = key | (v & 0xFFFF).to_u64() << 48 }
+            }
+        }
+        if v != 0 {
+            if m.cross {
+                if flat { b.places[j].y_offset = v } else { b.places[j].x_offset = v }
+                b.has |= HAS_ATTACHMENTS
+            } else {
+                let half = v >> 1
+                let rest = v - half
+                if flat {
+                    b.places[i].x_advance += half
+                    b.places[j].x_advance += rest
+                    b.places[j].x_offset += rest
+                } else {
+                    b.places[i].y_advance += half
+                    b.places[j].y_advance += rest
+                    b.places[j].y_offset += rest
+                }
+            }
+            b.unsafe_to_break(i, j + 1)
+        }
+        i = j
+    }
+}
+
+/// Kerns the glyphs that a state machine has put on its stack.
+fn Apple.kern_state(mut a: Apple, mut b: Buffer, m: Subtable, entry: u64) {
+    let flags = u16_at(a.d, entry + 2)
+    if m.wide && flags & 0x2000 != 0 { a.depth = 0 }
+    if flags & SET_MARK != 0 { if a.depth < 8 { a.stack[a.depth] = b.at.to_u32(); a.depth += 1 } else { a.depth = 0 } }
+    if !m.acts(a.d, entry) || a.depth == 0 { return }
+    let at = if m.wide { m.at + u32_at(a.d, m.at + 16).to_u64() + (u16_at(a.d, entry + 4) / 2 * 2).to_u64() } else { m.at + (flags & 0x3FFF).to_u64() }
+    // Each value comes once for each kind of variation.
+    let step: u64 = if m.wide { 2 * std.num.max(1, u32_at(a.d, m.at - 4)).to_u64() } else { 2 }
+    if at + a.depth * step > m.end { a.depth = 0; return }
+    let flat = b.direction.horizontal()
+    while a.depth > 0 {
+        a.depth -= 1
+        let i = a.stack[a.depth].to_u64()
+        let v = i16_at(a.d, at)
+        at += step
+        if i >= b.len { continue }
+        let last = v & 1 != 0
+        v &= ~1
+        if m.cross {
+            if v == -0x8000 {
+                b.places[i].how = 0
+                b.places[i].chain = 0
+                if flat { b.places[i].y_offset = 0 } else { b.places[i].x_offset = 0 }
+            } else if b.places[i].how != 0 {
+                if flat { b.places[i].y_offset += v } else { b.places[i].x_offset += v }
+                b.has |= HAS_ATTACHMENTS
+            }
+        } else if b.glyphs[i].mask & a.kern != 0 {
+            if flat { b.places[i].x_advance += v; b.places[i].x_offset += v } else { b.places[i].y_advance += v; b.places[i].y_offset += v }
+        }
+        if last { break }
+    }
+}
+
+/// Hangs the current glyph on the marked one.
+fn Apple.kern_anchor(mut a: Apple, mut b: Buffer, m: Subtable, entry: u64) {
+    let index = u16_at(a.d, entry + 4).to_u64()
+    if a.marked && index != 0xFFFF && b.at < b.len {
+        let flags = u32_at(a.d, m.at + 16)
+        let list = m.at + (flags & 0xFFFFFF).to_u64()
+        let (x, y) = (0i32, 0i32)
+        match flags >> 30 {
+            // Points of outlines; HarfBuzz doesn't look them up either.
+            0 => return
+            1 => {
+                let at = list + 4 * index
+                if at + 4 > m.end { return }
+                let (to, from) = (a.font.apple_anchor(b.glyphs[a.mark].id, u16_at(a.d, at)), a.font.apple_anchor(b.glyphs[b.at].id, u16_at(a.d, at + 2)))
+                x = to.0 - from.0
+                y = to.1 - from.1
+            }
+            2 => {
+                let at = list + 8 * index
+                if at + 8 > m.end { return }
+                x = i16_at(a.d, at) - i16_at(a.d, at + 4)
+                y = i16_at(a.d, at + 2) - i16_at(a.d, at + 6)
+            }
+            _ => { x = b.places[b.at].x_offset; y = b.places[b.at].y_offset }
+        }
+        let chain = a.mark.to_i64() - b.at.to_i64()
+        if a.reversed { chain = -chain }
+        b.places[b.at].x_offset = x
+        b.places[b.at].y_offset = y
+        b.places[b.at].how = ATTACH_MARK
+        b.places[b.at].chain = std.num.max(-32768, std.num.min(chain, 32767)).to_i16()
+        b.has |= HAS_ATTACHMENTS
+    }
+    if u16_at(a.d, entry + 2) & SET_MARK != 0 { a.marked = true; a.mark = b.at }
+}
+
+/// An anchor from the `ankr` table.
+fn Font.apple_anchor(f: Font, glyph: u32, i: u32) -> (i32, i32) {
+    let d = f.table(f.span("ankr"))
+    let place = find_value(d, u32_at(d, 4).to_u64(), 2, glyph, f.glyphs)
+    if d.len == 0 || place == 0 { return (0, 0) }
+    let at = u32_at(d, 8).to_u64() + u16_at(d, place).to_u64()
+    if i >= u32_at(d, at) { return (0, 0) }
+    (i16_at(d, at + 4 + 4 * i.to_u64()), i16_at(d, at + 6 + 4 * i.to_u64()))
+}
+
+// ---- features
+
+@derive(Copy) struct Setting { kind: u32, value: u32, exclusive: bool, order: u32, from: u32, to: u32 }
+
+fn Setting.same(a: Setting, b: Setting) -> bool { a.kind == b.kind && a.value == b.value }
+
+/// The place of a feature in the `feat` table, 0 if the font doesn't have it.
+fn Font.apple_feature(f: Font, kind: u32) -> u64 {
+    let d = f.table(f.span("feat"))
+    if u32_at(d, 0) == 0 { return 0 }
+    for i in 0..u16_at(d, 4).to_u64() {
+        let at = 12 + 12 * i
+        if u16_at(d, at) == kind { return if u16_at(d, at + 2) != 0 { at } else { 0 } }
+    }
+    0
+}
+
+/// The setting that a feature of OpenType means, if the font has it.
+fn Font.apple_setting(f: Font, x: Feature, order: u32) -> Option<Setting> {
+    if x.tag == tag("aalt") {
+        return if f.apple_feature(17) == 0 { .None } else { .Some(Setting { kind: 17, value: x.value, exclusive: true, order, from: x.from, to: x.to }) }
+    }
+    for i in 0..APPLE_FEATURES.len() / 2 {
+        if APPLE_FEATURES[2 * i] != x.tag { continue }
+        let v = APPLE_FEATURES[2 * i + 1]
+        let at = f.apple_feature(v >> 16)
+        // Small capitals used to be a letter case.
+        if at == 0 && v >> 16 == 37 && v >> 8 & 0xFF == 1 { at = f.apple_feature(3) }
+        if at == 0 { return .None }
+        let exclusive = u16_at(f.table(f.span("feat")), at + 8) & 0x8000 != 0
+        return .Some(Setting { kind: v >> 16, value: if x.value != 0 { v >> 8 & 0xFF } else { v & 0xFF }, exclusive, order, from: x.from, to: x.to })
+    }
+    .None
+}
+
+/// Works out for each chain which of its bits are on for which part of the text.
+fn Font.apple_ranges(f: Font, language: str, features: [Feature]) -> Vec<Switches> {
+    let wanted: Vec<Setting> = []
+    for x in features { if f.apple_setting(x, wanted.len().to_u32() + 1) is .Some(s) { wanted.push(s) } }
+    let cuts: Vec<u32> = [0]
+    for s in wanted { if s.from != s.to { cuts.push(s.from); cuts.push(s.to) } }
+    cuts.sort()
+    let d = f.table(f.morx.span)
+    let out: Vec<Switches> = []
+    for (chain, _) in f.morx.chains {
+        for i in 0..cuts.len() {
+            if i > 0 && cuts[i] == cuts[i - 1] || cuts[i] == 0xFFFFFFFF { continue }
+            let to: u32 = 0xFFFFFFFF
+            for c in cuts { if c > cuts[i] { to = if c == 0xFFFFFFFF { c } else { c - 1 }; break } }
+            let on: Vec<Setting> = []
+            for s in wanted { if s.from <= cuts[i] && cuts[i] < s.to { add_setting(mut on, s) } }
+            out.push(Switches { bits: f.chain_bits(d, chain, on, language), from: cuts[i], to })
+        }
+    }
+    out
+}
+
+/// Of settings that exclude each other the first counts.
+fn add_setting(mut on: Vec<Setting>, s: Setting) {
+    for x in on { if x.kind == s.kind && (x.exclusive || x.value & ~1 == s.value & ~1) { return } }
+    on.push(s)
+}
+
+fn Font.chain_bits(f: Font, d: [u8], chain: u64, on: [Setting], language: str) -> u32 {
+    let wide = f.morx_wide
+    let bits = u32_at(d, chain)
+    let (count, at) = if wide { (u32_at(d, chain + 8), chain + 16) } else { (u16_at(d, chain + 8), chain + 12) }
+    for i in 0..std.num.min(count.to_u64(), d.len / 12) {
+        let p = at + 12 * i
+        let (kind, value) = (u16_at(d, p), u16_at(d, p + 2))
+        let found = false
+        for s in on { found = found || s.kind == kind && s.value == value || kind == 3 && value == 3 && s.kind == 37 && s.value == 1 }
+        if kind == 39 && value != 0 { found = found || f.speaks(value - 1, language) }
+        if found { bits = bits & u32_at(d, p + 8) | u32_at(d, p + 4) }
+    }
+    bits
+}
+
+/// Whether language `i` of the `ltag` table is the given one, or a wider name of it.
+fn Font.speaks(f: Font, i: u32, language: str) -> bool {
+    let d = f.table(f.span("ltag"))
+    if i >= u32_at(d, 8) { return false }
+    let at = 12 + 4 * i.to_u64()
+    let name = part(d, u16_at(d, at).to_u64(), u16_at(d, at + 2).to_u64())
+    let have: [u8] = language
+    if name.len == 0 || name.len > have.len { return false }
+    for k in 0..name.len {
+        let c = if name[k] == '_' { 45u8 } else if name[k] >= 'A' && name[k] <= 'Z' { name[k] | 32 } else { name[k] }
+        if c != have[k] { return false }
+    }
+    have.len == name.len || have[name.len] == '-'
+}
+
+// ---- tracking
+
+/// Adds the tracking for text of 12 points to each grapheme.
+fn Font.track(f: Font, mut b: Buffer) {
+    let d = f.table(f.span("trak"))
+    let flat = b.direction.horizontal()
+    let at = off16(d, 0, if flat { 6 } else { 8 })
+    if at == 0 { return }
+    let v = round(tracking(d, at))
+    if v == 0 { return }
+    let i: u64 = 0
+    while i < b.len {
+        if flat { b.places[i].x_advance += v } else { b.places[i].y_advance += v }
+        i = b.grapheme_end(i)
+    }
+}
+
+const POINTS: f32 = 12.0
+
+/// The value of the normal track, between the tracks and sizes that the table has.
+fn tracking(d: [u8], at: u64) -> f32 {
+    let (tracks, sizes) = (u16_at(d, at).to_u64(), u16_at(d, at + 2).to_u64())
+    if tracks == 0 { return 0.0 }
+    let first = u32_at(d, at + 4).to_u64()
+    if tracks == 1 { return track_value(d, at + 8, first, sizes) }
+    let (i, j) = (0u64, tracks - 1)
+    while i + 1 < tracks && fixed_at(d, at + 8 + 8 * (i + 1)) <= 0.0 { i += 1 }
+    while j > 0 && fixed_at(d, at + 8 + 8 * (j - 1)) >= 0.0 { j -= 1 }
+    let x = track_value(d, at + 8 + 8 * i, first, sizes)
+    if i == j { return x }
+    let (from, to) = (fixed_at(d, at + 8 + 8 * i), fixed_at(d, at + 8 + 8 * j))
+    x + (0.0 - from) / (to - from) * (track_value(d, at + 8 + 8 * j, first, sizes) - x)
+}
+
+fn fixed_at(d: [u8], at: u64) -> f32 { u32_at(d, at).to_i32().to_f32() / 65536.0 }
+
+fn track_value(d: [u8], entry: u64, sizes: u64, n: u64) -> f32 {
+    let values = u16_at(d, entry + 6).to_u64()
+    if n == 0 { return 0.0 }
+    let i: u64 = 0
+    while i < n && fixed_at(d, sizes + 4 * i) < POINTS { i += 1 }
+    if n == 1 || i == 0 { return i16_at(d, values).to_f32() }
+    if i == n { return i16_at(d, values + 2 * (n - 1)).to_f32() }
+    let (a, z) = (fixed_at(d, sizes + 4 * (i - 1)), fixed_at(d, sizes + 4 * i))
+    let (v, w) = (i16_at(d, values + 2 * (i - 1)), i16_at(d, values + 2 * i))
+    if z == POINTS { return w.to_f32() }
+    v.to_f32() + (POINTS - a) / (z - a) * (w - v).to_f32()
+}

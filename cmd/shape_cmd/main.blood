@@ -1,0 +1,445 @@
+/// Test driver of `shape` and `ucd`: reads commands from a file and prints the answers in the form that
+/// the native oracle uses, see tools/parity/shape.py.
+namespace shape_cmd
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 { std.sys.Stdio.eprintln("usage: shape_cmd COMMANDS [ROUNDS]"); return 2 }
+        try { run(args)?; 0 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("shape_cmd: can't read $path"); 1 }
+        }
+    }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(args[0])?
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let bidi = ucd.Bidi.new()
+    let rounds: u64 = 0
+    if args.len() > 1 { let w = Words { text: args[1], at: 0 }; rounds = w.number().to_u64() }
+    let fonts: Vec<shape.Font> = []
+    let file = ""
+    let cases: Vec<Case> = []
+    let buffer = shape.Buffer.new()
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let line = data[at..end]
+        at = end + 1
+        if line.len == 0 { continue }
+        let words = Words { text: line, at: 1 }
+        match line[0] {
+            'U' => properties(mut out)?
+            'N' => normal(mut words, mut out)
+            'B' => {
+                let level = words.number()
+                let base: ucd.Base = match level { 0 => .Ltr, 1 => .Rtl, 255 => .AutoRtl, _ => .AutoLtr }
+                directions(mut words, mut bidi, base, mut out)
+            }
+            'L' | 'C' => {
+                let locale = words.word().to_str() ?? ""
+                let b = if line[0] == 'L' { ucd.Breaker.line(if locale == "-" { "" } else { locale }) } else { ucd.Breaker.grapheme() }
+                let found: Vec<ucd.Break> = []
+                b.all(words.code_points(), mut found)
+                for x in found {
+                    out.push_u64(x.at)
+                    out.push_str(if x.mandatory { ":100 " } else { ":0 " })
+                }
+                out.push_byte('\n')
+            }
+            'F' => {
+                if fonts.len() > 0 { time(mut fonts[0], mut buffer, cases, rounds, file, mut out) }
+                cases.clear()
+                fonts.clear()
+                let index = words.number().to_u32()
+                let places = words.word()
+                file = line[words.at + 1..].to_str() ?? ""
+                let f = open(file, index, places) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("shape_cmd: can't read $path"); continue } }
+                if f is .Some(x) { fonts.push(x) }
+            }
+            'S' => {
+                let c = Case.read(mut words)
+                if rounds > 0 { cases.push(c); continue }
+                if fonts.len() > 0 { c.shape(mut fonts[0], mut buffer); show(buffer, mut out) }
+            }
+            'G' | 'O' => {
+                words.at = 1
+                if fonts.len() > 0 { glyphs(fonts[0], words.number().to_u32(), line[0] == 'O', mut out) }
+            }
+            'M' => if fonts.len() > 0 { measures(fonts[0], mut out) }
+            'T' => if fonts.len() > 0 { formulas(fonts[0], mut out) }
+            _ => {}
+        }
+        if out.len() > 1000000 { std.sys.Stdio.write_out(out)?; out.clear() }
+    }
+    if fonts.len() > 0 { time(mut fonts[0], mut buffer, cases, rounds, file, mut out) }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn open(file: str, index: u32, places: [u8]) -> Option<shape.Font> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(file)?
+    let f = shape.Font.load(data, index) catch { _ => return .None }
+    if places.len > 1 {
+        let v: Vec<(u32, f32)> = []
+        for one in (places.to_str() ?? "").split(",") {
+            let name = shape.tag(one)
+            let at = std.bytes.find_byte(one, 0, one.len(), '=')
+            v.push((name, decimal(one, at + 1)))
+        }
+        f.vary(v)
+    }
+    .Some(f)
+}
+
+fn decimal(s: [u8], from: u64) -> f32 {
+    let n: f64 = 0.0
+    let scale: f64 = 0.0
+    let minus = false
+    for c in s[from..] {
+        if c == '-' { minus = true } else if c == '.' { scale = 1.0 } else { n = n * 10.0 + (c - '0').to_f64(); scale *= 10.0 }
+    }
+    if scale > 0.0 { n = n / scale }
+    (if minus { -n } else { n }).to_f32()
+}
+
+/// A text to shape, and how.
+struct Case { options: u32, clusters: shape.Clusters, script: u32, language: str, direction: shape.Direction, features: Vec<shape.Feature>, text: Vec<u32>, before: Vec<u32>, after: Vec<u32> }
+
+fn Case.read(mut w: Words) -> Case {
+    let options = w.number().to_u32()
+    let clusters: shape.Clusters = match w.number() { 0 => .Graphemes, 1 => .MonotoneCharacters, 2 => .Characters, _ => .UnorderedGraphemes }
+    let script = w.word().to_str() ?? ""
+    let language = w.word().to_str() ?? ""
+    let way = w.word().to_str() ?? ""
+    let bar = std.bytes.find_byte(w.text, w.at, w.text.len, '|')
+    let features: Vec<shape.Feature> = []
+    let head = Words { text: w.text[0..bar], at: w.at }
+    let list = head.word().to_str() ?? ""
+    if list != "-" { for one in list.split(",") { if feature(one) is .Some(f) { features.push(f) } } }
+    let parts: Vec<Vec<u32>> = []
+    while parts.len() < 3 {
+        let from = std.num.min(bar + 1, w.text.len)
+        bar = std.bytes.find_byte(w.text, from, w.text.len, '|')
+        let part = Words { text: w.text[from..bar], at: 0 }
+        parts.push(part.code_points())
+    }
+    let c = Case { options, clusters, script: 0, language: if language == "-" { "" } else { language }, direction: .Ltr, features, text: parts[0].clone(), before: parts[1].clone(), after: parts[2].clone() }
+    if script == "-" {
+        let b = shape.Buffer.new()
+        b.push_text(c.text)
+        c.script = b.guess_script()
+    } else { c.script = shape.tag(script) & 0xDFFFFFFF | 0x202020 }
+    c.direction = match way { "l" => .Ltr, "r" => .Rtl, "t" => .Ttb, "b" => .Btt, _ => shape.script_direction(c.script) ?? .Ltr }
+    c
+}
+
+/// Reads a feature as hb-shape writes it: [+-]tag[from:to][=value].
+fn feature(s: str) -> Option<shape.Feature> {
+    let d: [u8] = s
+    let at: u64 = 0
+    let value: u32 = 1
+    if d.len > 0 && (d[0] == '+' || d[0] == '-') { if d[0] == '-' { value = 0 }; at = 1 }
+    let end = at
+    while end < d.len && d[end] != '=' && d[end] != '[' { end += 1 }
+    let name = shape.tag(s[at..end])
+    let f = shape.Feature { tag: name, value }
+    if end < d.len && d[end] == '[' {
+        let numbers = [0u32, 0xFFFFFFFF]
+        let k: u64 = 0
+        let single = true
+        end += 1
+        while end < d.len && d[end] != ']' {
+            if d[end] == ':' { k = 1; single = false } else {
+                let old = if k == 1 && numbers[1] == 0xFFFFFFFF { 0 } else { numbers[k] }
+                numbers[k] = old * 10 + (d[end] - '0').to_u32()
+            }
+            end += 1
+        }
+        f.from = numbers[0]
+        f.to = if single { numbers[0] + 1 } else { numbers[1] }
+        end += 1
+    }
+    if end < d.len && d[end] == '=' {
+        f.value = 0
+        for c in d[end + 1..] { f.value = f.value * 10 + (c - '0').to_u32() }
+    }
+    .Some(f)
+}
+
+fn Case.shape(c: Case, mut f: shape.Font, mut b: shape.Buffer) {
+    b.clear()
+    b.options = c.options
+    b.clusters = c.clusters
+    b.direction = c.direction
+    let cluster = c.before.len().to_u32()
+    for x in c.text { b.push(x, cluster); cluster += 1 }
+    for i in 0..std.num.min(5, c.before.len()) { b.before.push(c.before[c.before.len() - 1 - i]) }
+    for i in 0..std.num.min(5, c.after.len()) { b.after.push(c.after[i]) }
+    f.shape(mut b, c.script, c.language, c.features)
+}
+
+/// Shapes all cases again and again, and tells how many nanoseconds a character takes.
+fn time(mut f: shape.Font, mut b: shape.Buffer, cases: [Case], rounds: u64, file: str, mut out: std.bytes.Bytes) {
+    if cases.len == 0 { return }
+    let chars: u64 = 0
+    for c in cases { chars += c.text.len() }
+    let best: f64 = 1e30
+    for _ in 0..7u64 {
+        let start = std.perf.now_ns()
+        for _ in 0..rounds { for c in cases { c.shape(mut f, mut b) } }
+        best = std.num.min(best, (std.perf.now_ns() - start).to_f64())
+    }
+    let hundredths = (best * 100.0 / (rounds * chars).to_f64()).to_u64()
+    out.push_u64(hundredths / 100)
+    out.push_byte('.')
+    out.push_u64(hundredths / 10 % 10)
+    out.push_u64(hundredths % 10)
+    out.push_byte(' ')
+    out.push_str(file)
+    out.push_byte('\n')
+}
+
+fn show(b: shape.Buffer, mut out: std.bytes.Bytes) {
+    for i in 0..b.len {
+        let (g, p) = (b.glyphs[i], b.places[i])
+        if i > 0 { out.push_byte('|') }
+        out.push_u64(g.id.to_u64())
+        out.push_byte('=')
+        out.push_u64(g.cluster.to_u64())
+        out.push_byte('@')
+        out.push_i64(p.x_offset.to_i64())
+        out.push_byte(',')
+        out.push_i64(p.y_offset.to_i64())
+        out.push_byte('+')
+        out.push_i64(p.x_advance.to_i64())
+        out.push_byte(',')
+        out.push_i64(p.y_advance.to_i64())
+        out.push_byte('#')
+        out.push_u64(g.flags().to_u64())
+    }
+    out.push_byte('\n')
+}
+
+fn put_i32(mut out: std.bytes.Bytes, before: str, n: i32) { out.push_str(before); out.push_i64(n.to_i64()) }
+
+fn glyphs(f: shape.Font, step: u32, outlines: bool, mut out: std.bytes.Bytes) {
+    out.push_str("glyphs ")
+    out.push_u64(f.glyphs.to_u64())
+    out.push_str(" upem ")
+    out.push_u64(f.upem.to_u64())
+    out.push_byte('\n')
+    let g: u32 = 0
+    let pen = shape.Outline.new()
+    while g < f.glyphs + 2 {
+        out.push_u64(g.to_u64())
+        put_i32(mut out, " ", f.advance(g))
+        put_i32(mut out, " ", f.down(g))
+        let (x, y) = f.vertical_origin(g)
+        put_i32(mut out, " o", x)
+        put_i32(mut out, ",", y)
+        if f.glyph_extents(g) is .Some(e) {
+            put_i32(mut out, " e", e.x)
+            put_i32(mut out, ",", e.y)
+            put_i32(mut out, ",", e.width)
+            put_i32(mut out, ",", e.height)
+        } else { out.push_str(" e-") }
+        out.push_str(" n")
+        let start = out.len()
+        if f.glyph_name(g, mut out) {
+            let all: [u8] = out
+            let back = f.glyph_named(all[start..]) ?? 0u32
+            out.push_byte('=')
+            out.push_u64(back.to_u64())
+        } else { out.push_byte('-') }
+        if outlines && f.outline(g, mut pen) { for s in pen.steps { put_stroke(mut out, s) } }
+        out.push_byte('\n')
+        g += step
+    }
+}
+
+fn put_stroke(mut out: std.bytes.Bytes, s: shape.Stroke) {
+    match s {
+        .Move { x, y } => { out.push_str(" M"); put_hundredths(mut out, [x, y]) }
+        .Line { x, y } => { out.push_str(" L"); put_hundredths(mut out, [x, y]) }
+        .Quad { x1, y1, x, y } => { out.push_str(" Q"); put_hundredths(mut out, [x1, y1, x, y]) }
+        .Cubic { x1, y1, x2, y2, x, y } => { out.push_str(" C"); put_hundredths(mut out, [x1, y1, x2, y2, x, y]) }
+        .Close => out.push_str(" Z")
+    }
+}
+
+/// Writes numbers as C's %.2f does: a tie goes to the even digit.
+fn put_hundredths(mut out: std.bytes.Bytes, v: [f32]) {
+    for x in v {
+        let scaled = x.to_f64().abs() * 100.0
+        let n = scaled.floor()
+        let rest = scaled - n
+        let k = n.to_u64()
+        if rest > 0.5 || rest == 0.5 && k & 1 == 1 { k += 1 }
+        out.push_str(if x < 0.0f32 { " -" } else { " " })
+        out.push_u64(k / 100)
+        out.push_byte('.')
+        out.push_u64(k / 10 % 10)
+        out.push_u64(k % 10)
+    }
+}
+
+fn measures(f: shape.Font, mut out: std.bytes.Bytes) {
+    for (name, up, down, gap) in [("h", "hasc", "hdsc", "hlgp"), ("v", "vasc", "vdsc", "vlgp")] {
+        if f.measure(up) is .Some(x) {
+            out.push_str(name)
+            for n in [x, f.measure(down) ?? 0, f.measure(gap) ?? 0] { put_i32(mut out, " ", n) }
+            out.push_byte('\n')
+        }
+    }
+    for name in ["hasc", "hdsc", "hlgp", "hcla", "hcld", "vasc", "vdsc", "vlgp", "hcrs", "hcrn", "hcof", "vcrs", "vcrn", "vcof", "xhgt", "cpht", "sbxs", "sbys", "sbxo", "sbyo", "spxs", "spys", "spxo", "spyo", "strs", "stro", "unds", "undo"] {
+        if f.measure(name) is .Some(v) { out.push_str(name); put_i32(mut out, " ", v); out.push_byte('\n') }
+    }
+}
+
+fn formulas(f: shape.Font, mut out: std.bytes.Bytes) {
+    if !f.has_math() { out.push_str("no math\n"); return }
+    for i in 0..56u64 { out.push_byte('c'); out.push_u64(i); put_i32(mut out, " ", f.math_constant(i)); out.push_byte('\n') }
+    for g in 0..f.glyphs {
+        out.push_u64(g.to_u64())
+        put_i32(mut out, " i", f.italics_correction(g))
+        put_i32(mut out, " t", f.top_accent(g))
+        out.push_str(if f.is_extended_shape(g) { " x1" } else { " x0" })
+        for corner in [shape.Corner.TopRight, shape.Corner.TopLeft, shape.Corner.BottomRight, shape.Corner.BottomLeft] {
+            for height in [-300i32, 0, 200, 700, 3000] { put_i32(mut out, " ", f.math_kern(g, corner, height)) }
+        }
+        for vertical in [false, true] {
+            for v in f.math_variants(g, vertical) { out.push_str(" v"); out.push_u64(v.glyph.to_u64()); put_i32(mut out, ":", v.size) }
+            let (parts, italics) = f.math_assembly(g, vertical)
+            if parts.len() > 0 { put_i32(mut out, " a", italics) }
+            for p in parts {
+                out.push_str(" p")
+                out.push_u64(p.glyph.to_u64())
+                for n in [p.start, p.end, p.size, if p.repeats { 1 } else { 0 }] { put_i32(mut out, ":", n) }
+            }
+            if g == 0 { put_i32(mut out, " m", f.min_connector_overlap()) }
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// A line of words separated by spaces.
+struct Words { text: [u8], at: u64 }
+
+fn Words.word(mut w: Words) -> [u8] {
+    while w.at < w.text.len && w.text[w.at] == ' ' { w.at += 1 }
+    let from = w.at
+    while w.at < w.text.len && w.text[w.at] != ' ' { w.at += 1 }
+    w.text[from..w.at]
+}
+
+fn Words.number(mut w: Words) -> i64 {
+    let s = w.word()
+    let n: i64 = 0
+    for c in s { if c != '-' { n = n * 10 + (c - '0').to_i64() } }
+    if s.len > 0 && s[0] == '-' { -n } else { n }
+}
+
+fn Words.code_points(mut w: Words) -> Vec<u32> { 
+    let v: Vec<u32> = []
+    loop {
+        let s = w.word()
+        if s.len == 0 { return v }
+        v.push(hex(s))
+    }
+}
+
+fn hex(s: [u8]) -> u32 {
+    let n: u32 = 0
+    for c in s { n = n << 4 | (if c > '9' { (c | 32) - 87 } else { c - 48 }).to_u32() }
+    n
+}
+
+fn put_hex(mut out: std.bytes.Bytes, c: u32) {
+    out.push_byte(' ')
+    put_digits(mut out, c)
+}
+
+fn put_digits(mut out: std.bytes.Bytes, c: u32) {
+    let digits: [u8] = "0123456789ABCDEF"
+    let shift: u32 = 28
+    while shift > 0 && c >> shift == 0 { shift -= 4 }
+    loop {
+        out.push_byte(digits[(c >> shift & 15).to_u64()])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+fn put_all(mut out: std.bytes.Bytes, v: [u32]) { for c in v { put_hex(mut out, c) } }
+
+fn put_tag(mut out: std.bytes.Bytes, tag: u32) { out.push_u32_be(tag) }
+
+fn properties(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v: Vec<u32> = []
+    for c in 0..0x110000u32 {
+        if c >= 0xD800 && c < 0xE000 { continue }
+        let start = out.len()
+        put_digits(mut out, c)
+        let p = ucd.Props.of(c)
+        out.push_byte(' ')
+        out.push_u64(p.category().to_u64())
+        out.push_byte(' ')
+        put_tag(mut out, p.script())
+        v.clear()
+        p.scripts(mut v)
+        for s in v { out.push_byte(','); put_tag(mut out, s) }
+        for n in [p.combining().to_u64(), p.bidi().to_u64(), if p.is_mirrored() { 1 } else { 0 }] { out.push_byte(' '); out.push_u64(n) }
+        put_hex(mut out, ucd.mirror(c))
+        for n in [p.line_break().to_u64(), p.width().to_u64(), p.grapheme().to_u64(), if p.is_ignorable() { 1 } else { 0 }] { out.push_byte(' '); out.push_u64(n) }
+        for to in [ucd.Case.Lower, ucd.Case.Upper, ucd.Case.Title, ucd.Case.Fold] { put_hex(mut out, ucd.cased(c, to)) }
+        put_hex(mut out, ucd.paired_bracket(c))
+        out.push_byte(' ')
+        out.push_u64(p.joining().to_u64())
+        for (name, to) in [(" f", ucd.Case.Fold), (" u", ucd.Case.Upper), (" l", ucd.Case.Lower)] {
+            out.push_str(name)
+            v.clear()
+            ucd.push_cased(mut v, c, to)
+            put_all(mut out, v)
+        }
+        if ucd.decompose(c) is .Some((a, b)) {
+            out.push_str(" d")
+            put_hex(mut out, a)
+            if b != 0 { put_hex(mut out, b) }
+        }
+        v.clear()
+        ucd.normalize([c], .Nfkd, mut v)
+        if v.len() != 1 || v[0] != c { out.push_str(" k"); put_all(mut out, v) }
+        out.push_byte('\n')
+        if start > 1000000 { std.sys.Stdio.write_out(out)?; out.clear() }
+    }
+}
+
+fn normal(mut words: Words, mut out: std.bytes.Bytes) {
+    let text = words.code_points()
+    for form in [ucd.Form.Nfc, ucd.Form.Nfd, ucd.Form.Nfkc, ucd.Form.Nfkd] {
+        let v: Vec<u32> = []
+        ucd.normalize(text, form, mut v)
+        put_all(mut out, v)
+        out.push_str(" ;")
+    }
+    out.push_byte('\n')
+}
+
+fn directions(mut words: Words, mut bidi: ucd.Bidi, base: ucd.Base, mut out: std.bytes.Bytes) {
+    let text = words.code_points()
+    bidi.resolve(text, base)
+    out.push_u64(bidi.base.to_u64())
+    out.push_byte(' ')
+    out.push_u64(if !bidi.uniform { 2 } else if bidi.runs.len() > 0 && bidi.runs[0].level & 1 == 1 { 1 } else { 0 })
+    for l in bidi.levels { out.push_byte(' '); out.push_u64(l.to_u64()) }
+    for r in bidi.runs {
+        out.push_byte(' ')
+        out.push_u64(r.from)
+        out.push_byte(':')
+        out.push_u64(r.to)
+        out.push_byte(':')
+        out.push_u64((r.level & 1).to_u64())
+    }
+    out.push_byte('\n')
+}
