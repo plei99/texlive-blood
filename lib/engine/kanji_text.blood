@@ -1,0 +1,221 @@
+/// Setting text that mixes Japanese and other characters: the glue and kerns that Japanese fonts ask for, the
+/// penalties of the line breaking rules, and the shift of the baseline of other text.
+namespace engine
+
+// What made a penalty that no command did.
+const WIDOW: u64 = 1
+const KINSOKU: u64 = 2
+
+/// What the current command puts in a horizontal list.
+@derive(Copy, Eq) enum Text { Latin, Japanese, Other }
+
+/// Finds out what text the current command is for. Then `cur_chr` is the character and, if that is Japanese,
+/// `cur_cmd` its kind.
+@inline fn Tex.text_kind(mut t: Tex) -> Text needs { Io } {
+    if t.cur_cmd == LETTER || t.cur_cmd == OTHER_CHAR { return .Latin }
+    if is_kanji_cmd(t.cur_cmd) { return .Japanese }
+    if t.cur_cmd != CHAR_NUM && t.cur_cmd != CHAR_GIVEN && t.cur_cmd != KCHAR_NUM && t.cur_cmd != KCHAR_GIVEN { return .Other }
+    let any = t.cur_cmd == CHAR_NUM || t.cur_cmd == CHAR_GIVEN
+    if t.cur_cmd == CHAR_NUM || t.cur_cmd == KCHAR_NUM { t.scan_wide_num(); t.cur_chr = t.val() }
+    if any && (t.cur_chr < 256 || t.is_latin(t.cur_chr)) { t.cur_cmd = OTHER_CHAR; return .Latin }
+    let cat = t.kcat(t.cur_chr)
+    t.cur_cmd = if cat < 16 { OTHER_KCHAR } else { cat + KANJI_SHIFT }
+    .Japanese
+}
+
+/// Appends text to a horizontal list, from the current command on. True means that the current token has not
+/// been used.
+fn Tex.mixed_text(mut t: Tex) -> bool needs { Io } {
+    let kind = t.text_kind()
+    loop {
+        if kind == .Latin {
+            t.cur.no_glue = false
+            if !t.main_chars() { return false }
+            if !is_kanji_cmd(t.cur_cmd) { t.end_shift(t.ja.shift); return true }
+        }
+        kind = t.japanese_text()
+        if kind == .Other { return true }
+    }
+}
+
+/// How far the baseline of Latin text is from that of Japanese text.
+@inline fn Tex.latin_shift(t: Tex) -> i32 { t.par(if t.cur.dir == TATE.to_i32() { TBASELINESHIFT } else { YBASELINESHIFT }) }
+
+@inline fn Tex.is_disp(t: Tex, p: u64) -> bool { !t.is_char(p) && t.typ(p) == DISP_NODE }
+
+/// Shifts the baseline by `x` from here on.
+fn Tex.append_shift(mut t: Tex, x: i32) needs { Io } {
+    let p = t.get_node(2)
+    t.set_kind(p, DISP_NODE, 0)
+    t.set_int(p + 1, x)
+    t.cur.prev_node = t.cur.tail
+    t.append(p)
+    t.cur.disp_called = true
+}
+
+/// Starts Latin text in the current font.
+fn Tex.start_latin(mut t: Tex) needs { Io } {
+    t.ja.shift = t.latin_shift()
+    t.ja.last_font = t.equiv(CUR_FONT_LOC)
+    t.begin_shift(t.ja.shift)
+}
+
+/// Shifts the baseline by `x` for what starts here.
+fn Tex.begin_shift(mut t: Tex, x: i32) needs { Io } {
+    let p = t.cur.tail
+    if t.is_disp(p) {
+        // the shift has just been taken back
+        if t.cur.prev_disp == x { t.free_node(p, 2); t.cur.tail = t.cur.prev_node; t.set_link(t.cur.tail, 0) } else { t.set_int(p + 1, x) }
+    } else if x != 0 || !t.cur.disp_called { t.append_shift(x); t.cur.prev_disp = x }
+}
+
+/// Ends a shift of the baseline by `x`.
+fn Tex.end_shift(mut t: Tex, x: i32) needs { Io } {
+    if x == 0 { return }
+    if t.is_disp(t.cur.tail) { t.set_int(t.cur.tail + 1, 0) } else { t.append_shift(0); t.cur.prev_disp = x }
+}
+
+/// Empties the current list, which has only a shift of the baseline.
+fn Tex.drop_only_shift(mut t: Tex) { t.free_node(t.cur.tail, 2); t.cur.tail = t.cur.head; t.set_link(t.cur.head, 0) }
+
+/// Links the node `p` to the end of the current list, but before a shift of the baseline that is there.
+@inline fn Tex.add(mut t: Tex, p: u64) {
+    if !t.jp || !t.is_disp(t.cur.tail) { t.append(p); return }
+    t.set_link(t.cur.prev_node, p)
+    t.set_link(p, t.cur.tail)
+    t.cur.prev_node = p
+}
+
+/// Adds the penalty that character `c` has, if it is of kind `only`. Those for breaks before it go after the
+/// node `before` and into a penalty there.
+fn Tex.add_kinsoku(mut t: Tex, c: u64, before: u64, only: u64 = 0) needs { Io } {
+    let (kind, x) = t.kinsoku(c)
+    if x == 0 || only != 0 && kind != only { return }
+    if kind == PRE_BREAK && !t.is_char(before) && t.typ(before) == PENALTY { t.set_int(before + 1, t.int(before + 1).wrapping_add(x)); return }
+    if kind != PRE_BREAK && kind != POST_BREAK { return }
+    let p = t.new_penalty(x)
+    t.set_sub(p, KINSOKU)
+    if kind == POST_BREAK || before == t.cur.tail { t.append(p); return }
+    t.set_link(p, t.link(before))
+    t.set_link(before, p)
+}
+
+/// Whether the character `p` comes right after a Japanese one out of a box. Upstream mixes it up with that one's
+/// second word and gives it neither an italic correction nor a penalty.
+@inline fn Tex.after_unboxed(t: Tex, p: u64) -> bool { t.cur.unboxed && t.link(t.cur.last_jchr) == p }
+
+/// Appends Japanese characters, from the current one on, with what the font and the rules want between them.
+/// Gives the kind of what follows, which is not Japanese.
+fn Tex.japanese_text(mut t: Tex) -> Text needs { Io } {
+    if t.cur.tail != t.cur.head {
+        let c = t.char_at(t.cur.tail)
+        if c != 0 && !t.is_wide_at(c) && !t.after_unboxed(c) { t.add_kinsoku(t.sub(c), t.cur.tail, POST_BREAK) }
+    }
+    let vertical = t.cur.dir == TATE.to_i32()
+    let (tate, yoko) = (t.par(TBASELINESHIFT), t.par(YBASELINESHIFT))
+    let x = match t.font_dir(t.ja.last_font) {
+        TATE => if vertical { 0 } else { yoko.wrapping_sub(tate) }
+        YOKO => if vertical { tate.wrapping_sub(yoko) } else { 0 }
+        _ => if vertical { tate } else { yoko }
+    }
+    t.end_shift(x)
+    let f = t.equiv(if vertical { CUR_TFONT_LOC } else { CUR_JFONT_LOC })
+    t.ja.last_font = f
+    let kind = Text.Japanese
+    let left: u64 = 0
+    // the last character this has set
+    let last: u64 = 0
+    // whether a penalty was put before it
+    let guarded = false
+    loop {
+        let g = Glyph {}
+        if kind == .Japanese { if f != 0 { g = t.glyph(f, if is_kanji_cmd(t.cur_cmd) { t.odd_token() } else { t.kanji_token(t.cur_chr) }) } }
+        else if kind == .Latin { t.add_kinsoku(t.cur_chr, t.cur.tail, PRE_BREAK) }
+        let before = t.cur.tail
+        let right = g.kind.to_u64()
+        if f != 0 && !t.cur.no_glue && !(before == t.link(t.cur.head) && t.is_disp(before)) {
+            let p = t.kind_space(f, left, right)
+            if p != 0 { t.append(p) }
+        }
+        if f == 0 || kind != .Other { t.cur.no_glue = false }
+        if kind != .Japanese { return kind }
+        t.cur.space_factor = 1000
+        if f != 0 && !(t.cur_cmd == MODIFIER && t.join_kanji(last, guarded)) {
+            if !t.cur.disp_called { t.append_shift(0) }
+            last = t.glyph_node(g)
+            t.append(last)
+            t.cur.last_jchr = last
+            t.cur.unboxed = false
+            t.add_kinsoku(t.cur_chr, before)
+            guarded = t.is_kinsoku(t.link(before))
+        }
+        left = right
+        loop {
+            t.get_next()
+            if is_kanji_cmd(t.cur_cmd) { break }
+            if t.cur_cmd != LETTER && t.cur_cmd != OTHER_CHAR { t.x_token() }
+            if t.cur_cmd != INHIBIT_GLUE { break }
+            t.cur.no_glue = t.cur_chr == 0
+        }
+        kind = t.text_kind()
+    }
+}
+
+/// Turns the character at `p` into the one that it makes with the mark `cur_chr`, if there is one.
+/// Upstream finds a character with a penalty before it only as long as it is one that needs the penalty.
+fn Tex.join_kanji(mut t: Tex, p: u64, guarded: bool) -> bool needs { Io } {
+    if p == 0 { return false }
+    let g = t.glyph_at(p)
+    if guarded && t.kinsoku(g.chr()).0 != PRE_BREAK { return false }
+    let c = kanji.joined(g.chr().to_u32(), t.cur_chr.to_u32()).to_u64()
+    if c == 0 { return false }
+    // it keeps the size of the one it was
+    let token = t.kanji_token(c)
+    let new = if t.kind_of(g.font(), c) == g.kind.to_u64() { t.glyph(g.font(), token) } else { t.glyph(g.font(), token, g.kind.to_u64() + 1) }
+    t.mem[p].a = new.node
+    true
+}
+
+/// Finds the next character of Latin text, as `look_ahead` does for other TeXs.
+fn Tex.look_ahead_mixed(mut t: Tex, mut run: Run) -> Step needs { Io } {
+    let kind = Text.Other
+    loop {
+        t.get_next()
+        if t.cur_cmd != LETTER && t.cur_cmd != OTHER_CHAR && !is_kanji_cmd(t.cur_cmd) { t.x_token() }
+        if t.cur_cmd != INHIBIT_GLUE { kind = t.text_kind(); break }
+        t.cur.no_glue = true
+    }
+    match kind {
+        .Latin => {
+            t.note_space_factor()
+            t.cur.no_glue = false
+            run.stack = t.new_char(run.font, t.cur_chr)
+            run.right = if t.cur_chr == run.false_bchar { NON_CHAR } else { t.cur_chr }
+            .Pair
+        }
+        .Japanese => {
+            run.stack = 0
+            if run.ligature { t.pack_ligature(mut run, run.hit_right) }
+            .Leave
+        }
+        .Other => {
+            if t.cur_cmd == NO_BOUNDARY { run.bchar = NON_CHAR }
+            run.right = run.bchar
+            run.stack = 0
+            .Pair
+        }
+    }
+}
+
+/// How much of the input line from `at` to `end` has only ASCII characters.
+@overflow(wrap) fn plain_end(line: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    let most = std.num.min(end, at + 256)
+    while i + 8 <= most {
+        let w = std.bytes.load_u64_le(line, i) & 0x8080808080808080
+        if w != 0 { return i + w.trailing_zeros() / 8 }
+        i += 8
+    }
+    while i < most && line[i] < 0x80 { i += 1 }
+    i
+}
