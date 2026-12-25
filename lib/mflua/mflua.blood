@@ -1,0 +1,590 @@
+/// MFLua and MFLuaJIT: Lua host, METAFONT hooks, `mflua.MFbuiltin`, `runscript`, and CLI entry points.
+namespace mflua
+
+pub const MFLUA_VERSION: str = "1.0.1-alpha"
+pub const MFLUA_DEVELOPID: str = "80"
+pub const MFLUA_BANNER_WEB: str = "This is MFLua, Version 2.71828182-1.0.0-alpha"
+pub const MFLUAJIT_BANNER_WEB: str = "This is MFLuaJIT, Version 2.71828182-1.0.0-alpha"
+pub const MFLUA_BANNER_API: str = "This is MFLua, Version 2.71828182-1.0.1-alpha"
+
+const MFBUILTIN_BASE: u32 = 2000
+const MFBUILTIN_NAMES: str = "link info x_coord y_coord left_type right_type left_x left_y right_x right_y n_sin_cos cur_edges cur_exp mem_top cur_pen octant char_code char_ext char_wd char_ht char_dp char_ic char_dx char_dy designsize hppp vppp x_offset y_offset granularity fillin turning_check boundary_char turning_number mflua_version mflua_banner mflua_developid"
+
+const OTF_BASE: u32 = 2100
+const TRACE_BASE: u32 = 2110
+
+pub bundle HostIo = { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, host.Darwin, lua.C, lualibs.Files, luajitlibs.Libc }
+
+struct Runtime {
+    l: lua.State
+    libs: lualibs.Libs
+    jl: Option<luajitlibs.JitLibs> = .None
+    mflua_key: lua.Value = .Nil
+    hook_keys: [lua.Value; 32] = [.Nil; 32]
+    jit: bool = false
+    ready: bool = false
+}
+
+fn take_rt(state: std.sync.Shared<std.sync.Mutex<Option<Runtime>>>) -> Option<Runtime> {
+    std.sync.Shared.with_mutex<Option<Runtime>, Option<Runtime>>(state, |mut slot: Option<Runtime>| -> Option<Runtime> {
+        std.mem.replace(mut slot, .None)
+    })
+}
+
+fn put_rt(state: std.sync.Shared<std.sync.Mutex<Option<Runtime>>>, move rt: Runtime) {
+    std.sync.Shared.with_mutex<Option<Runtime>, ()>(state, |mut slot: Option<Runtime>| {
+        slot = .Some(move rt)
+    })
+}
+
+/// Live `metafont.LuaHook` implementation for `mflua` and `mfluajit`.
+pub layer MfluaHook: metafont.LuaHook needs { HostIo } {
+    let state: std.sync.Shared<std.sync.Mutex<Option<Runtime>>> = std.sync.Shared.new_mutex<Option<Runtime>>(.None)
+
+    fn begin(mut m: metafont.Meta, me: str, jit: bool) {
+        let rt = init_runtime(mut m, me, jit)
+        put_rt(state, move rt)
+    }
+
+    fn hook(mut m: metafont.Meta, id: u8, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) {
+        let rt = take_rt(state) ?? return
+        let rt = call_hook(move rt, mut m, id, a, b, c, d, e, f)
+        put_rt(state, move rt)
+    }
+
+    fn run_script(mut m: metafont.Meta, code: [u8]) -> Vec<u8> {
+        let rt = take_rt(state) ?? return []
+        let (rt, out) = eval_runscript(move rt, mut m, code)
+        put_rt(state, move rt)
+        move out
+    }
+}
+
+/// Runs `mflua` / `mflua-nowin` / `inimflua` / `virmflua`.
+pub fn run_mflua(me: str, args: Vec<str>) -> u8 needs { metafont.Io } {
+    metafont.run_configured(me, args, metafont.RunConfig {
+        lua_mode: 1
+        banner: MFLUA_BANNER_WEB
+        usage: format_usage(false)
+        version: format_version(false)
+    })
+}
+
+/// Runs `mfluajit` / `mfluajit-nowin` / `inimfluajit` / `virmfluajit`.
+pub fn run_mfluajit(me: str, args: Vec<str>) -> u8 needs { metafont.Io } {
+    metafont.run_configured(me, args, metafont.RunConfig {
+        lua_mode: 2
+        banner: MFLUAJIT_BANNER_WEB
+        usage: format_usage(true)
+        version: format_version(true)
+    })
+}
+
+fn report_error(msg: [u8]) needs { std.sys.Stdio } {
+    let out: Vec<u8> = []
+    out.push_str("\n! ")
+    out.push_bytes(msg)
+    out.push('\n')
+    std.sys.Stdio.write_err_bytes(out) catch { _ => {} }
+}
+
+fn lua_error_bytes(mut l: lua.State) -> Vec<u8> {
+    if l.text_or_number(l.error) is .Some(v) { l.text(v).to_vec() } else { [] }
+}
+
+@inline(never)
+fn init_runtime(mut m: metafont.Meta, me: str, jit: bool) -> Runtime needs { HostIo } {
+    let l = if jit { lua.State.new_jit() } else { lua.State.new() }
+    l.open_standard()
+    let libs = lualibs.Libs.new(me)
+    let jl: Option<luajitlibs.JitLibs> = if jit {
+        let j = luajitlibs.JitLibs.new(true)
+        luajitlibs.open(mut l, mut j)
+        .Some(move j)
+    } else {
+        .None
+    }
+    libs.cnf_lines = m.get_cnf_lines()
+    lualibs.name_program(mut libs, m.kpse_invoked(), m.kpse_program())
+    if !libs.kpses.is_empty() { libs.kpses[0].put("engine", if jit { "mfluajit" } else { "mflua" }) }
+    lualibs.open_kpse_only(mut l)
+    let lp = lualibs.open_lpeg(mut l)
+    l.publish("lpeg", lp)
+
+    // Register global `mflua` table and its subtables `MFbuiltin`, `otf`, `trace`.
+    let mflua_tbl = l.new_table(0, 4)
+    let mfbuiltin_tbl = l.module(MFBUILTIN_BASE, MFBUILTIN_NAMES)
+    let otf_tbl = l.module(OTF_BASE, "build dump")
+    let trace_tbl = l.module(TRACE_BASE, "trace")
+    l.set_name(mflua_tbl, "MFbuiltin", .Table(mfbuiltin_tbl))
+    l.set_name(mflua_tbl, "otf", .Table(otf_tbl))
+    l.set_name(mflua_tbl, "trace", .Table(trace_tbl))
+    l.set_name(l.globals, "mflua", .Table(mflua_tbl))
+
+    let mflua_key = l.text_value("mflua")
+    let hook_keys: [lua.Value; 32] = [.Nil; 32]
+    for hi in 0u64..32u64 {
+        let (_, field) = hook_names(hi.to_u8())
+        hook_keys[hi] = l.text_value(field)
+    }
+
+    let jit_flag = jit
+    let found = m.kpse_find_lua("mflua.lua")
+    if found is .None {
+        report_error("mflua.lua not found.")
+        return Runtime { l, libs, jl, mflua_key, hook_keys, jit: jit_flag, ready: true }
+    }
+    let path = found ?? ""
+    let file_id = l.text_id(path)
+    let loaded = l.load_file(file_id, lua.NO_TEXT) catch { lua.Raise { } => {
+        report_error(lua_error_bytes(mut l))
+        return Runtime { l, libs, jl, mflua_key, hook_keys, jit: jit_flag, ready: true }
+    } }
+    let slot = l.push_call(loaded, [])
+    let ok = l.call_protected(slot, 0, 0, .Nil) { mut l, id, c => dispatch(mut l, mut libs, mut jl, mut m, jit_flag, id, c) }
+    l.flush_all()
+    if !ok {
+        report_error(lua_error_bytes(mut l))
+        return Runtime { l, libs, jl, mflua_key, hook_keys, jit: jit_flag, ready: true }
+    }
+    invoke_mflua_field(mut l, mut libs, mut jl, mut m, jit_flag, mflua_key, hook_keys[0], 0, [], 0)
+    Runtime { l, libs, jl, mflua_key, hook_keys, jit: jit_flag, ready: true }
+}
+
+const HOOK_ARGC: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 3, 4, 2, 2, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 6, 6, 2, 2
+]
+
+@cold
+fn hook_names(id: u8) -> (str, str) {
+    match id {
+        0 => ("mfluabeginprogram", "begin_program")
+        1 => ("mfluaendprogram", "end_program")
+        2 => ("mfluaPREstartofMF", "PRE_start_of_MF")
+        3 => ("mfluaPREmaincontrol", "PRE_main_control")
+        4 => ("mfluaPOSTmaincontrol", "POST_main_control")
+        5 => ("mfluainitialize", "mflua_initialize")
+        6 => ("mfluaPOSTfinalcleanup", "POST_final_cleanup")
+        7 => ("mfluaprintpath", "printpath")
+        8 => ("mfluaprintedges", "printedges")
+        9 => ("mfluaPREoffsetprep", "PRE_offset_prep")
+        10 => ("mfluaPOSToffsetprep", "POST_offset_prep")
+        11 => ("mfluaPREmakespecrhs", "PRE_make_spec_rhs")
+        12 => ("mfluaPOSTmakespecrhs", "POST_make_spec_rhs")
+        13 => ("mfluaPREmakespeclhs", "PRE_make_spec_lhs")
+        14 => ("mfluaPOSTmakespeclhs", "POST_make_spec_lhs")
+        15 => ("mfluaPREfillenveloperhs", "PRE_fill_envelope_rhs")
+        16 => ("mfluaPOSTfillenveloperhs", "POST_fill_envelope_rhs")
+        17 => ("mfluaPREfillenvelopelhs", "PRE_fill_envelope_lhs")
+        18 => ("mfluaPOSTfillenvelopelhs", "POST_fill_envelope_lhs")
+        19 => ("mfluaPREfillspecrhs", "PRE_fill_spec_rhs")
+        20 => ("mfluaPOSTfillspecrhs", "POST_fill_spec_rhs")
+        21 => ("mfluaPREfillspeclhs", "PRE_fill_spec_lhs")
+        22 => ("mfluaPOSTfillspeclhs", "POST_fill_spec_lhs")
+        23 => ("mfluaPREmovetoedges", "PRE_move_to_edges")
+        24 => ("mfluaPOSTmovetoedges", "POST_move_to_edges")
+        25 => ("mfluaPREmakechoices", "PRE_make_choices")
+        26 => ("mfluaPOSTmakechoices", "POST_make_choices")
+        27 => ("mfluaprintretrogradeline", "print_retrograde_line")
+        28 => ("mfluaPREmakeellipse", "PRE_make_ellipse")
+        29 => ("mfluaPOSTmakeellipse", "POST_make_ellipse")
+        30 => ("mfluaprinttransitionlinefrom", "print_transition_line_from")
+        _ => ("mfluaprinttransitionlineto", "print_transition_line_to")
+    }
+}
+
+fn call_hook(move rt: Runtime, mut m: metafont.Meta, id: u8, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> Runtime needs { HostIo } {
+    let idx: u64 = if id < 32 { id.to_u64() } else { 31 }
+    let argc = HOOK_ARGC[idx].to_u64()
+    let nret: i32 = if id == 28 || id == 29 { 1 } else { 0 }
+    let Runtime { l, libs, jl, mflua_key, hook_keys, jit, ready } = move rt
+    if argc == 0 {
+        invoke_mflua_field(mut l, mut libs, mut jl, mut m, jit, mflua_key, hook_keys[idx], id, [], nret)
+    } else if argc == 1 {
+        let a1: [lua.Value; 1] = [.Float(a.to_f64())]
+        invoke_mflua_field(mut l, mut libs, mut jl, mut m, jit, mflua_key, hook_keys[idx], id, a1, nret)
+    } else if argc == 2 {
+        let a2: [lua.Value; 2] = [.Float(a.to_f64()), .Float(b.to_f64())]
+        invoke_mflua_field(mut l, mut libs, mut jl, mut m, jit, mflua_key, hook_keys[idx], id, a2, nret)
+    } else {
+        let all: [lua.Value; 6] = [
+            .Float(a.to_f64()), .Float(b.to_f64()), .Float(c.to_f64()),
+            .Float(d.to_f64()), .Float(e.to_f64()), .Float(f.to_f64()),
+        ]
+        invoke_mflua_field(mut l, mut libs, mut jl, mut m, jit, mflua_key, hook_keys[idx], id, all[..argc], nret)
+    }
+    Runtime { l: move l, libs: move libs, jl: move jl, mflua_key, hook_keys, jit, ready }
+}
+
+@cold
+fn report_missing_mflua(id: u8) needs { std.sys.Stdio } {
+    let (cname, _) = hook_names(id)
+    report_error("$cname:global table mflua not found")
+}
+
+@cold
+fn report_hook_error(mut l: lua.State, id: u8) needs { std.sys.Stdio } {
+    let (_, field) = hook_names(id)
+    let msg: Vec<u8> = []
+    msg.push_str("error in $field:")
+    msg.push_bytes(lua_error_bytes(mut l))
+    report_error(msg)
+}
+
+fn invoke_mflua_field(mut l: lua.State, mut libs: lualibs.Libs, mut jl: Option<luajitlibs.JitLibs>, mut m: metafont.Meta, jit: bool, mflua_key: lua.Value, field_key: lua.Value, id: u8, args: [lua.Value], nret: i32) needs { HostIo } {
+    m.flush_term()
+    let g = l.raw_get(l.globals, mflua_key)
+    let .Table(tbl) = g else {
+        report_missing_mflua(id)
+        return
+    }
+    let func = l.raw_get(tbl, field_key)
+    let slot = l.push_call(func, args)
+    let ok = l.call_protected(slot, args.len, nret, .Nil) { mut l, cid, c => dispatch(mut l, mut libs, mut jl, mut m, jit, cid, c) }
+    l.flush_all()
+    if !ok {
+        report_hook_error(mut l, id)
+    }
+}
+
+fn eval_runscript(move rt: Runtime, mut m: metafont.Meta, code: [u8]) -> (Runtime, Vec<u8>) needs { HostIo } {
+    m.flush_term()
+    let Runtime { l, libs, jl, mflua_key, hook_keys, jit, ready } = move rt
+    let name = l.text_id(code)
+    let loaded = l.load_text(code.to_vec(), name, lua.NO_TEXT) catch { lua.Raise { } => {
+        report_error(lua_error_bytes(mut l))
+        return (Runtime { l: move l, libs: move libs, jl: move jl, mflua_key, hook_keys, jit, ready }, [])
+    } }
+    let slot = l.push_call(loaded, [])
+    let ok = l.call_protected(slot, 0, 1, .Nil) { mut l, id, c => dispatch(mut l, mut libs, mut jl, mut m, jit, id, c) }
+    l.flush_all()
+    let out: Vec<u8> = if !ok {
+        report_error(lua_error_bytes(mut l))
+        []
+    } else if l.text_or_number(l.at(slot)) is .Some(v) {
+        l.text(v).to_vec()
+    } else {
+        []
+    }
+    (Runtime { l: move l, libs: move libs, jl: move jl, mflua_key, hook_keys, jit, ready }, move out)
+}
+
+/// Dispatches native Lua functions for `mflua.MFbuiltin`, `kpse`, `lpeg`, `luajitlibs`, `mflua.otf`, and `mflua.trace`.
+@inline(never)
+fn dispatch(mut l: lua.State, mut libs: lualibs.Libs, mut jl: Option<luajitlibs.JitLibs>, mut m: metafont.Meta, jit: bool, id: u32, c: lua.Call) -> u64 needs { HostIo } {
+    if id >= MFBUILTIN_BASE && id < MFBUILTIN_BASE + 37 {
+        return mfbuiltin(mut l, m, id - MFBUILTIN_BASE, c)
+    }
+    if id >= lualibs.KPSE_FIRST && id < lualibs.KPSE_LAST {
+        return lualibs.run_kpse(mut l, mut libs, id, c)
+    }
+    if id >= lualibs.LPEG_FIRST && id < lualibs.LPEG_LAST {
+        return run_lpeg_call(mut l, mut libs, mut jl, mut m, jit, id, c)
+    }
+    if id >= luajitlibs.BASE && id < luajitlibs.CALLING {
+        if std.mem.replace(mut jl, .None) is .Some(j) {
+            let n = luajitlibs.run(mut l, mut j, id, c)
+            jl = .Some(move j)
+            return n
+        }
+        return 0
+    }
+    if id >= luajitlibs.CALLING && id < luajitlibs.END {
+        return run_jit_calling(mut l, mut libs, mut jl, mut m, jit, id, c)
+    }
+    if id >= OTF_BASE && id < OTF_BASE + 2 {
+        return otf_call(mut l, id - OTF_BASE, c)
+    }
+    if id == TRACE_BASE {
+        return trace_call(mut l, c)
+    }
+    0
+}
+
+fn run_lpeg_call(mut l: lua.State, mut libs: lualibs.Libs, mut jl: Option<luajitlibs.JitLibs>, mut m: metafont.Meta, jit: bool, id: u32, c: lua.Call) -> u64 needs { HostIo } {
+    lualibs.run_lpeg(mut l, id, c) { mut l, id, c => dispatch(mut l, mut libs, mut jl, mut m, jit, id, c) }
+}
+
+@inline(never)
+fn run_jit_calling(mut l: lua.State, mut libs: lualibs.Libs, mut jl: Option<luajitlibs.JitLibs>, mut m: metafont.Meta, jit: bool, id: u32, c: lua.Call) -> u64 needs { HostIo } {
+    let act = if std.mem.replace(mut jl, .None) is .Some(j) {
+        let a = luajitlibs.step_calling(mut l, mut j, id, c)
+        jl = .Some(move j)
+        move a
+    } else {
+        return 0
+    }
+    match act {
+        .Done(n) => n
+        .Invoke { func, args, want } => luajitlibs.finish_invoke(mut l, c, func, args, want) { mut l, id, c => dispatch(mut l, mut libs, mut jl, mut m, jit, id, c) }
+        .GetIndex { tab, key } => luajitlibs.finish_get(mut l, c, tab, key) { mut l, id, c => dispatch(mut l, mut libs, mut jl, mut m, jit, id, c) }
+        .BufPutf { buf_idx, func, args } => {
+            let res = luajitlibs.eval_putf(mut l, func, args) { mut l, id, c => dispatch(mut l, mut libs, mut jl, mut m, jit, id, c) }
+            if std.mem.replace(mut jl, .None) is .Some(j) {
+                let n = luajitlibs.finish_putf(mut l, mut j, c, buf_idx, res)
+                jl = .Some(move j)
+                n
+            } else { 0 }
+        }
+        .GcBoth { first, second, obj } => luajitlibs.finish_gc_both(mut l, first, second, obj) { mut l, id, c => dispatch(mut l, mut libs, mut jl, mut m, jit, id, c) }
+    }
+}
+
+@inline(always)
+fn arg_u64(l: lua.State, c: lua.Call) -> u64 {
+    match l.arg(c, 1) {
+        .Float(x) => x.to_i64().to_u64()
+        .Int(n) => n.to_u64()
+        v => (l.to_float(v) ?? 0.0).to_i64().to_u64()
+    }
+}
+
+fn mfbuiltin(mut l: lua.State, m: metafont.Meta, idx: u32, c: lua.Call) -> u64 {
+    if idx < 10 {
+        let p = arg_u64(l, c)
+        let v: f64 = match idx {
+            0 => m.mem_link(p).to_f64()
+            1 => m.mem_info(p).to_f64()
+            2 => m.mem_at(p + 1).to_f64()
+            3 => m.mem_at(p + 2).to_f64()
+            4 => m.mem_left_type(p).to_f64()
+            5 => m.mem_right_type(p).to_f64()
+            6 => m.mem_at(p + 3).to_f64()
+            7 => m.mem_at(p + 4).to_f64()
+            8 => m.mem_at(p + 5).to_f64()
+            _ => m.mem_at(p + 6).to_f64()
+        }
+        return l.give(c, .Float(v))
+    }
+    let v: f64 = match idx {
+        10 => {
+            let a = (l.to_float(l.arg(c, 1)) ?? 0.0).to_i64()
+            let _ = metafont.cos_sin(a)
+            return 0
+        }
+        11 => m.get_cur_edges().to_f64()
+        12 => m.get_cur_exp().to_f64()
+        13 => m.get_mem_top().to_f64()
+        14 => m.get_cur_pen().to_f64()
+        15 => m.get_octant().to_f64()
+        16 => (metafont.round_unscaled_val(m.get_internal(18)) % 256).to_f64()
+        17 => metafont.round_unscaled_val(m.get_internal(19)).to_f64()
+        18 => m.get_internal(20).to_f64()
+        19 => m.get_internal(21).to_f64()
+        20 => m.get_internal(22).to_f64()
+        21 => m.get_internal(23).to_f64()
+        22 => m.get_internal(24).to_f64()
+        23 => m.get_internal(25).to_f64()
+        24 => m.get_internal(26).to_f64()
+        25 => m.get_internal(27).to_f64()
+        26 => m.get_internal(28).to_f64()
+        27 => m.get_internal(29).to_f64()
+        28 => m.get_internal(30).to_f64()
+        29 => m.get_internal(37).to_f64()
+        30 => m.get_internal(38).to_f64()
+        31 => m.get_internal(39).to_f64()
+        32 => m.get_internal(41).to_f64()
+        33 => m.get_turning_number().to_f64()
+        34 => { return l.give_text(c, MFLUA_VERSION) }
+        35 => { return l.give_text(c, MFLUA_BANNER_API) }
+        _ => { return l.give_text(c, MFLUA_DEVELOPID) }
+    }
+    l.give(c, .Float(v))
+}
+
+@inline(never)
+fn otf_call(mut l: lua.State, which: u32, c: lua.Call) -> u64 needs { HostIo } {
+    l.flush_all()
+    let is_dump = which == 1
+    let top_val: lua.Value = if c.count > 0 { l.arg(c, c.count) } else { .Nil }
+    let .Table(tbl) = top_val else {
+        if is_dump {
+            std.sys.Stdio.eprintln("! dump: expected a table")
+        } else {
+            std.sys.Stdio.eprintln("! build: expected a table")
+        }
+        return 0
+    }
+    let n = l.items(tbl)
+    if n == 0 { return 0 }
+    let args: Vec<str> = [if is_dump { "/dump" } else { "/build" }]
+    let j: u64 = 1
+    while j <= n {
+        let v = l.item(tbl, j.to_i64())
+        if l.text_or_number(v) is .Some(tid) {
+            args.push(otfcc.bytes_to_str(l.text(tid)))
+        } else {
+            args.push("")
+        }
+        j += 1
+    }
+    if is_dump {
+        let _ = otfcc.dump(args, std.sys.Stdio.is_tty(1i32))
+    } else {
+        let _ = otfcc.build(args)
+    }
+    0
+}
+
+@inline(never)
+fn trace_call(mut l: lua.State, c: lua.Call) -> u64 needs { HostIo } {
+    trace_impl(mut l, c) catch { lua.Raise { } => lua.RAISED }
+}
+
+fn push_pt(mut l: lua.State, tbl: u32, mut j: i64, x: f64, y: f64) {
+    l.set_item(tbl, j, .Float(x))
+    j += 1
+    l.set_item(tbl, j, .Float(y))
+    j += 1
+}
+
+fn trace_impl(mut l: lua.State, c: lua.Call) -> u64 needs { HostIo } fails { lua.Raise } {
+    let rv = l.check_text(c, 1)?
+    let w = l.check_int(c, 2)?
+    let h = l.check_int(c, 3)?
+    let rlen = l.text(rv).len
+    let stride = if w % 8 == 0 { w / 8 } else { w / 8 + 1 }
+    let expected = stride * h
+    if expected < 0 || expected.to_u64() != rlen {
+        std.sys.Stdio.eprintln("! raster dimension is wrong")
+        return 0
+    }
+    let xoffs = 0.0
+    let yoffs = 0.0
+    let param = potrace.Param {}
+    let has_params = false
+    if l.arg(c, 4) is .Table(t) {
+        if l.to_float(l.get_name(t, "xoffs")) is .Some(v) { xoffs = v }
+        if l.to_float(l.get_name(t, "yoffs")) is .Some(v) { yoffs = v }
+        if l.get_name(t, "potrace_params") is .Table(pt) {
+            has_params = true
+            if l.to_float(l.get_name(pt, "turdsize")) is .Some(v) { param.turdsize = v.to_i32() }
+            if l.to_float(l.get_name(pt, "alphamax")) is .Some(v) { param.alphamax = v }
+            if l.to_float(l.get_name(pt, "opticurve")) is .Some(v) { param.opticurve = v.to_i32() }
+            if l.to_float(l.get_name(pt, "opttolerance")) is .Some(v) { param.opttolerance = v }
+            if l.to_float(l.get_name(pt, "turnpolicy")) is .Some(v) {
+                match v.to_i32() {
+                    1 => param.turnpolicy = potrace.TURNPOLICY_BLACK
+                    2 => param.turnpolicy = potrace.TURNPOLICY_WHITE
+                    3 => param.turnpolicy = potrace.TURNPOLICY_LEFT
+                    4 => param.turnpolicy = potrace.TURNPOLICY_RIGHT
+                    5 => param.turnpolicy = potrace.TURNPOLICY_MINORITY
+                    6 => param.turnpolicy = potrace.TURNPOLICY_MAJORITY
+                    7 => param.turnpolicy = potrace.TURNPOLICY_RANDOM
+                    _ => ()
+                }
+            }
+        }
+    }
+    if !has_params {
+        l.flush_all()
+        std.sys.Stdio.write_out("opt_param.potrace_param == NULL\n") catch { _ => {} }
+        param.turdsize = 0
+    }
+    let bm = potrace.Bitmap.from_raster(l.text(rv), w, h)
+    let paths = potrace.trace(param, bm)
+    let main_tbl = l.new_table(paths.len(), 0)
+    for pi in 0..paths.len() {
+        let n = paths[pi].curve.len()
+        let cyc = l.new_table(n * 8 + 1, 0)
+        let j: i64 = 1
+        if n > 0 {
+            let px = paths[pi].curve[n - 1].c[2].x + xoffs
+            let py = paths[pi].curve[n - 1].c[2].y + yoffs
+            for i in 0..n {
+                push_pt(mut l, cyc, mut j, px, py)
+                let seg = paths[pi].curve[i]
+                if seg.tag == potrace.TAG_CORNER {
+                    let c2x = seg.c[1].x + xoffs
+                    let c2y = seg.c[1].y + yoffs
+                    push_pt(mut l, cyc, mut j, px, py)
+                    push_pt(mut l, cyc, mut j, c2x, c2y)
+                    push_pt(mut l, cyc, mut j, c2x, c2y)
+                    push_pt(mut l, cyc, mut j, c2x, c2y)
+                    push_pt(mut l, cyc, mut j, c2x, c2y)
+                    let qx = seg.c[2].x + xoffs
+                    let qy = seg.c[2].y + yoffs
+                    push_pt(mut l, cyc, mut j, qx, qy)
+                    push_pt(mut l, cyc, mut j, qx, qy)
+                    px = qx
+                    py = qy
+                } else {
+                    let qx = seg.c[2].x + xoffs
+                    let qy = seg.c[2].y + yoffs
+                    push_pt(mut l, cyc, mut j, seg.c[0].x + xoffs, seg.c[0].y + yoffs)
+                    push_pt(mut l, cyc, mut j, seg.c[1].x + xoffs, seg.c[1].y + yoffs)
+                    push_pt(mut l, cyc, mut j, qx, qy)
+                    px = qx
+                    py = qy
+                }
+            }
+        }
+        let marker = if pi + 1 == paths.len() || paths[pi + 1].sign == '+' { "+" } else { "-" }
+        let mv = l.text_value(marker)
+        l.set_item(cyc, j, mv)
+        l.set_item(main_tbl, (pi + 1).to_i64(), .Table(cyc))
+    }
+    l.give(c, .Table(main_tbl))
+}
+
+fn format_version(jit: bool) -> str {
+    let title = if jit { "MFLuaJIT" } else { "MFLua" }
+    "$title 2.71828182-1.0.1-alpha (TeX Live 2026)
+kpathsea version 6.4.2
+Copyright 2026 L. Scarso.
+There is NO warranty.  Redistribution of this software is
+covered by the terms of both the $title copyright and
+the Lesser GNU General Public License.
+For more information about these matters, see the file
+named COPYING and the $title source.
+Primary author of $title: L. Scarso.
+"
+}
+
+fn format_usage(jit: bool) -> str {
+    let cmd = if jit { "mfluajit" } else { "mflua" }
+    let title = if jit { "MFLuaJIT" } else { "MFLua" }
+    "Usage: $cmd [OPTION]... [MFNAME[.mf]] [COMMANDS]
+   or: $cmd [OPTION]... \\FIRST-LINE
+   or: $cmd [OPTION]... &BASE ARGS
+  Run $title on MFNAME, usually creating MFNAME.tfm and MFNAME.NNNNgf,
+  where NNNN is the resolution of the specified mode (2602 by default).
+  Any following COMMANDS are processed as Metafont input,
+  after MFNAME is read.
+  If the first line of MFNAME is %&BASE, and BASE is an existing .base file,
+  use it.  Else use `NAME.base', where NAME is the program invocation name,
+  most commonly `mf'.
+
+  Alternatively, if the first non-option argument begins with a backslash,
+  interpret all non-option arguments as a line of Metafont input.
+
+  Alternatively, if the first non-option argument begins with a &, the
+  next word is taken as the BASE to read, overriding all else. Any
+  remaining arguments are processed as above.
+
+  If no arguments or options are specified, prompt for input.
+
+-base=BASENAME          use BASENAME instead of program name or a %& line
+[-no]-file-line-error   disable/enable file:line:error style messages
+-halt-on-error          stop processing at the first error
+-ini                    be inimf, for dumping bases; this is implicitly
+                          true if the program name is `inimf'
+-interaction=STRING     set interaction mode (STRING=batchmode/nonstopmode/
+                          scrollmode/errorstopmode)
+-jobname=STRING         set the job name to STRING
+-kpathsea-debug=NUMBER  set path searching debugging flags according to
+                          the bits of NUMBER
+[-no]-mktex=FMT         disable/enable mktexFMT generation (FMT=mflua)
+-output-directory=DIR   use existing DIR as the directory to write files in
+[-no]-parse-first-line  disable/enable parsing of first line of input file
+-progname=STRING        set program (and base) name to STRING
+-recorder               enable filename recorder
+-translate-file=TCXNAME use the TCX file TCXNAME
+-8bit                   make all characters printable by default
+-help                   display this help and exit
+-version                output version information and exit
+
+Email bug reports to luigi.scarso@gmail.com.
+"
+}

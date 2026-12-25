@@ -34,7 +34,7 @@ NAMES = {
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
     'lua': 'texlua texluac'.split(),
-    'luajit': 'texluajit texluajitc'.split(),
+    'luajit': '''texluajit texluajitc mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit'''.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex'''.split(),
 }

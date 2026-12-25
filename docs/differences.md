@@ -28,7 +28,9 @@ these groups.
 | `dvilj*` | Characters above 255 index past the end of a font's table; missing Japanese fonts print uninitialised memory. |
 | `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
 | `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. With `-numbersystem=interval`, `uniformdeviate` gives back something that was never computed. For troff, calls the macro for lines `D` though it defines `_D`, takes the absolute value where it means to round down (so arcs with negative angles come out wrong), and crashes on characters made by a macro of `charlib`. In PNG files, a flat pen, a singular text matrix or an invalid dash pattern drops everything drawn after it, and text in a font that cannot be read leaves its transformation in force. |
-| `mf` | `-file-line-error` prints a NUL for the name of the terminal. |
+| `mf` | `-file-line-error` prints a NUL for the name of the terminal. The release's `mf-nowin` crashes when a trap test shows the screen before there is a log. |
+| `mf` with a window | Draws rectangles one pixel too wide, and shows nothing new after the window was covered. Ours paints exactly the pixels asked for and draws them again. |
+| `mflua`, `mfluajit` | Their font builder (`otfcc`) crashes in half of the OpenType fonts of TeX Live, as it turns negative numbers into unsigned ones; reads freed memory for the message about bad JSON and past the end of a number it prints; and forgets the place in the command line. |
 | `dvipng`, `dvigif` | Crash with a bus error in some runs with raw PostScript specials, always with `--gamma -1`, and crash or hang on damaged files. |
 | `dvisvgm` | Crashes on some damaged files; `dvisvgm:bbox` with some arguments never ends. |
 | `dvips` | A message about a missing figure cuts its name off after 500 characters. |
@@ -97,13 +99,13 @@ There is no release binary; the reference is a native build. HINT files are equa
 ## Not there yet
 
 - `mpost`: in PNG files, a line cut by a clip path with corners may differ in a single pixel (seen in 1 of about 1,000 figures).
-- `mf`: the window that shows characters on the screen (`mf-nowin` is complete).
+- `mf`, `mflua`: the X11 window was tested against a server made for the tests, not a real one. `XDM-AUTHORIZATION-1` is absent.
+- `mflua`, `mfluajit`: `otfcc` does not share subroutines (`-O2`, `-O3`), so its CFF fonts are larger.
 - `xetex`: Graphite fonts, Type 1 fonts loaded as native ones (`\font\x="[x.pfb]"`), fonts in `.dfont` files, symbol fonts without a Unicode table.
-- `dvipng`: the text that `-d` prints, OpenType and TrueType fonts.
-- `dvisvgm`: variable fonts are drawn in their default shape, and fonts in WOFF files are not read.
+- `dvipng`: `-d` with 1024 and more, which traces file searches, and the FreeType version with `-d 32`.
 - `xdvipdfmx`: `--kpathsea-debug` does nothing.
 - `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
-  LuaTeX engine. `collectgarbage("step")` always finishes a cycle, and count and line hooks may run a few times more or less.
+  LuaTeX engine. `collectgarbage("step")` does nothing until a whole collection is due, and count and line hooks may run a few times more or less.
 - `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
   to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 4 to 27 times as long.
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
