@@ -10,6 +10,8 @@ these groups.
 - Fixed limits of the C programs are not copied where they only end the program (`ps2pk` runs out of memory on
   `qtmbi.pfb`). A document that needs more than
   the release's 5,000,000 words of memory may go through.
+- LuaJIT's nested calls end with "stack overflow" at other depths: 6500 for metamethods and `pcall`, 3000 for functions that C code
+  calls, such as `tex.runtoks`, `table.sort` or an ffi callback (LuaJIT: 5000 to 13,000).
 - METAFONT's `%CAPSULE1234` has the address of a value in it; the number may be another one.
 
 ## Undefined behaviour in the originals
