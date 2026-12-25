@@ -1,0 +1,350 @@
+/// Virtual fonts: characters made of others, read from VF files or made by letter spacing, and putting them out.
+namespace luacore
+
+/// A step in drawing a character of a virtual font.
+@derive(Copy) enum Step {
+    Font(u32)
+    Char(u32)
+    Push
+    Pop
+    /// Moves and rules are in units of the font's size, as in a TFM file.
+    Right(i32)
+    Down(i32)
+    Rule { height: i32, width: i32 }
+    /// A special, in the font's `text`.
+    Special(Span)
+}
+
+/// How many bytes the original has for a step.
+fn Step.size(s: Step) -> i64 {
+    match s { .Push | .Pop => 1, .Rule { .. } => 9, .Special(x) => 5 + x.len.to_i64(), _ => 5 }
+}
+
+/// How deep in characters of virtual fonts we are, and how many places are remembered.
+@derive(Copy) struct Within { fonts: i64 = 0, places: i64 = 0 }
+
+const VF_STACK: u64 = 100
+const PACKET_STACK: i64 = 100
+const PACKET_DEPTH: i64 = 100
+
+/// Why a VF file is no good.
+enum VfTrouble { Ended, Full, Wrong(str) }
+
+struct VfReader { bytes: Vec<u8>, at: u64 = 0 }
+
+@inline fn VfReader.byte(mut r: VfReader) -> u32 fails { VfTrouble } {
+    if r.at >= r.bytes.len() { fail VfTrouble.Ended }
+    r.at += 1
+    r.bytes[r.at - 1].to_u32()
+}
+
+/// A number of `n` bytes.
+@overflow(wrap) fn VfReader.number(mut r: VfReader, n: u32) -> u32 fails { VfTrouble } {
+    let v = 0u32
+    for _ in 0..n { v = v * 256 + r.byte()? }
+    v
+}
+
+/// The same with a sign.
+@overflow(wrap) fn VfReader.signed(mut r: VfReader, n: u32) -> i32 fails { VfTrouble } {
+    let first = r.byte()?
+    let v = if first > 127 { first - 256 } else { first }
+    for _ in 1..n { v = v * 256 + r.byte()? }
+    v.to_i32()
+}
+
+fn VfReader.text(mut r: VfReader, n: u64) -> Vec<u8> fails { VfTrouble } {
+    if n > r.bytes.len() - r.at { fail VfTrouble.Ended }
+    r.at += n
+    r.bytes[r.at - n..r.at].to_vec()
+}
+
+/// The fonts of a VF file: the number of each in the file and here.
+struct LocalFonts { list: Vec<(u32, u32)> = [], as_is: bool = false }
+
+/// The font that a packet starts with has no number.
+fn LocalFonts.find(l: LocalFonts, n: Option<u32>) -> u32 fails { VfTrouble } {
+    if l.as_is { return (n ?? 0) + 1 }
+    let n = n ?? { if l.list.is_empty() { fail VfTrouble.Wrong("undefined local font") }; return l.list[0].1 }
+    for x in l.list { if x.0 == n { return x.1 } }
+    fail VfTrouble.Wrong("undefined local font")
+}
+
+/// Reads what a character does. Specials go to `text`.
+@overflow(wrap) fn VfReader.packet(mut r: VfReader, size: u32, fonts: LocalFonts, mut steps: Vec<Step>, mut text: Vec<u8>) fails { VfTrouble } {
+    let left = size
+    let has_font = false
+    let moves: [i32; 4] = [0; 4]
+    let stack: Vec<[i32; 4]> = []
+    while left > 0 {
+        let c = r.byte()?
+        left -= 1
+        // set and put
+        if c < 132 || c >= 133 && c <= 136 {
+            if !has_font { has_font = true; steps.push(.Font(fonts.find(.None)?)) }
+            let n = if c < 128 { 0u32 } else if c < 132 { c - 127 } else { c - 132 }
+            let k = if n == 0 { c } else { r.number(n)? }
+            left -= n
+            if c < 132 { steps.push(.Char(k)) } else { for s in [Step.Push, Step.Char(k), Step.Pop] { steps.push(s) } }
+        } else if c == 132 || c == 137 {
+            let height = r.signed(4)?
+            let width = r.signed(4)?
+            left -= 8
+            let rule = Step.Rule { height, width }
+            if c == 132 { steps.push(rule) } else { for s in [Step.Push, rule, Step.Pop] { steps.push(s) } }
+        } else if c == 138 { continue } else if c == 141 {
+            if stack.len() == VF_STACK { fail VfTrouble.Full }
+            stack.push(moves)
+            steps.push(.Push)
+        } else if c == 142 {
+            moves = stack.try_pop() ?? fail VfTrouble.Wrong("more POPs than PUSHs in character")
+            steps.push(.Pop)
+        } else if c >= 143 && c <= 146 { steps.push(.Right(r.signed(c - 142)?)); left -= c - 142 }
+        else if c >= 157 && c <= 160 { steps.push(.Down(r.signed(c - 156)?)); left -= c - 156 }
+        else if c >= 147 && c <= 170 {
+            // w, x, y and z, which remember their last move
+            let (which, n): (u64, u32) = if c <= 151 { (0, c - 147) } else if c <= 156 { (1, c - 152) } else if c <= 165 { (2, c - 161) } else { (3, c - 166) }
+            if n > 0 { moves[which] = r.signed(n)?; left -= n }
+            steps.push(if which < 2 { Step.Right(moves[which]) } else { Step.Down(moves[which]) })
+        } else if c >= 171 && c <= 238 {
+            has_font = true
+            let n = if c < 235 { c - 171 } else { left -= c - 234; r.number(c - 234)? }
+            steps.push(.Font(fonts.find(.Some(n))?))
+        } else if c >= 239 && c <= 242 {
+            let n = r.number(c - 238)?
+            left -= c - 238
+            if n == 0 || n > 0x7FFFFFFF { fail VfTrouble.Wrong("special of negative length") }
+            left -= n
+            let s = r.text(n.to_u64())?
+            steps.push(.Special(Span { at: text.len().to_u32(), len: n }))
+            text.push_bytes(s)
+        } else { fail VfTrouble.Wrong("improver DVI command") }
+    }
+    if !stack.is_empty() { fail VfTrouble.Wrong("more PUSHs than POPs in character packet") }
+}
+
+/// A number of a font file for a font of size `s.z`.
+@inline @overflow(wrap) fn Scaler.of(s: Scaler, v: i32) -> Option<i32> {
+    let u = v.to_u32()
+    let (a, b, c, d) = (u >> 24, (u >> 16 & 255).to_i32(), (u >> 8 & 255).to_i32(), (u & 255).to_i32())
+    if s.beta == 0 { return .None }
+    let r = (((d * s.z >> 8) + c * s.z >> 8) + b * s.z) / s.beta
+    if a == 0 { .Some(r) } else if a == 255 { .Some(r - s.alpha) } else { .None }
+}
+
+fn Tex.vf_scaled(mut t: Tex, s: Scaler, v: i32) -> i32 needs { Io } { s.of(v) ?? { t.stop_with("vf", "vf scaling"); 0 } }
+
+/// The VF file of a font, if there is one.
+fn Tex.vf_bytes(mut t: Tex, name: [u8]) -> Option<Vec<u8>> needs { Io } {
+    let found: Option<Vec<u8>> = .None
+    if t.callback(FIND_VF_FILE) > 0 { found = t.ask_for_file(FIND_VF_FILE, name) } else {
+        found = t.find_file(name, .Ovf, false)
+        if found is .None { found = t.find_file(name, .Vf, false) }
+    }
+    let path = found ?? return .None
+    if path.is_empty() { return .None }
+    if t.callback(READ_VF_FILE) > 0 { return t.ask_for_bytes(READ_VF_FILE, path) }
+    let kind: kpath.Format = if t.find_file(path, .Ovf, false) is .Some(_) { .Ovf } else { .Vf }
+    t.read_binary(path, kind)
+}
+
+/// Makes font `f` a virtual one if it has a VF file.
+fn Tex.read_virtual_font(mut t: Tex, f: u64) needs { Io } {
+    if t.fonts[f].kind != UNKNOWN_FONT { return }
+    t.fonts[f].kind = REAL_FONT
+    let name = t.fonts[f].name.clone()
+    let bytes = t.vf_bytes(name) ?? return
+    t.fonts[f].kind = VIRTUAL_FONT
+    let r = VfReader { bytes: move bytes }
+    t.read_vf(f, mut r) catch {
+        VfTrouble.Ended => t.stop_with("virtual font", "unexpected eof")
+        VfTrouble.Full => t.overflow("virtual font stack size", VF_STACK.to_i64())
+        VfTrouble.Wrong(what) => {
+            t.fresh_line()
+            t.warn("virtual font", "file '${str.from_utf8_lossy(name)}', $what, font will be ignored")
+            t.print_ln()
+        }
+    }
+}
+
+/// Says that something in the VF file of font `f` is not as it should be.
+fn Tex.note_mismatch(mut t: Tex, what: str, f: u64, end: str) needs { Io } {
+    t.fresh_line()
+    t.say(what)
+    t.say(" mismatch in font ")
+    let name = t.fonts[f].name.clone()
+    t.say(name)
+    t.say(end)
+}
+
+fn Tex.read_vf(mut t: Tex, f: u64, mut r: VfReader) needs { Io } fails { VfTrouble } {
+    if r.byte()? != 247 { fail VfTrouble.Wrong("PRE command expected") }
+    if r.byte()? != 202 { fail VfTrouble.Wrong("wrong id byte") }
+    let n = r.byte()?
+    let _ = r.text(n.to_u64())?
+    let sum = r.number(4)?
+    if sum != 0 && t.fonts[f].checksum != 0 && sum != t.fonts[f].checksum { t.note_mismatch("checksum", f, ".vf ignored ") }
+    if r.signed(4)? / 16 != t.fonts[f].design_size { t.note_mismatch("design size", f, ".vf ignored") }
+    let locals = LocalFonts {}
+    let c = r.byte()?
+    while c >= 243 && c <= 246 {
+        let n = r.number(c - 242)?
+        locals.list.push((n, t.read_local_font(f, mut r)?.to_u32()))
+        c = r.byte()?
+    }
+    let scaler = Scaler.of_size(t.fonts[f].size)
+    while c <= 242 {
+        let (size, code) = if c == 242 { (r.number(4)?, r.number(4)?) } else { (c, r.byte()?) }
+        let k = if t.fonts[f].covers(code.to_u64()) { t.fonts[f].place(code.to_u64()) } else { 0 }
+        if k == 0 { fail VfTrouble.Wrong("invalid character code") }
+        let raw = if c == 242 { r.signed(4)? } else { r.number(3)?.to_i32() }
+        if t.vf_scaled(scaler, raw) != t.fonts[f].glyphs[k].width { t.note_mismatch("character width", f, ".vf ignored") }
+        let at = t.fonts[f].steps.len()
+        r.packet(size, locals, mut t.fonts[f].steps, mut t.fonts[f].text)?
+        t.fonts[f].more[k].packets = Span { at: at.to_u32(), len: (t.fonts[f].steps.len() - at).to_u32() }
+        t.fonts[f].more[k].drawn = true
+        c = r.byte()?
+    }
+    if c != 248 { fail VfTrouble.Wrong("POST command expected") }
+}
+
+/// Loads a font that the VF file of font `f` uses.
+fn Tex.read_local_font(mut t: Tex, f: u64, mut r: VfReader) -> u64 needs { Io } fails { VfTrouble } {
+    let sum = r.number(4)?
+    let raw = r.signed(4)?
+    let size = t.vf_scaled(Scaler.of_size(t.fonts[f].size), raw)
+    let design = r.signed(4)? / 16
+    let (area, len) = (r.byte()?, r.byte()?)
+    let _ = r.text(area.to_u64())?
+    let name = r.text(len.to_u64())?
+    name.truncate(std.bytes.find_byte(name, 0, name.len(), 0))
+    let deep = t.vf_level > 5
+    if deep || t.vf_level > 1 && size > 65536 * 1024 {
+        // the name stays in front of the next string, as in the original
+        t.pool.open.push_bytes(name)
+        t.warn("vf", if deep { "quitting at recurse depth > 5" } else { "quitting when recursing at size > 65536*1024" })
+        return f
+    }
+    t.vf_level += 1
+    let _ = t.made_string(name)
+    let k = t.loaded_font(name, size) ?? t.load_font_for(NULL_CS, name, size)
+    t.vf_level -= 1
+    if k != 0 {
+        let have = t.fonts[k].checksum
+        if sum != 0 && have != 0 && sum != have { t.note_local_mismatch("checksum", f, k, sum.to_i32(), have.to_i32()) }
+        if design != t.fonts[k].design_size { t.note_local_mismatch("design size", f, k, design, t.fonts[k].design_size) }
+    }
+    k
+}
+
+fn Tex.note_local_mismatch(mut t: Tex, what: str, f: u64, k: u64, a: i32, b: i32) needs { Io } {
+    t.fresh_line()
+    t.say(what)
+    t.say(" mismatch in local font ")
+    let (local, name) = (t.fonts[k].name.clone(), t.fonts[f].name.clone())
+    t.say(local)
+    t.say(" ($b != $a) in virtual font ")
+    t.say(name)
+    t.say(".vf ignored.")
+}
+
+/// A font with this name and size, any if that is 0, that is there already.
+fn Tex.loaded_font(t: Tex, name: [u8], size: i32) -> Option<u64> {
+    for k in 1..t.fonts.len() { if t.fonts[k].alive && (size == 0 || t.fonts[k].size == size) && std.slice.eq(t.fonts[k].name, name) { return .Some(k) } }
+    .None
+}
+
+/// A copy of font `f`.
+fn Tex.copy_font_info(mut t: Tex, f: u64) -> u64 needs { Io } {
+    let k = t.new_font()
+    let new = t.fonts[f].clone()
+    let glyphs = new.glyphs.len().to_i64() - 1 - (if new.left != 0 { 1 } else { 0 }) - if new.right != 0 { 1 } else { 0 }
+    t.font_bytes += glyphs * GLYPH_BYTES + 4 * (new.params.len() + new.math.len()).to_i64()
+    if new.left != 0 { t.font_bytes += GLYPH_BYTES }
+    if new.right != 0 { t.font_bytes += GLYPH_BYTES }
+    new.room = 1 + glyphs.to_u64()
+    new.cache_id = 0
+    new.used = false
+    new.touched = false
+    for m in mut new.more { m.used = false }
+    t.fonts[k] = move new
+    k
+}
+
+/// `\letterspacefont`: a virtual font whose characters are those of `f` with `e` thousandths of a quad more room.
+@overflow(wrap) fn Tex.space_font(mut t: Tex, f: u64, e: i32, bare: bool) -> u64 needs { Io } {
+    let k = t.copy_font_info(f)
+    if bare { t.set_no_ligatures(k) }
+    t.fonts[k].name.push_str(if e > 0 { "+${e}ls" } else { "${e}ls" })
+    t.fonts[k].kind = VIRTUAL_FONT
+    let half = round_xn_over_d(t.font_param(k, QUAD_CODE), if e < 0 { 0 - e } else { e }, 2000)
+    if e < 0 { half = 0 - half }
+    let last = t.fonts[k].last
+    let c = t.fonts[k].first
+    while c <= last {
+        let g = t.fonts[k].place(c.to_u64())
+        if g != 0 {
+            t.fonts[k].glyphs[g].width += 2 * half
+            let at = t.fonts[k].steps.len().to_u32()
+            for s in [Step.Right(half), Step.Font(f.to_u32()), Step.Char(c.to_u32()), Step.Right(half)] { t.fonts[k].steps.push(s) }
+            t.fonts[k].more[g].packets = Span { at, len: 4 }
+            t.fonts[k].more[g].drawn = true
+        }
+        c += 1
+    }
+    k
+}
+
+/// Draws character `c` of the virtual font `f`, stretched by `ex` thousandths.
+@overflow(wrap) fn Tex.packet_out(mut t: Tex, f: u64, c: u64, ex: i32) needs { Io } {
+    let (origin, outside) = (t.at, t.within)
+    t.at.dir = 0
+    t.within = Within { fonts: outside.fonts + 1, places: outside.places + 1 }
+    if t.within.fonts == PACKET_DEPTH { t.overflow("max level recursion of virtual fonts", PACKET_DEPTH) }
+    let scaler = Scaler.of_size(t.fonts[f].size)
+    let steps = t.fonts[f].details(c).packets
+    let font = 0u64
+    let (h, v): (i32, i32) = (0, 0)
+    let stack: Vec<(i32, i32)> = []
+    for i in steps.at.to_u64()..(steps.at + steps.len).to_u64() {
+        match t.fonts[f].steps[i] {
+            .Font(k) => font = k.to_u64()
+            .Push => {
+                t.within.places += 1
+                if t.within.places == PACKET_STACK { t.stop_with("vf", "packet_stack_level overflow") }
+                stack.push((h, v))
+            }
+            .Pop => {
+                t.within.places -= 1
+                if stack.is_empty() { t.stop_with("vf", "packet_stack_level underflow") }
+                let old: (i32, i32) = stack.try_pop() ?? (0, 0)
+                h = old.0
+                v = old.1
+            }
+            .Char(k) => {
+                let k = k.to_u64()
+                if !t.char_exists(font, k) { t.char_warning(font, k) }
+                else if t.fonts[font].details(k).drawn && !(k == c && font == f) { t.packet_out(font, k, ex) }
+                else { t.place_glyph(font, k, ex) }
+                let w = t.char_width(font, k)
+                h += if ex != 0 { round_xn_over_d(w, 1000 + ex, 1000) } else { w }
+            }
+            .Rule { height, width } => {
+                let tall = t.vf_scaled(scaler, height)
+                let wide = t.vf_scaled(scaler, width)
+                if ex != 0 && wide > 0 { wide = round_xn_over_d(wide, 1000 + ex, 1000) }
+                if wide > 0 && tall > 0 { t.place_rule(0, wide, tall) }
+                h += wide
+            }
+            .Right(x) => {
+                let w = t.vf_scaled(scaler, x)
+                h += if ex != 0 { round_xn_over_d(w, 1000 + ex, 1000) } else { w }
+            }
+            .Down(x) => v += t.vf_scaled(scaler, x)
+            .Special(s) => { let text = t.fonts[f].bytes(s).to_vec(); t.pdf_literal(text, SCAN_SPECIAL, false) }
+        }
+        t.move_to(origin, h.to_i64(), v.to_i64())
+    }
+    t.at = origin
+    t.within = outside
+}

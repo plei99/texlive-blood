@@ -1,0 +1,815 @@
+/// The stack of input levels, lines and token lists alike, and `get_next`, which takes the next token.
+namespace luacore
+
+// What the scanner is in the middle of; the others are numbered like in the original.
+const NOT_SCANNING: u64 = 0
+
+// Names of levels that are no files.
+const PSEUDO_FILE: u64 = 18
+const SCANNED_FILE: u64 = 19
+const TRACED_FILE: u64 = 20
+const LUA_LINES: u64 = 21
+
+/// One level of input. For a token list `limit` is where a macro's parameters start; for lines `index` is
+/// the place among the open files and `name` what they come from: 0 for the terminal, up to 17 for `\read`.
+@derive(Copy) struct Input {
+    state: u64 = 0
+    index: u64 = 0
+    start: u64 = 0
+    loc: u64 = 0
+    limit: u64 = 0
+    name: u64 = 0
+    synctex_tag: i32 = 0
+    cat_table: i32 = DEFAULT_CAT_TABLE
+    partial: bool = false
+}
+
+/// The tokens a macro was given for a parameter: a list, its last cell and its length.
+@derive(Copy) struct Argument { first: u32 = 0, last: u32 = 0, count: u32 = 0 }
+
+/// Where lines come from: the whole file, or a Lua table whose function `reader` gives them.
+@derive(Default) struct Reader { text: Vec<u8> = [], at: u64 = 0, hook: u64 = 0 }
+
+/// An open file, and what was open when it began.
+@derive(Default) struct Source { reader: Reader = Reader {}, line: i32 = 0, name: u64 = 0, full_name: Vec<u8> = [], eof_seen: bool = false, group: u64 = 0, conditional: u64 = 0 }
+
+/// Copies the level being read to its place on the stack, for those who look at all levels.
+@inline fn Tex.keep_input(mut t: Tex) { if t.input_ptr == t.input_stack.len() { t.input_stack.push(t.input) } else { t.input_stack[t.input_ptr] = t.input } }
+
+@inline @overflow(wrap) fn Tex.push_input(mut t: Tex) needs { Io } {
+    if t.input_ptr > t.max_in_stack {
+        t.max_in_stack = t.input_ptr
+        if t.input_ptr == t.stack_size { t.overflow("input stack size", t.stack_size.to_i64()) }
+    }
+    t.keep_input()
+    t.input_ptr += 1
+}
+
+@inline @overflow(wrap) fn Tex.pop_input(mut t: Tex) { t.input_ptr -= 1; t.input = t.input_stack[t.input_ptr] }
+
+/// Starts reading the token list `p`, which for kinds from `MACRO` on is a head that counts its users.
+@inline fn Tex.begin_token_list(mut t: Tex, p: u64, kind: u64) needs { Io } {
+    t.push_input()
+    t.input.state = TOKEN_LIST
+    t.input.start = p
+    t.input.index = kind
+    if kind >= MACRO { t.enter_shared_list(p, kind) } else { t.input.loc = p }
+}
+
+fn Tex.enter_shared_list(mut t: Tex, p: u64, kind: u64) needs { Io } {
+    t.add_token_ref(p)
+    if kind == MACRO { t.input.limit = t.params.len(); return }
+    t.input.loc = t.tok_link(p)
+    if t.par(TRACING_MACROS) <= 1 { return }
+    t.begin_diagnostic()
+    t.print_input_level()
+    if kind == MARK_TEXT { t.esc("mark") } else if kind == WRITE_TEXT { t.esc("write") } else { t.print_cmd_chr(ASSIGN_TOKS, kind - OUTPUT_TEXT + OUTPUT_ROUTINE) }
+    t.say("->")
+    t.show_token_list(p)
+    t.end_diagnostic(false)
+}
+
+/// Reads tokens that are used once.
+@inline fn Tex.ins_list(mut t: Tex, p: u64) needs { Io } { t.begin_token_list(p, INSERTED) }
+
+fn Tex.end_token_list(mut t: Tex) needs { Io } {
+    let kind = t.input.index
+    if kind >= BACKED_UP {
+        if kind <= INSERTED { t.tokens.free_list(t.input.start) } else {
+            t.drop_token_ref(t.input.start)
+            if kind == MACRO {
+                while t.params.len() > t.input.limit {
+                    let a = t.params[t.params.len() - 1]
+                    t.params.truncate(t.params.len() - 1)
+                    t.tokens.free_span(a.first.to_u64(), a.last.to_u64(), a.count.to_i64())
+                }
+            }
+        }
+    } else if kind == U_TEMPLATE {
+        if t.align_state > 500000 { t.align_state = 0 } else { t.fatal_error("(interwoven alignment preambles are not allowed)") }
+    }
+    t.pop_input()
+}
+
+/// Leaves token lists that are used up, so that the stack does not grow at each tail call.
+@inline fn Tex.drop_finished_lists(mut t: Tex) needs { Io } {
+    while t.input.state == TOKEN_LIST && t.input.loc == 0 && t.input.index != V_TEMPLATE { t.end_token_list() }
+}
+
+/// A brace that goes back into the input counts the other way.
+@inline @overflow(wrap) fn Tex.uncount_brace(mut t: Tex, tok: u64) { if tok < RIGHT_BRACE_LIMIT { if tok < LEFT_BRACE_LIMIT { t.align_state -= 1 } else { t.align_state += 1 } } }
+
+/// Puts `cur_tok` back in front of the input.
+fn Tex.back_input(mut t: Tex) needs { Io } {
+    t.drop_finished_lists()
+    let p = t.tokens.make(t.cur_tok)
+    t.uncount_brace(t.cur_tok)
+    t.push_input()
+    t.input.state = TOKEN_LIST
+    t.input.start = p
+    t.input.index = BACKED_UP
+    t.input.loc = p
+}
+
+/// Puts the token `x` in front of the input, or of the list being read.
+fn Tex.reinsert_token(mut t: Tex, into_list: bool, x: u64) needs { Io } {
+    if into_list {
+        let p = t.tokens.make(x)
+        t.set_tok_link(p, t.input.loc)
+        t.input.loc = p
+        t.input.start = p
+        t.uncount_brace(x)
+        return
+    }
+    let kept = t.cur_tok
+    t.cur_tok = x
+    t.back_input()
+    t.cur_tok = kept
+}
+
+/// Makes room for `n` more bytes after `at` in the buffer, and a few to look ahead.
+@inline fn Tex.need_buffer(mut t: Tex, at: u64, n: u64) { if at + n + 16 > t.buffer.len() { t.buffer.resize_u8(2 * (at + n) + 1024, 0) } }
+
+/// Starts a level that reads lines.
+fn Tex.begin_file_reading(mut t: Tex) needs { Io } {
+    if t.in_open == t.max_in_open { t.overflow("text input levels", t.max_in_open.to_i64()) }
+    t.in_open += 1
+    t.push_input()
+    let i = t.in_open
+    t.sources[i] = Source { line: t.line, group: t.cur_boundary, conditional: t.cond_ptr }
+    t.input = Input { state: MID_LINE, index: i, start: t.first }
+}
+
+fn Tex.end_file_reading(mut t: Tex) needs { Io } {
+    let i = t.input.index
+    t.first = t.input.start
+    t.line = t.sources[i].line
+    let name = t.input.name
+    if name >= PSEUDO_FILE && name <= TRACED_FILE {
+        let p = t.pseudo_files
+        t.pseudo_files = t.link(p)
+        t.flush_node(p)
+    } else if name == LUA_LINES { t.prints[t.print_level - 1].clear(); t.print_level -= 1 }
+    else if name > 17 {
+        let r = std.mem.take(mut t.sources[i].reader)
+        t.close_reader(move r)
+        t.sources[i].name = 0
+        t.sources[i].full_name.clear()
+    }
+    t.pop_input()
+    t.in_open -= 1
+}
+
+/// Leaves what was typed after an error, once it is used up.
+fn Tex.clear_for_error_prompt(mut t: Tex) needs { Io } {
+    while t.input.state != TOKEN_LIST && t.input.name == 0 && t.input_ptr > 0 && t.input.loc > t.input.limit { t.end_file_reading() }
+    t.print_ln()
+}
+
+// Text that TeX makes into a file, for `\scantokens`. The nodes hold what the lines have, so that the
+// log counts the same memory.
+
+/// Reads a text as a file of its own.
+@overflow(wrap) fn Tex.pseudo_from_text(mut t: Tex, s: [u8]) needs { Io } {
+    let ends = t.par(NEW_LINE_CHAR)
+    let h = t.new_node(PSEUDO_FILE_NODE, 0)
+    let (q, i) = (0u64, 0u64)
+    while i < s.len {
+        let from = i
+        while i < s.len && s[i].to_i32() != ends { i += 1 }
+        let size = std.num.max((i - from + 7) / 4, 2)
+        let r = t.new_node(PSEUDO_LINE_NODE, size)
+        let k = from
+        for w in 1..size {
+            let v = 0u32
+            for shift in [0u32, 8, 16, 24] { v |= (if k < i { s[k].to_u32() } else { 32 }) << shift; k += 1 }
+            t.mem[r + w].a = v
+        }
+        if q == 0 { t.set_link(h + 1, r) } else { t.set_link(q, r) }
+        q = r
+        i += 1
+    }
+    t.set_link(h, t.pseudo_files)
+    t.pseudo_files = h
+    t.begin_file_reading()
+    t.line = 0
+    t.input.limit = t.input.start
+    t.input.loc = t.input.limit + 1
+    t.input.name = PSEUDO_FILE
+    if t.par(TRACING_SCAN_TOKENS) > 0 {
+        if t.term.column > t.max_print_line - 3 { t.print_ln() } else if t.term.column > 0 || t.log.column > 0 { t.print_char(' ') }
+        t.input.name = TRACED_FILE
+        t.say("( ")
+        t.open_parens += 1
+        t.flush_terminal()
+    }
+}
+
+/// The next line of such a file; false at its end.
+fn Tex.pseudo_line(mut t: Tex) -> bool needs { Io } {
+    t.last = t.first
+    let p = t.link(t.pseudo_files + 1)
+    if p == 0 { return false }
+    t.set_link(t.pseudo_files + 1, t.link(p))
+    let size = t.sub(p)
+    t.need_buffer(t.last, 4 * size)
+    for r in p + 1..p + size {
+        let v = t.mem[r].a
+        for shift in [0u32, 8, 16, 24] { t.buffer[t.last] = (v >> shift).to_u8(); t.last += 1 }
+    }
+    t.note_buffer(t.last + 1)
+    while t.last > t.first && t.buffer[t.last - 1] == ' ' { t.last -= 1 }
+    t.flush_node(p)
+    true
+}
+
+@inline fn Tex.note_buffer(mut t: Tex, end: u64) { if end > t.max_buffer { t.max_buffer = end } }
+
+// Lines, tokens and nodes that Lua code printed with `tex.print` and the like, to be read later.
+
+const PRINTED_TEXT: u32 = 0
+const PRINTED_TOKEN: u32 = 1
+const PRINTED_NODE: u32 = 2
+
+@derive(Copy) struct Printed { kind: u32 = 0, at: u32 = 0, size: u32 = 0, partial: bool = false, cat_table: i32 = 0 }
+
+@derive(Default) struct Prints { text: Vec<u8> = [], items: Vec<Printed> = [], next: u64 = 0 }
+
+fn Prints.clear(mut p: Prints) { p.text.clear(); p.items.clear(); p.next = 0 }
+
+fn Tex.print_later(mut t: Tex, kind: u32, value: u64, text: [u8], partial: bool, cat_table: i32) {
+    let at = t.prints[t.print_level].text.len()
+    t.prints[t.print_level].text.push_bytes(text)
+    t.prints[t.print_level].items.push(Printed { kind, at: if kind == PRINTED_TEXT { at.to_u32() } else { value.to_u32() }, size: text.len.to_u32(), partial, cat_table })
+    t.printed_count += 1
+}
+
+/// Reads what Lua code printed since the last time.
+fn Tex.read_prints(mut t: Tex) needs { Io } {
+    t.begin_file_reading()
+    t.line = 0
+    t.input.limit = t.input.start
+    t.input.loc = t.input.limit + 1
+    t.input.name = LUA_LINES
+    t.print_level += 1
+    if t.print_level == t.prints.len() { t.prints.push(Prints {}) }
+}
+
+/// The next thing Lua code printed. Lines go to the buffer.
+fn Tex.next_print(mut t: Tex) -> Option<Printed> {
+    let k = t.print_level - 1
+    let i = t.prints[k].next
+    if i == t.prints[k].items.len() { return .None }
+    let r = t.prints[k].items[i]
+    t.prints[k].next += 1
+    if r.kind != PRINTED_TEXT { return .Some(r) }
+    let (at, n) = (r.at.to_u64(), r.size.to_u64())
+    t.need_buffer(t.first, n)
+    let from = t.first
+    t.buffer.copy_from_slice(from, t.prints[k].text, at, n)
+    t.last = from + n
+    if !r.partial { while t.last > from + 1 && t.buffer[t.last - 1] == ' ' { t.last -= 1 } }
+    .Some(r)
+}
+
+// Lines.
+
+/// Lets the user change the line, if `\pausing` says so.
+fn Tex.firm_up_the_line(mut t: Tex) needs { Io } {
+    t.input.limit = t.last
+    if t.par(PAUSING) <= 0 || t.interaction <= NONSTOP_MODE { return }
+    t.flush_terminal()
+    t.print_ln()
+    for k in t.input.start..t.input.limit { t.print_char(t.buffer[k].to_u64()) }
+    t.first = t.input.limit
+    t.prompt_input("=>")
+    if t.last > t.first {
+        for k in t.first..t.last - 1 { t.buffer[k + t.input.start - t.first] = t.buffer[k] }
+        t.input.limit = t.input.start + t.last - t.first
+    }
+}
+
+/// Ends the line in the buffer as `\endlinechar` says and starts reading it.
+@inline fn Tex.start_line(mut t: Tex, bare: bool) {
+    let c = t.par(END_LINE_CHAR)
+    if bare || c < 0 || c > 127 { t.input.limit -= 1 } else { t.buffer[t.input.limit] = c.to_u8() }
+    t.first = t.input.limit + 1
+    t.input.loc = t.input.start
+}
+
+/// `\everyeof` where a file ends; false if there is none or it had its turn.
+fn Tex.at_every_eof(mut t: Tex) -> bool {
+    if t.equiv(EVERY_EOF) == 0 || t.sources[t.input.index].eof_seen { return false }
+    t.input.limit = t.first - 1
+    t.sources[t.input.index].eof_seen = true
+    true
+}
+
+@derive(Copy) enum Line { Ready, Nothing, Restart }
+
+/// Goes on to the next line, or leaves the level.
+fn Tex.next_line(mut t: Tex) -> Line needs { Io } {
+    let name = t.input.name
+    if name <= 17 {
+        if name != 0 { t.cur_cmd = 0; t.cur_chr = 0; return .Nothing }
+        let inner = t.input_ptr > 0
+        t.next_terminal_line()
+        return if inner { .Restart } else { .Ready }
+    }
+    t.line += 1
+    t.first = t.input.start
+    let bare = false
+    let ended = t.force_eof
+    if ended { } else if name <= TRACED_FILE {
+        if t.pseudo_line() {
+            t.firm_up_the_line()
+            t.input.cat_table = DEFAULT_CAT_TABLE
+            bare = name == SCANNED_FILE && t.link(t.pseudo_files + 1) == 0
+        } else if t.at_every_eof() {
+            if name != SCANNED_FILE { t.begin_token_list(t.equiv(EVERY_EOF), EVERY_EOF_TEXT) }
+            return .Restart
+        } else { ended = true }
+    } else if name == LUA_LINES {
+        let .Some(r) = t.next_print() else { return t.leave_file() }
+        if r.kind == PRINTED_TEXT {
+            t.firm_up_the_line()
+            t.input.cat_table = r.cat_table
+            t.input.partial = r.partial
+            let k = t.print_level - 1
+            bare = r.partial || r.cat_table == NO_CAT_TABLE || t.prints[k].next == t.prints[k].items.len()
+            if !r.partial { t.input.state = NEW_LINE }
+        } else if r.kind == PRINTED_NODE && r.at >= 0x10FFFF {
+            t.warn("nodes", "unable to store reference from lua in tex")
+            return t.leave_file()
+        } else {
+            t.cur_tok = if r.kind == PRINTED_TOKEN { r.at.to_u64() } else { token_of(NODE, r.at.to_u64()) }
+            t.back_input()
+            return .Restart
+        }
+    } else if t.source_line() { t.firm_up_the_line(); t.input.cat_table = DEFAULT_CAT_TABLE }
+    else if t.at_every_eof() { t.begin_token_list(t.equiv(EVERY_EOF), EVERY_EOF_TEXT); return .Restart }
+    else { ended = true }
+    if ended { return t.leave_file() }
+    t.start_line(bare)
+    .Ready
+}
+
+fn Tex.leave_file(mut t: Tex) -> Line needs { Io } {
+    let name = t.input.name
+    let scanned = name == SCANNED_FILE || name == LUA_LINES
+    if t.par(TRACING_NESTING) > 0 && !scanned && (t.sources[t.in_open].group != t.cur_boundary || t.sources[t.in_open].conditional != t.cond_ptr) { t.file_warning() }
+    if name > LUA_LINES || name == TRACED_FILE { t.report_stop_file(FILETYPE_TEX); t.open_parens -= 1 }
+    t.force_eof = false
+    if t.par(TRACING_SCAN_TOKENS) > 0 && (name == TRACED_FILE || name == SCANNED_FILE) { t.print_char(')') }
+    t.end_file_reading()
+    if !scanned { t.check_outer_validity() }
+    .Restart
+}
+
+fn Tex.next_terminal_line(mut t: Tex) needs { Io } {
+    if t.input_ptr > 0 { t.end_file_reading(); return }
+    if t.selector < LOG_ONLY { t.open_log_file() }
+    if t.interaction <= NONSTOP_MODE { t.fatal_error("*** (job aborted, no legal \\end found)") }
+    let c = t.par(END_LINE_CHAR)
+    if c < 0 || c > 127 { t.input.limit += 1 }
+    if t.input.limit == t.input.start { t.say_nl("(Please type a command or say `\\end')") }
+    t.print_ln()
+    t.first = t.input.start
+    t.prompt_input("*")
+    t.input.limit = t.last
+    t.start_line(false)
+}
+
+/// The category code of a character in this line.
+@inline fn Tex.line_cat(t: Tex, c: u64) -> u64 {
+    let h = t.input.cat_table
+    if h == DEFAULT_CAT_TABLE { return t.cat_code(c) }
+    if h >= 0 { return t.cat_in(h.to_u64(), c) }
+    if h == NO_CAT_TABLE { return if c == ' ' { SPACER } else { OTHER_CHAR } }
+    (-h - 0xFF).to_u64()
+}
+
+/// The next token of the line; false if the level changed and all starts over.
+fn Tex.scan_line(mut t: Tex) -> bool needs { Io } {
+    loop {
+        if t.input.loc > t.input.limit {
+            if t.input.name != LUA_LINES { t.input.state = NEW_LINE }
+            match t.next_line() { .Ready => continue, .Nothing => return true, .Restart => return false }
+        }
+        let c = t.buffer[t.input.loc].to_u64()
+        if c < 0x80 { t.input.loc += 1 } else { c = t.read_buffer(t.input.loc); t.input.loc += utf8_size(c) }
+        let cat = t.line_cat(c)
+        while cat == SUP_MARK {
+            let d = t.sup_mark(c)
+            if d == NOT_UTF8 { break }
+            c = d
+            cat = t.line_cat(c)
+        }
+        t.cur_chr = c
+        t.cur_cmd = cat
+        match cat {
+            LETTER | OTHER_CHAR | MATH_SHIFT | TAB_MARK | MAC_PARAM | SUP_MARK | SUB_MARK => { t.input.state = MID_LINE; return true }
+            ESCAPE => { t.scan_control_sequence(); if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }; return true }
+            LEFT_BRACE => { t.input.state = MID_LINE; t.align_state += 1; return true }
+            RIGHT_BRACE => { t.input.state = MID_LINE; t.align_state -= 1; return true }
+            IGNORE => ()
+            SPACER => if t.input.state == MID_LINE { t.input.state = SKIP_BLANKS; t.cur_chr = ' '; return true }
+            CAR_RET => {
+                t.input.loc = t.input.limit + 1
+                match t.input.state {
+                    MID_LINE => { t.cur_cmd = SPACER; t.cur_chr = ' '; return true }
+                    NEW_LINE => { t.cur_cs = t.par_loc; t.take_meaning(); return true }
+                    _ => ()
+                }
+            }
+            COMMENT => t.input.loc = t.input.limit + 1
+            ACTIVE_CHAR => { t.cur_cs = t.active_name(c, false); t.input.state = MID_LINE; t.take_meaning(); return true }
+            _ => {
+                t.deletions_allowed = false
+                t.complain("Text line contains an invalid character", ["A funny symbol that I can't read has just been input.", "Continue, and I'll forget that it ever happened."])
+                t.deletions_allowed = true
+                return false
+            }
+        }
+    }
+}
+
+/// Looks up what `cur_cs` means.
+@inline fn Tex.take_meaning(mut t: Tex) needs { Io } {
+    let w = t.eqtb[t.cur_cs]
+    t.cur_cmd = (w.a & 0xFFFF).to_u64()
+    t.cur_chr = w.b.to_u64()
+    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+}
+
+/// The character at `k` in the buffer, with a complaint if there is none.
+fn Tex.read_buffer(mut t: Tex, k: u64) -> u64 needs { Io } {
+    let c = character_at(t.buffer, k)
+    if c != NOT_UTF8 { return c }
+    t.bad_utf8()
+    REPLACEMENT
+}
+
+@inline fn hex_digit(c: u8) -> u64 { if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { NOT_UTF8 } }
+
+/// The number that `n` small hexadecimal digits at `k` in the buffer make, or `NOT_UTF8`.
+fn Tex.hex_at(t: Tex, k: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in k..k + n {
+        let d = hex_digit(t.buffer[i])
+        if d == NOT_UTF8 { return NOT_UTF8 }
+        v = v * 16 + d
+    }
+    v
+}
+
+/// How many more of the character `c`, which is the superscript mark just read, are at `k`: 1, 3 or 5.
+@inline fn Tex.marks_at(t: Tex, c: u64, k: u64) -> u64 {
+    let n: u64 = 0
+    while n < 5 && t.buffer[k + n].to_u64() == c { n += 1 }
+    if n == 0 { 0 } else if n < 3 { 1 } else if n < 5 { 3 } else { 5 }
+}
+
+/// What `^^` with something after it stands for, or `NOT_UTF8`; `c` is the first mark.
+fn Tex.sup_mark(mut t: Tex, c: u64) -> u64 needs { Io } {
+    let (k, limit) = (t.input.loc, t.input.limit)
+    if t.buffer[k].to_u64() != c { return NOT_UTF8 }
+    if k < limit {
+        let marks = t.marks_at(c, k)
+        if marks > 1 {
+            let (d, used) = t.long_hex(k, marks)
+            if d != NOT_UTF8 { t.input.loc = k + used; return d }
+        }
+    }
+    let c1 = t.buffer[k + 1]
+    if c1 >= 0x80 { return NOT_UTF8 }
+    t.input.loc = k + 2
+    if k + 2 <= limit {
+        let d = t.hex_at(k + 1, 2)
+        if d != NOT_UTF8 { t.input.loc = k + 3; return d }
+    }
+    (if c1 < 64 { c1 + 64 } else { c1 - 64 }).to_u64()
+}
+
+/// Four or six digits after as many marks; gives the character and how many bytes it took.
+fn Tex.long_hex(mut t: Tex, k: u64, marks: u64) -> (u64, u64) needs { Io } {
+    let n = marks + 1
+    let used = 2 * n - 1
+    let what = if n == 6 { "^^^^^^ needs six hex digits" } else { "^^^^ needs four hex digits" }
+    if k + used - 1 > t.input.limit { t.tex_error("$what, end of input", []); return (NOT_UTF8, 0) }
+    let d = t.hex_at(k + marks, n)
+    if d == NOT_UTF8 { t.tex_error(what, []) }
+    (d, used)
+}
+
+/// Reads the name of a control sequence after the escape character.
+fn Tex.scan_control_sequence(mut t: Tex) needs { Io } {
+    let next = MID_LINE
+    let from = t.input.loc
+    if from > t.input.limit { t.cur_cs = NULL_CS } else {
+        loop {
+            let (c, k) = t.buffer_char(from)
+            let cat = t.line_cat(c)
+            if cat == LETTER && k <= t.input.limit {
+                next = SKIP_BLANKS
+                loop {
+                    let (d, after) = t.buffer_char(k)
+                    c = d
+                    cat = t.line_cat(c)
+                    if cat != LETTER { if cat == SUP_MARK && t.expand_mark(c, after) { cat = NOT_UTF8 }; break }
+                    k = after
+                    if k > t.input.limit { break }
+                }
+                if cat == NOT_UTF8 { continue }
+            } else {
+                next = if cat == SPACER { SKIP_BLANKS } else { MID_LINE }
+                if cat == SUP_MARK && t.expand_mark(c, k) { continue }
+            }
+            t.cur_cs = t.id_lookup(from, k - from)
+            t.input.loc = k
+            break
+        }
+    }
+    t.input.state = next
+    let w = t.eqtb[t.cur_cs]
+    t.cur_cmd = (w.a & 0xFFFF).to_u64()
+    t.cur_chr = w.b.to_u64()
+}
+
+/// The character at `k` in the buffer and the place after it.
+@inline fn Tex.buffer_char(mut t: Tex, k: u64) -> (u64, u64) needs { Io } {
+    let c = t.buffer[k].to_u64()
+    if c < 0x80 { return (c, k + 1) }
+    c = t.read_buffer(k)
+    (c, k + utf8_size(c))
+}
+
+/// Puts the character that `^^` in a name stands for in its place in the buffer; `k` is after the first mark.
+fn Tex.expand_mark(mut t: Tex, c: u64, k: u64) -> bool needs { Io } {
+    if t.buffer[k].to_u64() != c || k >= t.input.limit { return false }
+    let marks = t.marks_at(c, k)
+    // what is put there, and how many bytes after the first mark it replaces
+    let (d, used) = (c, 2u64)
+    if marks > 1 {
+        let (v, n) = t.long_hex(k, marks)
+        if v != NOT_UTF8 { d = v; used = n }
+    } else {
+        let c1 = t.buffer[k + 1]
+        if c1 < 0x80 {
+            d = (if c1 < 64 { c1 + 64 } else { c1 - 64 }).to_u64()
+            if k + 2 <= t.input.limit {
+                let v = t.hex_at(k + 1, 2)
+                if v != NOT_UTF8 { d = v; used = 3 }
+            }
+        }
+    }
+    let made: Vec<u8> = []
+    push_utf8(mut made, d)
+    let to = k - 1
+    for i in 0..made.len() { t.buffer[to + i] = made[i] }
+    let less = used + 1 - made.len()
+    for i in to + made.len()..t.input.limit + 1 - less { t.buffer[i] = t.buffer[i + less] }
+    t.input.limit -= less
+    true
+}
+
+// The next token.
+
+fn Tex.get_next(mut t: Tex) needs { Io } {
+    loop {
+        t.cur_cs = 0
+        if t.input.state != TOKEN_LIST { if !t.scan_line() { continue } }
+        else {
+            let p = t.input.loc
+            if p == 0 { t.end_token_list(); continue }
+            let cell = t.tokens.cells[p]
+            t.input.loc = cell.b.to_u64()
+            let k = cell.a.to_u64()
+            if k >= CS_TOKEN_FLAG {
+                let w = t.eqtb[k - CS_TOKEN_FLAG]
+                t.cur_cs = k - CS_TOKEN_FLAG
+                t.cur_cmd = (w.a & 0xFFFF).to_u64()
+                t.cur_chr = w.b.to_u64()
+                if t.cur_cmd >= OUTER_CALL { t.odd_meaning() }
+            } else {
+                t.cur_cmd = token_cmd(k)
+                t.cur_chr = token_chr(k)
+                match t.cur_cmd {
+                    LEFT_BRACE => t.align_state += 1
+                    RIGHT_BRACE => t.align_state -= 1
+                    OUT_PARAM => { t.begin_token_list(t.params[t.input.limit + t.cur_chr - 1].first.to_u64(), PARAMETER); continue }
+                    _ => ()
+                }
+            }
+        }
+        if t.align_state == 0 && (t.cur_cmd == TAB_MARK || t.cur_cmd == CAR_RET) { t.insert_vj_template(); continue }
+        return
+    }
+}
+
+/// A control sequence out of a list is an outer macro, or `\noexpand` marks the next one.
+fn Tex.odd_meaning(mut t: Tex) needs { Io } {
+    if t.cur_cmd == DONT_EXPAND {
+        t.cur_cs = t.tok_info(t.input.loc) - CS_TOKEN_FLAG
+        t.input.loc = 0
+        t.cur_cmd = t.eq_type(t.cur_cs)
+        if t.cur_cmd > MAX_COMMAND { t.cur_cmd = RELAX; t.cur_chr = NO_EXPAND_FLAG; return }
+    } else { t.check_outer_validity() }
+    t.cur_chr = t.equiv(t.cur_cs)
+}
+
+@inline fn Tex.set_cur_tok(mut t: Tex) { t.cur_tok = if t.cur_cs == 0 { token_of(t.cur_cmd, t.cur_chr) } else { CS_TOKEN_FLAG + t.cur_cs } }
+
+/// The next token, for places where a new name may be made.
+@inline fn Tex.get_token(mut t: Tex) needs { Io } {
+    t.no_new_name = false
+    t.get_next()
+    t.no_new_name = true
+    t.set_cur_tok()
+}
+
+/// Text or something outer ends in the middle of a definition, argument, preamble or skipped text.
+fn Tex.check_outer_validity(mut t: Tex) needs { Io } {
+    if t.par(SUPPRESS_OUTER_ERROR) != 0 || t.scanner_status == NOT_SCANNING { return }
+    t.deletions_allowed = false
+    if t.cur_cs != 0 {
+        if t.input.state == TOKEN_LIST || t.input.name < 1 || t.input.name > 17 {
+            let p = t.new_token(CS_TOKEN_FLAG + t.cur_cs)
+            t.begin_token_list(p, BACKED_UP)
+        }
+        t.cur_cmd = SPACER
+        t.cur_chr = ' '
+    }
+    let outer = t.cur_cs != 0
+    t.cur_cs = 0
+    if t.scanner_status > SKIPPING {
+        t.runaway()
+        let brace = RIGHT_BRACE_TOKEN + '}'
+        let p: u64 = 0
+        let what = match t.scanner_status {
+            DEFINING => { p = t.new_token(brace); "definition" }
+            MATCHING => { p = t.new_token(t.par_token); t.long_state = OUTER_CALL; "use" }
+            ALIGNING => {
+                let q = t.new_token(brace)
+                p = t.new_token(CS_TOKEN_FLAG + FROZEN_CR)
+                t.set_tok_link(p, q)
+                t.align_state = -1000000
+                "preamble"
+            }
+            ABSORBING => { p = t.new_token(brace); "text" }
+            _ => { p = t.new_token(0); "unknown" }
+        }
+        t.begin_token_list(p, INSERTED)
+        let s: Vec<u8> = []
+        s.push_str(if outer { "Forbidden control sequence found" } else { "File ended" })
+        s.push_str(" while scanning $what of ")
+        s.push_bytes(t.quoted_name(t.warning_index))
+        t.tex_error(s, ["I suspect you have forgotten a `}', causing me", "to read past where you wanted me to stop.", "I'll try to recover; but if the error is serious,", "you'd better type `E' or `X' now and fix your file."])
+    } else {
+        let s = t.printed() { mut t => t.print_cmd_chr(IF_TEST, t.cur_if) }
+        let line = t.skip_line
+        let message: Vec<u8> = []
+        message.push_str("Incomplete ")
+        message.push_bytes(s)
+        message.push_str("; all text was ignored after line $line")
+        t.cur_tok = CS_TOKEN_FLAG + FROZEN_FI
+        t.back_input()
+        t.input.index = INSERTED
+        t.tex_error(message, [if outer { "A forbidden control sequence occurred in skipped text." } else { "The file ended while I was skipping conditional text." }, "This kind of error happens when you say `\\if...' and forget", "the matching `\\fi'. I've inserted a `\\fi'; this might work."])
+    }
+    t.deletions_allowed = true
+}
+
+/// A control sequence as messages in one piece have it, always with a backslash.
+fn Tex.quoted_name(t: Tex, p: u64) -> Vec<u8> {
+    if p == 0 || p == NULL_CS { return b"\\csname\\endcsname".to_vec() }
+    let name = t.bytes_of(t.cs_name(p))
+    if is_active_name(name) { return name[3..].to_vec() }
+    let out: Vec<u8> = ['\\']
+    out.push_bytes(name)
+    out
+}
+
+// Showing where in the input an error is.
+
+/// Shows the beginning of what was being read when the file ended.
+fn Tex.runaway(mut t: Tex) needs { Io } {
+    let (what, p) = match t.scanner_status {
+        DEFINING => ("definition", t.def_ref)
+        MATCHING => ("argument", TEMP_TOKENS)
+        ALIGNING => ("preamble", HOLD_TOKENS)
+        ABSORBING => ("text", t.def_ref)
+        _ => return
+    }
+    t.say_nl("Runaway $what")
+    t.print_char('?')
+    t.print_ln()
+    t.show_tokens(t.tok_link(p), 0, t.error_line - 10)
+}
+
+fn Tex.print_list_kind(mut t: Tex) needs { Io } {
+    let kind = t.input.index
+    if kind == MACRO { t.print_ln(); t.print_cs(t.input.name); return }
+    t.say_nl(match kind {
+        PARAMETER => "<argument> "
+        U_TEMPLATE | V_TEMPLATE => "<template> "
+        BACKED_UP => if t.input.loc == 0 { "<recently read> " } else { "<to be read again> " }
+        INSERTED => "<inserted text> "
+        OUTPUT_TEXT => "<output> "
+        EVERY_PAR_TEXT => "<everypar> "
+        EVERY_MATH_TEXT => "<everymath> "
+        EVERY_DISPLAY_TEXT => "<everydisplay> "
+        EVERY_HBOX_TEXT => "<everyhbox> "
+        EVERY_VBOX_TEXT => "<everyvbox> "
+        EVERY_JOB_TEXT => "<everyjob> "
+        EVERY_CR_TEXT => "<everycr> "
+        MARK_TEXT => "<mark> "
+        EVERY_EOF_TEXT => "<everyeof> "
+        WRITE_TEXT => "<write> "
+        LOCAL_TEXT => "<local> "
+        _ => "?"
+    })
+}
+
+/// Notes that what is printed next has not been read yet.
+fn Tex.set_trick_count(mut t: Tex) {
+    t.first_count = t.tally
+    t.trick_count = std.num.max(t.tally + 1 + t.error_line - t.half_error_line, t.error_line)
+}
+
+/// Prints the part `from..to` of the line kept in `trick`, without broken characters.
+fn Tex.print_tricks(mut t: Tex, from: u64, to: u64) needs { Io } {
+    for q in from..to {
+        let c = t.trick[q % t.error_line].to_u64()
+        let more: u64 = if c < 128 { 0 } else if c < 194 || c >= 245 { continue } else if c < 224 { 1 } else if c < 240 { 2 } else { 3 }
+        t.print_char(c)
+        for i in 1..more + 1 { t.print_char(t.trick[(q + i) % t.error_line].to_u64()) }
+    }
+}
+
+/// Shows one level of input: what was read, and on the line below what was not.
+fn Tex.show_level(mut t: Tex, level: Input) needs { Io } {
+    let i = level
+    t.tally = 0
+    let kept = t.selector
+    if i.state != TOKEN_LIST {
+        if i.name == 0 { t.say_nl(if t.base_ptr == 0 { "<*>" } else { "<insert> " }) }
+        else if i.name <= 17 {
+            t.say_nl("<read ")
+            if i.name == 17 { t.print_char('*') } else { t.unum(i.name - 1) }
+            t.print_char('>')
+        } else {
+            t.say_nl("l.")
+            t.num32(if i.index == t.in_open { t.line } else { t.sources[i.index + 1].line })
+        }
+        t.print_char(' ')
+    } else { t.print_list_kind() }
+    let before = t.tally
+    t.tally = 0
+    t.selector = PSEUDO
+    t.trick_count = 1000000
+    if i.state != TOKEN_LIST {
+        let end = if t.buffer[i.limit].to_i32() == t.par(END_LINE_CHAR) { i.limit } else { i.limit + 1 }
+        for k in i.start..end {
+            if k == i.loc { t.set_trick_count() }
+            t.print_char(t.buffer[k].to_u64())
+        }
+    } else { t.show_tokens(if i.index < MACRO { i.start } else { t.tok_link(i.start) }, i.loc, 100000) }
+    t.selector = kept
+    if t.trick_count == 1000000 { t.set_trick_count() }
+    let split = t.first_count
+    let after = std.num.min(t.tally, t.trick_count) - split
+    let (p, n) = (0u64, before + split)
+    if n > t.half_error_line {
+        t.say("...")
+        p = before + split - t.half_error_line + 3
+        n = t.half_error_line
+    }
+    t.print_tricks(p, split)
+    t.print_ln()
+    for _ in 0..n { t.print_char(' ') }
+    let cut = after + n > t.error_line
+    t.print_tricks(split, if cut { split + t.error_line - n - 3 } else { split + after })
+    if cut { t.say("...") }
+}
+
+/// Shows the levels of input down to the line being read.
+fn Tex.show_context(mut t: Tex) needs { Io } {
+    let kept = t.input
+    t.base_ptr = t.input_ptr
+    t.keep_input()
+    let shown = -1i32
+    let most = t.par(ERROR_CONTEXT_LINES)
+    loop {
+        t.input = t.input_stack[t.base_ptr]
+        let i = t.input
+        let bottom = i.state != TOKEN_LIST && (i.name > LUA_LINES || t.base_ptr == 0)
+        let first = t.base_ptr == t.input_ptr
+        if first || bottom || shown < most {
+            if first || i.state != TOKEN_LIST || i.index != BACKED_UP || i.loc != 0 { t.show_level(i); shown += 1 }
+        } else if shown == most { t.say_nl("..."); shown += 1 }
+        if bottom { break }
+        t.base_ptr -= 1
+    }
+    t.input = kept
+}

@@ -1,0 +1,535 @@
+/// Gathers vertical material into pages and hands them to the output routine.
+namespace luacore
+
+/// The state of the page being built.
+struct Page {
+    /// Its last node.
+    tail: u64 = PAGE_HEAD
+    /// 0 for an empty page, 1 for one with insertions only, 2 for one with boxes.
+    contents: u64 = 0
+    /// Goal, height, stretch of each order, shrink, depth.
+    so_far: [i32; 8] = [0; 8]
+    max_depth: i32 = 0
+    output_active: bool = false
+    dead_cycles: i32 = 0
+    insert_penalties: i32 = 0
+    // the last node, for `\lastskip` and its like
+    last_penalty: i32 = 0
+    last_kern: i32 = 0
+    last_glue: u64 = 0
+    last_node_type: i32 = -1
+    // the best break so far
+    best_break: u64 = 0
+    least_cost: i32 = 0
+    best_size: i32 = 0
+}
+
+const INSERTS_ONLY: u64 = 1
+const BOX_THERE: u64 = 2
+// parts of `so_far`
+const GOAL: u64 = 0
+const TOTAL: u64 = 1
+const STRETCH: u64 = 2
+const SHRINK: u64 = 6
+const DEPTH: u64 = 7
+
+// How far the insertions of one class have come, in a list by classes at `PAGE_INS_HEAD`; the height counts what is
+// on this page.
+@inline fn Tex.broken_at(t: Tex, r: u64) -> u64 { t.link(r + 2) }
+@inline fn Tex.broken_ins(t: Tex, r: u64) -> u64 { t.info(r + 2) }
+@inline fn Tex.last_ins(t: Tex, r: u64) -> u64 { t.link(r + 3) }
+@inline fn Tex.best_ins(t: Tex, r: u64) -> u64 { t.info(r + 3) }
+
+fn Tex.set_contrib_tail(mut t: Tex, p: u64) { if t.nest.is_empty() { t.cur.tail = p } else { t.nest[0].tail = p } }
+
+/// The height that `h` of insertions of class `n` takes from the page.
+@overflow(wrap) fn Tex.scaled_insert(mut t: Tex, h: i32, n: u64) -> i32 {
+    let c = t.par(COUNT_BASE + n)
+    if c == 1000 { h } else { t.x_over_n(h, 1000) * c }
+}
+
+fn Tex.print_totals(mut t: Tex) needs { Io } {
+    t.print_scaled(t.page.so_far[TOTAL])
+    for (k, unit) in [(2u64, ""), (3, "fil"), (4, "fill"), (5, "filll")] {
+        if t.page.so_far[k] != 0 { t.say(" plus "); t.print_scaled(t.page.so_far[k]); t.say(unit) }
+    }
+    if t.page.so_far[SHRINK] != 0 { t.say(" minus "); t.print_scaled(t.page.so_far[SHRINK]) }
+}
+
+/// The total that glue of this order adds to: `fi` counts as `fil`.
+@inline fn total_for(order: u64) -> u64 { if order > 1 { STRETCH - 1 + order } else { STRETCH + order } }
+
+/// The part of `\showlists` about the page.
+fn Tex.show_page(mut t: Tex) needs { Io } {
+    t.say_nl("### current page:")
+    if t.page.output_active { t.say(" (held over for next output)") }
+    t.show_box(t.link(PAGE_HEAD))
+    if t.page.contents == 0 { return }
+    t.say_nl("total height ")
+    t.print_totals()
+    t.say_nl(" goal height ")
+    t.print_scaled(t.page.so_far[GOAL])
+    let r = t.link(PAGE_INS_HEAD)
+    while r != PAGE_INS_HEAD {
+        let n = t.sub(r)
+        t.print_ln()
+        t.esc("insert")
+        t.unum(n)
+        t.say(" adds ")
+        t.print_scaled(t.scaled_insert(t.height(r), n))
+        if t.typ(r) == SPLIT_UP_NODE {
+            let (q, k) = (PAGE_HEAD, 0u64)
+            loop {
+                q = t.link(q)
+                if t.typ(q) == INS_NODE && t.sub(q) == n { k += 1 }
+                if q == t.broken_ins(r) { break }
+            }
+            t.say(", #")
+            t.unum(k)
+            t.say(" might split")
+        }
+        r = t.link(r)
+    }
+}
+
+fn Tex.freeze_page(mut t: Tex, contents: u64) needs { Io } {
+    t.page.contents = contents
+    t.page.so_far = [t.par(VSIZE), 0, 0, 0, 0, 0, 0, 0]
+    t.page.max_depth = t.par(MAX_DEPTH)
+    t.page.least_cost = AWFUL_BAD
+    if t.par(TRACING_PAGES) > 0 {
+        t.begin_diagnostic()
+        t.say_nl("%% goal height=")
+        t.print_scaled(t.page.so_far[GOAL])
+        t.say(", max depth=")
+        t.print_scaled(t.page.max_depth)
+        t.end_diagnostic(false)
+    }
+}
+
+fn Tex.start_new_page(mut t: Tex) {
+    t.set_link(PAGE_HEAD, 0)
+    t.page.contents = 0
+    t.page.tail = PAGE_HEAD
+    t.page.last_glue = 0
+    t.page.last_penalty = 0
+    t.page.last_kern = 0
+    t.page.last_node_type = -1
+    t.page.so_far[DEPTH] = 0
+    t.page.max_depth = 0
+}
+
+/// Reports an error about box `n` and empties it.
+fn Tex.box_error(mut t: Tex, n: u64) needs { Io } {
+    t.error()
+    t.begin_diagnostic()
+    t.say_nl("The following box has been deleted:")
+    let p = t.equiv(BOX_BASE + n)
+    t.show_box(p)
+    t.end_diagnostic(true)
+    t.flush_nodes(p)
+    t.eqtb[BOX_BASE + n].b = 0
+}
+
+fn Tex.ensure_vbox(mut t: Tex, n: u64) needs { Io } {
+    let p = t.equiv(BOX_BASE + n)
+    if p == 0 || t.typ(p) != HLIST_NODE { return }
+    t.err("Insertions can only be added to a vbox")
+    t.help(["Tut tut: You're trying to \\insert into a", "\\box register that now contains an \\hbox.", "Proceed, and I'll discard its present contents."])
+    t.box_error(n)
+}
+
+/// Moves what has been contributed to the page, up to the best place to break it when it is full.
+@overflow(wrap) fn Tex.build_page(mut t: Tex) needs { Io } {
+    if t.link(CONTRIB_HEAD) == 0 || t.page.output_active { return }
+    loop {
+        let p = t.link(CONTRIB_HEAD)
+        if p == 0 { break }
+        let typ = t.typ(p)
+        t.note_last(p, typ)
+        let cost = INF_PENALTY
+        let spaced = false
+        match typ {
+            HLIST_NODE | VLIST_NODE | RULE_NODE => {
+                let h = t.height(p)
+                if t.page.contents < BOX_THERE {
+                    if t.page.contents == 0 { t.freeze_page(BOX_THERE) } else { t.page.contents = BOX_THERE }
+                    let q = t.new_param_glue(TOP_SKIP)
+                    t.set_width(q, if t.width(q) > h { t.width(q) - h } else { 0 })
+                    t.couple(q, p)
+                    t.couple(CONTRIB_HEAD, q)
+                    continue
+                }
+                t.page.so_far[TOTAL] += t.page.so_far[DEPTH] + h
+                t.page.so_far[DEPTH] = t.depth(p)
+            }
+            BOUNDARY_NODE | WHATSIT_NODE | MARK_NODE => ()
+            GLUE_NODE | KERN_NODE | PENALTY_NODE => {
+                if t.page.contents < BOX_THERE { t.discard_first(p); continue }
+                match typ {
+                    PENALTY_NODE => cost = t.penalty(p)
+                    GLUE_NODE => { spaced = true; if t.precedes_break(t.page.tail) { cost = 0 } }
+                    _ => {
+                        spaced = true
+                        if t.link(p) == 0 { return }
+                        if t.typ(t.link(p)) == GLUE_NODE { cost = 0 }
+                    }
+                }
+            }
+            INS_NODE => t.add_insertion(p)
+            _ => t.stop_with("pagebuilder", "invalid node of type $typ in vertical mode")
+        }
+        if cost < INF_PENALTY && t.page_is_full(p, cost) {
+            if t.page.output_active { return }
+            continue
+        }
+        if spaced {
+            if typ == GLUE_NODE {
+                t.page.so_far[total_for(t.stretch_order(p))] += t.stretch(p)
+                t.page.so_far[SHRINK] += t.shrink(p)
+                if t.shrink_order(p) != 0 && t.shrink(p) != 0 {
+                    t.complain("Infinite glue shrinkage found on current page", ["The page about to be output contains some infinitely", "shrinkable glue, e.g., `\\vss' or `\\vskip 0pt minus 1fil'.", "Such glue doesn't belong there; but you can safely proceed,", "since the offensive shrinkability has been made finite."])
+                    t.copy_glue(p, ZERO_GLUE)
+                }
+            }
+            t.page.so_far[TOTAL] += t.page.so_far[DEPTH] + t.width(p)
+            t.page.so_far[DEPTH] = 0
+        }
+        if t.page.so_far[DEPTH] > t.page.max_depth {
+            t.page.so_far[TOTAL] += t.page.so_far[DEPTH] - t.page.max_depth
+            t.page.so_far[DEPTH] = t.page.max_depth
+        }
+        t.couple(t.page.tail, p)
+        t.page.tail = p
+        t.try_couple(CONTRIB_HEAD, t.link(p))
+        t.set_link(p, 0)
+    }
+    t.set_contrib_tail(CONTRIB_HEAD)
+}
+
+/// Remembers what `\lastskip`, `\lastkern`, `\lastpenalty` and `\lastnodetype` tell about the page.
+fn Tex.note_last(mut t: Tex, p: u64, typ: u64) needs { Io } {
+    if t.page.last_glue != 0 { t.flush_node(t.page.last_glue) }
+    t.page.last_glue = if typ == GLUE_NODE { t.new_glue(p) } else { 0 }
+    t.page.last_penalty = if typ == PENALTY_NODE { t.penalty(p) } else { 0 }
+    t.page.last_kern = if typ == KERN_NODE { t.width(p) } else { 0 }
+    t.page.last_node_type = typ.to_i32() + 1
+}
+
+/// Takes off a node that may not begin a page; `\pagediscards` may ask for it later.
+fn Tex.discard_first(mut t: Tex, p: u64) needs { Io } {
+    t.try_couple(CONTRIB_HEAD, t.link(p))
+    t.set_link(p, 0)
+    if t.par(SAVING_VDISCARDS) <= 0 { t.flush_nodes(p); return }
+    if t.discards[LAST_BOX_CODE] == 0 { t.discards[LAST_BOX_CODE] = p } else { t.couple(t.discards[COPY_CODE], p) }
+    t.discards[COPY_CODE] = p
+}
+
+/// Weighs a break of the page at `p`; at a break that can't be put off or is too late, the best page goes out.
+@overflow(wrap) fn Tex.page_is_full(mut t: Tex, p: u64, penalty: i32) -> bool needs { Io } {
+    let s = t.page.so_far
+    let b = if s[TOTAL] < s[GOAL] { if s[3] != 0 || s[4] != 0 || s[5] != 0 { 0 } else { badness(s[GOAL] - s[TOTAL], s[STRETCH]) } }
+        else if s[TOTAL] - s[GOAL] > s[SHRINK] { AWFUL_BAD } else { badness(s[TOTAL] - s[GOAL], s[SHRINK]) }
+    let c = if b >= AWFUL_BAD { b } else if penalty <= EJECT_PENALTY { penalty } else if b < INF_BAD { b + penalty + t.page.insert_penalties } else { DEPLORABLE }
+    if t.page.insert_penalties >= 10000 { c = AWFUL_BAD }
+    if t.par(TRACING_PAGES) > 0 { t.trace_page_break(b, penalty, c) }
+    if c <= t.page.least_cost {
+        t.page.best_break = p
+        t.page.best_size = s[GOAL]
+        t.page.least_cost = c
+        let r = t.link(PAGE_INS_HEAD)
+        while r != PAGE_INS_HEAD { t.set_info(r + 3, t.last_ins(r)); r = t.link(r) }
+    }
+    if c != AWFUL_BAD && penalty > EJECT_PENALTY { return false }
+    t.fire_up(p)
+    true
+}
+
+fn Tex.trace_page_break(mut t: Tex, b: i32, penalty: i32, c: i32) needs { Io } {
+    t.begin_diagnostic()
+    t.say_nl("%")
+    t.say(" t=")
+    t.print_totals()
+    t.say(" g=")
+    t.print_scaled(t.page.so_far[GOAL])
+    t.say(" b=")
+    if b == AWFUL_BAD { t.print_char('*') } else { t.num32(b) }
+    t.say(" p=")
+    t.num32(penalty)
+    t.say(" c=")
+    if c == AWFUL_BAD { t.print_char('*') } else { t.num32(c) }
+    if c <= t.page.least_cost { t.print_char('#') }
+    t.end_diagnostic(false)
+}
+
+/// Makes room for the insertion `p`, split if not all of it fits.
+@overflow(wrap) fn Tex.add_insertion(mut t: Tex, p: u64) needs { Io } {
+    if t.page.contents == 0 { t.freeze_page(INSERTS_ONLY) }
+    let n = t.sub(p)
+    let (r, place) = (PAGE_INS_HEAD, 1i64)
+    while t.link(r) != PAGE_INS_HEAD && n >= t.sub(t.link(r)) { r = t.link(r); place += 1 }
+    if r == PAGE_INS_HEAD || t.sub(r) != n { r = t.new_insert_class(r, n, place) }
+    if t.typ(r) == SPLIT_UP_NODE { t.page.insert_penalties += t.int(p + 2); return }
+    t.set_link(r + 3, p)
+    let s = t.page.so_far
+    let room = s[GOAL] - s[TOTAL] - s[DEPTH] + s[SHRINK]
+    let h = t.scaled_insert(t.height(p), n)
+    let most = t.par(SCALED_BASE + n)
+    if (h <= 0 || h <= room) && t.height(p) + t.height(r) <= most {
+        t.page.so_far[GOAL] -= h
+        t.set_height(r, t.height(r) + t.height(p))
+        return
+    }
+    let factor = t.par(COUNT_BASE + n)
+    let w = MAX_DIMEN
+    if factor > 0 {
+        w = s[GOAL] - s[TOTAL] - s[DEPTH]
+        if factor != 1000 { w = t.x_over_n(w, factor) * 1000 }
+    }
+    if w > most - t.height(r) { w = most - t.height(r) }
+    let q = t.vert_break(t.info(p + 5), w, t.depth(p))
+    let penalty = if q == 0 { EJECT_PENALTY } else if t.typ(q) == PENALTY_NODE { t.penalty(q) } else { 0 }
+    t.set_height(r, t.height(r) + t.best_height_plus_depth)
+    if t.par(TRACING_PAGES) > 0 {
+        t.begin_diagnostic()
+        t.say_nl("% split")
+        t.unum(n)
+        t.say(" to ")
+        t.print_scaled(w)
+        t.print_char(',')
+        t.print_scaled(t.best_height_plus_depth)
+        t.say(" p=")
+        t.num32(penalty)
+        t.end_diagnostic(false)
+    }
+    if factor != 1000 { t.best_height_plus_depth = t.x_over_n(t.best_height_plus_depth, 1000) * factor }
+    t.page.so_far[GOAL] -= t.best_height_plus_depth
+    t.set_typ(r, SPLIT_UP_NODE)
+    t.mem[r + 2] = Word { a: p.to_u32(), b: q.to_u32() }
+    t.page.insert_penalties += penalty
+}
+
+/// The first insertion of class `n` on this page: takes the room of what its box holds already, and of its `\skip`.
+@overflow(wrap) fn Tex.new_insert_class(mut t: Tex, before: u64, n: u64, place: i64) -> u64 needs { Io } {
+    let skip = n
+    if t.callback(BUILD_PAGE_INSERT) != 0 {
+        let out = t.run_callback(BUILD_PAGE_INSERT, [.Int(n.to_i64()), .Int(place)], 1)
+        if out is .Some(v) {
+            if v[0] is .Int(k) && k >= 0 && k <= 65535 { skip = k.to_u64() } else if !is_number(v[0]) { t.wrong_result("a number", v[0]) }
+        }
+    }
+    let r = t.new_node(INSERTING_NODE, n)
+    t.try_couple(r, t.link(before))
+    t.couple(before, r)
+    t.ensure_vbox(n)
+    let b = t.equiv(BOX_BASE + n)
+    t.set_height(r, if b == 0 { 0 } else { t.height(b) + t.depth(b) })
+    t.set_info(r + 3, 0)
+    let q = t.equiv(SKIP_BASE + skip)
+    t.page.so_far[GOAL] -= t.scaled_insert(t.height(r), n) + t.width(q)
+    t.page.so_far[total_for(t.stretch_order(q))] += t.stretch(q)
+    t.page.so_far[SHRINK] += t.shrink(q)
+    if t.shrink_order(q) != 0 && t.shrink(q) != 0 {
+        t.err("Infinite glue shrinkage inserted from \\skip")
+        t.unum(n)
+        t.help(["The correction glue for page breaking with insertions", "must have finite shrinkability. But you may proceed,", "since the offensive shrinkability has been made finite."])
+        t.error()
+    }
+    r
+}
+
+/// Ends the page before the best break: marks and insertions go to their places, and the box to the output routine.
+fn Tex.fire_up(mut t: Tex, c: u64) needs { Io } {
+    let best = t.page.best_break
+    if t.typ(best) == PENALTY_NODE {
+        t.geq_word_define(OUTPUT_PENALTY, t.penalty(best))
+        t.set_penalty(best, INF_PENALTY)
+    } else { t.geq_word_define(OUTPUT_PENALTY, INF_PENALTY) }
+    for i in 0..t.biggest_mark + 1 {
+        let m = t.mark_of(BOT, i)
+        if m != 0 { t.replace_mark(TOP, i, m); t.drop_mark(FIRST, i) }
+    }
+    if c == best { t.page.best_break = 0; best = 0 }
+    let out = t.par(OUTPUT_BOX).to_u64()
+    if t.equiv(BOX_BASE + out) != 0 {
+        t.err("\\box")
+        t.unum(out)
+        t.say(" is not void")
+        t.help(["You shouldn't use \\box\\outputbox except in \\output routines.", "Proceed, and I'll discard its present contents."])
+        t.box_error(out)
+    }
+    t.page.insert_penalties = 0
+    let holding = t.par(HOLDING_INSERTS) > 0
+    if !holding { t.open_insert_boxes() }
+    let kept_skip = t.equiv(SPLIT_TOP_SKIP)
+    let (q, before) = (HOLD_HEAD, PAGE_HEAD)
+    t.set_link(HOLD_HEAD, 0)
+    let p = t.link(before)
+    while p != best {
+        if t.typ(p) == INS_NODE {
+            if !holding { t.place_insertion(p, before, mut q); p = before }
+        } else if t.typ(p) == MARK_NODE {
+            let (class, m) = (t.low(p + 2).to_u64(), t.link(p + 2))
+            if t.mark_of(FIRST, class) == 0 { t.replace_mark(FIRST, class, m) }
+            t.replace_mark(BOT, class, m)
+        }
+        before = p
+        p = t.link(before)
+    }
+    t.eqtb[SPLIT_TOP_SKIP].b = kept_skip.to_u32()
+    if p != 0 {
+        if t.link(CONTRIB_HEAD) == 0 { t.set_contrib_tail(t.page.tail) }
+        t.try_couple(t.page.tail, t.link(CONTRIB_HEAD))
+        t.couple(CONTRIB_HEAD, p)
+        t.set_link(before, 0)
+    }
+    let (vbadness, vfuzz) = (t.par(VBADNESS), t.par(VFUZZ))
+    t.set_par(VBADNESS, INF_BAD)
+    t.set_par(VFUZZ, MAX_DIMEN)
+    let b = t.vpack_filtered(t.link(PAGE_HEAD), t.page.best_size, EXACTLY, t.page.max_depth, OUTPUT_GROUP, t.par(BODY_DIRECTION), false, 0)
+    t.eqtb[BOX_BASE + out].b = b.to_u32()
+    t.set_par(VBADNESS, vbadness)
+    t.set_par(VFUZZ, vfuzz)
+    if t.page.last_glue != 0 { t.flush_node(t.page.last_glue) }
+    t.start_new_page()
+    if q != HOLD_HEAD {
+        t.set_link(PAGE_HEAD, t.link(HOLD_HEAD))
+        t.page.tail = q
+    }
+    let r = t.link(PAGE_INS_HEAD)
+    while r != PAGE_INS_HEAD { let next = t.link(r); t.flush_node(r); r = next }
+    t.set_link(PAGE_INS_HEAD, PAGE_INS_HEAD)
+    for i in 0..t.biggest_mark + 1 {
+        let m = t.mark_of(TOP, i)
+        if m != 0 && t.mark_of(FIRST, i) == 0 { t.replace_mark(FIRST, i, m) }
+    }
+    if t.equiv(OUTPUT_ROUTINE) != 0 {
+        if t.page.dead_cycles < t.par(MAX_DEAD_CYCLES) { t.start_output(); return }
+        t.err("Output loop---")
+        t.num32(t.page.dead_cycles)
+        t.say(" consecutive dead cycles")
+        t.help(["I've concluded that your \\output is awry; it never does a", "\\shipout, so I'm shipping \\box\\outputbox out myself. Next time", "increase \\maxdeadcycles if you want me to be more patient!"])
+        t.error()
+    }
+    // without an output routine
+    if t.link(PAGE_HEAD) != 0 {
+        if t.link(CONTRIB_HEAD) == 0 { t.set_contrib_tail(t.page.tail) } else { t.set_link(t.page.tail, t.link(CONTRIB_HEAD)) }
+        t.set_link(CONTRIB_HEAD, t.link(PAGE_HEAD))
+        t.set_link(PAGE_HEAD, 0)
+        t.page.tail = PAGE_HEAD
+    }
+    t.flush_nodes(t.discards[LAST_BOX_CODE])
+    t.discards[LAST_BOX_CODE] = 0
+    t.ship_out(t.equiv(BOX_BASE + out))
+    t.eqtb[BOX_BASE + out].b = 0
+}
+
+/// Notes the end of each box that insertions will go to.
+fn Tex.open_insert_boxes(mut t: Tex) needs { Io } {
+    let r = t.link(PAGE_INS_HEAD)
+    while r != PAGE_INS_HEAD {
+        if t.best_ins(r) != 0 {
+            let n = t.sub(r)
+            t.ensure_vbox(n)
+            if t.equiv(BOX_BASE + n) == 0 { t.eqtb[BOX_BASE + n].b = t.new_null_box().to_u32() }
+            // the link to the box's list, as if it were the last node
+            t.set_link(r + 3, t.tail_of(t.equiv(BOX_BASE + n) + 6))
+        }
+        r = t.link(r)
+    }
+}
+
+/// Puts the insertion `p` into its box as far as it belongs to this page. What must wait goes behind `held`.
+@overflow(wrap) fn Tex.place_insertion(mut t: Tex, p: u64, before: u64, mut held: u64) needs { Io } {
+    let r = t.link(PAGE_INS_HEAD)
+    while t.sub(r) != t.sub(p) { r = t.link(r) }
+    let best = t.best_ins(r)
+    let wait = best == 0
+    if !wait {
+        let s = t.last_ins(r)
+        t.set_link(s, t.info(p + 5))
+        if best == p {
+            let cut = t.broken_at(r)
+            if t.typ(r) == SPLIT_UP_NODE && t.broken_ins(r) == p && cut != 0 {
+                while t.link(s) != cut { s = t.link(s) }
+                t.set_link(s, 0)
+                t.eqtb[SPLIT_TOP_SKIP].b = t.link(p + 5).to_u32()
+                let rest = t.prune_page_top(cut, false)
+                t.set_info(p + 5, rest)
+                if rest != 0 {
+                    let b = t.vpack(rest, 0, ADDITIONAL, -1)
+                    t.set_height(p, t.height(b) + t.depth(b))
+                    t.set_list(b, 0)
+                    t.flush_node(b)
+                    wait = true
+                }
+            }
+            t.set_info(r + 3, 0)
+            let n = t.sub(r)
+            let b = t.equiv(BOX_BASE + n)
+            let list = t.list(b)
+            t.set_list(b, 0)
+            t.flush_node(b)
+            t.eqtb[BOX_BASE + n].b = t.vpack(list, 0, ADDITIONAL, t.par(BODY_DIRECTION)).to_u32()
+        } else { t.set_link(r + 3, t.tail_of(s)) }
+    }
+    t.try_couple(before, t.link(p))
+    t.set_link(p, 0)
+    if wait {
+        t.couple(held, p)
+        held = p
+        t.page.insert_penalties += 1
+    } else {
+        t.set_info(p + 5, 0)
+        t.flush_node(p)
+    }
+}
+
+fn Tex.start_output(mut t: Tex) needs { Io } {
+    t.page.output_active = true
+    t.page.dead_cycles += 1
+    t.push_nest()
+    t.cur.mode = 0 - VMODE
+    t.cur.prev_depth = IGNORE_DEPTH
+    t.cur.line = 0 - t.line
+    t.begin_token_list(t.equiv(OUTPUT_ROUTINE), OUTPUT_TEXT)
+    t.new_save_level(OUTPUT_GROUP)
+    t.normal_paragraph()
+    t.scan_left_brace()
+}
+
+/// The end of the output routine: what it left goes to the front of the contributions.
+fn Tex.resume_after_output(mut t: Tex) needs { Io } {
+    if t.input.loc != 0 || t.input.index != OUTPUT_TEXT && t.input.index != BACKED_UP {
+        t.complain("Unbalanced output routine", ["Your sneaky output routine has problematic {'s and/or }'s.", "I can't handle that very well; good luck."])
+        loop { t.get_token(); if t.input.loc == 0 { break } }
+    }
+    t.end_token_list()
+    t.end_graf(BOTTOM_LEVEL)
+    t.unsave()
+    t.page.output_active = false
+    t.page.insert_penalties = 0
+    let out = t.par(OUTPUT_BOX).to_u64()
+    if t.equiv(BOX_BASE + out) != 0 {
+        t.err("Output routine didn't use all of \\box")
+        t.unum(out)
+        t.help(["Your \\output commands should empty \\box\\outputbox,", "e.g., by saying `\\shipout\\box\\outputbox'.", "Proceed; I'll discard its present contents."])
+        t.box_error(out)
+    }
+    if t.cur.tail != t.cur.head {
+        t.try_couple(t.page.tail, t.link(t.cur.head))
+        t.page.tail = t.cur.tail
+    }
+    if t.link(PAGE_HEAD) != 0 {
+        if t.link(CONTRIB_HEAD) == 0 { t.set_contrib_tail(t.page.tail) }
+        t.try_couple(t.page.tail, t.link(CONTRIB_HEAD))
+        t.try_couple(CONTRIB_HEAD, t.link(PAGE_HEAD))
+        t.set_link(PAGE_HEAD, 0)
+        t.page.tail = PAGE_HEAD
+    }
+    t.flush_nodes(t.discards[LAST_BOX_CODE])
+    t.discards[LAST_BOX_CODE] = 0
+    t.pop_nest()
+    t.filter_page("after_output")
+    t.build_page()
+}

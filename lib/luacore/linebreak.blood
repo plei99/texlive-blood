@@ -1,0 +1,850 @@
+/// Breaks paragraphs into lines: finds the breaks that cost least.
+namespace luacore
+
+// Active nodes: the ways to get here that may still be the best. Lists of them stay in the arena, since the numbers
+// of all nodes after them depend on it. Delta nodes between them hold differences of widths.
+@inline fn Tex.break_node(t: Tex, q: u64) -> u64 { t.link(q + 1) }
+@inline fn Tex.line_number(t: Tex, q: u64) -> u64 { t.info(q + 1) }
+@inline fn Tex.demerits(t: Tex, q: u64) -> i32 { t.int(q + 2) }
+@inline fn Tex.active_short(t: Tex, q: u64) -> i32 { t.low(q + 3) }
+@inline fn Tex.active_glue(t: Tex, q: u64) -> i32 { t.int(q + 3) }
+// Passive nodes: the breaks themselves.
+@inline fn Tex.cur_break(t: Tex, q: u64) -> u64 { t.link(q + 1) }
+@inline fn Tex.prev_break(t: Tex, q: u64) -> u64 { t.info(q + 1) }
+@inline fn Tex.serial(t: Tex, q: u64) -> u64 { t.link(q + 6) }
+
+/// The kinds of penalties that the breaker puts in.
+const LINEBREAK_PENALTY: u64 = 1
+const LINE_END: u64 = 2
+
+const VERY_LOOSE: u64 = 0
+const LOOSE: u64 = 1
+const DECENT: u64 = 2
+const TIGHT: u64 = 3
+
+/// A line number that no paragraph reaches.
+const ENDLESS: u64 = 0x3FFFFFFF
+
+// Widths are added up in ten numbers: 1 natural, 2 to 6 stretch by order, 7 shrink, 8 and 9 of the fonts.
+
+/// What `\localleftbox` and its relatives say at a place in the paragraph.
+@derive(Copy) struct Locals { inter: u64 = 0, broken: u64 = 0, left: u64 = 0, left_width: i32 = 0, right: u64 = 0, right_width: i32 = 0 }
+
+/// The best way to a break of one fitness class.
+@derive(Copy) struct Best { demerits: i32 = AWFUL_BAD, place: u64 = 0, line: u64 = 0, short: i32 = 0, glue: i32 = 0 }
+
+/// The parameters that count for a paragraph. Lua code may give others than TeX's.
+@derive(Copy) struct ParParams {
+    pretolerance: i32
+    tracing: i32
+    tolerance: i32
+    looseness: i32
+    adjusting: i32
+    adj_demerits: i32
+    protruding: i32
+    line_penalty: i32
+    last_line_fit: i32
+    double_hyphen: i32
+    final_hyphen: i32
+    hang_after: i32
+    inter_line: i32
+    club: i32
+    widow: i32
+    broken: i32
+    emergency: i32
+    hang_indent: i32
+    hsize: i32
+    // nodes
+    shape: u64
+    left_skip: u64
+    right_skip: u64
+    inter_lines: u64
+    clubs: u64
+    widows: u64
+}
+
+/// Everything about one paragraph while its breaks are sought.
+struct Breaker {
+    with: ParParams
+    tracing: bool
+    protruding: bool
+    /// How many widths count.
+    parts: u64 = 8
+
+    // the lines
+    easy_line: u64 = 0
+    last_special: u64 = 0
+    first_width: i32 = 0
+    first_indent: i32 = 0
+    second_width: i32 = 0
+    second_indent: i32 = 0
+
+    // the pass
+    threshold: i32 = 0
+    second_pass: bool = false
+    final_pass: bool = false
+
+    active: [i32; 10] = [0; 10]
+    background: [i32; 10] = [0; 10]
+    broken: [i32; 10] = [0; 10]
+    disc: [i32; 10] = [0; 10]
+    best: [Best; 4] = [Best {}; 4]
+    minimum: i32 = AWFUL_BAD
+    first: u64 = 0
+    dir: i32
+    dirs: u64 = 0
+    locals: Locals = Locals {}
+    first_locals: Locals = Locals {}
+    /// The breaks made, last first.
+    passive: u64 = 0
+    pass_number: u64 = 0
+    printed: u64 = 0
+
+    // `\lastlinefit`
+    fitting_last: bool = false
+    fill: [i32; 4] = [0; 4]
+
+    // font expansion
+    max_stretch: i32 = -1
+    max_shrink: i32 = -1
+    step: i32 = -1
+    /// The last character, for kerns.
+    before: u64 = 0
+
+    // the result
+    best_bet: u64 = 0
+    best_line: u64 = 0
+}
+
+/// Ends a paragraph: hyphenates it, finds its lines and puts them on the vertical list. With `display` a formula follows.
+fn Tex.line_break(mut t: Tex, display: bool, context: u64) needs { Io } {
+    t.pack_line = t.cur.line
+    t.set_prev(TEMP_HEAD, 0)
+    t.set_link(TEMP_HEAD, t.link(t.cur.head))
+    t.hyphenate(TEMP_HEAD, t.cur.tail)
+    t.cur.tail = t.ligature_and_kern(TEMP_HEAD, t.cur.tail)
+    if t.typ(t.cur.tail) == GLUE_NODE {
+        let last = t.prev(t.cur.tail)
+        t.flush_node(t.cur.tail)
+        t.cur.tail = last
+    }
+    t.tail_append(t.new_penalty(INF_PENALTY, LINE_END))
+    let final_glue = t.new_param_glue(PAR_FILL_SKIP)
+    t.tail_append(final_glue)
+    t.cur.tail = t.filter_nodes(PRE_LINEBREAK_FILTER, context, TEMP_HEAD, t.cur.tail)
+    t.last_fill = t.cur.tail
+    t.pop_nest()
+    let start = t.cur.tail
+    let how = t.callback(LINEBREAK_FILTER)
+    if how > 0 && t.lua_line_break(display) {
+        t.just_box = 0
+        let p = t.cur.tail
+        while p != 0 { if t.typ(p) == HLIST_NODE { t.just_box = p }; p = t.link(p) }
+        if t.just_box == 0 {
+            t.help(["A linebreaking routine should return a non-empty list of nodes", "and at least one of those has to be a \\hbox.", "Sorry, I cannot recover from this."])
+            t.err("Invalid linebreak_filter")
+            t.succumb()
+        }
+    } else {
+        if how > 0 && t.par(TRACING_PARAGRAPHS) > 0 {
+            t.begin_diagnostic()
+            t.num32(t.line)
+            t.end_diagnostic(true)
+        }
+        if how >= 0 {
+            let p = t.link(TEMP_HEAD)
+            if t.typ(p) != LOCAL_PAR_NODE { t.confusion("weird par dir") }
+            t.break_paragraph(t.par_params(display), t.low(p + 5), final_glue)
+        }
+    }
+    t.cur.tail = t.filter_nodes(POST_LINEBREAK_FILTER, context, start, t.cur.tail)
+    t.pack_line = 0
+}
+
+/// Gives the list behind `head` to a callback that may change it; the result is its new last node.
+fn Tex.filter_nodes(mut t: Tex, id: u64, context: u64, head: u64, tail: u64) -> u64 needs { Io } {
+    if head == 0 || t.callback(id) <= 0 || t.link(head) == 0 { return tail }
+    let first = t.link(head)
+    t.set_prev(first, 0)
+    let (a, b) = (t.node_value(first), t.lua_text(word_of(GROUP_WORDS, context)))
+    let .Some(out) = t.run_filter(id, "node filter", [a, b], 1) else { return tail }
+    match out[0] {
+        .True => ()
+        .False => { t.flush_nodes(first); t.set_link(head, 0) }
+        _ => { let p = t.node_of(out[0]); t.try_couple(head, p) }
+    }
+    first = t.link(head)
+    if first == 0 { return head }
+    if t.fixing_lists { t.fix_links(first) } else { t.tail_of(first) }
+}
+
+/// Lets Lua code break the paragraph; tells whether it did.
+fn Tex.lua_line_break(mut t: Tex, display: bool) -> bool needs { Io } {
+    let first = t.link(TEMP_HEAD)
+    if first == 0 { return false }
+    t.set_prev(first, 0)
+    let a = t.node_value(first)
+    let .Some(out) = t.run_filter(LINEBREAK_FILTER, "linebreak", [a, flag(display)], 1) else { return false }
+    if !(out[0] is .User(_)) { return false }
+    let p = t.node_of(out[0])
+    t.try_couple(t.cur.tail, p)
+    true
+}
+
+/// `\hangindent` as `\shapemode` wants it for mirrored text.
+@overflow(wrap) fn Tex.hang_indent(t: Tex, hang: i32) -> i32 {
+    let m = magnitude(t.par(SHAPE_MODE))
+    if m == 1 || m == 3 { 0 - hang } else { hang }
+}
+
+@overflow(wrap) fn Tex.shape_indent(t: Tex, indent: i32, width: i32) -> i32 {
+    let m = magnitude(t.par(SHAPE_MODE))
+    if m == 2 || m == 3 { t.par(HSIZE) - width - indent } else { indent }
+}
+
+/// TeX's own parameters.
+fn Tex.par_params(t: Tex, display: bool) -> ParParams {
+    ParParams {
+        pretolerance: t.par(PRETOLERANCE), tracing: t.par(TRACING_PARAGRAPHS), tolerance: t.par(TOLERANCE), looseness: t.par(LOOSENESS),
+        adjusting: t.par(ADJUST_SPACING), adj_demerits: t.par(ADJ_DEMERITS), protruding: t.par(PROTRUDE_CHARS), line_penalty: t.par(LINE_PENALTY),
+        last_line_fit: t.par(LAST_LINE_FIT), double_hyphen: t.par(DOUBLE_HYPHEN_DEMERITS), final_hyphen: t.par(FINAL_HYPHEN_DEMERITS),
+        hang_after: t.par(HANG_AFTER), inter_line: t.par(INTER_LINE_PENALTY), club: t.par(CLUB_PENALTY),
+        widow: t.par(if display { DISPLAY_WIDOW_PENALTY } else { WIDOW_PENALTY }), broken: t.par(BROKEN_PENALTY),
+        emergency: t.par(EMERGENCY_STRETCH), hang_indent: t.par(HANG_INDENT), hsize: t.par(HSIZE), shape: t.equiv(PAR_SHAPE),
+        left_skip: t.equiv(LEFT_SKIP), right_skip: t.equiv(RIGHT_SKIP), inter_lines: t.equiv(INTER_LINE_PENALTIES), clubs: t.equiv(CLUB_PENALTIES),
+        widows: t.equiv(if display { DISPLAY_WIDOW_PENALTIES } else { WIDOW_PENALTIES }),
+    }
+}
+
+/// Finds the best breaks of the list behind `TEMP_HEAD` and makes the lines.
+@overflow(wrap) fn Tex.break_paragraph(mut t: Tex, with: ParParams, dir: i32, final_glue: u64) needs { Io } {
+    let last_fill = t.last_fill
+    let b = Breaker { with, tracing: with.tracing > 0, protruding: with.protruding > 1, dir }
+    if b.with.adjusting > 1 { b.parts = 10 }
+    t.line_widths(mut b)
+    let looseness = with.looseness
+    b.easy_line = if looseness == 0 { b.last_special } else { ENDLESS }
+    let complained = false
+    let (left, right) = (with.left_skip, with.right_skip)
+    t.check_shrinkage(left, mut complained)
+    t.check_shrinkage(right, mut complained)
+    b.background[1] = t.width(left) + t.width(right)
+    b.background[2 + t.stretch_order(left)] = t.stretch(left)
+    b.background[2 + t.stretch_order(right)] += t.stretch(right)
+    b.background[7] = t.shrink(left) + t.shrink(right)
+    if b.with.last_line_fit > 0 && t.stretch(last_fill) > 0 && t.stretch_order(last_fill) > 0 && b.background[3] == 0 && b.background[4] == 0 && b.background[5] == 0 && b.background[6] == 0 {
+        b.fitting_last = true
+        b.fill[t.stretch_order(last_fill) - 1] = t.stretch(last_fill)
+    }
+    let emergency = with.emergency
+    b.threshold = with.pretolerance
+    if b.threshold >= 0 {
+        if b.tracing { t.begin_diagnostic(); t.say_nl("@firstpass") }
+    } else {
+        b.threshold = with.tolerance
+        b.second_pass = true
+        b.final_pass = emergency <= 0
+        if b.tracing { t.begin_diagnostic() }
+    }
+    loop {
+        if b.threshold > INF_BAD { b.threshold = INF_BAD }
+        if t.break_pass(mut b, looseness, mut complained) { break }
+        t.drop_breaks(b)
+        if !b.second_pass {
+            if b.tracing { t.say_nl("@secondpass") }
+            b.threshold = with.tolerance
+            b.second_pass = true
+            b.final_pass = emergency <= 0
+        } else {
+            if b.tracing { t.say_nl("@emergencypass") }
+            b.background[2] += emergency
+            b.final_pass = true
+        }
+    }
+    if b.tracing { t.end_diagnostic(true); t.normalize_selector() }
+    if b.fitting_last && t.active_short(b.best_bet) != 0 {
+        t.set_width(last_fill, t.width(last_fill) + t.active_short(b.best_bet) - t.active_glue(b.best_bet))
+        t.set_stretch(last_fill, 0)
+    }
+    while b.dirs != 0 { t.pop_dir(mut b.dirs) }
+    t.make_lines(b, dir, final_glue)
+    t.drop_breaks(b)
+}
+
+/// How wide the lines are, and where they begin.
+@overflow(wrap) fn Tex.line_widths(t: Tex, mut b: Breaker) {
+    if b.with.shape != 0 {
+        let n = t.info(b.with.shape + 1)
+        b.last_special = n - 1
+        b.second_width = t.int(b.with.shape + 2 * n + 1)
+        b.second_indent = t.shape_indent(t.int(b.with.shape + 2 * n), b.second_width)
+        return
+    }
+    b.second_width = b.with.hsize
+    if b.with.hang_indent == 0 { return }
+    let (hang, after) = (t.hang_indent(b.with.hang_indent), b.with.hang_after)
+    b.last_special = magnitude(after).to_u64()
+    let (width, indent) = (b.with.hsize - magnitude(hang), if hang >= 0 { hang } else { 0 })
+    if after < 0 { b.first_width = width; b.first_indent = indent }
+    else { b.first_width = b.with.hsize; b.second_width = width; b.second_indent = indent }
+}
+
+/// Glue that shrinks without end would let every paragraph fit on one line.
+@inline fn Tex.check_shrinkage(mut t: Tex, p: u64, mut complained: bool) needs { Io } {
+    if t.shrink_order(p) == 0 || t.shrink(p) == 0 { return }
+    if !complained {
+        complained = true
+        t.tex_error("Infinite glue shrinkage found in a paragraph", ["The paragraph just ended includes some glue that has", "infinite shrinkability, e.g., `\\hskip 0pt minus 1fil'.", "Such glue doesn't belong there---it allows a paragraph", "of any length to fit on one line. But it's safe to proceed,", "since the offensive shrinkability has been made finite."])
+    }
+    t.set_shrink_order(p, 0)
+}
+
+/// Frees the active and passive nodes of a pass.
+fn Tex.drop_breaks(mut t: Tex, b: Breaker) needs { Io } {
+    let q = t.link(ACTIVE)
+    while q != ACTIVE { let next = t.link(q); t.flush_node(q); q = next }
+    q = b.passive
+    while q != 0 { let next = t.link(q); t.flush_node(q); q = next }
+}
+
+fn Tex.push_dir(mut t: Tex, mut dirs: u64, p: u64) needs { Io } { let n = t.copy_node(p); t.set_link(n, dirs); dirs = n }
+fn Tex.pop_dir(mut t: Tex, mut dirs: u64) needs { Io } { let n = dirs; dirs = t.link(n); t.flush_node(n) }
+
+fn Tex.locals_at(t: Tex, p: u64) -> Locals {
+    Locals { inter: t.info(p + 2), broken: t.link(p + 2), left: t.link(p + 3), left_width: t.low(p + 3), right: t.link(p + 4), right_width: t.low(p + 4) }
+}
+
+/// Goes through the paragraph once; tells whether the breaks found are final.
+@overflow(wrap) fn Tex.break_pass(mut t: Tex, mut b: Breaker, looseness: i32, mut complained: bool) -> bool needs { Io } {
+    let q = t.new_node(UNHYPHENATED_NODE, DECENT)
+    t.set_link(q, ACTIVE)
+    t.set_info(q + 1, t.cur.graf.to_u64() + 1)
+    t.set_link(ACTIVE, q)
+    b.active = b.background
+    b.passive = 0
+    b.printed = TEMP_HEAD
+    b.pass_number = 0
+    b.before = 0
+    t.shown_font = 0
+    let auto = true
+    let p = t.link(TEMP_HEAD)
+    b.locals = Locals {}
+    if p != 0 && t.typ(p) == LOCAL_PAR_NODE { t.set_prev(p, TEMP_HEAD); b.locals = t.locals_at(p) }
+    b.first_locals = b.locals
+    b.first = p
+    let tracing_lost = t.par(TRACING_LOST_CHARS) > 3
+    while p != 0 && t.link(ACTIVE) != ACTIVE {
+        let typ = t.typ(p)
+        match typ {
+            GLYPH_NODE => {
+                if tracing_lost { t.check_character(p) }
+                b.active[1] += t.glyph_size(p, b.dir).width
+                if b.with.adjusting > 1 && t.expands(mut b, t.font(p)) {
+                    b.before = p
+                    b.active[8] += t.char_room(p, true)
+                    b.active[9] += t.char_room(p, false)
+                }
+                if t.link(p) == 0 { t.stop_with("linebreak", "invalid list tail, probably missing glue") }
+            }
+            GLUE_NODE | MATH_NODE => {
+                if typ == MATH_NODE {
+                    auto = t.sub(p) == 1
+                    if t.glue_is_zero(p) || t.ignores_math_skip(p) { t.break_at_kern(mut b, p, auto); b.active[1] += t.surround(p); p = t.link(p); continue }
+                }
+                if auto {
+                    let q = t.prev(p)
+                    if q != TEMP_HEAD && t.may_break_after(q) { t.try_break(mut b, 0, UNHYPHENATED_NODE, p) }
+                }
+                t.check_shrinkage(p, mut complained)
+                b.active[1] += t.width(p)
+                b.active[2 + t.stretch_order(p)] += t.stretch(p)
+                b.active[7] += t.shrink(p)
+            }
+            KERN_NODE => {
+                if t.sub(p) == EXPLICIT_KERN || t.sub(p) == ITALIC_KERN { t.break_at_kern(mut b, p, auto) }
+                else if b.with.adjusting == 2 && t.sub(p) == FONT_KERN {
+                    b.active[8] += t.kern_room(p, b.before, true)
+                    b.active[9] += t.kern_room(p, b.before, false)
+                }
+                b.active[1] += t.width(p)
+            }
+            DISC_NODE => if t.sub(p) != SELECT_DISC {
+                if b.second_pass || t.sub(p) <= AUTOMATIC_DISC { t.break_at_disc(mut b, p) }
+                t.add_widths(mut b, t.link(no_break(p)), ACTIVE_WIDTHS, 1)
+            }
+            PENALTY_NODE => t.try_break(mut b, t.penalty(p), UNHYPHENATED_NODE, p)
+            HLIST_NODE | VLIST_NODE => b.active[1] += t.box_size(p, t.box_dir(p), b.dir).width
+            RULE_NODE => b.active[1] += t.width(p)
+            DIR_NODE => if t.sub(p) == 0 {
+                b.dir = t.low(p + 2)
+                t.push_dir(mut b.dirs, p)
+            } else {
+                if b.dirs != 0 { t.pop_dir(mut b.dirs) }
+                if b.dirs != 0 { b.dir = t.low(b.dirs + 2) }
+            }
+            LOCAL_PAR_NODE => b.locals = t.locals_at(p)
+            BOUNDARY_NODE | WHATSIT_NODE | MARK_NODE | INS_NODE | ADJUST_NODE => ()
+            GLUE_SPEC_NODE => t.warn("parbuilder", "found a glue_spec in a paragraph")
+            _ => t.stop_with("parbuilder", "weird node $typ in paragraph")
+        }
+        p = t.link(p)
+    }
+    if p != 0 { return false }
+    t.try_break(mut b, EJECT_PENALTY, HYPHENATED_NODE, 0)
+    if t.link(ACTIVE) == ACTIVE { return false }
+    t.choose_break(mut b, looseness)
+}
+
+/// Whether glue after this node is a place to break.
+@inline fn Tex.may_break_after(t: Tex, p: u64) -> bool {
+    match t.typ(p) {
+        GLYPH_NODE => true
+        KERN_NODE => t.sub(p) == FONT_KERN || t.sub(p) == ACCENT_KERN
+        DIR_NODE => t.par(BREAK_AFTER_DIR_MODE) == 1
+        x => x <= WHATSIT_NODE
+    }
+}
+
+@inline fn Tex.break_at_kern(mut t: Tex, mut b: Breaker, p: u64, auto: bool) needs { Io } {
+    let next = t.link(p)
+    if auto && next != 0 && t.typ(next) == GLUE_NODE { t.try_break(mut b, 0, UNHYPHENATED_NODE, p) }
+}
+
+@overflow(wrap) fn Tex.break_at_disc(mut t: Tex, mut b: Breaker, p: u64) needs { Io } {
+    let penalty = t.int(p + 2)
+    b.disc = [0; 10]
+    let before = t.link(pre_break(p))
+    if before == 0 { t.try_break(mut b, penalty, HYPHENATED_NODE, p); return }
+    t.add_widths(mut b, before, DISC_WIDTHS, 1)
+    for k in [1u64, 8, 9] { b.active[k] += b.disc[k] }
+    t.try_break(mut b, penalty, HYPHENATED_NODE, p)
+    if t.sub(p) == INIT_DISC {
+        t.add_widths(mut b, t.link(pre_break(t.link(p))), DISC_WIDTHS, 1)
+        t.try_break(mut b, penalty, HYPHENATED_NODE, t.link(p))
+    }
+    for k in [1u64, 8, 9] { b.active[k] -= b.disc[k] }
+}
+
+/// Of all ways to the end takes the best one that is as long as `looseness` asks for.
+@overflow(wrap) fn Tex.choose_break(mut t: Tex, mut b: Breaker, looseness: i32) -> bool {
+    let (r, fewest) = (t.link(ACTIVE), AWFUL_BAD)
+    while r != ACTIVE {
+        if t.typ(r) != DELTA_NODE && t.demerits(r) < fewest { fewest = t.demerits(r); b.best_bet = r }
+        r = t.link(r)
+    }
+    b.best_line = t.line_number(b.best_bet)
+    t.fewest_demerits = fewest
+    t.actual_looseness = 0
+    if looseness == 0 { return true }
+    r = t.link(ACTIVE)
+    let actual = 0i32
+    let line = b.best_line.to_i32()
+    while r != ACTIVE {
+        if t.typ(r) != DELTA_NODE {
+            let more = t.line_number(r).to_i32() - line
+            if more < actual && looseness <= more || more > actual && looseness >= more {
+                b.best_bet = r
+                actual = more
+                fewest = t.demerits(r)
+            } else if more == actual && t.demerits(r) < fewest { b.best_bet = r; fewest = t.demerits(r) }
+        }
+        r = t.link(r)
+    }
+    b.best_line = t.line_number(b.best_bet)
+    t.fewest_demerits = fewest
+    t.actual_looseness = actual
+    actual == looseness || b.final_pass
+}
+
+// Widths of parts of discretionaries.
+
+const ACTIVE_WIDTHS: u64 = 0
+const BROKEN_WIDTHS: u64 = 1
+const DISC_WIDTHS: u64 = 2
+
+/// Adds the widths of a short list to one of the sums, or takes them off.
+@inline @overflow(wrap) fn Tex.add_widths(mut t: Tex, mut b: Breaker, list: u64, to: u64, sign: i32) needs { Io } {
+    if list == 0 { return }
+    let w = t.widths_of(mut b, list)
+    for k in [1u64, 8, 9] {
+        let x = w[k] * sign
+        match to { ACTIVE_WIDTHS => b.active[k] += x, BROKEN_WIDTHS => b.broken[k] += x, _ => b.disc[k] += x }
+    }
+}
+
+@overflow(wrap) fn Tex.widths_of(mut t: Tex, mut b: Breaker, list: u64) -> [i32; 10] needs { Io } {
+    let (w, s): ([i32; 10], u64) = ([0; 10], list)
+    while s != 0 {
+        match t.typ(s) {
+            GLYPH_NODE => {
+                t.check_character(s)
+                w[1] += t.glyph_size(s, b.dir).width
+                if b.with.adjusting > 1 && t.expands(mut b, t.font(s)) {
+                    b.before = s
+                    w[8] += t.char_room(s, true)
+                    w[9] += t.char_room(s, false)
+                }
+            }
+            HLIST_NODE | VLIST_NODE => w[1] += t.box_size(s, t.box_dir(s), b.dir).width
+            KERN_NODE => {
+                if b.with.adjusting == 2 && t.sub(s) == FONT_KERN {
+                    w[8] += t.kern_room(s, b.before, true)
+                    w[9] += t.kern_room(s, b.before, false)
+                }
+                w[1] += t.width(s)
+            }
+            RULE_NODE => w[1] += t.width(s)
+            DISC_NODE => ()
+            WHATSIT_NODE => t.stop_with("linebreak", "invalid node with type whatsit and subtype ${t.sub(s)} found in discretionary")
+            x => { let name = word_of(NODE_NAMES, x); t.stop_with("linebreak", "invalid node with type $name found in discretionary") }
+        }
+        s = t.link(s)
+    }
+    w
+}
+
+/// Whether the font can be expanded. All that can must do so alike in one paragraph.
+fn Tex.expands(mut t: Tex, mut b: Breaker, f: u64) -> bool needs { Io } {
+    let (step, plus, minus) = (t.fonts[f].step, t.fonts[f].max_stretch, t.fonts[f].max_shrink)
+    if step == 0 || plus == 0 && minus == 0 { return false }
+    if b.step < 0 { b.step = step } else if b.step != step { t.stop_with("font expansion", "using fonts with different step of expansion in one paragraph is not allowed") }
+    let limits = "using fonts with different limit of expansion in one paragraph is not allowed"
+    if plus != 0 { if b.max_stretch < 0 { b.max_stretch = plus } else if b.max_stretch != plus { t.stop_with("font expansion", limits) } }
+    // the original keeps this one below zero, so a second value never differs
+    if minus != 0 { b.max_shrink = 0 - minus }
+    true
+}
+
+/// Sets the widths that a line has lost when it is broken at `p`.
+@overflow(wrap) fn Tex.find_broken_widths(mut t: Tex, mut b: Breaker, kind: u64, p: u64) needs { Io } {
+    b.broken = b.background
+    let s = p
+    if kind == HYPHENATED_NODE && p != 0 {
+        t.add_widths(mut b, t.link(no_break(p)), BROKEN_WIDTHS, -1)
+        t.add_widths(mut b, t.link(post_break(p)), BROKEN_WIDTHS, 1)
+        for k in [1u64, 8, 9] { b.broken[k] += b.disc[k] }
+        if t.link(post_break(p)) != 0 { return }
+        s = t.link(p)
+    }
+    // what may not begin a line
+    while s != 0 {
+        match t.typ(s) {
+            MATH_NODE | GLUE_NODE => if t.typ(s) == MATH_NODE && t.glue_is_zero(s) { b.broken[1] -= t.surround(s) } else {
+                b.broken[1] -= t.width(s)
+                b.broken[2 + t.stretch_order(s)] -= t.stretch(s)
+                b.broken[7] -= t.shrink(s)
+            }
+            PENALTY_NODE => ()
+            KERN_NODE => { if t.sub(s) != EXPLICIT_KERN && t.sub(s) != ITALIC_KERN { return }; b.broken[1] -= t.width(s) }
+            _ => return
+        }
+        s = t.link(s)
+    }
+}
+
+/// Tries lines that end at `p`, 0 for the end of the paragraph, from every active node.
+@overflow(wrap) fn Tex.try_break(mut t: Tex, mut b: Breaker, penalty: i32, kind: u64, p: u64) needs { Io } {
+    if penalty >= INF_PENALTY { return }
+    let penalty = if penalty <= 0 - INF_PENALTY { EJECT_PENALTY } else { penalty }
+    let w = b.active
+    let parts = b.parts
+    let (last, before_last, old_line) = (ACTIVE, 0u64, 0u64)
+    let measured = false
+    let width = 0i32
+    loop {
+        let r = t.link(last)
+        if t.typ(r) == DELTA_NODE {
+            for k in 1..parts { w[k] += t.int(r + k) }
+            before_last = last
+            last = r
+            continue
+        }
+        let line = if r == ACTIVE { ENDLESS + 1 } else { t.line_number(r) }
+        if line > old_line {
+            if b.minimum < AWFUL_BAD && (old_line != b.easy_line || r == ACTIVE) {
+                if !measured { measured = true; t.find_broken_widths(mut b, kind, p) }
+                if t.typ(last) == DELTA_NODE { for k in 1..parts { t.set_int(last + k, t.int(last + k) - w[k] + b.broken[k]) } }
+                else if last == ACTIVE { b.active = b.broken }
+                else {
+                    let q = t.new_node(DELTA_NODE, 0)
+                    t.set_link(q, r)
+                    for k in 1..parts { t.set_int(q + k, b.broken[k] - w[k]) }
+                    t.set_link(last, q)
+                    before_last = last
+                    last = q
+                }
+                t.add_active(mut b, kind, p, r, mut last)
+                if r != ACTIVE {
+                    let q = t.new_node(DELTA_NODE, 0)
+                    t.set_link(q, r)
+                    for k in 1..parts { t.set_int(q + k, w[k] - b.broken[k]) }
+                    t.set_link(last, q)
+                    before_last = last
+                    last = q
+                }
+            }
+            if r == ACTIVE { return }
+            if line > b.easy_line { old_line = ENDLESS; width = b.second_width } else {
+                old_line = line
+                width = if line > b.last_special { b.second_width } else if b.with.shape == 0 { b.first_width } else { t.int(b.with.shape + 2 * line + 1) }
+            }
+        }
+        let short = width - w[1] - b.locals.right_width - (if t.break_node(r) == 0 { b.first_locals.left_width } else { t.low(t.break_node(r) + 4) })
+        if b.protruding { short += t.protruding_edges(b, r, p) }
+        if short != 0 && b.with.adjusting > 1 { short = b.expanded_short(short, w[8], w[9]) }
+        let m = Fit { short }
+        if short > 0 && (w[3] != 0 || w[4] != 0 || w[5] != 0 || w[6] != 0) {
+            m.class = DECENT
+            if b.fitting_last { if p != 0 || !t.fit_last_line(b, r, w, mut m) { m.short = 0 } }
+        } else if short > 0 { m.stretched(short, w[2]) }
+        else {
+            m.badness = if 0 - short > w[7] { INF_BAD + 1 } else { badness(0 - short, w[7]) }
+            m.class = if m.badness > 12 { TIGHT } else { DECENT }
+        }
+        if b.fitting_last && !m.fitted {
+            if p == 0 { m.short = 0 }
+            m.glue = if m.short > 0 { w[2] } else if m.short < 0 { w[7] } else { 0 }
+        }
+        // a line that is too full, or a forced break, ends this active node
+        let dying = m.badness > INF_BAD || penalty == EJECT_PENALTY
+        let artificial = false
+        if dying && b.final_pass && b.minimum == AWFUL_BAD && t.link(r) == ACTIVE && last == ACTIVE { artificial = true }
+        if artificial || m.badness <= b.threshold {
+            let d = 0i32
+            if !artificial {
+                d = b.with.line_penalty + m.badness
+                d = if magnitude(d) >= 10000 { 100000000 } else { d * d }
+                if penalty > 0 { d += penalty * penalty } else if penalty < 0 && penalty > EJECT_PENALTY { d -= penalty * penalty }
+                if kind == HYPHENATED_NODE && t.typ(r) == HYPHENATED_NODE { d += if p != 0 { b.with.double_hyphen } else { b.with.final_hyphen } }
+                let fitness = t.sub(r)
+                if m.class > fitness + 1 || fitness > m.class + 1 { d += b.with.adj_demerits }
+            }
+            if b.tracing { t.trace_feasible(mut b, p, r, m.badness, penalty, d, artificial) }
+            d += t.demerits(r)
+            if d <= b.best[m.class].demerits {
+                b.best[m.class] = Best { demerits: d, place: t.break_node(r), line: t.line_number(r), short: m.short, glue: m.glue }
+                if d < b.minimum { b.minimum = d }
+            }
+        }
+        if !dying { last = r; continue }
+        // take it out, and the difference of widths that it needed
+        t.set_link(last, t.link(r))
+        t.flush_node(r)
+        if last == ACTIVE {
+            let q = t.link(ACTIVE)
+            if t.typ(q) == DELTA_NODE {
+                for k in 1..parts { b.active[k] += t.int(q + k) }
+                w = b.active
+                t.set_link(ACTIVE, t.link(q))
+                t.flush_node(q)
+            }
+        } else if t.typ(last) == DELTA_NODE {
+            let q = t.link(last)
+            if q == ACTIVE {
+                for k in 1..parts { w[k] -= t.int(last + k) }
+                t.set_link(before_last, ACTIVE)
+                t.flush_node(last)
+                last = before_last
+            } else if t.typ(q) == DELTA_NODE {
+                for k in 1..parts { let x = t.int(q + k); w[k] += x; t.set_int(last + k, t.int(last + k) + x) }
+                t.set_link(last, t.link(q))
+                t.flush_node(q)
+            }
+        }
+    }
+}
+
+/// How well a line fits.
+@derive(Copy) struct Fit { badness: i32 = 0, class: u64 = VERY_LOOSE, short: i32, glue: i32 = 0, fitted: bool = false }
+
+@inline fn Fit.stretched(mut m: Fit, x: i32, stretch: i32) {
+    m.badness = if x > 7230584 && stretch < 1663497 { INF_BAD } else { badness(x, stretch) }
+    m.class = if m.badness > 99 { VERY_LOOSE } else if m.badness > 12 { LOOSE } else { DECENT }
+}
+
+/// What the characters at both ends of a line stick out.
+@overflow(wrap) fn Tex.protruding_edges(mut t: Tex, b: Breaker, r: u64, p: u64) -> i32 needs { Io } {
+    let from = if t.break_node(r) == 0 { b.first } else { t.cur_break(t.break_node(r)) }
+    let end = if p != 0 && t.typ(p) == DISC_NODE && t.link(pre_break(p)) != 0 { t.tail_link(pre_break(p)) } else { t.last_protruding(from, if p == 0 { 0 } else { t.prev(p) }) }
+    let start = if from != 0 && t.typ(from) == DISC_NODE && t.link(post_break(from)) != 0 { t.link(post_break(from)) } else { t.first_protruding(from, true) }
+    t.protrusion(start, false) + t.protrusion(end, true)
+}
+
+/// What is left to fill after the fonts have been stretched or shrunk as far as they go.
+@overflow(wrap) fn Breaker.expanded_short(b: Breaker, short: i32, stretch: i32, shrink: i32) -> i32 {
+    if short > 0 && stretch > 0 { return if stretch > short { ratio(stretch, b.max_stretch / b.step) / 2 } else { short - stretch } }
+    if short < 0 && shrink > 0 { return if shrink > 0 - short { (0 - ratio(shrink, b.max_shrink / b.step)) / 2 } else { short + shrink } }
+    short
+}
+
+fn ratio(a: i32, b: i32) -> i32 { if b == 0 { 0 } else { a / b } }
+
+/// Gives the last line glue like that of the line before it, as `\lastlinefit` asks for. False if that can't be.
+@overflow(wrap) fn Tex.fit_last_line(mut t: Tex, b: Breaker, r: u64, w: [i32; 10], mut m: Fit) -> bool {
+    let (short, glue) = (t.active_short(r), t.active_glue(r))
+    if short == 0 || glue <= 0 { return false }
+    for k in 0u64..4 { if w[3 + k] != b.fill[k] { return false } }
+    let g = if short > 0 { w[2] } else { w[7] }
+    if g <= 0 { return false }
+    t.arith_error = false
+    g = t.fract(g, short, glue, MAX_DIMEN)
+    if b.with.last_line_fit < 1000 { g = t.fract(g, b.with.last_line_fit, 1000, MAX_DIMEN) }
+    if t.arith_error { g = if short > 0 { MAX_DIMEN } else { 0 - MAX_DIMEN } }
+    if g > 0 {
+        if g > m.short { g = m.short }
+        m.stretched(g, w[2])
+    } else if g < 0 {
+        if 0 - g > w[7] { g = 0 - w[7] }
+        m.badness = badness(0 - g, w[7])
+        m.class = if m.badness > 12 { TIGHT } else { DECENT }
+    } else { return false }
+    m.glue = g
+    m.fitted = true
+    true
+}
+
+/// Makes the breaks at `p` that may be the best ones, one for each fitness class, and puts them between `last` and `r`.
+@overflow(wrap) fn Tex.add_active(mut t: Tex, mut b: Breaker, kind: u64, p: u64, r: u64, mut last: u64) needs { Io } {
+    let adj = magnitude(b.with.adj_demerits)
+    b.minimum = if adj >= AWFUL_BAD - b.minimum { AWFUL_BAD - 1 } else { b.minimum + adj }
+    for class in 0u64..4 {
+        let x = b.best[class]
+        b.best[class].demerits = AWFUL_BAD
+        if x.demerits > b.minimum { continue }
+        let q = t.new_node(PASSIVE_NODE, 0)
+        t.set_link(q, b.passive)
+        b.passive = q
+        b.pass_number += 1
+        t.mem[q + 1] = Word { a: x.place.to_u32(), b: p.to_u32() }
+        t.mem[q + 2] = Word { a: b.locals.inter.to_u32(), b: b.locals.broken.to_u32() }
+        t.mem[q + 3] = if x.place != 0 { t.mem[x.place + 4] } else { Word { a: b.first_locals.left_width.to_u32(), b: b.first_locals.left.to_u32() } }
+        t.mem[q + 4] = Word { a: b.locals.left_width.to_u32(), b: b.locals.left.to_u32() }
+        t.mem[q + 5] = Word { a: b.locals.right_width.to_u32(), b: b.locals.right.to_u32() }
+        t.set_link(q + 6, b.pass_number)
+        let n = t.new_node(kind, class)
+        t.mem[n + 1] = Word { a: (x.line + 1).to_u32(), b: q.to_u32() }
+        t.set_int(n + 2, x.demerits)
+        if b.fitting_last { t.mem[n + 3] = Word { a: x.short.to_u32(), b: x.glue.to_u32() } }
+        t.set_link(n, r)
+        t.set_link(last, n)
+        last = n
+        if b.tracing { t.trace_break(b, n, class, kind, p) }
+    }
+    b.minimum = AWFUL_BAD
+}
+
+// What `\tracingparagraphs` shows.
+
+fn Tex.trace_break(mut t: Tex, b: Breaker, q: u64, class: u64, kind: u64, p: u64) needs { Io } {
+    t.say_nl("@@")
+    t.unum(b.pass_number)
+    t.say(": line ")
+    t.unum(t.line_number(q) - 1)
+    t.print_char('.')
+    t.unum(class)
+    if kind == HYPHENATED_NODE { t.print_char('-') }
+    t.say(" t=")
+    t.num32(t.demerits(q))
+    if b.fitting_last {
+        t.say(" s=")
+        t.print_scaled(t.active_short(q))
+        t.say(if p == 0 { " a=" } else { " g=" })
+        t.print_scaled(t.active_glue(q))
+    }
+    t.say(" -> @")
+    let before = t.prev_break(b.passive)
+    if before == 0 { t.print_char('0') } else { t.unum(t.serial(before)) }
+}
+
+fn Tex.trace_feasible(mut t: Tex, mut b: Breaker, p: u64, r: u64, bad: i32, penalty: i32, d: i32, artificial: bool) needs { Io } {
+    if b.printed != p {
+        t.say_nl("")
+        if p == 0 { t.short_display(t.link(b.printed)) } else {
+            let kept = t.link(p)
+            t.set_link(p, 0)
+            t.say_nl("")
+            t.short_display(t.link(b.printed))
+            t.set_link(p, kept)
+        }
+        b.printed = p
+    }
+    t.say_nl("@")
+    if p == 0 { t.esc("par") } else if t.typ(p) != GLUE_NODE { t.esc(match t.typ(p) { PENALTY_NODE => "penalty", DISC_NODE => "discretionary", KERN_NODE => "kern", _ => "math" }) }
+    t.say(" via @")
+    let from = t.break_node(r)
+    if from == 0 { t.print_char('0') } else { t.unum(t.serial(from)) }
+    t.say(" b=")
+    if bad > INF_BAD { t.print_char('*') } else { t.num32(bad) }
+    t.say(" p=")
+    t.num32(penalty)
+    t.say(" d=")
+    if artificial { t.print_char('*') } else { t.num32(d) }
+}
+
+// The characters at the edges of a line, for protrusion.
+
+@inline fn Tex.has_no_size(t: Tex, p: u64) -> bool { t.width(p) == 0 && t.height(p) == 0 && t.depth(p) == 0 }
+
+/// Whether protrusion looks past this node.
+fn Tex.is_transparent(t: Tex, p: u64) -> bool {
+    match t.typ(p) {
+        GLUE_NODE => t.glue_is_zero(p)
+        DISC_NODE => t.link(pre_break(p)) == 0 && t.link(post_break(p)) == 0 && t.link(no_break(p)) == 0
+        KERN_NODE => t.width(p) == 0 || t.sub(p) == FONT_KERN
+        RULE_NODE => t.has_no_size(p)
+        MATH_NODE => t.surround(p) == 0 || t.glue_is_zero(p)
+        HLIST_NODE => t.list(p) == 0 && t.has_no_size(p)
+        PENALTY_NODE | DIR_NODE | LOCAL_PAR_NODE | INS_NODE | MARK_NODE | ADJUST_NODE | BOUNDARY_NODE | WHATSIT_NODE => true
+        _ => false
+    }
+}
+
+/// Whether `\protrusionboundary` hides what lies on this side of it: 1 left, 2 right, 3 both.
+@inline fn Tex.hides_protrusion(t: Tex, p: u64, side: i32) -> bool { t.typ(p) == BOUNDARY_NODE && t.sub(p) == PROTRUSION_BOUNDARY && (t.low(p + 2) == side || t.low(p + 2) == 3) }
+
+/// The first character of a line that begins at `p`. With `discarding` it skips what a break throws away.
+fn Tex.first_protruding(mut t: Tex, p: u64, discarding: bool) -> u64 {
+    let (p, found) = (p, false)
+    while t.link(p) != 0 && t.typ(p) == HLIST_NODE && t.has_no_size(p) && t.list(p) == 0 { p = t.link(p); found = true }
+    if !found && t.typ(p) == LOCAL_PAR_NODE { p = t.link(p); found = true }
+    if !found && discarding { while t.link(p) != 0 && t.typ(p) != GLYPH_NODE && t.typ(p) > DIR_NODE { p = t.link(p) } }
+    if p == 0 || t.typ(p) == GLYPH_NODE { return p }
+    let outer: Vec<u64> = []
+    let running = true
+    loop {
+        let start = p
+        while running && t.typ(p) == HLIST_NODE && t.list(p) != 0 { outer.push(p); p = t.list(p) }
+        while running && t.is_transparent(p) {
+            while t.link(p) == 0 && outer.len() > 0 { p = outer.try_pop() ?? 0; running = false }
+            if t.link(p) != 0 && t.hides_protrusion(p, 1) { p = t.link(p) }
+            if t.link(p) != 0 { p = t.link(p) } else if outer.is_empty() { running = false }
+        }
+        if p == start { return p }
+    }
+}
+
+/// The last character of the list from `first` to `last`.
+fn Tex.last_protruding(mut t: Tex, first: u64, last: u64) -> u64 {
+    if last == 0 { return 0 }
+    let (l, r) = (first, last)
+    let outer: Vec<u64> = []
+    let running = true
+    loop {
+        let start = r
+        while running && t.typ(r) == HLIST_NODE && t.list(r) != 0 {
+            outer.push(l)
+            outer.push(r)
+            l = t.list(r)
+            r = l
+            while t.link(r) != 0 { let s = r; r = t.link(r); t.set_prev(r, s) }
+        }
+        while running && t.is_transparent(r) {
+            while r == l && outer.len() > 0 { r = outer.try_pop() ?? 0; l = outer.try_pop() ?? 0 }
+            if r != l {
+                if t.prev(r) != 0 && t.hides_protrusion(r, 2) { r = t.prev(r) }
+                if t.prev(r) != 0 { r = t.prev(r) } else { running = false }
+            } else if outer.is_empty() { running = false }
+        }
+        if r == start { return r }
+    }
+}

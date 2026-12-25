@@ -1,0 +1,493 @@
+/// The table of equivalents, and the stack of what to set again at the end of a group.
+namespace luacore
+
+// An entry of `eqtb` has its type and level in `a` and its value in `b`. The level is kept as its
+// difference from 1, and attributes as their difference from `UNUSED`, so that fresh memory, which
+// is zero, already has every register empty at level one.
+
+@inline fn Tex.eq_type(t: Tex, p: u64) -> u64 { (t.eqtb[p].a & 0xFFFF).to_u64() }
+@inline fn Tex.eq_level(t: Tex, p: u64) -> u64 { (t.eqtb[p].a >> 16 ^ 1).to_u64() }
+@inline fn Tex.equiv(t: Tex, p: u64) -> u64 { t.eqtb[p].b.to_u64() }
+@inline fn Tex.set_eq(mut t: Tex, p: u64, level: u64, typ: u64, value: u64) { t.eqtb[p] = Word { a: (typ | (level ^ 1) << 16).to_u32(), b: value.to_u32() } }
+
+/// The value of an integer or dimension parameter, given by its place.
+@inline fn Tex.par(t: Tex, p: u64) -> i32 { t.eqtb[p].b.to_i32() }
+@inline fn Tex.set_par(mut t: Tex, p: u64, v: i32) { t.eqtb[p].b = v.to_u32() }
+@inline @overflow(wrap) fn Tex.attribute(t: Tex, i: u64) -> i32 { (t.eqtb[ATTRIBUTE_BASE + i].b ^ UNUSED.to_u32()).to_i32() }
+
+/// The number at `p`, whatever kind of register that is.
+@inline fn Tex.word_value(t: Tex, p: u64) -> i32 { if p >= ATTRIBUTE_BASE && p < DEL_CODE_BASE { t.attribute(p - ATTRIBUTE_BASE) } else { t.par(p) } }
+@inline fn word_bits(p: u64, v: i32) -> u32 { if p >= ATTRIBUTE_BASE && p < DEL_CODE_BASE { (v ^ UNUSED).to_u32() } else { v.to_u32() } }
+
+/// What the save stack holds; `Value` is what an entry of `eqtb` was, just below the record that says which.
+const RESTORE_OLD: u32 = 0
+const RESTORE_ZERO: u32 = 1
+
+/// One record: a kind, a level or other small number, and a value.
+@derive(Copy) struct Saved { kind: u32 = 0, level: u32 = 0, word: Word = Word {} }
+
+/// The value of the record `back` places below the top.
+@inline fn Tex.saved(t: Tex, back: u64) -> i32 { t.save[t.save_ptr - back].word.b.to_i32() }
+@inline fn Tex.saved_record(t: Tex, back: u64) -> Saved { t.save[t.save_ptr - back] }
+
+fn Tex.push_saved(mut t: Tex, kind: u64, level: u64, value: i32) needs { Io } {
+    t.check_save_stack()
+    t.save[t.save_ptr] = Saved { kind: kind.to_u32(), level: level.to_u32(), word: Word { a: 0, b: value.to_u32() } }
+    t.save_ptr += 1
+}
+
+@inline fn Tex.check_save_stack(mut t: Tex) needs { Io } {
+    if t.save_ptr <= t.max_save { return }
+    t.max_save = t.save_ptr
+    if t.max_save + 8 > t.save_size { t.overflow("save size", t.save_size.to_i64()) }
+    if t.save_ptr + 8 > t.save.len() { grow(mut t.save, 2 * t.save.len() + 64, Saved {}) }
+}
+
+/// Begins a group.
+fn Tex.new_save_level(mut t: Tex, group: u64) needs { Io } {
+    t.push_saved(SAVED_LINE, 0, t.line)
+    t.save[t.save_ptr] = Saved { kind: LEVEL_BOUNDARY.to_u32(), level: t.cur_group.to_u32(), word: Word { a: 0, b: t.cur_boundary.to_u32() } }
+    if t.cur_level == 65535 { t.overflow("grouping levels", 65535) }
+    t.cur_boundary = t.save_ptr
+    t.cur_group = group
+    if t.par(TRACING_GROUPS) > 0 { t.trace_group(false) }
+    t.cur_level += 1
+    t.save_ptr += 1
+}
+
+/// Frees what an old value of `eqtb` refers to.
+@inline fn Tex.eq_destroy(mut t: Tex, w: Word) needs { Io } {
+    match (w.a & 0xFFFF).to_u64() {
+        CALL | LONG_CALL | OUTER_CALL | LONG_OUTER_CALL => t.drop_token_ref(w.b.to_u64())
+        GLUE_REF | SHAPE_REF => t.flush_node(w.b.to_u64())
+        BOX_REF => t.flush_nodes(w.b.to_u64())
+        _ => ()
+    }
+}
+
+fn Tex.eq_save(mut t: Tex, p: u64, level: u64) needs { Io } {
+    t.check_save_stack()
+    if level != 0 {
+        t.save[t.save_ptr] = Saved { kind: SAVED_EQTB.to_u32(), word: t.eqtb[p] }
+        t.save_ptr += 1
+    }
+    t.save[t.save_ptr] = Saved { kind: if level == 0 { RESTORE_ZERO } else { RESTORE_OLD }, level: level.to_u32(), word: Word { a: 0, b: p.to_u32() } }
+    t.save_ptr += 1
+}
+
+/// Notes in the log what an entry is.
+fn Tex.trace_entry(mut t: Tex, p: u64, what: str) needs { Io } { t.trace_code(what) { mut t => t.show_eqtb(p) } }
+
+/// The type that entries with nothing in them have in this part of the table.
+@inline fn empty_type(p: u64, typ: u64) -> u64 { if p < GLUE_BASE { typ } else if p < LOCAL_BASE { GLUE_REF } else if p >= BOX_BASE && p < CUR_FONT { BOX_REF } else if p == PAR_SHAPE || p >= ETEX_PEN_BASE && p < ETEX_PENS { SHAPE_REF } else { UNDEFINED_CS } }
+
+/// Gives entry `p` a type and a value until the group ends.
+fn Tex.eq_define(mut t: Tex, p: u64, typ: u64, value: u64) needs { Io } {
+    let old = t.eqtb[p]
+    let tracing = t.par(TRACING_ASSIGNS) > 0
+    let kind = (old.a & 0xFFFF).to_u64()
+    if old.b.to_u64() == value && (kind == typ || kind == 0 && empty_type(p, 0) == typ) {
+        if tracing { t.trace_entry(p, "reassigning") }
+        t.eq_destroy(old)
+        return
+    }
+    if tracing { t.trace_entry(p, "changing") }
+    let level = t.eq_level(p)
+    if level == t.cur_level { t.eq_destroy(old) } else if t.cur_level > 1 { t.eq_save(p, level) }
+    t.set_eq(p, t.cur_level, typ, value)
+    if tracing { t.trace_entry(p, "into") }
+}
+
+/// Gives a register or parameter a number until the group ends.
+fn Tex.eq_word_define(mut t: Tex, p: u64, v: i32) needs { Io } {
+    let tracing = t.par(TRACING_ASSIGNS) > 0
+    let bits = word_bits(p, v)
+    if t.eqtb[p].b == bits { if tracing { t.trace_entry(p, "reassigning") }; return }
+    if tracing { t.trace_entry(p, "changing") }
+    let level = t.eq_level(p)
+    if level != t.cur_level { t.eq_save(p, level) }
+    t.eqtb[p] = Word { a: ((t.cur_level ^ 1) << 16).to_u32(), b: bits }
+    if p == SYNCTEX { t.check_stamping() }
+    if tracing { t.trace_entry(p, "into") }
+}
+
+fn Tex.geq_define(mut t: Tex, p: u64, typ: u64, value: u64) needs { Io } {
+    let tracing = t.par(TRACING_ASSIGNS) > 0
+    if tracing { t.trace_entry(p, "globally changing") }
+    t.eq_destroy(t.eqtb[p])
+    t.set_eq(p, 1, typ, value)
+    if tracing { t.trace_entry(p, "into") }
+}
+
+fn Tex.geq_word_define(mut t: Tex, p: u64, v: i32) needs { Io } {
+    let tracing = t.par(TRACING_ASSIGNS) > 0
+    if tracing { t.trace_entry(p, "globally changing") }
+    t.eqtb[p] = Word { a: 0, b: word_bits(p, v) }
+    if p == SYNCTEX { t.check_stamping() }
+    if tracing { t.trace_entry(p, "into") }
+}
+
+/// Defines globally or not.
+@inline fn Tex.define(mut t: Tex, global: bool, p: u64, typ: u64, value: u64) needs { Io } { if global { t.geq_define(p, typ, value) } else { t.eq_define(p, typ, value) } }
+@inline fn Tex.word_define(mut t: Tex, global: bool, p: u64, v: i32) needs { Io } { if global { t.geq_word_define(p, v) } else { t.eq_word_define(p, v) } }
+
+/// `\aftergroup`.
+fn Tex.save_for_after(mut t: Tex, tok: u64) needs { Io } { if t.cur_level > 1 { t.push_saved(INSERT_TOKEN, 0, tok.to_i32()) } }
+
+/// Ends a group: sets again what it changed.
+fn Tex.unsave(mut t: Tex) needs { Io } {
+    t.restore_codes(t.cur_level)
+    if t.cur_level <= 1 { t.confusion("curlevel"); return }
+    let tracing = t.par(TRACING_RESTORES) > 0
+    let after = false
+    t.cur_level -= 1
+    loop {
+        t.save_ptr -= 1
+        let r = t.save[t.save_ptr]
+        if r.kind.to_u64() == LEVEL_BOUNDARY { break }
+        let p = r.word.b.to_u64()
+        if r.kind.to_u64() == INSERT_TOKEN { t.reinsert_token(after, p); after = true; continue }
+        let old = UNDEFINED
+        if r.kind == RESTORE_OLD { t.save_ptr -= 1; old = t.save[t.save_ptr].word }
+        // a global assignment since then stays
+        let kept = t.eq_level(p) == 1
+        if kept { t.eq_destroy(old) } else {
+            t.eq_destroy(t.eqtb[p])
+            t.eqtb[p] = old
+            if p == SYNCTEX { t.check_stamping() }
+        }
+        if tracing { t.trace_entry(p, if kept { "retaining" } else { "restoring" }) }
+    }
+    if t.par(TRACING_GROUPS) > 0 { t.trace_group(true) }
+    if t.sources[t.in_open].group == t.cur_boundary { t.group_warning() }
+    let r = t.save[t.save_ptr]
+    t.cur_group = r.level.to_u64()
+    t.cur_boundary = r.word.b.to_u64()
+    t.save_ptr -= 1
+    t.attr_cache = NO_CACHE
+}
+
+/// Makes sure that `\mag` is a value that can be used, and stays what it was.
+fn Tex.prepare_mag(mut t: Tex) needs { Io } {
+    if t.mag_set > 0 && t.par(MAG) != t.mag_set {
+        t.err("Incompatible magnification (")
+        t.num32(t.par(MAG))
+        t.say(");")
+        t.say_nl(" the previous value will be retained")
+        t.help(["I can handle only one magnification ratio per job. So I've", "reverted to the magnification you used earlier on this run."])
+        t.int_error(t.mag_set.to_i64())
+        t.geq_word_define(MAG, t.mag_set)
+    }
+    let mag = t.par(MAG)
+    if mag <= 0 || mag > 32768 {
+        t.err("Illegal magnification has been changed to 1000")
+        t.help(["The magnification ratio must be between 1 and 32768."])
+        t.int_error(mag.to_i64())
+        t.geq_word_define(MAG, 1000)
+    }
+    if t.mag_set == 0 { t.true_inch = if t.par(MAG) == 1000 { ONE_INCH } else { t.xn_over_d(473628672, 10, t.par(MAG)) } }
+    t.mag_set = t.par(MAG)
+}
+
+// Showing.
+
+/// Prints what kind of group this is and how deep.
+fn Tex.print_group(mut t: Tex, ending: bool) needs { Io } {
+    let name = match t.cur_group {
+        BOTTOM_LEVEL => { t.say("bottom level"); return }
+        SIMPLE_GROUP => "simple"
+        SEMI_SIMPLE_GROUP => "semi simple"
+        HBOX_GROUP => "hbox"
+        ADJUSTED_HBOX_GROUP => "adjusted hbox"
+        VBOX_GROUP => "vbox"
+        VTOP_GROUP => "vtop"
+        ALIGN_GROUP => "align"
+        NO_ALIGN_GROUP => "no align"
+        OUTPUT_GROUP => "output"
+        DISC_GROUP => "disc"
+        INSERT_GROUP => "insert"
+        VCENTER_GROUP => "vcenter"
+        MATH_GROUP => "math"
+        MATH_CHOICE_GROUP => "math choice"
+        MATH_SHIFT_GROUP => "math shift"
+        MATH_LEFT_GROUP => "math left"
+        _ => ""
+    }
+    t.say(name)
+    t.say(" group (level ")
+    t.unum(t.cur_level)
+    t.print_char(')')
+    if t.saved(1) != 0 { t.say(if ending { " entered at line " } else { " at line " }); t.num32(t.saved(1)) }
+}
+
+fn Tex.trace_group(mut t: Tex, ending: bool) needs { Io } {
+    t.begin_diagnostic()
+    t.print_char('{')
+    t.say(if ending { "leaving " } else { "entering " })
+    t.print_group(ending)
+    t.print_char('}')
+    t.end_diagnostic(false)
+}
+
+/// Whether input level `i` is a file; `at` moves down the input stack to it.
+fn Tex.file_at_level(t: Tex, mut at: u64, i: u64) -> bool {
+    while t.input_stack[at].state == TOKEN_LIST || t.input_stack[at].index > i { at -= 1 }
+    t.input_stack[at].name > 17
+}
+
+fn Tex.warn_nesting(mut t: Tex) needs { Io } {
+    t.print_ln()
+    if t.par(TRACING_NESTING) > 1 { t.show_context() }
+    if t.history == SPOTLESS { t.history = WARNING_ISSUED }
+}
+
+/// A group ends in another file than it began in.
+fn Tex.group_warning(mut t: Tex) needs { Io } {
+    let i = t.in_open
+    let at = t.input_ptr
+    t.base_ptr = at
+    t.input_stack[at] = t.input
+    let warned = false
+    while i > 0 && t.sources[i].group == t.cur_boundary {
+        if t.par(TRACING_NESTING) > 0 && t.file_at_level(mut at, i) { warned = true }
+        t.sources[i].group = t.save[t.save_ptr].word.b.to_u64()
+        i -= 1
+    }
+    if !warned { return }
+    t.say_nl("Warning: end of ")
+    t.print_group(true)
+    t.say(" of a different file")
+    t.warn_nesting()
+}
+
+/// The same for a conditional.
+fn Tex.if_warning(mut t: Tex) needs { Io } {
+    let i = t.in_open
+    let at = t.input_ptr
+    t.base_ptr = at
+    t.input_stack[at] = t.input
+    let warned = false
+    while t.sources[i].conditional == t.cond_ptr {
+        if t.par(TRACING_NESTING) > 0 && t.file_at_level(mut at, i) { warned = true }
+        t.sources[i].conditional = t.link(t.cond_ptr)
+        if i == 0 { break }
+        i -= 1
+    }
+    if !warned { return }
+    t.say_nl("Warning: end of ")
+    t.print_cmd_chr(IF_TEST, t.cur_if)
+    t.print_if_line(t.if_line)
+    t.say(" of a different file")
+    t.warn_nesting()
+}
+
+/// A file ends and groups or conditionals that began in it do not.
+fn Tex.file_warning(mut t: Tex) needs { Io } {
+    let kept = (t.save_ptr, t.cur_level, t.cur_group, t.cond_ptr, t.if_limit, t.cur_if, t.if_line)
+    t.save_ptr = t.cur_boundary
+    while t.sources[t.in_open].group != t.save_ptr {
+        t.cur_level -= 1
+        t.say_nl("Warning: end of file when ")
+        t.print_group(true)
+        t.say(" is incomplete")
+        let r = t.save[t.save_ptr]
+        t.cur_group = r.level.to_u64()
+        t.save_ptr = r.word.b.to_u64()
+    }
+    t.save_ptr = kept.0
+    t.cur_level = kept.1
+    t.cur_group = kept.2
+    while t.sources[t.in_open].conditional != t.cond_ptr {
+        t.say_nl("Warning: end of file when ")
+        t.print_cmd_chr(IF_TEST, t.cur_if)
+        if t.if_limit == FI_CODE { t.esc("else") }
+        t.print_if_line(t.if_line)
+        t.say(" is incomplete")
+        t.leave_condition()
+    }
+    t.cond_ptr = kept.3
+    t.if_limit = kept.4
+    t.cur_if = kept.5
+    t.if_line = kept.6
+    t.warn_nesting()
+}
+
+fn Tex.print_if_line(mut t: Tex, line: i32) needs { Io } { if line != 0 { t.say(" entered on line "); t.num32(line) } }
+
+fn Tex.show_command(mut t: Tex) needs { Io } {
+    t.begin_diagnostic()
+    t.say_nl("{")
+    if t.cur.mode != t.shown_mode {
+        t.print_mode(t.cur.mode)
+        t.say(": ")
+        t.shown_mode = t.cur.mode
+    }
+    t.print_cmd_chr(t.cur_cmd, t.cur_chr)
+    if t.par(TRACING_IFS) > 0 && (t.cur_cmd == IF_TEST || t.cur_cmd == FI_OR_ELSE) {
+        t.say(": ")
+        let (n, line) = (1u64, t.line)
+        if t.cur_cmd == FI_OR_ELSE {
+            t.print_cmd_chr(IF_TEST, t.cur_if)
+            t.print_char(' ')
+            n = 0
+            line = t.if_line
+        }
+        let p = t.cond_ptr
+        while p != 0 { n += 1; p = t.link(p) }
+        t.say("(level ")
+        t.unum(n)
+        t.print_char(')')
+        t.print_if_line(line)
+    }
+    t.print_char('}')
+    t.end_diagnostic(false)
+}
+
+/// Prints the name of the entry `n`.
+fn Tex.show_entry_name(mut t: Tex, n: u64) needs { Io } {
+    if n == 0 { t.print_char('?') }
+    else if n < GLUE_BASE || n > EQTB_SIZE && n <= EQTB_SIZE + t.hash_extra { t.sprint_cs(n) }
+    else if n < LOCAL_BASE { t.print_cmd_chr(if n < THIN_MU_SKIP || n >= SKIP_BASE { ASSIGN_GLUE } else { ASSIGN_MU_GLUE }, n) }
+    else if n == PAR_SHAPE { t.print_cmd_chr(SET_TEX_SHAPE, n) }
+    else if n >= ETEX_PEN_BASE && n < ETEX_PENS { t.print_cmd_chr(SET_ETEX_SHAPE, n) }
+    else if n < ETEX_PEN_BASE { t.print_cmd_chr(ASSIGN_TOKS, n) }
+    else if n < CUR_FONT { t.esc("box"); t.num(n.to_i64() - BOX_BASE.to_i64()) }
+    else if n == CUR_FONT { t.say("current font") }
+    else if n >= INT_BASE && n < DIR_BASE || n >= COUNT_BASE && n < ATTRIBUTE_BASE { t.print_cmd_chr(ASSIGN_INT, n) }
+    else if n >= DIR_BASE && n < COUNT_BASE { t.print_cmd_chr(ASSIGN_DIR, n) }
+    else if n >= ATTRIBUTE_BASE && n < DEL_CODE_BASE { t.print_cmd_chr(ASSIGN_ATTR, n) }
+    else if n >= DIMEN_BASE && n <= EQTB_SIZE { t.print_cmd_chr(ASSIGN_DIMEN, n) }
+}
+
+/// Prints entry `n` with its value.
+fn Tex.show_eqtb(mut t: Tex, n: u64) needs { Io } {
+    if n == 0 { t.say("? bad token, case 1: 0"); return }
+    if n > EQTB_SIZE + t.hash_extra { t.say("? bad token, case 2: $n"); return }
+    t.show_entry_name(n)
+    let v = t.equiv(n)
+    if n < GLUE_BASE || n > EQTB_SIZE {
+        t.print_char('=')
+        t.print_cmd_chr(t.eq_type(n), v)
+        if t.eq_type(n) >= CALL { t.print_char(':'); t.show_tokens(t.tok_link(v), 0, 32) }
+        return
+    }
+    if n >= DIR_BASE && n < COUNT_BASE { t.print_char(' '); t.print_dir(t.par(n)); return }
+    if n > CUR_FONT && n < INT_BASE || n == DEL_CODE_BASE { return }
+    t.print_char('=')
+    if n < LOCAL_BASE { t.print_spec(v, if n < THIN_MU_SKIP || n >= SKIP_BASE && n < MU_SKIP_BASE { "pt" } else { "mu" }) }
+    else if n == PAR_SHAPE { t.unum(if v == 0 { 0 } else { t.info(v + 1) }) }
+    else if n >= ETEX_PEN_BASE && n < ETEX_PENS {
+        if v == 0 { t.print_char('0'); return }
+        t.num32(t.penalty(v))
+        t.print_char(' ')
+        t.num32(t.penalty(v + 1))
+        if t.penalty(v) > 1 { t.esc("ETC.") }
+    }
+    else if n < ETEX_PEN_BASE { if v != 0 { t.show_tokens(t.tok_link(v), 0, 32) } }
+    else if n < CUR_FONT { if v == 0 { t.say("void") } else { t.depth_threshold = 0; t.breadth_max = 1; t.show_nodes(v) } }
+    else if n == CUR_FONT { t.print_esc(t.cs_name(FONT_ID_BASE + v)) }
+    else if n < DIMEN_BASE { t.num32(t.word_value(n)) }
+    else { t.print_scaled(t.par(n)); t.say("pt") }
+}
+
+/// `\showgroups`.
+fn Tex.show_save_groups(mut t: Tex) needs { Io } {
+    let kept = (t.save_ptr, t.cur_level, t.cur_group)
+    let p = t.nest.len()
+    let modes: Vec<i32> = []
+    for l in t.nest { modes.push(l.mode) }
+    modes.push(t.cur.mode)
+    let entry = 1i64
+    t.save_ptr = t.cur_boundary
+    t.cur_level -= 1
+    t.say_nl("")
+    t.print_ln()
+    loop {
+        t.say_nl("### ")
+        t.print_group(true)
+        if t.cur_group == BOTTOM_LEVEL { break }
+        let m = 0i32
+        loop {
+            m = modes[p]
+            if p > 0 { p -= 1 } else { m = VMODE }
+            if m != HMODE { break }
+        }
+        t.say(" (")
+        // boxes are shown with what is done with them, others only by their name
+        let boxed = ""
+        let brace = true
+        match t.cur_group {
+            SIMPLE_GROUP => p += 1
+            HBOX_GROUP | ADJUSTED_HBOX_GROUP => boxed = "hbox"
+            VBOX_GROUP => boxed = "vbox"
+            VTOP_GROUP => boxed = "vtop"
+            VCENTER_GROUP => { t.show_box_spec("vcenter") }
+            ALIGN_GROUP => if entry == 0 { t.show_box_spec(if m == -VMODE { "halign" } else { "valign" }); entry = 1 } else {
+                if entry == 1 { t.say("align entry") } else { t.esc("cr") }
+                if p.to_i64() >= entry { p = (p.to_i64() - entry).to_u64() }
+                entry = 0
+                brace = false
+            }
+            NO_ALIGN_GROUP => { p += 1; entry = -1; t.esc("noalign") }
+            OUTPUT_GROUP => { t.esc("output"); brace = false }
+            MATH_GROUP => ()
+            DISC_GROUP => { t.esc("discretionary"); for i in 1i32..3 { if i <= t.saved(2) { t.say("{}") } } }
+            MATH_CHOICE_GROUP => { t.esc("mathchoice"); for i in 1i32..4 { if i <= t.saved(3) { t.say("{}") } } }
+            INSERT_GROUP => {
+                let r = t.saved_record(1)
+                if r.kind.to_u64() == SAVED_ADJUST { t.esc("vadjust"); if r.level != 0 { t.say(" pre") } } else { t.esc("insert"); t.num32(t.saved(1)) }
+            }
+            SEMI_SIMPLE_GROUP => { p += 1; t.esc("begingroup"); brace = false }
+            MATH_SHIFT_GROUP => {
+                if m == MMODE { t.print_char('$') } else if modes[p] == MMODE { t.print_cmd_chr(EQ_NO, t.saved(2).to_u64()) }
+                if m == MMODE || modes[p] != MMODE { t.print_char('$') }
+                brace = false
+            }
+            MATH_LEFT_GROUP => { t.esc(if t.sub(if p + 1 < t.nest.len() { t.nest[p + 1].etex_aux } else { t.cur.etex_aux }) == LEFT_NOAD_SIDE { "left" } else { "middle" }); brace = false }
+            _ => t.confusion("showgroups")
+        }
+        if !boxed.is_empty() {
+            let i = t.saved(5)
+            if i != 0 { t.show_box_context(i, modes[p]) }
+            t.show_box_spec(boxed)
+        }
+        if brace { t.print_char('{') }
+        t.print_char(')')
+        t.cur_level -= 1
+        let r = t.save[t.save_ptr]
+        t.cur_group = r.level.to_u64()
+        t.save_ptr = r.word.b.to_u64()
+    }
+    t.save_ptr = kept.0
+    t.cur_level = kept.1
+    t.cur_group = kept.2
+}
+
+/// Prints what will be done with a box: moved, put in a register or used for leaders.
+fn Tex.show_box_context(mut t: Tex, i: i32, mode: i32) needs { Io } {
+    if i < BOX_FLAG.to_i32() {
+        let cmd = if mode == VMODE || mode == -VMODE { HMOVE } else { VMOVE }
+        t.print_cmd_chr(cmd, if i > 0 { 0 } else { 1 })
+        t.print_scaled(if i < 0 { 0 - i } else { i })
+        t.say("pt")
+        return
+    }
+    let n = i.to_u64()
+    if n >= SHIP_OUT_FLAG { t.print_cmd_chr(LEADER_SHIP, n - (LEADER_FLAG - A_LEADERS)); return }
+    if n >= GLOBAL_BOX_FLAG { t.esc("global"); n -= GLOBAL_BOX_FLAG - BOX_FLAG }
+    t.esc("setbox")
+    t.unum(n - BOX_FLAG)
+    t.print_char('=')
+}
+
+/// Prints a kind of box and the size asked for.
+fn Tex.show_box_spec(mut t: Tex, name: str) needs { Io } {
+    t.esc(name)
+    let back: u64 = 1
+    while t.saved_record(back).kind.to_u64() != SAVED_BOXSPEC { back += 1 }
+    if t.saved(back) == 0 { return }
+    t.print_char(' ')
+    t.say(if t.saved_record(back).level.to_u64() == EXACTLY { "to" } else { "spread" })
+    t.print_scaled(t.saved(back))
+    t.say("pt")
+}

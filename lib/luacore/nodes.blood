@@ -1,0 +1,573 @@
+/// The arena of nodes. A node is named by the index of its first word; 0 names no node.
+///
+/// Freed nodes go to a list for their size, and big pieces lie in a ring that `rover` goes round. Both
+/// are as in the original, because the log tells how much of what is in use and Lua code sees the numbers.
+namespace luacore
+
+/// Two halves. `a` holds a type and subtype or a value, `b` a link, a dimension or an integer.
+@derive(Copy) struct Word { a: u32 = 0, b: u32 = 0 }
+
+/// Sizes below this have lists of their own.
+const CHAINS: u64 = 13
+/// How many words a fresh arena has.
+const FIRST_ARENA: u64 = 500
+const LAST_PERMANENT: u64 = 66
+const UNUSED: i32 = -0x7FFFFFFF
+const NO_CACHE: u64 = 0x3FFFFFFF
+/// A rule dimension that takes the size of the box around it.
+const RUNNING: i32 = -0x40000000
+const MAX_SIZE: i32 = 0x3FFFFFFF
+
+/// How many words each type has.
+const NODE_SIZES: [u8; 50] = [9, 9, 9, 6, 3, 3, 3, 11, 0, 6, 5, 7, 7, 5, 3, 9, 4, 4, 8, 7, 8, 8, 8, 3, 3, 3, 3, 4, 4, 7, 9, 2, 2, 5, 5, 3, 2, 3, 2, 5, 2, 2, 6, 3, 2, 4, 4, 10, 7, 2]
+const WHATSIT_SIZES: [u8; 34] = [4, 3, 3, 3, 3, 2, 2, 3, 4, 4, 2, 2, 2, 2, 2, 2, 3, 3, 3, 9, 9, 3, 9, 6, 9, 9, 3, 9, 9, 4, 3, 3, 3, 3]
+const NODE_NAMES: str = "hlist vlist rule ins mark adjust boundary disc whatsit local_par dir math glue kern penalty unset style choice noad radical fraction accent fence math_char sub_box sub_mlist math_text_char delim margin_kern glyph align_record pseudo_file pseudo_line page_insert split_insert expr_stack nested_list span attribute glue_spec attribute_list temp align_stack movement_stack if_stack unhyphenated hyphenated delta passive shape"
+const WHATSIT_NAMES: str = "open write close special late_special fake fake save_pos late_lua user_defined fake fake fake fake fake fake pdf_literal pdf_late_literal pdf_refobj pdf_annot pdf_start_link pdf_end_link pdf_dest pdf_action pdf_thread pdf_start_thread pdf_end_thread pdf_thread_data pdf_link_data pdf_colorstack pdf_setmatrix pdf_save pdf_restore pdf_link_state"
+
+fn node_size(typ: u64, sub: u64) -> u64 { if typ == WHATSIT_NODE { WHATSIT_SIZES[sub].to_u64() } else { NODE_SIZES[typ].to_u64() } }
+fn word_of(list: str, i: u64) -> str { let (k, out) = (0u64, ""); for w in list.split(" ") { if k == i { out = w.clone() }; k += 1 }; out }
+fn node_name(typ: u64, sub: u64) -> str { if typ == WHATSIT_NODE { word_of(WHATSIT_NAMES, sub) } else { word_of(NODE_NAMES, typ) } }
+
+@inline fn has_attributes(typ: u64) -> bool { typ <= GLYPH_NODE && typ != UNSET_NODE }
+
+@inline fn Tex.link(t: Tex, p: u64) -> u64 { t.mem[p].b.to_u64() }
+@inline fn Tex.info(t: Tex, p: u64) -> u64 { t.mem[p].a.to_u64() }
+@inline fn Tex.int(t: Tex, p: u64) -> i32 { t.mem[p].b.to_i32() }
+@inline fn Tex.low(t: Tex, p: u64) -> i32 { t.mem[p].a.to_i32() }
+@inline fn Tex.typ(t: Tex, p: u64) -> u64 { (t.mem[p].a >> 16).to_u64() }
+@inline fn Tex.sub(t: Tex, p: u64) -> u64 { (t.mem[p].a & 0xFFFF).to_u64() }
+@inline fn Tex.set_link(mut t: Tex, p: u64, x: u64) { t.mem[p].b = x.to_u32() }
+@inline fn Tex.set_info(mut t: Tex, p: u64, x: u64) { t.mem[p].a = x.to_u32() }
+@inline fn Tex.set_int(mut t: Tex, p: u64, x: i32) { t.mem[p].b = x.to_u32() }
+@inline fn Tex.set_low(mut t: Tex, p: u64, x: i32) { t.mem[p].a = x.to_u32() }
+@inline fn Tex.set_typ(mut t: Tex, p: u64, x: u64) { t.mem[p].a = t.mem[p].a & 0xFFFF | x.to_u32() << 16 }
+@inline fn Tex.set_sub(mut t: Tex, p: u64, x: u64) { t.mem[p].a = t.mem[p].a & 0xFFFF0000 | x.to_u32() & 0xFFFF }
+@inline fn Tex.set_kind(mut t: Tex, p: u64, typ: u64, sub: u64) { t.mem[p].a = (typ << 16 | sub).to_u32() }
+
+// What all nodes have: a link back and a list of attributes.
+@inline @overflow(wrap) fn Tex.prev(t: Tex, p: u64) -> u64 { t.link(p + 1) }
+@inline @overflow(wrap) fn Tex.set_prev(mut t: Tex, p: u64, q: u64) { t.set_link(p + 1, q) }
+@inline @overflow(wrap) fn Tex.attr(t: Tex, p: u64) -> u64 { t.info(p + 1) }
+@inline @overflow(wrap) fn Tex.set_attr(mut t: Tex, p: u64, a: u64) { t.set_info(p + 1, a) }
+/// Puts `b` behind `a`.
+@inline fn Tex.couple(mut t: Tex, a: u64, b: u64) { t.set_link(a, b); t.set_prev(b, a) }
+@inline fn Tex.try_couple(mut t: Tex, a: u64, b: u64) { t.set_link(a, b); if b != 0 { t.set_prev(b, a) } }
+
+// Dimensions; glue has a width too.
+@inline @overflow(wrap) fn Tex.width(t: Tex, p: u64) -> i32 { t.int(p + 2) }
+@inline @overflow(wrap) fn Tex.depth(t: Tex, p: u64) -> i32 { t.int(p + 3) }
+@inline @overflow(wrap) fn Tex.height(t: Tex, p: u64) -> i32 { t.int(p + 4) }
+@inline @overflow(wrap) fn Tex.set_width(mut t: Tex, p: u64, x: i32) { t.set_int(p + 2, x) }
+@inline @overflow(wrap) fn Tex.set_depth(mut t: Tex, p: u64, x: i32) { t.set_int(p + 3, x) }
+@inline @overflow(wrap) fn Tex.set_height(mut t: Tex, p: u64, x: i32) { t.set_int(p + 4, x) }
+
+// Boxes.
+@inline @overflow(wrap) fn Tex.shift(t: Tex, p: u64) -> i32 { t.int(p + 5) }
+@inline @overflow(wrap) fn Tex.set_shift(mut t: Tex, p: u64, x: i32) { t.set_int(p + 5, x) }
+@inline @overflow(wrap) fn Tex.box_dir(t: Tex, p: u64) -> i32 { t.low(p + 5) }
+@inline @overflow(wrap) fn Tex.set_box_dir(mut t: Tex, p: u64, x: i32) { t.set_low(p + 5, x) }
+@inline @overflow(wrap) fn Tex.list(t: Tex, p: u64) -> u64 { t.link(p + 6) }
+@inline @overflow(wrap) fn Tex.set_list(mut t: Tex, p: u64, x: u64) { t.set_link(p + 6, x) }
+@inline @overflow(wrap) fn Tex.glue_sign(t: Tex, p: u64) -> u64 { t.typ(p + 6) }
+@inline @overflow(wrap) fn Tex.glue_order(t: Tex, p: u64) -> u64 { t.sub(p + 6) }
+@inline @overflow(wrap) fn Tex.glue_set(t: Tex, p: u64) -> f64 { let w = t.mem[p + 7]; f64.from_bits(w.a.to_u64() | w.b.to_u64() << 32) }
+/// Ratios have single precision, which shows in what is printed and where things are placed.
+@inline @overflow(wrap) fn Tex.set_glue_set(mut t: Tex, p: u64, x: f64) { let u = x.to_f32().to_f64().to_bits(); t.mem[p + 7] = Word { a: u.to_u32(), b: (u >> 32).to_u32() } }
+/// How the glue of a box is set: `sign` is 0, 1 to stretch or 2 to shrink.
+@inline @overflow(wrap) fn Tex.set_glue(mut t: Tex, p: u64, sign: u64, order: u64, ratio: f64) { t.set_kind(p + 6, sign, order); t.set_glue_set(p, ratio) }
+
+// Glue nodes, glue specifications and the glue around math.
+@inline @overflow(wrap) fn Tex.shrink(t: Tex, p: u64) -> i32 { t.low(p + 3) }
+@inline @overflow(wrap) fn Tex.stretch(t: Tex, p: u64) -> i32 { t.int(p + 3) }
+@inline @overflow(wrap) fn Tex.stretch_order(t: Tex, p: u64) -> u64 { t.info(p + 4) }
+@inline @overflow(wrap) fn Tex.shrink_order(t: Tex, p: u64) -> u64 { t.link(p + 4) }
+@inline @overflow(wrap) fn Tex.set_shrink(mut t: Tex, p: u64, x: i32) { t.set_low(p + 3, x) }
+@inline @overflow(wrap) fn Tex.set_stretch(mut t: Tex, p: u64, x: i32) { t.set_int(p + 3, x) }
+@inline @overflow(wrap) fn Tex.set_stretch_order(mut t: Tex, p: u64, x: u64) { t.set_info(p + 4, x) }
+@inline @overflow(wrap) fn Tex.set_shrink_order(mut t: Tex, p: u64, x: u64) { t.set_link(p + 4, x) }
+@inline @overflow(wrap) fn Tex.leader(t: Tex, p: u64) -> u64 { t.link(p + 5) }
+@inline @overflow(wrap) fn Tex.set_leader(mut t: Tex, p: u64, x: u64) { t.set_link(p + 5, x) }
+@inline fn Tex.glue_is_zero(t: Tex, p: u64) -> bool { t.width(p) == 0 && t.stretch(p) == 0 && t.shrink(p) == 0 }
+/// Gives `p` the dimensions of the glue `q`.
+@inline @overflow(wrap) fn Tex.copy_glue(mut t: Tex, p: u64, q: u64) {
+    t.mem[p + 2].b = t.mem[q + 2].b
+    t.mem[p + 3] = t.mem[q + 3]
+    t.mem[p + 4] = t.mem[q + 4]
+}
+
+@inline @overflow(wrap) fn Tex.surround(t: Tex, p: u64) -> i32 { t.low(p + 5) }
+@inline @overflow(wrap) fn Tex.set_surround(mut t: Tex, p: u64, x: i32) { t.set_low(p + 5, x) }
+@inline @overflow(wrap) fn Tex.penalty(t: Tex, p: u64) -> i32 { t.int(p + 2) }
+@inline @overflow(wrap) fn Tex.set_penalty(mut t: Tex, p: u64, x: i32) { t.set_int(p + 2, x) }
+@inline @overflow(wrap) fn Tex.ex_kern(t: Tex, p: u64) -> i32 { t.low(p + 3) }
+@inline @overflow(wrap) fn Tex.set_ex_kern(mut t: Tex, p: u64, x: i32) { t.set_low(p + 3, x) }
+
+// Characters.
+@inline @overflow(wrap) fn Tex.character(t: Tex, p: u64) -> u64 { t.info(p + 2) }
+@inline @overflow(wrap) fn Tex.font(t: Tex, p: u64) -> u64 { t.link(p + 2) }
+@inline @overflow(wrap) fn Tex.set_character(mut t: Tex, p: u64, c: u64) { t.set_info(p + 2, c) }
+@inline @overflow(wrap) fn Tex.set_font(mut t: Tex, p: u64, f: u64) { t.set_link(p + 2, f) }
+@inline @overflow(wrap) fn Tex.lang_data(t: Tex, p: u64) -> u32 { t.mem[p + 3].a }
+@inline @overflow(wrap) fn Tex.set_lang_data(mut t: Tex, p: u64, x: u32) { t.mem[p + 3].a = x }
+@inline @overflow(wrap) fn Tex.lig(t: Tex, p: u64) -> u64 { t.link(p + 3) }
+@inline @overflow(wrap) fn Tex.set_lig(mut t: Tex, p: u64, x: u64) { t.set_link(p + 3, x) }
+@inline @overflow(wrap) fn Tex.x_displace(t: Tex, p: u64) -> i32 { t.low(p + 4) }
+@inline @overflow(wrap) fn Tex.y_displace(t: Tex, p: u64) -> i32 { t.int(p + 4) }
+@inline @overflow(wrap) fn Tex.ex_glyph(t: Tex, p: u64) -> i32 { t.low(p + 5) }
+@inline @overflow(wrap) fn Tex.set_ex_glyph(mut t: Tex, p: u64, x: i32) { t.set_low(p + 5, x) }
+
+/// Packs what hyphenation needs to know of a character: `\uchyph`, language and the least parts of words.
+@inline fn lang_word(uc: bool, lang: i32, left: i32, right: i32) -> u32 {
+    (if uc { 0x80000000u32 } else { 0 }) + (lang.to_u32() << 16) + (letters(left) << 8) + letters(right)
+}
+/// How many letters to keep together, for a glyph; what doesn't fit counts as 255.
+@inline fn letters(n: i32) -> u32 { if n > 0 && n < 256 { n.to_u32() } else { 255 } }
+@inline fn lang_of(d: u32) -> i32 { ((d & 0x7FFF0000) << 1).to_i32() >> 17 }
+@inline fn left_min_of(d: u32) -> u64 { (d >> 8 & 255).to_u64() }
+@inline fn right_min_of(d: u32) -> u64 { (d & 255).to_u64() }
+
+// Discretionaries: three nested lists, whose heads are inside the node.
+@inline @overflow(wrap) fn pre_break(p: u64) -> u64 { p + 5 }
+@inline @overflow(wrap) fn post_break(p: u64) -> u64 { p + 7 }
+@inline @overflow(wrap) fn no_break(p: u64) -> u64 { p + 9 }
+/// The last node of a nested list, and of a list kept in an attribute.
+@inline @overflow(wrap) fn Tex.tail_link(t: Tex, p: u64) -> u64 { t.info(p + 1) }
+@inline @overflow(wrap) fn Tex.set_tail_link(mut t: Tex, p: u64, x: u64) { t.set_info(p + 1, x) }
+
+/// The words `s` long node, off the list for its size.
+@inline fn Tex.get_node(mut t: Tex, s: u64) -> u64 needs { Io } {
+    let r = t.chains[s].to_u64()
+    if r == 0 { return t.carve_node(s) }
+    t.chains[s] = t.mem[r].b
+    t.node_sizes[r] = s.to_u8()
+    t.mem[r].b = 0
+    t.var_used += s.to_i64()
+    r
+}
+
+/// Cuts a node off the pieces in the ring, and makes the arena larger if they are too small.
+@overflow(wrap) fn Tex.carve_node(mut t: Tex, s: u64) -> u64 needs { Io } {
+    loop {
+        let r = t.rover
+        let size = t.info(r)
+        if size > s {
+            let next = t.link(r)
+            t.rover = r + s
+            t.mem[r + s] = Word { a: (size - s).to_u32(), b: (if next == r { r + s } else { next }).to_u32() }
+            if next != r {
+                let q = next
+                while t.link(q) != r { q = t.link(q) }
+                t.set_link(q, r + s)
+            }
+            t.node_sizes[r] = std.num.min(s, 127).to_u8()
+            t.mem[r].b = 0
+            t.var_used += s.to_i64()
+            return r
+        }
+        if t.link(r) != r {
+            if size < CHAINS {
+                // too small to look at again
+                let next = t.link(r)
+                t.mem[r].b = t.chains[size]
+                t.chains[size] = r.to_u32()
+                let q = next
+                while t.link(q) != r { q = t.link(q) }
+                t.set_link(q, next)
+                t.rover = next
+                continue
+            }
+            let found = false
+            while t.link(t.rover) != r && !found { if t.info(t.rover) > s { found = true } else { t.rover = t.link(t.rover) } }
+            if found { continue }
+        }
+        t.grow_nodes((t.mem.len() >> 2) + s)
+    }
+}
+
+/// Where a list that grows without end is stopped: 4 GB.
+const MAX_WORDS: u64 = 536870912
+
+/// Adds `more` words to the arena, as a piece of the ring.
+fn Tex.grow_nodes(mut t: Tex, more: u64) needs { Io } {
+    let at = t.mem.len()
+    if at > MAX_WORDS { t.stop_with("nodes", "there is a problem in getting a node, case 3") }
+    grow(mut t.mem, at + more, Word {})
+    t.node_sizes.resize_u8(at + more, 0)
+    t.release_piece(at, more)
+    t.rover = at
+}
+
+/// Puts a piece of the arena into the ring.
+fn Tex.release_piece(mut t: Tex, p: u64, size: u64) {
+    t.mem[p] = Word { a: size.to_u32(), b: t.rover.to_u32() }
+    let q = t.rover
+    while t.link(q) != t.rover { q = t.link(q) }
+    t.rover = q
+    t.set_link(q, p)
+}
+
+@inline fn Tex.free_node(mut t: Tex, p: u64, s: u64) needs { Io } {
+    if p <= LAST_PERMANENT { t.stop_with("nodes", "node number $p of type ${t.typ(p)} should not be freed"); return }
+    t.node_sizes[p] = 0
+    t.var_used -= s.to_i64()
+    if s < CHAINS { t.mem[p].b = t.chains[s]; t.chains[s] = p.to_u32() } else { t.release_piece(p, s) }
+}
+
+/// Lays out the permanent nodes at the start of the arena.
+fn Tex.init_nodes(mut t: Tex) {
+    t.mem = Vec.filled(FIRST_ARENA, Word {})
+    t.node_sizes = Vec.zeroed_u8(FIRST_ARENA)
+    t.rover = LAST_PERMANENT + 1
+    t.mem[t.rover] = Word { a: (FIRST_ARENA - t.rover).to_u32(), b: t.rover.to_u32() }
+    t.set_spec(ZERO_GLUE, 0, 0, 0, 0)
+    t.set_spec(SFI_GLUE, 0, 0, SFI, 0)
+    t.set_spec(FIL_GLUE, UNITY, 0, FIL, 0)
+    t.set_spec(FILL_GLUE, UNITY, 0, FILL, 0)
+    t.set_spec(SS_GLUE, UNITY, UNITY, FIL, FIL)
+    t.set_spec(FIL_NEG_GLUE, 0 - UNITY, 0, FIL, 0)
+    for p in [PAGE_INS_HEAD, CONTRIB_HEAD, PAGE_HEAD, TEMP_HEAD, HOLD_HEAD, ADJUST_HEAD, PRE_ADJUST_HEAD, ALIGN_HEAD] { t.set_typ(p, TEMP_NODE) }
+    t.set_link(PAGE_INS_HEAD, PAGE_INS_HEAD)
+    t.set_typ(ACTIVE, UNHYPHENATED_NODE)
+    t.set_typ(END_SPAN, SPAN_NODE)
+    t.mem[END_SPAN + 1] = Word { a: 0, b: 65536 }
+    for p in [BEGIN_POINT, END_POINT] { t.set_typ(p, GLYPH_NODE); t.set_character(p, '.') }
+}
+
+fn Tex.set_spec(mut t: Tex, p: u64, stretch: i32, shrink: i32, stretch_order: u64, shrink_order: u64) {
+    t.set_typ(p, GLUE_SPEC_NODE)
+    t.set_stretch(p, stretch)
+    t.set_shrink(p, shrink)
+    t.set_stretch_order(p, stretch_order)
+    t.set_shrink_order(p, shrink_order)
+}
+
+/// A node of this type with everything zero or as the type wants it.
+@overflow(wrap) fn Tex.new_node(mut t: Tex, typ: u64, sub: u64) -> u64 needs { Io } {
+    let s = node_size(typ, sub)
+    let n = t.get_node(s)
+    for i in n + 1..n + s { t.mem[i] = Word {} }
+    match typ {
+        GLYPH_NODE => t.set_lang_data(n, 257)
+        HLIST_NODE | VLIST_NODE => t.set_box_dir(n, -1)
+        DISC_NODE => {
+            t.set_info(n + 3, pre_break(n))
+            t.set_link(n + 3, post_break(n))
+            t.set_link(n + 4, no_break(n))
+            for at in [5u64, 7, 9] { t.set_kind(n + at, NESTING_NODE, at) }
+        }
+        RULE_NODE => {
+            t.set_width(n, RUNNING)
+            t.set_depth(n, RUNNING)
+            t.set_height(n, RUNNING)
+            t.set_int(n + 5, -1)
+        }
+        WHATSIT_NODE => if sub == OPEN_NODE {
+            t.set_link(n + 2, EMPTY_STRING)
+            t.mem[n + 3] = Word { a: EMPTY_STRING.to_u32(), b: EMPTY_STRING.to_u32() }
+        }
+        UNSET_NODE => t.set_width(n, RUNNING)
+        PSEUDO_LINE_NODE | SHAPE_NODE => if sub > 0 {
+            t.free_node(n, s)
+            n = t.carve_node(sub)
+            for i in n + 1..n + sub { t.mem[i] = Word {} }
+        }
+        FRACTION_NOAD => t.set_int(n + 7, -1)
+        SIMPLE_NOAD => t.set_int(n + 6, -1)
+        _ => ()
+    }
+    if t.stamping { t.stamp_node(n, typ, sub) }
+    if has_attributes(typ) { t.build_attributes(n) }
+    t.set_kind(n, typ, sub)
+    n
+}
+
+/// What SyncTeX wants to know: how nodes made by Lua code are marked, if at all.
+@derive(Copy) struct Stamp { mode: i64 = 0, tag: i32 = 0, line: i32 = 0, forced_tag: i32 = 0, forced_line: i32 = 0, no_files: i64 = 0, files: i32 = 0 }
+
+/// Whether nodes get marks for SyncTeX has to be worked out again.
+fn Tex.check_stamping(mut t: Tex) { t.stamping = t.stamp.mode != 0 || t.par(SYNCTEX) != 0 }
+
+/// Where a node of this type has its file and line, 0 for those that have none.
+fn mark_place(typ: u64) -> u64 { match typ { GLYPH_NODE | GLUE_NODE | MATH_NODE => 6, KERN_NODE => 4, HLIST_NODE | VLIST_NODE | UNSET_NODE | RULE_NODE => 8, _ => 0 } }
+
+/// Notes the file and line a node came from.
+@overflow(wrap) fn Tex.stamp_node(mut t: Tex, n: u64, typ: u64, sub: u64) {
+    let at = mark_place(typ)
+    if at == 0 { return }
+    let s = t.stamp
+    if s.mode == 0 {
+        if typ == GLYPH_NODE || typ == KERN_NODE && sub == 0 { return }
+        t.mem[n + at] = Word { a: t.input.synctex_tag.to_u32(), b: t.line.to_u32() }
+        return
+    }
+    let wanted = match typ { GLYPH_NODE => s.mode > 1, GLUE_NODE => s.mode < 4, _ => s.mode < 3 }
+    if !wanted { return }
+    let tag = if s.forced_tag != 0 { s.forced_tag } else { t.input.synctex_tag }
+    let line = if s.forced_line != 0 { s.forced_line } else if s.line != 0 { s.line } else { t.line }
+    t.mem[n + at] = Word { a: tag.to_u32(), b: line.to_u32() }
+}
+
+@inline @overflow(wrap) fn Tex.raw_glyph(mut t: Tex) -> u64 needs { Io } {
+    let n = t.get_node(GLYPH_NODE_SIZE)
+    for i in n + 1..n + GLYPH_NODE_SIZE { t.mem[i] = Word {} }
+    if t.stamping && t.stamp.mode > 1 { t.stamp_node(n, GLYPH_NODE, 0) }
+    t.set_kind(n, GLYPH_NODE, 0)
+    n
+}
+
+@inline fn Tex.new_glyph_node(mut t: Tex) -> u64 needs { Io } { let n = t.raw_glyph(); t.build_attributes(n); n }
+
+/// A character of the main text, which can be hyphenated.
+fn Tex.new_char(mut t: Tex, f: u64, c: u64) -> u64 needs { Io } {
+    let p = t.new_glyph_node()
+    t.set_kind(p, GLYPH_NODE, GLYPH_CHARACTER)
+    t.set_font(p, f)
+    t.set_character(p, c)
+    t.set_lang_data(p, lang_word(t.par(UC_HYPH) > 0, t.par(CUR_LANG), t.par(LEFT_HYPHEN_MIN), t.par(RIGHT_HYPHEN_MIN)))
+    p
+}
+
+/// A character on its own, or 0 if the font lacks it.
+fn Tex.new_glyph(mut t: Tex, f: u64, c: u64) -> u64 needs { Io } {
+    if f != 0 && !t.char_exists(f, c) { return 0 }
+    let p = t.new_glyph_node()
+    t.set_font(p, f)
+    t.set_character(p, c)
+    p
+}
+
+fn Tex.new_null_box(mut t: Tex) -> u64 needs { Io } { let p = t.new_node(HLIST_NODE, 0); t.set_box_dir(p, t.par(TEXT_DIRECTION)); p }
+fn Tex.new_rule(mut t: Tex, sub: u64) -> u64 needs { Io } { t.new_node(RULE_NODE, sub) }
+fn Tex.new_disc(mut t: Tex) -> u64 needs { Io } { let p = t.new_node(DISC_NODE, 0); t.set_penalty(p, t.par(HYPHEN_PENALTY)); p }
+fn Tex.new_math(mut t: Tex, w: i32, sub: u64) -> u64 needs { Io } { let p = t.new_node(MATH_NODE, sub); t.set_surround(p, w); p }
+fn Tex.new_kern(mut t: Tex, w: i32) -> u64 needs { Io } { let p = t.new_node(KERN_NODE, 0); t.set_width(p, w); p }
+fn Tex.new_penalty(mut t: Tex, m: i32, sub: u64) -> u64 needs { Io } { let p = t.new_node(PENALTY_NODE, 0); t.set_penalty(p, m); t.set_sub(p, sub); p }
+fn Tex.new_glue(mut t: Tex, q: u64) -> u64 needs { Io } { let p = t.new_node(GLUE_NODE, 0); t.copy_glue(p, q); p }
+/// Glue as parameter `n` has it, a number such as `LEFT_SKIP`.
+fn Tex.new_param_glue(mut t: Tex, n: u64) -> u64 needs { Io } { let p = t.new_node(GLUE_NODE, n - GLUE_BASE + 1); t.copy_glue(p, t.equiv(n)); p }
+
+/// A specification of its own with the glue at `q`.
+fn Tex.new_spec(mut t: Tex, q: u64) -> u64 needs { Io } {
+    if q != 0 && t.typ(q) == GLUE_SPEC_NODE { return t.copy_node(q) }
+    let p = t.copy_node(ZERO_GLUE)
+    if q != 0 && t.typ(q) == GLUE_NODE { t.copy_glue(p, q) }
+    p
+}
+
+fn Tex.new_span(mut t: Tex, n: u64, s: u64, w: i32) -> u64 needs { Io } {
+    let p = t.new_node(SPAN_NODE, 0)
+    t.mem[p + 1] = Word { a: n.to_u32(), b: s.to_u32() }
+    t.set_width(p, w)
+    p
+}
+
+fn Tex.tail_of(t: Tex, p: u64) -> u64 { let q = p; while t.link(q) != 0 { q = t.link(q) }; q }
+
+// Attributes: a node points at a list that others may share; its first node counts them.
+
+@inline @overflow(wrap) fn Tex.attr_refs(t: Tex, a: u64) -> i32 { t.low(a + 1) }
+@inline @overflow(wrap) fn Tex.set_attr_refs(mut t: Tex, a: u64, n: i32) { t.set_low(a + 1, n) }
+@inline @overflow(wrap) fn Tex.attr_id(t: Tex, a: u64) -> i32 { t.low(a + 1) }
+@inline @overflow(wrap) fn Tex.attr_value(t: Tex, a: u64) -> i32 { t.int(a + 1) }
+@inline @overflow(wrap) fn Tex.set_attr_value(mut t: Tex, a: u64, v: i32) { t.set_int(a + 1, v) }
+
+fn Tex.new_attribute(mut t: Tex, i: i32, v: i32) -> u64 needs { Io } {
+    let r = t.get_node(ATTRIBUTE_NODE_SIZE)
+    t.set_kind(r, ATTRIBUTE_NODE, 0)
+    t.mem[r + 1] = Word { a: i.to_u32(), b: v.to_u32() }
+    r
+}
+
+fn Tex.new_attribute_list(mut t: Tex, refs: i32) -> u64 needs { Io } {
+    let r = t.get_node(ATTRIBUTE_NODE_SIZE)
+    t.set_typ(r, ATTRIBUTE_LIST_NODE)
+    t.set_attr_refs(r, refs)
+    r
+}
+
+fn Tex.copy_attributes(mut t: Tex, from: u64) -> u64 needs { Io } {
+    let q = t.new_attribute_list(0)
+    let p = q
+    let n = t.link(from)
+    while n != 0 {
+        let r = t.get_node(ATTRIBUTE_NODE_SIZE)
+        t.mem[r] = t.mem[n]
+        t.mem[r + 1] = t.mem[n + 1]
+        t.set_link(p, r)
+        p = r
+        n = t.link(n)
+    }
+    q
+}
+
+/// Makes the list of the attributes that are set now.
+fn Tex.cache_attributes(mut t: Tex) needs { Io } {
+    let head = t.new_attribute_list(0)
+    let p = head
+    for i in 0..t.max_attr + 1 {
+        let v = t.attribute(i.to_u64())
+        if v == UNUSED { continue }
+        let r = t.new_attribute(i, v)
+        t.set_link(p, r)
+        p = r
+    }
+    t.attr_cache = head
+    if p == head { t.free_node(head, ATTRIBUTE_NODE_SIZE); t.attr_cache = 0 }
+}
+
+/// Gives a node the attributes that are set now.
+@inline fn Tex.build_attributes(mut t: Tex, b: u64) needs { Io } {
+    if t.max_attr < 0 { return }
+    if t.attr_cache == NO_CACHE || t.attr_cache == 0 {
+        t.cache_attributes()
+        if t.attr_cache == 0 { return }
+    }
+    t.add_attr_ref(t.attr_cache)
+    t.set_attr(b, t.attr_cache)
+}
+
+fn Tex.current_attributes(mut t: Tex) -> u64 needs { Io } {
+    if t.max_attr < 0 { return 0 }
+    if t.attr_cache == NO_CACHE { t.cache_attributes() }
+    t.attr_cache
+}
+
+@inline @overflow(wrap) fn Tex.add_attr_ref(mut t: Tex, a: u64) { if a != 0 { t.mem[a + 1].a += 1 } }
+
+fn Tex.drop_attr_ref(mut t: Tex, b: u64) needs { Io } {
+    if b == 0 { return }
+    if t.typ(b) != ATTRIBUTE_LIST_NODE { t.stop_with("nodes", "trying to delete an attribute reference of a non attribute node"); return }
+    let n = t.attr_refs(b) - 1
+    t.set_attr_refs(b, std.num.max(n, 0))
+    if n != 0 { return }
+    if b == t.attr_cache { t.attr_cache = NO_CACHE }
+    // the whole chain goes to the front of the free list
+    let p = b
+    loop {
+        t.node_sizes[p] = 0
+        t.var_used -= 2
+        if t.link(p) == 0 { break }
+        p = t.link(p)
+    }
+    t.mem[p].b = t.chains[ATTRIBUTE_NODE_SIZE]
+    t.chains[ATTRIBUTE_NODE_SIZE] = b.to_u32()
+}
+
+/// Gives `n` the attribute list `a` in place of its own.
+fn Tex.replace_attributes(mut t: Tex, n: u64, a: u64) needs { Io } {
+    let old = t.attr(n)
+    if old != a { t.drop_attr_ref(old); t.add_attr_ref(a) }
+    t.set_attr(n, a)
+}
+
+/// The node before the place of attribute `i` in the list at `p`.
+fn Tex.before_attribute(t: Tex, list: u64, i: i32) -> u64 {
+    let p = list
+    while t.link(p) != 0 && t.attr_id(t.link(p)) < i { p = t.link(p) }
+    p
+}
+
+/// Sets an attribute in a list that nobody else has.
+fn Tex.put_attribute(mut t: Tex, list: u64, i: i32, v: i32) needs { Io } {
+    let p = t.before_attribute(list, i)
+    let q = t.link(p)
+    if q != 0 && t.attr_id(q) == i { t.set_attr_value(q, v); return }
+    let r = t.new_attribute(i, v)
+    t.set_link(r, q)
+    t.set_link(p, r)
+}
+
+/// Sets attribute `i` of node `n`.
+fn Tex.set_attribute(mut t: Tex, n: u64, i: i32, v: i32) needs { Io } {
+    if !has_attributes(t.typ(n)) { return }
+    let p = t.attr(n)
+    if p == 0 {
+        p = t.new_attribute_list(1)
+        t.set_attr(n, p)
+        t.set_link(p, t.new_attribute(i, v))
+        return
+    }
+    if t.link(p) == 0 { t.stop_with("nodes", "trying to set an attribute fails, case 2"); return }
+    let q = t.link(t.before_attribute(p, i))
+    if q != 0 && t.attr_id(q) == i && t.attr_value(q) == v { return }
+    p = t.own_attributes(n, true)
+    t.put_attribute(p, i, v)
+}
+
+/// The attribute list of `n`, copied first if others have it too.
+fn Tex.own_attributes(mut t: Tex, n: u64, setting: bool) -> u64 needs { Io } {
+    let p = t.attr(n)
+    let refs = t.attr_refs(p)
+    if refs == 0 && setting {
+        t.warn("nodes", "node $n has an attribute list that is free already, case 1")
+        t.set_attr_refs(p, 1)
+        return p
+    }
+    if refs == 1 && p != t.attr_cache { return p }
+    let q = t.copy_attributes(p)
+    if refs > 1 { t.drop_attr_ref(p) }
+    t.set_attr(n, q)
+    t.set_attr_refs(q, 1)
+    q
+}
+
+/// Takes attribute `i` away from node `n` if it has the value `v`, or any if that is `UNUSED`; gives what it was.
+fn Tex.unset_attribute(mut t: Tex, n: u64, i: i32, v: i32) -> i32 needs { Io } {
+    if !has_attributes(t.typ(n)) { return 0 }
+    let p = t.attr(n)
+    if p == 0 { return UNUSED }
+    if t.attr_refs(p) == 0 { t.warn("nodes", "node $n has an attribute list that is free already, case 2"); return UNUSED }
+    if t.link(p) == 0 { t.stop_with("nodes", "trying to unset an attribute fails"); return 0 }
+    let q = t.link(t.before_attribute(p, i))
+    if q == 0 || t.attr_id(q) != i { return UNUSED }
+    p = t.own_attributes(n, false)
+    q = t.link(t.before_attribute(p, i))
+    let old = t.attr_value(q)
+    if v == UNUSED || old == v { t.set_attr_value(q, UNUSED) }
+    old
+}
+
+/// The value of attribute `i` of node `n` if it is `v`, or any if that is `UNUSED`; otherwise `UNUSED`.
+fn Tex.has_attribute(t: Tex, n: u64, i: i32, v: i32) -> i32 {
+    if !has_attributes(t.typ(n)) || t.attr(n) == 0 { return UNUSED }
+    let q = t.link(t.before_attribute(t.attr(n), i))
+    if q == 0 || t.attr_id(q) != i { return UNUSED }
+    let found = t.attr_value(q)
+    if v == UNUSED || v == found { found } else { UNUSED }
+}
+
+/// How many nodes of each kind are in use, for the log.
+fn Tex.node_usage(t: Tex) -> str {
+    let counts: Vec<u64> = Vec.filled(50 + 33 + 1, 0)
+    for i in LAST_PERMANENT + 1..t.mem.len() {
+        if t.node_sizes[i] == 0 { continue }
+        let k = if t.typ(i) > 81 { 82 } else if t.typ(i) == WHATSIT_NODE { t.sub(i) + 50 } else { t.typ(i) }
+        if k < counts.len() { counts[k] += 1 }
+    }
+    let out = ""
+    for k in 0..counts.len() {
+        if counts[k] == 0 { continue }
+        if !out.is_empty() { out = "$out, " }
+        let name = if k > 49 { node_name(WHATSIT_NODE, k - 50) } else { node_name(k, 0) }
+        out = "$out${counts[k]} $name"
+    }
+    out
+}
+
+fn Tex.print_node_stats(mut t: Tex) needs { Io } {
+    t.say_nl(" ${t.var_used + LAST_PERMANENT.to_i64()} words of node memory still in use:")
+    let s = t.node_usage()
+    t.say_nl("   ")
+    t.say(s)
+    t.say(" nodes")
+    t.say_nl("   avail lists: ")
+    let first = true
+    for i in 1..CHAINS {
+        let (n, j) = (0u64, t.chains[i].to_u64())
+        while j != 0 { n += 1; j = t.link(j) }
+        if n == 0 { continue }
+        t.say(if first { "$i:$n" } else { ",$i:$n" })
+        first = false
+    }
+    t.fresh_line()
+}

@@ -1,0 +1,587 @@
+/// Expansion: macros with their arguments, `\csname`, and the other commands that are gone before anything is carried out.
+namespace luacore
+
+const EXPANSION_DEPTH: u64 = 10000
+
+// The marks of a class: what the kinds of `\topmark` and the like refer to.
+const TOP: u64 = 0
+const FIRST: u64 = 1
+const BOT: u64 = 2
+const SPLIT_FIRST: u64 = 3
+const SPLIT_BOT: u64 = 4
+
+/// The five marks of a class; each is a token list or 0.
+@derive(Copy) struct Marks { of: [u32; 5] = [0; 5] }
+
+@inline fn Tex.mark_of(t: Tex, kind: u64, class: u64) -> u64 { if class < t.marks.len() { t.marks[class].of[kind].to_u64() } else { 0 } }
+
+fn Tex.set_mark(mut t: Tex, kind: u64, class: u64, p: u64) {
+    if class >= t.marks.len() { if p == 0 { return }; grow(mut t.marks, class + 1, Marks {}) }
+    t.marks[class].of[kind] = p.to_u32()
+}
+
+/// Frees a mark and forgets it.
+fn Tex.drop_mark(mut t: Tex, kind: u64, class: u64) {
+    let p = t.mark_of(kind, class)
+    if p != 0 { t.drop_token_ref(p); t.set_mark(kind, class, 0) }
+}
+
+/// Makes a mark another user of the token list `p`.
+fn Tex.replace_mark(mut t: Tex, kind: u64, class: u64, p: u64) { t.add_token_ref(p); t.drop_mark(kind, class); t.set_mark(kind, class, p) }
+
+// Copying many tokens at once.
+
+/// Which tokens need no closer look: commands up to `most`, but neither the token `stop` nor `par`, nor
+/// the command `special`.
+@derive(Copy) struct Plain { most: u64 = LONG_CALL, stop: u64 = 0xFFFFFFFF, par: u64 = 0xFFFFFFFF, special: u64 = 0xFFFFFFFF }
+
+/// How far copying has come: the next cell to read, the last written, how many, and the braces that are open.
+@derive(Copy) struct Copying { loc: u64, tail: u64, avail: u64, count: i64 = 0, depth: u64 }
+
+/// Copies tokens to free cells as long as they are `plain` and the group does not end. Outside of braces,
+/// that is at depth 0, any brace ends it.
+@overflow(wrap) fn copy_tokens(mut m: [Word], eqtb: [Word], plain: Plain, from: Copying) -> Copying {
+    let r = from
+    // bit c: whether the command c is plain; 6 stands for all higher ones
+    let low: u64 = if r.depth == 0 { 0b1001001 } else { 0b1001111 }
+    let depth = if r.depth == 0 { 1 } else { r.depth }
+    while r.loc != 0 && r.avail != 0 {
+        let w = m[r.loc]
+        let k = w.a.to_u64()
+        let cmd = if k >= CS_TOKEN_FLAG { (eqtb[k - CS_TOKEN_FLAG].a & 0xFFFF).to_u64() } else { k >> 21 }
+        let next = depth + (if k >> 21 == LEFT_BRACE { 1 } else { 0 }) - (if k >> 21 == RIGHT_BRACE { 1 } else { 0 })
+        if low >> (if cmd < 6 { cmd } else { 6 }) & 1 == 0 || cmd > plain.most || cmd == plain.special || k == plain.stop || k == plain.par || next == 0 { break }
+        depth = next
+        // the free cells are linked already, in the order they are used
+        let p = r.avail
+        m[p].a = w.a
+        r.avail = m[p].b.to_u64()
+        r.tail = p
+        r.count += 1
+        r.loc = w.b.to_u64()
+    }
+    if r.count != 0 { m[from.tail].b = from.avail.to_u32(); m[r.tail].b = 0 }
+    if r.depth != 0 { r.depth = depth }
+    r
+}
+
+/// Appends plain tokens of the list being read to the one that ends at `tail`; gives how many.
+@inline @overflow(wrap) fn Tex.copy_plain(mut t: Tex, mut tail: u64, mut depth: u64, plain: Plain) -> i64 {
+    if t.input.state != TOKEN_LIST || t.input.loc == 0 { return 0 }
+    let r = copy_tokens(mut t.tokens.cells, t.eqtb, plain, Copying { loc: t.input.loc, tail, avail: t.tokens.avail.to_u64(), depth })
+    t.input.loc = r.loc
+    t.tokens.avail = r.avail.to_u32()
+    t.tokens.used += r.count
+    t.align_state = t.align_state + r.depth.to_i64() - depth.to_i64()
+    tail = r.tail
+    depth = r.depth
+    r.count
+}
+
+/// Has as many cells as if `n` more were in use, since formats and their logs count them.
+@inline fn Tokens.note_peak(mut s: Tokens, n: i64) { if s.used + n + GARBAGE.to_i64() >= s.cells.len().to_i64() { s.add_cells(n) } }
+
+fn Tokens.add_cells(mut s: Tokens, n: i64) {
+    while s.used + n + GARBAGE.to_i64() >= s.cells.len().to_i64() {
+        s.cells.push(Word { a: 0, b: s.avail })
+        s.avail = (s.cells.len() - 1).to_u32()
+    }
+}
+
+// Macros.
+
+/// The token that ends arguments of macros that are not long, or none.
+@inline fn Tex.forbidden_par(t: Tex) -> u64 { if t.long_state == LONG_CALL || t.par(SUPPRESS_LONG_ERROR) != 0 { 0xFFFFFFFF } else { t.par_token } }
+
+@inline fn is_match(k: u64) -> bool { k >= MATCH_TOKEN && k < END_MATCH_TOKEN }
+
+/// Puts the text of the macro in `cur_chr` in the place of its call.
+@overflow(wrap) fn Tex.macro_call(mut t: Tex) needs { Io } {
+    let kept_status = t.scanner_status
+    let kept_index = t.warning_index
+    t.warning_index = t.cur_cs
+    let macro = t.cur_chr
+    let r = t.tok_link(macro)
+    let args = [Argument {}; 9]
+    let n: u64 = 0
+    if t.par(TRACING_MACROS) > 0 { t.trace_macro(macro) }
+    if t.tok_info(r) == PROTECTED_TOKEN { r = t.tok_link(r) }
+    if t.tok_info(r) != END_MATCH_TOKEN {
+        t.scanner_status = MATCHING
+        let kind = t.eq_type(t.cur_cs)
+        t.long_state = if kind >= OUTER_CALL { kind - 2 } else { kind }
+        loop {
+            let (next, ok) = t.match_argument(r, n, mut args)
+            if !ok { t.scanner_status = kept_status; t.warning_index = kept_index; return }
+            if is_match(t.tok_info(r)) { n += 1 }
+            r = next
+            if t.tok_info(r) == END_MATCH_TOKEN { break }
+        }
+    }
+    t.drop_finished_lists()
+    t.begin_token_list(macro, MACRO)
+    t.input.name = t.warning_index
+    t.input.loc = t.tok_link(r)
+    if n > 0 {
+        if t.params.len() + n > t.max_params {
+            t.max_params = t.params.len() + n
+            if t.max_params > t.param_size { t.overflow("parameter stack size", t.param_size.to_i64()) }
+        }
+        for m in 0..n { t.params.push(args[m]) }
+    }
+    t.scanner_status = kept_status
+    t.warning_index = kept_index
+}
+
+/// The next argument, if it is a group or a single token out of the list being read, without anything
+/// that needs care. The cells of the macro's text decide that it is not delimited.
+@inline @overflow(wrap) fn Tex.quick_argument(mut t: Tex) -> Option<Argument> {
+    if t.input.state != TOKEN_LIST { return .None }
+    let loc = t.input.loc
+    while loc != 0 && t.tokens.cells[loc].a.to_u64() == SPACE_TOKEN { loc = t.tokens.cells[loc].b.to_u64() }
+    if loc == 0 || t.tokens.avail == 0 { return .None }
+    let first = t.tokens.cells[loc]
+    let k = first.a.to_u64()
+    let par = t.forbidden_par()
+    if k >> 21 == LEFT_BRACE {
+        t.tokens.cells[TEMP_TOKENS].b = 0
+        let r = copy_tokens(mut t.tokens.cells, t.eqtb, Plain { par }, Copying { loc: first.b.to_u64(), tail: TEMP_TOKENS, avail: t.tokens.avail.to_u64(), depth: 1 })
+        let all = r.depth == 1 && r.loc != 0 && t.tokens.cells[r.loc].a.to_u64() >> 21 == RIGHT_BRACE
+        let head = t.tokens.cells[TEMP_TOKENS].b
+        if !all {
+            // the slow way starts over
+            if r.count != 0 { t.tokens.cells[r.tail].b = r.avail.to_u32(); t.tokens.avail = head }
+            return .None
+        }
+        t.input.loc = t.tokens.cells[r.loc].b.to_u64()
+        t.tokens.avail = r.avail.to_u32()
+        t.tokens.used += r.count
+        t.tokens.note_peak(2)
+        return .Some(Argument { first: head, last: if r.count == 0 { 0 } else { r.tail.to_u32() }, count: r.count.to_u32() })
+    }
+    if k == par { return .None }
+    let cmd = if k >= CS_TOKEN_FLAG { (t.eqtb[k - CS_TOKEN_FLAG].a & 0xFFFF).to_u64() } else { k >> 21 }
+    if cmd <= CAR_RET || cmd >= OUTER_CALL { return .None }
+    let p = t.tokens.make(k)
+    t.input.loc = first.b.to_u64()
+    .Some(Argument { first: p.to_u32(), last: p.to_u32(), count: 1 })
+}
+
+/// Matches the part of a macro's parameter text from `at` to the next parameter, storing argument
+/// `n` unless this is the text before the first. Gives where the next part starts, or false.
+@overflow(wrap) fn Tex.match_argument(mut t: Tex, at: u64, n: u64, mut args: [Argument; 9]) -> (u64, bool) needs { Io } {
+    let r = at
+    let stored_here = is_match(t.tok_info(r))
+    if stored_here && t.par(TRACING_MACROS) <= 0 {
+        let next = t.tok_link(r)
+        let k = t.tok_info(next)
+        if k >= MATCH_TOKEN && k <= END_MATCH_TOKEN && t.quick_argument() is .Some(a) { args[n] = a; return (next, true) }
+    }
+    let s: u64 = 0
+    let mark: u64 = 0
+    let p = TEMP_TOKENS
+    // how many pieces, tokens or groups, the argument has, and how many tokens
+    let m: u64 = 0
+    let stored: i64 = 0
+    let brace: u64 = 0
+    t.set_tok_link(p, 0)
+    if stored_here { mark = t.tok_info(r) - MATCH_TOKEN; s = t.tok_link(r); r = s }
+    loop {
+        if stored_here && s == r && (t.tok_info(r) < MATCH_TOKEN || t.tok_info(r) > END_MATCH_TOKEN) {
+            // the text up to the delimiter, unless it has braces
+            let depth: u64 = 0
+            let count = t.copy_plain(mut p, mut depth, Plain { stop: t.tok_info(r), par: t.forbidden_par() })
+            m += count.to_u64()
+            stored += count
+        }
+        t.get_token()
+        if t.cur_tok == t.tok_info(r) {
+            // part of the delimiter
+            r = t.tok_link(r)
+            let k = t.tok_info(r)
+            if k >= MATCH_TOKEN && k <= END_MATCH_TOKEN {
+                if t.cur_tok < LEFT_BRACE_LIMIT { t.align_state -= 1 }
+                break
+            }
+            continue
+        }
+        if s != r {
+            if s == 0 { t.use_error(); return (0, false) }
+            // Give back the part of the delimiter that did not match after all.
+            let k = s
+            let again = false
+            loop {
+                p = t.append_token(p, t.tok_info(k))
+                m += 1
+                stored += 1
+                let u = t.tok_link(k)
+                let v = s
+                loop {
+                    if u == r {
+                        if t.cur_tok == t.tok_info(v) { r = t.tok_link(v); again = true }
+                        break
+                    }
+                    if t.tok_info(u) != t.tok_info(v) { break }
+                    u = t.tok_link(u)
+                    v = t.tok_link(v)
+                }
+                if again { break }
+                k = t.tok_link(k)
+                if k == r { break }
+            }
+            if again { continue }
+            r = s
+        }
+        if t.cur_tok == t.forbidden_par() { t.end_of_par(n, args); return (0, false) }
+        let end = t.tok_info(r)
+        if t.cur_tok < RIGHT_BRACE_LIMIT {
+            if t.cur_tok >= LEFT_BRACE_LIMIT { t.extra_right_brace(); continue }
+            let depth: u64 = 1
+            loop {
+                p = t.append_token(p, t.cur_tok)
+                stored += 1 + t.copy_plain(mut p, mut depth, Plain { par: t.forbidden_par() })
+                t.get_token()
+                if t.cur_tok == t.forbidden_par() { t.align_state -= depth.to_i64(); t.end_of_par(n, args); return (0, false) }
+                if t.cur_tok < RIGHT_BRACE_LIMIT {
+                    if t.cur_tok < LEFT_BRACE_LIMIT { depth += 1 } else { depth -= 1; if depth == 0 { break } }
+                }
+            }
+            brace = p
+        } else if t.cur_tok == SPACE_TOKEN && end <= END_MATCH_TOKEN && end >= MATCH_TOKEN { continue }
+        p = t.append_token(p, t.cur_tok)
+        stored += 1
+        m += 1
+        if end <= END_MATCH_TOKEN && end >= MATCH_TOKEN { break }
+    }
+    if stored_here {
+        let first = t.tok_link(TEMP_TOKENS)
+        if m == 1 && t.tok_info(p) < RIGHT_BRACE_LIMIT && p != TEMP_TOKENS {
+            // the braces around the only group go
+            t.set_tok_link(brace, 0)
+            t.flush_tokens(p)
+            args[n] = Argument { first: t.tok_link(first).to_u32(), last: brace.to_u32(), count: (stored - 2).to_u32() }
+            t.set_tok_link(first, 0)
+            t.flush_tokens(first)
+        } else { args[n] = Argument { first: first.to_u32(), last: p.to_u32(), count: stored.to_u32() } }
+        if t.par(TRACING_MACROS) > 0 { t.trace_argument(mark, n, args[n].first.to_u64()) }
+    }
+    (r, true)
+}
+
+fn Tex.trace_macro(mut t: Tex, macro: u64) needs { Io } {
+    t.begin_diagnostic()
+    if !t.trace_new_line { t.print_ln() }
+    t.print_input_level()
+    t.print_cs(t.warning_index)
+    t.show_token_list(macro)
+    t.end_diagnostic(false)
+}
+
+fn Tex.trace_argument(mut t: Tex, mark: u64, n: u64, first: u64) needs { Io } {
+    t.begin_diagnostic()
+    t.print_input_level()
+    t.print(mark)
+    t.unum(n + 1)
+    t.say("<-")
+    t.show_tokens(first, 0, 1000)
+    t.end_diagnostic(false)
+}
+
+fn Tex.use_error(mut t: Tex) needs { Io } {
+    t.err("Use of ")
+    t.sprint_cs(t.warning_index)
+    t.say(" doesn't match its definition")
+    t.help(["If you say, e.g., `\\def\\a1{...}', then you must always", "put `1' after `\\a', since control sequence names are", "made up of letters only. The macro here has not been", "followed by the required stuff, so I'm ignoring it."])
+    t.error()
+}
+
+/// Gives up on a call whose argument has a `\par` it may not have.
+fn Tex.end_of_par(mut t: Tex, n: u64, args: [Argument; 9]) needs { Io } {
+    if t.long_state == CALL {
+        t.runaway()
+        t.err("Paragraph ended before ")
+        t.sprint_cs(t.warning_index)
+        t.say(" was complete")
+        t.help(["I suspect you've forgotten a `}', causing me to apply this", "control sequence to too much text. How can we recover?", "My plan is to forget the whole thing and hope for the best."])
+        t.back_error()
+    }
+    let last = t.tok_link(TEMP_TOKENS)
+    for m in 0..n { t.flush_tokens(args[m].first.to_u64()) }
+    t.flush_tokens(last)
+}
+
+fn Tex.extra_right_brace(mut t: Tex) needs { Io } {
+    t.back_input()
+    t.err("Argument of ")
+    t.sprint_cs(t.warning_index)
+    t.say(" has an extra }")
+    t.help(["I've run across a `}' that doesn't seem to match anything.", "For example, `\\def\\a#1{...}' and `\\a}' would produce", "this error. If you simply proceed now, the `\\par' that", "I've just inserted will cause me to report a runaway", "argument that might be the root of the problem. But if", "your `}' was spurious, just type `2' and it will go away."])
+    t.align_state += 1
+    t.long_state = CALL
+    t.cur_tok = t.par_token
+    t.ins_error()
+}
+
+// Everything else that expands.
+
+fn Tex.insert_relax(mut t: Tex) needs { Io } {
+    t.cur_tok = CS_TOKEN_FLAG + t.cur_cs
+    t.back_input()
+    t.cur_tok = CS_TOKEN_FLAG + FROZEN_RELAX
+    t.back_input()
+    t.input.index = INSERTED
+}
+
+/// Takes a token as if no scanning were going on, so outer macros are allowed.
+fn Tex.get_token_unchecked(mut t: Tex) needs { Io } {
+    let kept = t.scanner_status
+    t.scanner_status = NOT_SCANNING
+    t.get_token()
+    t.scanner_status = kept
+}
+
+/// Expands the command in `cur_cmd`, which is above `MAX_COMMAND`.
+fn Tex.expand(mut t: Tex) needs { Io } {
+    t.expansions += 1
+    if t.expansions >= t.expand_depth { t.overflow("expansion depth", t.expand_depth.to_i64()) }
+    if t.cur_cmd >= CALL && t.cur_cmd < END_TEMPLATE { t.macro_call() } else {
+        let (val, level, radix, order, backup) = (t.cur_val, t.cur_val_level, t.radix, t.cur_order, t.tok_link(BACKUP_TOKENS))
+        if t.cur_cmd < CALL { while !t.expand_primitive() {} } else { t.cur_tok = CS_TOKEN_FLAG + FROZEN_ENDV; t.back_input() }
+        t.cur_val = val
+        t.cur_val_level = level
+        t.radix = radix
+        t.cur_order = order
+        t.set_tok_link(BACKUP_TOKENS, backup)
+    }
+    t.expansions -= 1
+}
+
+/// One step of expanding a primitive; false if `cur_cmd` is now another to expand.
+fn Tex.expand_primitive(mut t: Tex) -> bool needs { Io } {
+    if t.par(TRACING_COMMANDS) > 1 { t.show_command() }
+    let c = t.cur_chr
+    match t.cur_cmd {
+        TOP_BOT_MARK => {
+            if c >= MARKS_CODE { t.scan_mark_num() } else { t.cur_val = 0 }
+            let p = t.mark_of(c % MARKS_CODE, t.cur_val.to_u64())
+            if p != 0 { t.begin_token_list(p, MARK_TEXT) }
+        }
+        EXPAND_AFTER => {
+            if c == 0 {
+                t.get_token()
+                let k = t.cur_tok
+                t.get_token()
+                if t.cur_cmd > MAX_COMMAND { t.expand() } else { t.back_input() }
+                t.cur_tok = k
+                t.back_input()
+            } else {
+                t.get_token()
+                if t.cur_cmd == IF_TEST && t.cur_chr != IF_CASE_CODE { t.cur_chr += UNLESS_CODE; return false }
+                t.err("You can't use `\\unless' before `")
+                t.print_cmd_chr(t.cur_cmd, t.cur_chr)
+                t.print_char('\'')
+                t.help(["Continue, and I'll forget that it ever happened."])
+                t.back_error()
+            }
+        }
+        NO_EXPAND => if c == 0 {
+            t.get_token_unchecked()
+            let k = t.cur_tok
+            t.back_input()
+            if k >= CS_TOKEN_FLAG { t.put_before(FROZEN_DONT_EXPAND) }
+        } else { return t.expand_named_primitive() }
+        CS_NAME => match c {
+            0 => t.manufacture_name(false)
+            1 => if t.last_name != NULL_CS { t.cur_cs = t.last_name; t.cur_tok = t.last_name + CS_TOKEN_FLAG; t.back_input() }
+            _ => t.manufacture_name(true)
+        }
+        CONVERT => t.convert()
+        THE => { let _ = t.the_toks(); t.ins_list(t.tok_link(TEMP_TOKENS)) }
+        IF_TEST => if c != IF_CONDITION_CODE { t.conditional() }
+        FI_OR_ELSE => {
+            if t.par(TRACING_IFS) > 0 && t.par(TRACING_COMMANDS) <= 1 { t.show_command() }
+            if c <= t.if_limit {
+                while t.cur_chr != FI_CODE { t.pass_text() }
+                t.pop_condition()
+            } else if t.if_limit == IF_CODE { t.insert_relax() } else {
+                t.err("Extra ")
+                t.print_cmd_chr(FI_OR_ELSE, c)
+                t.help(["I'm ignoring this; it doesn't match any \\if."])
+                t.error()
+            }
+        }
+        INPUT => match c {
+            0 => if t.name_in_progress { t.insert_relax() } else { t.start_input() }
+            1 => t.force_eof = true
+            2 => t.scan_pseudo_file()
+            _ => { t.scan_pseudo_file(); t.input.name = SCANNED_FILE }
+        }
+        LUA_EXPANDABLE_CALL | LUA_LOCAL_CALL => if c == 0 || c > 0x7FFFFFFF { t.stop_with("luacall", "invalid number") } else {
+            t.printed_count = 0
+            if t.cur_cmd == LUA_LOCAL_CALL { t.run_local(c) } else { t.run_function(c.to_i32()) }
+            if t.printed_count > 0 { t.read_prints() }
+        }
+        VARIABLE => t.backend_variable()
+        FEEDBACK => t.feedback()
+        _ => {
+            t.err("Undefined control sequence")
+            t.help(["The control sequence at the end of the top line", "of your error message was never \\def'ed. If you have", "misspelled it (e.g., `\\hobx'), type `I' and the correct", "spelling (e.g., `I\\hbox'). Otherwise just continue,", "and I'll forget about whatever was undefined."])
+            t.error()
+        }
+    }
+    true
+}
+
+/// Puts the frozen control sequence `cs` before the token that was just given back.
+fn Tex.put_before(mut t: Tex, cs: u64) {
+    let p = t.new_token(CS_TOKEN_FLAG + cs)
+    t.set_tok_link(p, t.input.loc)
+    t.input.start = p
+    t.input.loc = p
+}
+
+/// `\primitive`: the next name means what it did at the beginning.
+fn Tex.expand_named_primitive(mut t: Tex) -> bool needs { Io } {
+    t.get_token_unchecked()
+    if t.primitive_of(t.cur_cs) is .Some(k) {
+        let (_, cmd, chr, _) = PRIMITIVES[k]
+        if cmd > MAX_COMMAND {
+            t.cur_cmd = cmd
+            t.cur_chr = chr
+            t.cur_tok = token_of(cmd, chr)
+            t.cur_cs = 0
+            return false
+        }
+        t.back_input()
+        t.put_before(FROZEN_PRIMITIVE)
+    } else {
+        t.cur_cs = 0
+        if t.par(SUPPRESS_PRIMITIVE_ERROR) == 0 {
+            t.err("Missing primitive name")
+            t.help(["The control sequence marked <to be read again> does not", "represent any known primitive."])
+            t.back_error()
+        }
+    }
+    true
+}
+
+/// The primitive that a control sequence has the name of.
+fn Tex.primitive_of(mut t: Tex, cs: u64) -> Option<u64> {
+    if cs == 0 { return .None }
+    let s = t.cs_name(cs)
+    if s < STRINGS { return .None }
+    let name = t.text(s).to_vec()
+    t.find_primitive(name)
+}
+
+/// Takes the meaning that the primitive in `cur_cs` has, or `\relax`.
+fn Tex.take_primitive(mut t: Tex) {
+    if t.primitive_of(t.cur_cs) is .Some(k) {
+        let (_, cmd, chr, _) = PRIMITIVES[k]
+        t.cur_cmd = cmd
+        t.cur_chr = chr
+        t.cur_tok = token_of(cmd, chr)
+    } else {
+        t.cur_cmd = RELAX
+        t.cur_chr = 0
+        t.cur_cs = FROZEN_RELAX
+        t.cur_tok = CS_TOKEN_FLAG + FROZEN_RELAX
+    }
+}
+
+/// Reads characters up to something that is none, which should be `\endcsname`, onto the end of `name_text`.
+/// Gives where they begin.
+fn Tex.collect_name(mut t: Tex) -> u64 needs { Io } {
+    let from = t.name_text.len()
+    t.in_name += 1
+    t.tokens.note_peak(1)
+    t.tokens.used += 1
+    let n: i64 = 0
+    loop {
+        t.get_x_token()
+        if t.cur_cs != 0 { break }
+        n += 1
+        t.tokens.note_peak(1)
+        t.tokens.used += 1
+        if t.cur_chr < 128 && t.cur_cmd <= OTHER_CHAR { t.name_text.push(t.cur_chr.to_u8()) } else if t.cur_cmd <= OTHER_CHAR { push_utf8(mut t.name_text, t.cur_chr) } else { t.name_text.push_bytes(t.odd_text(t.cur_tok)) }
+    }
+    t.tokens.used -= n + 1
+    from
+}
+
+/// The text of a token that is no character and no name.
+fn Tex.odd_text(t: Tex, k: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if t.par(ESCAPE_CHAR) > 0 { push_utf8(mut out, t.par(ESCAPE_CHAR).to_u64()) }
+    out.push_str(odd_token(token_cmd(k), token_chr(k)))
+    out
+}
+
+/// The control sequence called like the end of `name_text`, which is taken away.
+fn Tex.name_from(mut t: Tex, from: u64) -> u64 needs { Io } {
+    if from == t.name_text.len() { return NULL_CS }
+    let (p, last) = find_name(t.names, t.pool, t.name_text[from..])
+    if p == 0 {
+        if t.no_new_name { p = UNDEFINED_CONTROL } else { let s = t.name_text[from..].to_vec(); p = t.add_name(last, s) }
+    }
+    t.name_text.truncate(from)
+    p
+}
+
+fn Tex.missing_endcsname(mut t: Tex) needs { Io } {
+    t.err("Missing \\endcsname inserted")
+    t.help(["The control sequence marked <to be read again> should", "not appear between \\csname and \\endcsname."])
+    t.back_error()
+}
+
+/// `\csname`, or `\begincsname`, which makes no new names.
+fn Tex.manufacture_name(mut t: Tex, only_known: bool) needs { Io } {
+    let from = t.collect_name()
+    if t.cur_cmd != END_CS_NAME { t.missing_endcsname() }
+    t.in_name -= 1
+    t.no_new_name = only_known
+    t.cur_cs = t.name_from(from)
+    t.no_new_name = true
+    t.last_name = t.cur_cs
+    if only_known {
+        if t.cur_cs == NULL_CS || t.eq_type(t.cur_cs) == UNDEFINED_CS { return }
+    } else if t.eq_type(t.cur_cs) == UNDEFINED_CS { t.eq_define(t.cur_cs, RELAX, TOO_BIG_CHAR) }
+    t.cur_tok = t.cur_cs + CS_TOKEN_FLAG
+    t.back_input()
+}
+
+/// The next token that does not expand.
+@inline fn Tex.get_x_token(mut t: Tex) needs { Io } {
+    loop {
+        t.get_next()
+        if t.cur_cmd <= MAX_COMMAND { break }
+        if t.cur_cmd < CALL { t.expand() }
+        else if t.cur_cmd < END_TEMPLATE { t.macro_call() }
+        else { t.cur_cs = FROZEN_ENDV; t.cur_cmd = ENDV; break }
+    }
+    t.set_cur_tok()
+}
+
+/// The same with a token already at hand.
+fn Tex.x_token(mut t: Tex) needs { Io } {
+    while t.cur_cmd > MAX_COMMAND { t.expand(); t.get_next() }
+    t.set_cur_tok()
+}
+
+/// The next token that does not expand or is a protected macro.
+fn Tex.get_x_or_protected(mut t: Tex) needs { Io } {
+    loop {
+        t.get_token()
+        if t.cur_cmd <= MAX_COMMAND { return }
+        if t.cur_cmd >= CALL && t.cur_cmd < END_TEMPLATE && t.tok_info(t.tok_link(t.cur_chr)) == PROTECTED_TOKEN { return }
+        t.expand()
+    }
+}
+
+/// `\scantokens`.
+fn Tex.scan_pseudo_file(mut t: Tex) needs { Io } {
+    t.scan_general_text()
+    let text = t.tokens_text(TEMP_TOKENS, false, false)
+    t.flush_tokens(t.tok_link(TEMP_TOKENS))
+    t.pseudo_from_text(text)
+}

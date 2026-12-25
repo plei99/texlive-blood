@@ -1,0 +1,430 @@
+/// Everything TeX prints: to the terminal, the log, `\write` files, strings and the scratch line that
+/// error messages quote.
+namespace luacore
+
+// Where printing goes; numbers below `NO_PRINT` are `\write` streams.
+const NO_PRINT: u64 = 128
+const TERM_ONLY: u64 = 129
+const LOG_ONLY: u64 = 130
+const TERM_AND_LOG: u64 = 131
+const PSEUDO: u64 = 132
+const NEW_STRING: u64 = 133
+
+/// A place text is written to, sent on in large pieces.
+@derive(Default) struct Sink {
+    /// A shell command to give the bytes to when the sink is closed.
+    command: str = ""
+    /// The descriptor of the open file, or -1.
+    file: i32 = -1
+    waiting: Vec<u8> = []
+}
+
+const SINK_SIZE: u64 = 65536
+
+/// Writes all of `b` to the open file with this descriptor.
+fn write_to(file: i32, b: [u8]) needs { std.sys.Fs } {
+    if file < 0 || b.len == 0 { return }
+    let fd = std.os.from_raw(file)
+    try { std.sys.Fs.write_all(fd, b)? } catch { _ => () }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn Sink.flush(mut s: Sink) needs { std.sys.Fs } {
+    if !s.command.is_empty() { return }
+    write_to(s.file, s.waiting)
+    s.waiting.clear()
+}
+
+fn Sink.close(mut s: Sink) needs { std.sys.Fs, std.sys.Env, host.Darwin } {
+    if !s.command.is_empty() { let _ = host.feed(s.command, s.waiting); s.waiting.clear(); s.command = "" }
+    s.flush()
+    if s.file >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(s.file)) }
+    s.file = -1
+}
+
+fn Sink.create(mut s: Sink, path: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Truncate)? } catch { _ => return false }
+    if s.file >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(s.file)) }
+    s.file = std.os.into_raw(move fd)
+    true
+}
+
+/// Where a line of text that goes out is: its bytes so far and how many columns they take.
+struct Screen { out: Vec<u8> = [], column: u64 = 0 }
+
+@inline fn Screen.new_line(mut s: Screen) { s.out.push('\n'); s.column = 0 }
+
+/// Whether a character that begins with this byte has no room in the line any more.
+@inline fn needs_wrapping(c: u8, column: u64, width: u64) -> bool { c >= 0xC0 && (c >= 0xF0 && column + 4 >= width || c >= 0xE0 && column + 3 >= width || column + 2 >= width) }
+
+@inline fn is_shown(t: Tex, c: u8) -> bool { c >= ' ' || !t.escape_controls || c == '\n' || c == '\r' || c == '\t' }
+
+/// Writes one byte, a control character as `^^x`.
+@inline fn Screen.put(mut s: Screen, c: u8, shown: bool, width: u64) {
+    if needs_wrapping(c, s.column, width) { s.new_line() }
+    if shown { s.out.push(c) } else {
+        if s.column + 2 >= width { s.new_line() }
+        s.out.push('^')
+        s.out.push('^')
+        s.out.push(c + 64)
+        s.column += 2
+    }
+    s.column += 1
+    if s.column == width { s.new_line() }
+}
+
+/// Writes text of the program's own to the terminal, which breaks long lines a little differently.
+fn Screen.put_text(mut s: Screen, text: [u8], new_line: i32, escapes: bool, width: u64) -> u64 {
+    // counts what comes after the last line break
+    let n: u64 = 0
+    for c in text {
+        let ends = c.to_i32() == new_line
+        if ends || needs_wrapping(c, s.column, width) { s.new_line(); n = 0 }
+        if ends { continue }
+        if c >= ' ' || !escapes || c == '\n' || c == '\r' || c == '\t' { s.out.push(c); n += 1 } else {
+            s.out.push('^')
+            s.out.push('^')
+            s.out.push(c + 64)
+            n += 3
+            s.column += 2
+        }
+        s.column += 1
+        if s.column == width { s.new_line(); n = 0 }
+    }
+    n
+}
+
+/// The same for the log: lines are one column longer, and control characters stay.
+fn Screen.log_text(mut s: Screen, text: [u8], new_line: i32, width: u64) {
+    for c in text {
+        let ends = c.to_i32() == new_line
+        if ends || needs_wrapping(c, s.column, width) { s.new_line() }
+        if ends { continue }
+        s.out.push(c)
+        s.column += 1
+        if s.column == width + 1 { s.new_line() }
+    }
+}
+
+fn Tex.flush_terminal(mut t: Tex) needs { Io } {
+    if t.term.out.is_empty() { return }
+    try { std.sys.Stdio.write_out(t.term.out)? } catch { _ => () }
+    t.term.out.clear()
+}
+
+/// Sends on what waits for the log, if it is much.
+@inline fn Tex.trim_log(mut t: Tex) needs { Io } { if t.log.out.len() > SINK_SIZE { t.flush_log() } }
+
+fn Tex.flush_log(mut t: Tex) needs { Io } {
+    write_to(t.log_file.file, t.log.out)
+    t.log.out.clear()
+}
+
+fn Tex.print_ln(mut t: Tex) needs { Io } {
+    match t.selector {
+        TERM_AND_LOG => { t.term.new_line(); t.log.new_line(); t.trim_log() }
+        LOG_ONLY => { t.log.new_line(); t.trim_log() }
+        TERM_ONLY => t.term.new_line()
+        NO_PRINT | PSEUDO => ()
+        NEW_STRING => { if t.string_line > 0 { t.print_char(t.string_line.to_u64()) } }
+        _ => t.write_byte('\n')
+    }
+}
+
+fn Tex.write_byte(mut t: Tex, c: u8) needs { Io } {
+    let f = t.selector
+    if f >= t.write_files.len() { return }
+    t.write_files[f].waiting.push(c)
+    if c == '\n' && t.write_files[f].waiting.len() > SINK_SIZE { t.write_files[f].flush() }
+}
+
+/// Prints one byte, or ends the line if it is `\newlinechar`.
+fn Tex.print_char(mut t: Tex, c: u64) needs { Io } {
+    if c > 255 { t.warn("print", "weird character ${c.to_i32()}"); return }
+    if c.to_i64() == t.par(NEW_LINE_CHAR).to_i64() && t.selector < PSEUDO { t.print_ln(); return }
+    let b = c.to_u8()
+    let width = t.max_print_line
+    match t.selector {
+        TERM_AND_LOG => { let shown = is_shown(t, b); t.term.put(b, shown, width); t.log.put(b, shown, width); t.trim_log() }
+        LOG_ONLY => { t.log.put(b, is_shown(t, b), width); t.trim_log() }
+        TERM_ONLY => t.term.put(b, is_shown(t, b), width)
+        NO_PRINT => ()
+        PSEUDO => { if t.tally < t.trick_count { t.trick[t.tally % t.error_line] = b } }
+        NEW_STRING => t.pool.open.push(b)
+        _ => t.write_byte(b)
+    }
+    t.tally += 1
+}
+
+/// Prints bytes one by one. The character after the last Unicode has is a raw byte.
+fn Tex.print_bytes(mut t: Tex, b: [u8]) needs { Io } {
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == 0xF4 && i + 4 < b.len && b[i + 1] == 0x90 {
+            t.print_char((b[i + 2] & 63).to_u64() << 6 | (b[i + 3] & 63).to_u64())
+            i += 4
+            continue
+        }
+        t.print_char(b[i].to_u64())
+        i += 1
+    }
+}
+
+/// Prints string or character `s`.
+fn Tex.print(mut t: Tex, s: u64) needs { Io } {
+    if s < 0x80 { t.print_char(s); return }
+    if s >= t.str_ptr() { t.warn("print", "bad string pointer"); return }
+    if s < STRINGS {
+        if s.to_i64() == t.par(NEW_LINE_CHAR).to_i64() && t.selector < PSEUDO { t.print_ln(); return }
+        if s >= RAW_BYTES + 256 { t.warn("print", "bad raw byte to print (c=${s - RAW_BYTES}), skipped"); return }
+        let b: Vec<u8> = []
+        push_utf8(mut b, s)
+        for c in b { t.print_char(c.to_u64()) }
+        return
+    }
+    let text = t.text(s).to_vec()
+    if t.selector == NEW_STRING { t.pool.open.push_bytes(text) } else { t.print_bytes(text) }
+}
+
+/// Starts a new line unless at the start of one.
+fn Tex.fresh_line(mut t: Tex) needs { Io } {
+    if t.string_line > 0 { t.print_char(t.string_line.to_u64()) }
+    else if t.selector < NO_PRINT || t.term.column > 0 && t.selector % 2 == 1 || t.log.column > 0 && t.selector >= LOG_ONLY { t.print_ln() }
+}
+
+/// Prints text of the program's own, in one piece.
+fn Tex.say(mut t: Tex, s: [u8]) needs { Io } {
+    let new_line = t.par(NEW_LINE_CHAR)
+    match t.selector {
+        NO_PRINT => ()
+        PSEUDO => for c in s {
+            if t.tally >= t.trick_count { return }
+            t.trick[t.tally % t.error_line] = c
+            t.tally += 1
+        }
+        NEW_STRING => t.pool.open.push_bytes(s)
+        TERM_ONLY | LOG_ONLY | TERM_AND_LOG => {
+            if t.selector != TERM_ONLY && t.log_opened { t.log.log_text(s, new_line, t.max_print_line); t.trim_log() }
+            if t.selector != LOG_ONLY { t.tally += t.term.put_text(s, new_line, t.escape_controls, t.max_print_line) }
+        }
+        _ => for c in s { t.write_byte(if c.to_i32() == new_line { '\n' } else { c }) }
+    }
+}
+
+fn Tex.say_nl(mut t: Tex, s: [u8]) needs { Io } { t.fresh_line(); t.say(s) }
+
+fn Tex.escape(mut t: Tex) needs { Io } {
+    let c = t.par(ESCAPE_CHAR)
+    if c >= 0 && c < 0x110000 { t.print(c.to_u64()) }
+}
+
+fn Tex.esc(mut t: Tex, s: [u8]) needs { Io } { t.escape(); t.say(s) }
+fn Tex.print_esc(mut t: Tex, s: u64) needs { Io } { t.escape(); t.print(s) }
+
+fn Tex.num(mut t: Tex, n: i64) needs { Io } {
+    let digits: [u8; 24] = [0; 24]
+    let k: u64 = 0
+    let m = if n < 0 { t.print_char('-'); 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
+    loop {
+        digits[k] = (m % 10).to_u8() + '0'
+        m /= 10
+        k += 1
+        if m == 0 { break }
+    }
+    while k > 0 { k -= 1; t.print_char(digits[k].to_u64()) }
+}
+
+@inline fn Tex.num32(mut t: Tex, n: i32) needs { Io } { t.num(n.to_i64()) }
+@inline fn Tex.unum(mut t: Tex, n: u64) needs { Io } { t.num(n.to_i64()) }
+
+/// Prints two digits of `n`.
+fn Tex.print_two(mut t: Tex, n: i32) needs { Io } {
+    let m = (if n < 0 { 0 - n } else { n } % 100).to_u64()
+    t.print_char('0' + m / 10)
+    t.print_char('0' + m % 10)
+}
+
+/// The digits of `n` in base 16, at least `least`.
+fn hex_digits(n: u64, least: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits = b"0123456789ABCDEF"
+    let shift: u64 = 60
+    while shift > 0 {
+        if n >> shift != 0 || shift < 4 * least { out.push(digits[n >> shift & 15]) }
+        shift -= 4
+    }
+    out.push(digits[n & 15])
+    out
+}
+
+/// Prints `n` in hexadecimal after a double quote.
+fn Tex.print_hex(mut t: Tex, n: i64) needs { Io } {
+    t.print_char('"')
+    if n >= 0 { for c in hex_digits(n.to_u64(), 1) { t.print_char(c.to_u64()) }; return }
+    // each digit of a negative number is negative
+    let digits: Vec<i64> = []
+    let m = n
+    while m != 0 { digits.push(m % 16); m /= 16 }
+    while digits.try_pop() is .Some(d) { t.print_char((48 + d).to_u64()) }
+}
+
+fn Tex.print_roman(mut t: Tex, value: i32) needs { Io } {
+    let letters: [u8; 7] = b"mdclxvi"
+    let ratios: [i32; 6] = [2, 5, 2, 5, 2, 5]
+    let n = value
+    let j: u64 = 0
+    let v: i32 = 1000
+    loop {
+        while n >= v { t.print_char(letters[j].to_u64()); n -= v }
+        if n <= 0 { return }
+        let k = j + 1
+        let u = v / ratios[j]
+        if ratios[j] == 2 { u /= ratios[k]; k += 1 }
+        if n + u >= v { t.print_char(letters[k].to_u64()); n += u } else { v /= ratios[j]; j += 1 }
+    }
+}
+
+/// Prints the unfinished string.
+fn Tex.print_current_string(mut t: Tex) needs { Io } { for c in t.pool.open.clone() { t.print_char(c.to_u64()) } }
+
+/// Prints a dimension in points, with just enough decimals to read back the same.
+@overflow(wrap) fn Tex.print_scaled(mut t: Tex, value: i32) needs { Io } {
+    let s = scaled_text(value)
+    // the fraction goes out in one piece, which matters where a line of the log is full
+    let point = 0u64
+    while s[point] != '.' { t.print_char(s[point].to_u64()); point += 1 }
+    t.say(s[point..])
+}
+
+fn scaled_text(value: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let s = value.to_i64()
+    if s < 0 { out.push('-'); s = 0 - s }
+    out.push_str("${s / 65536}.")
+    s = 10 * (s % 65536) + 5
+    let delta: i64 = 10
+    loop {
+        if delta > 65536 { s -= 17232 }
+        out.push('0' + (s / 65536).to_u8())
+        s = 10 * (s % 65536)
+        delta *= 10
+        if s <= delta { break }
+    }
+    out
+}
+
+/// Prints bytes one by one, as `print_char` breaks lines.
+fn Tex.say_each(mut t: Tex, s: [u8]) needs { Io } { for c in s { t.print_char(c.to_u64()) } }
+
+fn Tex.print_rule_dimen(mut t: Tex, d: i32) needs { Io } { if d == RUNNING { t.print_char('*') } else { t.print_scaled(d) } }
+
+fn is_active_name(s: [u8]) -> bool { s.len > 3 && s[0] == 0xEF && s[1] == 0xBF && s[2] == 0xBF }
+
+/// Whether a name is one character.
+fn is_single(s: [u8]) -> bool {
+    match s.len {
+        1 => true
+        2 => s[0] >= 0xC0
+        3 => s[0] >= 0xE0
+        4 => s[0] >= 0xF0
+        _ => false
+    }
+}
+
+/// Prints the name of the control sequence at `p`, with a space after it if it needs one.
+fn Tex.print_cs(mut t: Tex, p: u64) needs { Io } {
+    if p == NULL_CS { t.esc("csname"); t.esc("endcsname"); t.print_char(' '); return }
+    if p < HASH_BASE || p >= UNDEFINED_CONTROL && (p <= EQTB_SIZE || p > EQTB_SIZE + t.hash_extra) { t.esc("IMPOSSIBLE."); return }
+    let s = t.cs_name(p)
+    if s >= t.str_ptr() { t.esc("NONEXISTENT."); return }
+    if s < STRINGS { t.print_esc(s); return }
+    let name = t.text(s).to_vec()
+    if is_active_name(name) { t.print(decode(name, 3).0); return }
+    t.print_esc(s)
+    if !is_single(name) || t.cat_code(decode(name, 0).0) == LETTER { t.print_char(' ') }
+}
+
+/// Prints the name of the control sequence at `p`, with nothing after it.
+fn Tex.sprint_cs(mut t: Tex, p: u64) needs { Io } {
+    if p == NULL_CS { t.esc("csname"); t.esc("endcsname"); return }
+    let s = t.cs_name(p)
+    if s >= STRINGS && is_active_name(t.text(s)) { t.print(decode(t.text(s), 3).0) } else { t.print_esc(s) }
+}
+
+/// The same without the escape character.
+fn Tex.print_cs_name(mut t: Tex, p: u64) needs { Io } {
+    if p == NULL_CS { return }
+    let s = t.cs_name(p)
+    if s >= STRINGS && is_active_name(t.text(s)) { t.print(decode(t.text(s), 3).0) } else { t.print(s) }
+}
+
+/// Prints a part of glue: `d` with the unit of its order of infinity, or `unit` if it is finite.
+fn Tex.print_glue(mut t: Tex, d: i32, order: u64, unit: str) needs { Io } {
+    t.print_scaled(d)
+    if order > 4 { t.say("foul") } else if order > 0 {
+        t.say("fi")
+        for _ in 1..order { t.print_char('l') }
+    } else { t.say(unit) }
+}
+
+/// Prints the glue that the glue node or specification at `p` has.
+fn Tex.print_spec(mut t: Tex, p: u64, unit: str) needs { Io } {
+    t.print_scaled(t.width(p))
+    t.say(unit)
+    if t.stretch(p) != 0 { t.say(" plus "); t.print_glue(t.stretch(p), t.stretch_order(p), unit) }
+    if t.shrink(p) != 0 { t.say(" minus "); t.print_glue(t.shrink(p), t.shrink_order(p), unit) }
+}
+
+/// Prints a file name, in quotes if it holds a space.
+fn Tex.print_file_name(mut t: Tex, name: [u8]) needs { Io } {
+    let quote = std.bytes.find_byte(name, 0, name.len, ' ') < name.len
+    if quote { t.print_char('"') }
+    for c in name { if c != '"' { t.print(c.to_u64()) } }
+    if quote { t.print_char('"') }
+}
+
+/// Prints the file and line, for `-file-line-error`.
+fn Tex.print_file_line(mut t: Tex) needs { Io } {
+    let level = t.in_open
+    while level > 0 && t.sources[level].full_name.is_empty() { level -= 1 }
+    if level == 0 { t.say_nl("! "); return }
+    t.say_nl("")
+    t.say(t.sources[level].full_name.clone())
+    t.print_char(':')
+    t.num32(if level == t.in_open { t.line } else { t.sources[level + 1].line })
+    t.say(": ")
+}
+
+/// Sends what follows to the log only, unless `\tracingonline` wants it on the terminal.
+fn Tex.begin_diagnostic(mut t: Tex) needs { Io } {
+    t.old_selector = t.selector
+    if t.par(TRACING_ONLINE) <= 0 && t.selector == TERM_AND_LOG {
+        t.selector -= 1
+        if t.history == SPOTLESS { t.history = WARNING_ISSUED }
+    }
+}
+
+fn Tex.end_diagnostic(mut t: Tex, blank_line: bool) needs { Io } {
+    t.say_nl("")
+    if blank_line { t.print_ln() }
+    t.selector = t.old_selector
+}
+
+/// Marks in a trace how deep the input is.
+fn Tex.print_input_level(mut t: Tex) needs { Io } {
+    if t.callback(INPUT_LEVEL_STRING) > 0 {
+        let text = t.level_text()
+        if text is .Some(s) && !s.is_empty() { t.say_nl(s) } else if t.trace_new_line { t.print_ln() }
+        return
+    }
+    let m = t.level_max
+    if m == 0 { if t.trace_new_line { t.print_ln() }; return }
+    let l = t.input_ptr.to_i64()
+    if l > m {
+        t.say_nl("[")
+        t.num(l / m * m)
+        t.print(']')
+        l %= m
+    } else if t.trace_new_line { t.print_ln() }
+    for _ in 0..l { t.print(if t.level_char > 0 { t.level_char.to_u64() } else { '.' }) }
+}

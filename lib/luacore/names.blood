@@ -1,0 +1,243 @@
+/// The names of control sequences, the primitives, and how commands are called in messages.
+namespace luacore
+
+const NAME_SLOTS: u64 = 65536
+const NAME_PRIME: u64 = 55711
+
+/// The name of a control sequence and the next with the same hash. The places are those that the original
+/// gives, because Lua code sees them as numbers and hash tables that are walked would show the order.
+@derive(Copy) struct Name { text: u32 = 0, next: u32 = 0 }
+
+/// The string that names the control sequence at `p`.
+@inline fn Tex.cs_name(t: Tex, p: u64) -> u64 { t.names[p].text.to_u64() }
+
+@inline(always) @overflow(wrap) fn hash_of(s: [u8]) -> u64 {
+    let h = if s.len == 0 { 0u64 } else { s[0].to_u64() }
+    for i in 1..s.len {
+        h = 2 * h + s[i].to_u64()
+        while h >= NAME_PRIME { h -= NAME_PRIME }
+    }
+    h
+}
+
+/// The place of a name in the table, or 0, and the last place looked at.
+@inline fn find_name(names: [Name], pool: Pool, s: [u8]) -> (u64, u64) {
+    let p = hash_of(s) + HASH_BASE
+    loop {
+        let n = names[p]
+        if n.text != 0 {
+            let i = n.text.to_u64() - STRINGS
+            if pool.sizes[i].to_u64() == s.len {
+                let at = pool.starts[i].to_u64()
+                if std.slice.eq(pool.text[at..at + s.len], s) { return (p, p) }
+            }
+        }
+        if n.next == 0 { return (0, p) }
+        p = n.next.to_u64()
+    }
+}
+
+/// The place of the control sequence called `s`; it is made unless `no_new_name` is set.
+fn Tex.string_lookup(mut t: Tex, s: [u8]) -> u64 needs { Io } {
+    let (p, last) = find_name(t.names, t.pool, s)
+    if p != 0 { return p }
+    if t.no_new_name { return UNDEFINED_CONTROL }
+    t.add_name(last, s)
+}
+
+/// The same for bytes of the input buffer.
+fn Tex.id_lookup(mut t: Tex, from: u64, len: u64) -> u64 needs { Io } {
+    let (p, last) = find_name(t.names, t.pool, t.buffer[from..from + len])
+    if p != 0 { return p }
+    if t.no_new_name { return UNDEFINED_CONTROL }
+    let s = t.buffer[from..from + len].to_vec()
+    t.add_name(last, s)
+}
+
+/// Enters a name behind place `last`.
+fn Tex.add_name(mut t: Tex, last: u64, s: [u8]) -> u64 needs { Io } {
+    let p = last
+    if t.names[p].text != 0 {
+        if t.hash_high < t.hash_extra {
+            t.hash_high += 1
+            p = EQTB_SIZE + t.hash_high
+            if p >= t.names.len() { t.grow_names() }
+        } else {
+            loop {
+                if t.hash_used == HASH_BASE { t.overflow("hash size", (NAME_SLOTS + t.hash_extra).to_i64()) }
+                t.hash_used -= 1
+                if t.names[t.hash_used].text == 0 { break }
+            }
+            p = t.hash_used
+        }
+        t.names[last].next = p.to_u32()
+    }
+    if t.pool.sizes.len() == t.max_strings { t.overflow("number of strings", (t.max_strings - t.init_strs).to_i64()) }
+    let id = STRINGS + t.pool.add(s)
+    t.pool.used = t.pool.used.wrapping_add(s.len.to_u32())
+    t.names[p].text = id.to_u32()
+    if t.eqtb[p].a == 0 { t.eqtb[p] = UNDEFINED }
+    t.cs_count += 1
+    p
+}
+
+/// Makes room for more names beyond the table. There are few or very many, so that it comes in steps.
+fn Tex.grow_names(mut t: Tex) {
+    let n = t.names.len() + std.num.max(2 * t.hash_high, 1024)
+    grow(mut t.names, n, Name {})
+    grow(mut t.eqtb, n, Word {})
+}
+
+/// What a name means that nothing was ever done with.
+const UNDEFINED: Word = Word { a: 0x10000 + UNDEFINED_CS.to_u32(), b: 0 }
+
+/// The control sequence that the active character `c` is.
+fn Tex.active_name(mut t: Tex, c: u64, make: bool) -> u64 needs { Io } {
+    let kept = t.no_new_name
+    if make { t.no_new_name = false }
+    let s: Vec<u8> = [0xEF, 0xBF, 0xBF]
+    if c == 0 { s.push(0) } else { push_utf8(mut s, c) }
+    let p = t.string_lookup(s)
+    t.no_new_name = kept
+    p
+}
+
+// Primitives.
+
+/// Looks a primitive up by name: its number in `PRIMITIVES`.
+fn Tex.find_primitive(mut t: Tex, s: [u8]) -> Option<u64> {
+    if t.primitive_index.is_empty() {
+        t.primitive_index = Vec.filled(2048, 0u16)
+        for k in 0..PRIMITIVES.len {
+            let (name, _, _, origin) = PRIMITIVES[k]
+            if origin == FROZEN { continue }
+            let b: [u8] = name
+            let h = hash_of(b) % 2048
+            while t.primitive_index[h] != 0 { h = (h + 1) % 2048 }
+            t.primitive_index[h] = (k + 1).to_u16()
+        }
+    }
+    let h = hash_of(s) % 2048
+    while t.primitive_index[h] != 0 {
+        let k = t.primitive_index[h].to_u64() - 1
+        let b: [u8] = PRIMITIVES[k].0
+        if std.slice.eq(b, s) { return .Some(k) }
+        h = (h + 1) % 2048
+    }
+    .None
+}
+
+/// Gives a name the meaning of a primitive for good.
+fn Tex.define_primitive(mut t: Tex, s: [u8], cmd: u64, chr: u64) -> u64 needs { Io } {
+    let kept = t.no_new_name
+    t.no_new_name = false
+    let p = t.string_lookup(s)
+    t.no_new_name = kept
+    t.set_eq(p, 1, cmd, chr)
+    p
+}
+
+/// Enters all primitives; every one makes a string, as in the original.
+fn Tex.enter_primitives(mut t: Tex) needs { Io } {
+    let last = 0u64
+    for k in 0..PRIMITIVES.len {
+        let (name, cmd, chr, origin) = PRIMITIVES[k]
+        let _ = t.string_of(name)
+        if origin == FROZEN {
+            t.names[chr].text = (t.str_ptr() - 1).to_u32()
+            if chr == FROZEN_END_TEMPLATE { t.set_eq(chr, 1, END_TEMPLATE, 0) } else if chr == FROZEN_ENDV { t.set_eq(chr, 1, ENDV, 0) } else { t.eqtb[chr] = t.eqtb[last] }
+            continue
+        }
+        if origin == TEX || origin == CORE { last = t.define_primitive(name, cmd, chr) }
+        if name == "par" { t.par_loc = last; t.par_token = CS_TOKEN_FLAG + last }
+        if name == "write" { t.write_loc = last }
+    }
+}
+
+/// How the command `cmd` with `chr` is called, if it is a primitive.
+fn primitive_name(cmd: u64, chr: u64) -> Option<str> {
+    let k = PRIMITIVES.len
+    while k > 0 {
+        k -= 1
+        if PRIMITIVES[k].1 == cmd && PRIMITIVES[k].2 == chr && PRIMITIVES[k].3 != FROZEN { return .Some(PRIMITIVES[k].0) }
+    }
+    .None
+}
+
+/// The lowest `chr` of a command, which its unknown ones are counted from.
+fn primitive_offset(cmd: u64) -> u64 {
+    match cmd {
+        ASSIGN_GLUE => GLUE_BASE
+        ASSIGN_MU_GLUE => THIN_MU_SKIP
+        ASSIGN_TOKS | SET_TEX_SHAPE => LOCAL_BASE
+        ASSIGN_INT => INT_BASE
+        ASSIGN_DIMEN => DIMEN_BASE
+        ASSIGN_DIR | ASSIGN_DIRECTION => DIR_BASE
+        DEF_CHAR_CODE => CAT_CODE_BASE
+        CASE_SHIFT => LC_CODE_BASE
+        EXTDEF_MATH_CODE => MATH_CODE_BASE
+        DEF_DEL_CODE | EXTDEF_DEL_CODE => DEL_CODE_BASE
+        SET_ETEX_SHAPE => ETEX_PEN_BASE
+        RELAX | PAR_END => 0x110000
+        TAB_MARK | MAC_PARAM => TAB_MARK_CMD_CODE
+        CAR_RET => CR_CODE
+        SUPER_SUB_SCRIPT | NO_SUPER_SUB_SCRIPT => 7
+        _ => 0
+    }
+}
+
+fn Tex.print_primitive(mut t: Tex, cmd: u64, chr: u64) needs { Io } {
+    if primitive_name(cmd, chr) is .Some(name) { t.esc(""); t.print_bytes(name) }
+    else if cmd == NORMAL || cmd == EXTENSION { t.say(if cmd == NORMAL { "[unknown command! (" } else { "[unknown extension! (" }); t.num32(chr.to_i32()); t.say(")]") }
+    else { t.say("[unknown command code! (${cmd}, ${chr.to_i32() - primitive_offset(cmd).to_i32()})]") }
+}
+
+/// Prints what a command does, as `\meaning` and traces show it.
+fn Tex.print_cmd_chr(mut t: Tex, cmd: u64, chr: u64) needs { Io } {
+    let what = match cmd {
+        LEFT_BRACE => "begin-group character "
+        RIGHT_BRACE => "end-group character "
+        MATH_SHIFT => "math shift character "
+        MAC_PARAM => if chr == TAB_MARK_CMD_CODE { t.esc("alignmark"); return } else { "macro parameter character " }
+        SUP_MARK => "superscript character "
+        SUB_MARK => "subscript character "
+        SPACER => "blank space "
+        LETTER => "the letter "
+        OTHER_CHAR => "the character "
+        TAB_MARK => if chr == SPAN_CODE { t.esc("span"); return } else if chr == TAB_MARK_CMD_CODE { t.esc("aligntab"); return } else { "alignment tab character " }
+        _ => ""
+    }
+    if !what.is_empty() { t.say(what); t.print(chr); return }
+    match cmd {
+        ENDV => t.say("end of alignment template")
+        IF_TEST => { if chr >= UNLESS_CODE { t.esc("unless") }; t.print_primitive(cmd, chr % UNLESS_CODE) }
+        CHAR_GIVEN => { t.esc("char"); t.print_hex(chr.to_i64()) }
+        MATH_GIVEN => { t.esc("mathchar"); t.print_char('"'); t.print_nibbles(chr.to_i32(), 4) }
+        XMATH_GIVEN => { t.esc("Umathchar"); t.print_math_code(MathCode.wide(chr.to_i32())) }
+        LUA_EXPANDABLE_CALL => { t.say("expandable luacall "); t.unum(chr) }
+        LUA_LOCAL_CALL => { t.say("local luacall "); t.unum(chr) }
+        LUA_CALL => { t.say("luacall "); t.unum(chr) }
+        SET_FONT => {
+            t.say("select font ")
+            t.print_font_name(chr)
+            if t.fonts[chr].size != t.fonts[chr].design_size { t.say(" at "); t.print_scaled(t.fonts[chr].size); t.say("pt") }
+        }
+        UNDEFINED_CS => t.say("undefined")
+        CALL | LONG_CALL | OUTER_CALL | LONG_OUTER_CALL => {
+            let n = cmd - CALL
+            let guarded = t.tok_info(t.tok_link(chr)) == PROTECTED_TOKEN
+            if guarded { t.esc("protected") }
+            if n % 2 == 1 { t.esc("long") }
+            if n >= 2 { t.esc("outer") }
+            if n > 0 || guarded { t.say(" ") }
+            t.say("macro")
+        }
+        ASSIGN_GLUE | ASSIGN_MU_GLUE => if chr < SKIP_BASE { t.print_primitive(cmd, chr) } else if chr < MU_SKIP_BASE { t.esc("skip"); t.unum(chr - SKIP_BASE) } else { t.esc("muskip"); t.unum(chr - MU_SKIP_BASE) }
+        ASSIGN_TOKS => if chr >= TOKS_BASE { t.esc("toks"); t.unum(chr - TOKS_BASE) } else { t.print_primitive(cmd, chr) }
+        ASSIGN_INT => if chr < COUNT_BASE { t.print_primitive(cmd, chr) } else { t.esc("count"); t.unum(chr - COUNT_BASE) }
+        ASSIGN_ATTR => { t.esc("attribute"); t.unum(chr - ATTRIBUTE_BASE) }
+        ASSIGN_DIMEN => if chr < SCALED_BASE { t.print_primitive(cmd, chr) } else { t.esc("dimen"); t.unum(chr - SCALED_BASE) }
+        NODE => { t.say("node "); t.unum(chr) }
+        _ => t.print_primitive(cmd, chr)
+    }
+}
