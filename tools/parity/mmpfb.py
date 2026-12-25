@@ -25,7 +25,7 @@ def eexec_encrypt(plain):
     return ('\n'.join(lines) + '\n').encode('ascii')
 
 
-def make_mm_pfa(with_ndv_cdv=False):
+def make_mm_pfa(with_ndv_cdv=False, more_subrs=(), more_glyphs=(), change=()):
     # 1-axis 2-master Type 1 MM font (lenIV 0 for clean unencrypted charstrings inside eexec)
     def cs_enc(raw):
         r = 4330
@@ -72,6 +72,8 @@ def make_mm_pfa(with_ndv_cdv=False):
         subrs[7] = cdv
         extra_priv = b"/NDV 6 def\n/CDV 7 def\n"
 
+    subrs.update(more_subrs)
+
     # Glyphs: .notdef, space, A (uses MM hsbw + rlineto + subr 5)
     g_notdef = enc_t1_num(0) + enc_t1_num(250) + bytes([13, 14])
     g_space = enc_t1_num(0) + enc_t1_num(250) + enc_t1_num(50) + enc_t1_num(4) + bytes([10, 13, 14])
@@ -85,7 +87,7 @@ def make_mm_pfa(with_ndv_cdv=False):
         + enc_t1_num(-100) + enc_t1_num(-200) + enc_t1_num(4) + bytes([10]) + bytes([6])  # hlineto
         + bytes([9, 14])  # closepath endchar
     )
-    glyphs = [('.notdef', g_notdef), ('space', g_space), ('A', g_A)]
+    glyphs = [('.notdef', g_notdef), ('space', g_space), ('A', g_A), *more_glyphs]
 
     header = (
         b"%!PS-AdobeFont-1.0: SynthMM 001.000\n"
@@ -157,12 +159,44 @@ def make_mm_pfa(with_ndv_cdv=False):
         priv += f"/{gname} {len(enc)} -| ".encode('ascii') + enc + b" |-\n"
     priv += b"end\nend\nreadonly put\nnoaccess put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n"
 
+    for old, new in change:
+        assert old in header + priv
+        header, priv = header.replace(old, new), priv.replace(old, new)
     trailer = (b"0" * 64 + b"\n") * 8 + b"cleartomark\n"
     return header + eexec_encrypt(bytes(priv)) + trailer
 
 
 MM_PFA = make_mm_pfa(False)
 MM_PFA_CONV = make_mm_pfa(True)
+
+
+def othersubr(number, *args):
+    return b''.join(map(enc_t1_num, args)) + enc_t1_num(len(args)) + enc_t1_num(number) + bytes([12, 16])
+
+
+POP, RMOVETO, RLINETO, CALLSUBR, RETURN = b'\x0c\x11', b'\x15', b'\x05', b'\x0a', b'\x0b'
+HSBW_ENDCHAR = enc_t1_num(10) + enc_t1_num(300) + b'\x0d', b'\x0e'
+
+
+def glyph(name, body):
+    return name, HSBW_ENDCHAR[0] + body + HSBW_ENDCHAR[1]
+
+
+# The othersubrs of ITC fonts: the scratch vector, arithmetic, and a load of the weights.
+ITC = b''.join([
+    othersubr(19, 3), othersubr(20, 5, 7) + POP, othersubr(21, 90, 8) + POP, RMOVETO,
+    othersubr(24, 60, 9), othersubr(25, 9) + POP, othersubr(25, 4) + POP, RLINETO,
+    othersubr(22, 6, 7) + POP, othersubr(23, 90, 4) + POP, RLINETO,
+    othersubr(27, 1, 2, 3, 4) + POP, enc_t1_num(5), RLINETO,
+])
+BLENDS = b''.join([
+    othersubr(15, 10, 20, 1, 2) + POP + POP, RMOVETO,
+    othersubr(14, 100, 33) + POP, enc_t1_num(7), RLINETO,
+    othersubr(18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) + POP * 6, b'\x08',
+])
+# Subrs 8 to 39 are called as often as each other, so that --subrs has to choose between equals.
+MANY = {i: enc_t1_num(i) + enc_t1_num(i % 7) + RLINETO + RETURN for i in range(8, 40)}
+CALLS = b''.join(enc_t1_num(i) + CALLSUBR for i in list(range(8, 40)) * 2)
 
 
 def cases():
@@ -184,3 +218,27 @@ def cases():
     yield ('amcp_conv', {'mm.pfa': MM_PFA_CONV}, ['--amcp-info', 'mm.pfa'], {})
     yield ('conv_mid', {'mm.pfa': MM_PFA_CONV}, ['-a', '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
     yield ('clamp_warn', {'mm.pfa': MM_PFA}, ['-a', '-w', '100', 'mm.pfa', '-o', 'out.pfa'], {})
+    itc = make_mm_pfa(more_glyphs=[glyph('B', ITC), glyph('C', BLENDS)])
+    yield ('itc', {'mm.pfa': itc}, ['-a', '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
+    yield ('itc_no_minimize', {'mm.pfa': itc}, ['-a', '--no-minimize', '-w', '650', 'mm.pfa', '-o', 'out.pfa'], {})
+    many = make_mm_pfa(more_subrs=MANY, more_glyphs=[glyph('B', CALLS)])
+    for n in ('4', '17', '33'):
+        yield ('many_subrs_' + n, {'mm.pfa': many}, ['-a', '--subrs=' + n, '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
+    bad_calls = make_mm_pfa(more_subrs={8: POP + othersubr(14, 1) + RETURN},
+                            more_glyphs=[glyph('B', enc_t1_num(8) + CALLSUBR)])
+    yield ('bad_calls', {'mm.pfa': bad_calls}, ['-a', '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
+    for name, program in (('draws', enc_t1_num(1) * 2 + RMOVETO + enc_t1_num(1) * 2 + RLINETO + RETURN),
+                          ('empty', RETURN), ('cut', enc_t1_num(1)), ('underflow', bytes([12, 13]) + RETURN)):
+        yield ('cdv_' + name, {'mm.pfa': make_mm_pfa(True, more_subrs={7: program})},
+               ['-a', '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
+        yield ('ndv_' + name, {'mm.pfa': make_mm_pfa(True, more_subrs={6: program})},
+               ['-a', '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
+    for name, change in (
+            ('left_in_blend', [(b'/UnderlineThickness [50 90] def', b'/Odd [(a) 90] def /ItalicAngle [1 2 3] def')]),
+            ('left_in_private', [(b'/StdHW [[40 80]] def', b'/StdHW [[40]] def'), (b'/ForceBold [false true] def', b'/ForceBold [0 1] def')]),
+            ('no_blend_map', [(b'/BlendDesignMap [[[200 0] [800 1]]] readonly def\n', b'')]),
+            ('bad_positions', [(b'[[0] [1]]', b'[[0] [1] [2]]')]),
+            ('not_mm', [(b'/WeightVector [1 0] def\n', b'')]),
+            ('twice', [(b'/BlueShift 7 def', b'/BlueShift 7 def\n/BlueValues [-15 0 500 510] def')]),
+            ('no_name', [(b'/FontName /SynthMM def\n', b'')])):
+        yield (name, {'mm.pfa': make_mm_pfa(change=change)}, ['-a', '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
