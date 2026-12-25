@@ -5,10 +5,11 @@
 Each document is run twice in a row by both programs, with formats that each made itself, in three ways: `dvi-` is dvilualatex
 of luatex, `tex-` lualatex of luatex and `hb-` lualatex of luahbtex. The documents are in luatex-latex.txt, xetex-latex.txt
 and pdftex-latex.txt, each after a line `%%% NAME`. Each program has a cache of its own for luaotfload.
+With `--engine luajittex` both read copies of LaTeX's Lua files that lua51.py has made for LuaJIT.
 """
 import argparse, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
-import luatex
+import lua51, luatex
 from xetex import documents, read
 
 WEB2C = os.path.join(luatex.ROOT, 'vendor/texlive-20260301-source/texk/web2c')
@@ -64,6 +65,10 @@ def main():
     luatex.engine_option(ap)
     o = ap.parse_args()
     luatex.use_engine(o.engine)
+    if luatex.LUAJIT:
+        # neither program can read the files as they are
+        lua51.write(os.path.join(luatex.ROOT, 'texlive-release/texmf-dist'), os.path.join(KEPT, 'lua51'))
+        luatex.ENV['LUAINPUTS'] = os.path.join(KEPT, 'lua51') + ':'
     bins = [luatex.RELEASE, os.path.join(luatex.BIN, o.bin)]
     ways = o.ways.split(',')
     bad = 0
