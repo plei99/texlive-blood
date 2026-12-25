@@ -57,6 +57,22 @@ What the release does in these cases depends on stale or unrelated memory; here 
 
 A Japanese character takes one word of memory instead of two, so that memory figures differ.
 
+## XeTeX (`xetex`, `xelatex`)
+
+Wrong output that is the same on every run is copied, such as the text after a picture in a line, which XeTeX moves too far.
+These differ:
+
+| Input | What the original does |
+|---|---|
+| Text in native fonts | A word always takes 5 words of memory here, so memory figures differ. |
+| Characters beyond U+FFFF in error messages | Prints `???` or some other string. Here the character is shown. |
+| `\meaning` of a macro whose parameter character is above U+00FF | Prints another character for it. |
+| A character of an ignored class before an interchar token | Loses the text collected so far. |
+| `\XeTeXinterwordspaceshaping` | Reads the end of the list as a word when it is none; with 2, loses all but the first special or penalty inside a run that it joins. |
+| Hyphenation of characters beyond U+FFFF | Counts each twice. |
+| An accented letter set from a font of size 0 | Never ends. |
+| Damaged PDF pictures | Are read by another library, so some files are refused by one and not by the other. |
+
 ## Versions
 
 - `upmendex` and `bibtexu` sort with the system's ICU, so their logs name another version of ICU. The output is the same.
@@ -65,11 +81,11 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 
 - `mpost`: in PNG files, a line cut by a clip path with corners may differ in a single pixel (seen in 1 of about 1,000 figures).
 - `mf`: the window that shows characters on the screen (`mf-nowin` is complete).
+- `xetex`: Graphite fonts, Type 1 fonts loaded as native ones (`\font\x="[x.pfb]"`), fonts in `.dfont` files, symbol fonts without a Unicode table.
 - `xdvipsk`: Lua callbacks, OpenType and CID fonts, PNG, JPEG and TIFF images.
 - `dvipng`: the text that `-d` prints, OpenType and TrueType fonts.
 - `dvisvgm`: variable fonts are drawn in their default shape, and fonts in WOFF files are not read.
 - `xdvipdfmx`: `--kpathsea-debug` does nothing.
 - `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` always finishes a cycle, and count and line hooks may run a few times more or less.
-- `bibtex8`, `bibtexu`: `--trace` and most of `--debug` do nothing.
 - Text shaping (`lib/shape`): Graphite fonts, dictionary-based line breaks for Thai, Lao, Khmer and Burmese, extents of colour glyphs.

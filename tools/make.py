@@ -35,7 +35,7 @@ NAMES = {
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
     'lua': 'texlua texluac'.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
-                 uplatex-dev texprof'''.split(),
+                 uplatex-dev texprof xetex xelatex xelatex-dev'''.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # programs that gain more from speed than from size; the others are built for size
@@ -58,6 +58,10 @@ RUNS = {'engine': [
     ('uplatex', ['-fmt=uplatex', 'japanese']),
     ('texprof', ['-ini', '-jobname=profplain', 'plain.tex', '\\dump']),
     ('texprof', ['-fmt=profplain', '-prof', 'prose']),
+    ('xelatex', ['-ini', '-etex', '-jobname=xelatex', 'xelatex.ini']),
+    ('xelatex', ['-no-pdf', 'report']),
+    ('xelatex', ['-no-pdf', 'unicode']),
+    ('xelatex', ['-no-pdf', 'unicode']),
 ], 'metafont': [
     ('mf-nowin', ['-ini', r'\input mf; dump']),
     *[('mf-nowin', ['-base=mf', '-progname=mf', r'\mode=%s; mag=%s; batchmode; input %s' % x]) for x in

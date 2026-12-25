@@ -38,6 +38,7 @@ def find_ref(n):
 
 
 SIDES = {
+    'xe': lambda n: os.path.join(REL, 'bin', 'xe', n),
     'blood': lambda n: os.path.join(ROOT, 'build', 'bin', n),
     'new': lambda n: os.path.join(REL, 'bin', 'new', n),
     'release': lambda n: os.path.join(REL, 'bin', 'universal-darwin', n),
