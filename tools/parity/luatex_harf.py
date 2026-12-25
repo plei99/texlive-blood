@@ -5,7 +5,7 @@
 Each case is one font with one script: `face-`, `glyphs-`, `text-` (the usual size), `size-` (other sizes), `features-`,
 `design-` (variations) and `damaged-` (copies with a few bytes changed). `calls` tries every function with good and bad arguments.
 """
-import argparse, glob, os, re, subprocess, sys, tempfile
+import argparse, glob, os, re, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 import fonts, luatex
 
@@ -123,10 +123,38 @@ def font_files(which):
     return [f for w in (which.split(',')) for f in lists[w]]
 
 
+def make_dfont(paths):
+    data_off = 256
+    data_blob = bytearray()
+    refs = bytearray()
+    for idx, p in enumerate(paths):
+        blob = fonts.read(p)
+        rel = len(data_blob)
+        data_blob += struct.pack('>I', len(blob)) + blob
+        refs += struct.pack('>HhII', 128 + idx, -1, rel & 0xFFFFFF, 0)
+    map_off = data_off + len(data_blob)
+    typelist = struct.pack('>H4sHH', 0, b'sfnt', len(paths) - 1, 10) + refs
+    rmap = bytearray(24) + struct.pack('>HH', 28, 28 + len(typelist)) + typelist
+    hdr = struct.pack('>IIII', data_off, map_off, len(data_blob), len(rmap))
+    return bytes(hdr + bytes(data_off - 16) + data_blob + rmap)
+
+
+DFONT_EXTRA = '''
+local bl=hb.Blob.new_from_file(FILE) print("bff",sum(bl:get_data()))
+for idx=0,2 do local f=hb.Face.new_from_blob(bl,idx) print("fb",idx,f and f:get_upem(),f and f:get_glyph_count(),f and f:get_name(4),f and sum(f:blob():get_data())) end
+local bl2=hb.Blob.new(bl:get_data()) local f1=hb.Face.new_from_blob(bl2,1) print("mb",f1:get_upem(),f1:get_glyph_count(),f1:get_name(4))
+local bad=hb.Blob.new("\\0\\0\\1\\0\\0\\0\\2\\0\\0\\0\\0\\100\\0\\0\\0\\100" .. string.rep("\\0", 20))
+local fb=hb.Face.new_from_blob(bad,0) print("bad",fb:get_upem(),fb:get_glyph_count(),fb:blob():get_length())
+'''
+
+
 def cases(which):
     web = font_files('web')
     for c in CLASSES:
         yield 'calls-' + c, web[1 if c != 'Font' else 0], 0, 'local ONLY="%s"\n' % c + CALLS
+    df = make_dfont([web[1], web[0]])
+    for i in (0, 1, 2):
+        yield 'dfont-%d' % i, df, i, FACE + (DFONT_EXTRA if i == 0 else '')
     for f in font_files(which):
         n = os.path.basename(f)
         for kind, code in SCRIPTS.items():
