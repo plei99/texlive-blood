@@ -357,6 +357,14 @@ First line\mark{M1}\insert1{\hbox{footnote one}} and more text that wraps onto l
         {},
     )
 
+    # expansion as deep as it may go
+    yield (
+        'tex-ini-endless-expansion',
+        {'doc.tex': INI_PRE + '\\def\\a{\\number\\number\\a}\\a\n\\end\n'},
+        base + ['-interaction=nonstopmode', 'doc.tex'],
+        {},
+    )
+
     # 18. -help, -version, bad options
     yield ('tex-help', {}, ['-help'], {})
     yield ('tex-version', {}, ['-version'], {})
