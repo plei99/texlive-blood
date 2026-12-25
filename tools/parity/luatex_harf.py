@@ -223,6 +223,34 @@ for _,v in ipairs{0,700} do if v>0 then font:set_variations(hb.Variation.new("wg
     for g=20,31 do print(v,z[1],z[2],g,show(font:get_glyph_extents(g))) end end end
 '''
 
+SUBSET_CODE = '''
+local sub=require"luaharfbuzzsubset"
+print("ver",sub.version())
+try("sub0",sub.subset) try("sub1",sub.subset,face) try("subb1",sub.subset,1,sub.SubsetInput.new()) try("subb2",sub.subset,face,1)
+local bad=hb.Face.new_from_blob(hb.Blob.new"not a font")
+local inp0=sub.SubsetInput.new()
+local r0=table.pack(sub.subset(bad,inp0)) print("bad",r0.n)
+local function check(label,sf)
+  local u=sf:collect_unicodes() local f=hb.Font.new(sf)
+  print(label,sf:get_upem(),sf:get_glyph_count(),#u,sf:ot_var_has_data(),show(sf:get_name(4)))
+  for _,c in ipairs(u) do local g=f:get_nominal_glyph(c) print(label,c,g,f:get_glyph_h_advance(g),show(f:get_glyph_extents(g))) end
+end
+local i1=sub.SubsetInput.new() i1:unicode_set():add(65) i1:unicode_set():add(66)
+local s1=sub.subset(face,i1)
+print("sub-AB",s1:get_upem(),s1:get_glyph_count(),#s1:collect_unicodes(),show(s1:get_name(4)))
+for _,c in ipairs(s1:collect_unicodes()) do local f1=hb.Font.new(s1) local g=f1:get_nominal_glyph(c) print("sub-AB",c,g,f1:get_glyph_h_advance(g),show(f1:get_glyph_extents(g))) end
+local i2=sub.SubsetInput.new()
+local s2=sub.subset(face,i2) print("sub-empty",s2:get_upem(),s2:get_glyph_count(),#s2:collect_unicodes())
+local i3=sub.SubsetInput.new() i3:keep_everything()
+local s3=sub.subset(face,i3) print("keepall",s3:get_upem(),s3:get_glyph_count(),#s3:collect_unicodes(),s3:ot_var_has_data(),show(s3:get_name(4)))
+local i4=sub.SubsetInput.new() i4:unicode_set():add(65) i4:unicode_set():add(66)
+print("pin-ok",i4:pin_axis_location(face,hb.Tag.new"wght",700),"pin-no",i4:pin_axis_location(face,hb.Tag.new"zzzz",100))
+check("pin-AB",sub.subset(face,i4))
+local i5=sub.SubsetInput.new() i5:keep_everything() i5:pin_axis_location(face,hb.Tag.new"wght",700)
+local s5=sub.subset(face,i5) local f5=hb.Font.new(s5) local gA=f5:get_nominal_glyph(65)
+print("pin-all",s5:get_upem(),s5:get_glyph_count(),#s5:collect_unicodes(),s5:ot_var_has_data(),gA,f5:get_glyph_h_advance(gA),show(f5:get_glyph_extents(gA)))
+'''
+
 
 def cases(which):
     web = font_files('web')
@@ -233,6 +261,7 @@ def cases(which):
         yield 'dfont-%d' % i, df, i, FACE + (DFONT_EXTRA if i == 0 else '')
     stix = next(f for f in web if 'STIXTwoText' in f)
     yield 'colrv1-extents', make_colrv1(stix), 0, COLRV1_CODE
+    yield 'subset-stix', stix, 0, SUBSET_CODE
     for f in font_files(which):
         n = os.path.basename(f)
         for kind, code in SCRIPTS.items():

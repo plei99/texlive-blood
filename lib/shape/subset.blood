@@ -7,6 +7,262 @@ fn push16(mut o: Vec<u8>, v: u32) { o.push((v >> 8).to_u8()); o.push(v.to_u8()) 
 fn push32(mut o: Vec<u8>, v: u32) { push16(mut o, v >> 16); push16(mut o, v) }
 fn set16(mut o: Vec<u8>, at: u64, v: u32) { o[at] = (v >> 8).to_u8(); o[at + 1] = v.to_u8() }
 
+/// Subsets or instances a font for `luaharfbuzzsubset`.
+/// `chars` must be sorted and unique; ignored when `everything` is true.
+pub fn Font.subset_with(f: Font, chars: [u32], everything: bool, pinned: [(u32, f32)]) -> Option<Vec<u8>> {
+    if f.glyphs == 0 { return .None }
+    let has_pin = false
+    if !f.axes.is_empty() && pinned.len > 0 {
+        for (t, _) in pinned {
+            for a in f.axes { if a.tag == t { has_pin = true; break } }
+        }
+    }
+    if everything && !has_pin { return f.copy_sfnt() }
+    if has_pin {
+        if f.glyf.glyphs == 0 { return .None }
+        return f.subset_instanced(chars, everything, pinned)
+    }
+    f.subset_ordered(chars)
+}
+
+/// Re-serializes a single face's tables into a standalone SFNT (handles TTC and dfont faces too).
+fn Font.copy_sfnt(f: Font) -> Option<Vec<u8>> {
+    let tags = f.table_tags()
+    if tags.is_empty() { return .None }
+    let tables: Vec<(u32, Vec<u8>)> = []
+    for t in tags {
+        let s = f.tables.get(t) ?? NO_SPAN
+        tables.push((t, f.table(s).to_vec()))
+    }
+    let kind = u32_at(f.data, f.base)
+    .Some(font_file_tags(if kind == 0 { 0x10000 } else { kind }, tables))
+}
+
+/// Subsets a non-varied font with retained glyphs sorted by original glyph ID (matching HarfBuzz).
+fn Font.subset_ordered(f: Font, chars: [u32]) -> Option<Vec<u8>> {
+    let seen: Map<u32, bool> = Map.new()
+    let raw: Vec<u32> = [0u32]
+    seen.insert(0, true)
+    for c in chars {
+        let g = f.glyph(c)
+        if g < f.glyphs && !seen.contains(g) { seen.insert(g, true); raw.push(g) }
+    }
+    // Expand transitive composite components or CFF seac glyphs before sorting so new GIDs follow old GID order.
+    if f.cff.glyphs.count > 0 {
+        if f.cff.v2 { return .None }
+        let d = f.table(f.cff.span)
+        let pen = Outline { tracing: true }
+        let i: u64 = 0
+        while i < raw.len() {
+            if f.cff.run(d, raw[i], [], mut pen) is .Accented { x: _, y: _, base, accent } {
+                for code in [base, accent] {
+                    let g = f.cff.standard_glyph(d, code)
+                    if g < f.glyphs && !seen.contains(g) { seen.insert(g, true); raw.push(g) }
+                }
+            }
+            pen.steps.clear()
+            i += 1
+        }
+    } else {
+        if f.glyf.glyphs == 0 { return .None }
+        let i: u64 = 0
+        while i < raw.len() {
+            let d = f.glyf.data(f.data, raw[i])
+            i += 1
+            if i16_at(d, 0) < 0 {
+                let at: u64 = 10
+                loop {
+                    if at + 4 > d.len { break }
+                    let flags = u16_at(d, at)
+                    let g = u16_at(d, at + 2)
+                    if g < f.glyphs && !seen.contains(g) { seen.insert(g, true); raw.push(g) }
+                    at += 4 + (if flags & ARGS_ARE_WORDS != 0 { 4 } else { 2 }) + (if flags & HAS_SCALE != 0 { 2 } else if flags & HAS_XY_SCALE != 0 { 4 } else if flags & HAS_MATRIX != 0 { 8 } else { 0 })
+                    if flags & MORE == 0 { break }
+                }
+            }
+        }
+    }
+    raw.sort()
+    let places: Map<u32, u32> = Map.new()
+    for i in 0..raw.len() { places.insert(raw[i], i.to_u32()) }
+    f.emit_subset(chars, mut raw, mut places)
+}
+
+/// Emits a static TrueType font instanced at `pinned` axis locations.
+fn Font.subset_instanced(f: Font, chars: [u32], everything: bool, pinned: [(u32, f32)]) -> Option<Vec<u8>> {
+    let values: Vec<f32> = [a.standard for a in f.axes]
+    for (t, v) in pinned {
+        for k in 0..f.axes.len() { if f.axes[k].tag == t { values[k] = v } }
+    }
+    let coords = normal_coords(f.axes, values, f.table(f.span("avar")))
+    let glyphs: Vec<u32> = []
+    let places: Map<u32, u32> = Map.new()
+    if everything {
+        for g in 0..f.glyphs { glyphs.push(g); places.insert(g, g) }
+    } else {
+        let seen: Map<u32, bool> = Map.new()
+        glyphs.push(0)
+        seen.insert(0, true)
+        for c in chars {
+            let g = f.glyph(c)
+            if g < f.glyphs && !seen.contains(g) { seen.insert(g, true); glyphs.push(g) }
+        }
+        glyphs.sort()
+        for i in 0..glyphs.len() { places.insert(glyphs[i], i.to_u32()) }
+    }
+
+    // Build instanced glyf + loca + hmtx using `f.points_at` / varied advances.
+    let (glyf_out, loca_out, hmtx_out): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let (gxmin, gymin, gxmax, gymax) = (32767i32, 32767i32, -32768i32, -32768i32)
+    let (max_pts, max_cnt) = (0u32, 0u32)
+    let has_box = false
+    let hvar = f.table(f.span("HVAR"))
+    let has_hvar = u16_at(hvar, 0) != 0
+    for g in glyphs {
+        push32(mut loca_out, glyf_out.len().to_u32())
+        let pts = f.points_at(g, coords, true)
+        let adv = if has_hvar {
+            let delta = store_delta(hvar, off32(hvar, 0, 4), delta_index(hvar, off32(hvar, 0, 8), g), coords)
+            std.num.max(0, f.plain_advance(g) + round(delta))
+        } else if pts is .Some(ref_pts) {
+            let m = ref_pts.len()
+            std.num.max(0, round(ref_pts[m - 3].x - ref_pts[m - 4].x))
+        } else {
+            f.plain_advance(g)
+        }
+        let lsb: i32 = 0
+        if pts is .Some(all) {
+            let np = if all.len() > PHANTOMS { all.len() - PHANTOMS } else { 0 }
+            if np > 0 {
+                let (x0, y0, x1, y1, nc) = encode_simple_glyph(all[..np], mut glyf_out)
+                lsb = x0
+                has_box = true
+                if x0 < gxmin { gxmin = x0 }
+                if y0 < gymin { gymin = y0 }
+                if x1 > gxmax { gxmax = x1 }
+                if y1 > gymax { gymax = y1 }
+                if np.to_u32() > max_pts { max_pts = np.to_u32() }
+                if nc > max_cnt { max_cnt = nc }
+                while glyf_out.len() % 4 != 0 { glyf_out.push(0) }
+            }
+        }
+        push16(mut hmtx_out, adv.to_u32())
+        push16(mut hmtx_out, lsb.to_u32())
+    }
+    push32(mut loca_out, glyf_out.len().to_u32())
+
+    let n = glyphs.len().to_u32()
+    let head = f.table(f.span("head")).to_vec()
+    if head.len() < 54 { return .None }
+    if has_box {
+        set16(mut head, 36, gxmin.to_u32()); set16(mut head, 38, gymin.to_u32())
+        set16(mut head, 40, gxmax.to_u32()); set16(mut head, 42, gymax.to_u32())
+    }
+    set16(mut head, 50, 1)
+    let mvar = f.table(f.span("MVAR"))
+    let hhea = f.table(f.span("hhea")).to_vec()
+    if hhea.len() < 36 { return .None }
+    set16(mut hhea, 4, (i16_at(hhea, 4) + round(mvar_delta(mvar, "hasc", coords))).to_u32())
+    set16(mut hhea, 6, (i16_at(hhea, 6) + round(mvar_delta(mvar, "hdsc", coords))).to_u32())
+    set16(mut hhea, 8, (i16_at(hhea, 8) + round(mvar_delta(mvar, "hlgp", coords))).to_u32())
+    set16(mut hhea, 34, n)
+    let maxp = f.table(f.span("maxp")).to_vec()
+    if maxp.len() < 6 { return .None }
+    set16(mut maxp, 4, n)
+    if maxp.len() >= 32 {
+        set16(mut maxp, 6, max_pts)
+        set16(mut maxp, 8, max_cnt)
+        for i in 5..16 { set16(mut maxp, 2 * i, if i == 7 { 1 } else { 0 }) }
+    }
+    let os2 = f.table(f.span("OS/2")).to_vec()
+    if os2.len() >= 78 {
+        set16(mut os2, 68, (i16_at(os2, 68) + round(mvar_delta(mvar, "hasc", coords))).to_u32())
+        set16(mut os2, 70, (i16_at(os2, 70) + round(mvar_delta(mvar, "hdsc", coords))).to_u32())
+        set16(mut os2, 72, (i16_at(os2, 72) + round(mvar_delta(mvar, "hlgp", coords))).to_u32())
+        set16(mut os2, 74, (u16_at(os2, 74).to_i32() + round(mvar_delta(mvar, "hcla", coords))).to_u32())
+        set16(mut os2, 76, (u16_at(os2, 76).to_i32() + round(mvar_delta(mvar, "hcld", coords))).to_u32())
+    }
+
+    let tables: Vec<(u32, Vec<u8>)> = [
+        (tag("glyf"), move glyf_out)
+        (tag("loca"), move loca_out)
+        (tag("head"), move head)
+        (tag("hhea"), move hhea)
+        (tag("hmtx"), move hmtx_out)
+        (tag("maxp"), move maxp)
+    ]
+    if os2.len() > 0 { tables.push((tag("OS/2"), move os2)) }
+    if everything {
+        for t in f.table_tags() {
+            if t == tag("glyf") || t == tag("loca") || t == tag("head") || t == tag("hhea") || t == tag("hmtx") || t == tag("maxp") || t == tag("OS/2") { continue }
+            if t == tag("fvar") || t == tag("gvar") || t == tag("avar") || t == tag("HVAR") || t == tag("VVAR") || t == tag("MVAR") || t == tag("cvar") { continue }
+            if t == tag("cvt ") || t == tag("fpgm") || t == tag("prep") || t == tag("DSIG") { continue }
+            let s = f.tables.get(t) ?? NO_SPAN
+            tables.push((t, f.table(s).to_vec()))
+        }
+    } else {
+        let post: Vec<u8> = f.table(f.post)[..std.num.min(32, f.post.len)].to_vec()
+        while post.len() < 32 { post.push(0) }
+        set16(mut post, 0, 3)
+        set16(mut post, 2, 0)
+        tables.push((tag("cmap"), char_table(f, chars, places)))
+        tables.push((tag("name"), first_names(f.table(f.span("name")))))
+        tables.push((tag("post"), move post))
+    }
+    .Some(font_file_tags(0x10000, tables))
+}
+
+fn mvar_delta(d: [u8], name: str, coords: [i32]) -> f32 {
+    if d.len == 0 { return 0.0f32 }
+    let size = u16_at(d, 6).to_u64()
+    let key = tag(name)
+    for i in 0..u16_at(d, 8).to_u64() {
+        let at = 12 + size * i
+        if u32_at(d, at) == key { return store_delta(d, off16(d, 0, 10), u32_at(d, at + 4), coords) }
+    }
+    0.0f32
+}
+
+/// Encodes flattened outline points as a TrueType simple glyph record; returns `(xMin, yMin, xMax, yMax, numContours)`.
+fn encode_simple_glyph(pts: [Point], mut o: Vec<u8>) -> (i32, i32, i32, i32, u32) {
+    let xs: Vec<i32> = []
+    let ys: Vec<i32> = []
+    let ends: Vec<u32> = []
+    let (x0, y0, x1, y1) = (32767i32, 32767i32, -32768i32, -32768i32)
+    for i in 0..pts.len {
+        let x = round(pts[i].x)
+        let y = round(pts[i].y)
+        if x < x0 { x0 = x }; if x > x1 { x1 = x }
+        if y < y0 { y0 = y }; if y > y1 { y1 = y }
+        xs.push(x); ys.push(y)
+        if pts[i].flags & LAST != 0 { ends.push(i.to_u32()) }
+    }
+    if ends.is_empty() { ends.push((pts.len - 1).to_u32()) }
+    push16(mut o, ends.len().to_u32())
+    push16(mut o, x0.to_u32()); push16(mut o, y0.to_u32())
+    push16(mut o, x1.to_u32()); push16(mut o, y1.to_u32())
+    for e in ends { push16(mut o, e) }
+    push16(mut o, 0)
+    let (flags, xbytes, ybytes): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let (px, py) = (0i32, 0i32)
+    for i in 0..pts.len {
+        let dx = xs[i] - px; px = xs[i]
+        let dy = ys[i] - py; py = ys[i]
+        let fl: u8 = pts[i].flags & (ON_CURVE | CUBIC)
+        if dx == 0 { fl |= 0x10 }
+        else if dx >= -255 && dx <= 255 { fl |= if dx > 0 { 0x12 } else { 0x02 }; xbytes.push(dx.abs().to_u8()) }
+        else { push16(mut xbytes, dx.to_u32()) }
+        if dy == 0 { fl |= 0x20 }
+        else if dy >= -255 && dy <= 255 { fl |= if dy > 0 { 0x24 } else { 0x04 }; ybytes.push(dy.abs().to_u8()) }
+        else { push16(mut ybytes, dy.to_u32()) }
+        flags.push(fl)
+    }
+    o.push_bytes(flags)
+    o.push_bytes(xbytes)
+    o.push_bytes(ybytes)
+    (x0, y0, x1, y1, ends.len().to_u32())
+}
+
 /// The font with the glyphs of `chars`, which must be in order; nothing if the font is of a kind that can't be cut.
 pub fn Font.subset(f: Font, chars: [u32]) -> Option<Vec<u8>> {
     // the new glyphs in order, and the place of each old one among them
@@ -14,15 +270,19 @@ pub fn Font.subset(f: Font, chars: [u32]) -> Option<Vec<u8>> {
     let places: Map<u32, u32> = Map.new()
     places.insert(0, 0)
     for c in chars { f.add_glyph(mut glyphs, mut places, f.glyph(c)) }
-    let tables: Vec<(str, Vec<u8>)> = []
+    f.emit_subset(chars, mut glyphs, mut places)
+}
+
+fn Font.emit_subset(f: Font, chars: [u32], mut glyphs: Vec<u32>, mut places: Map<u32, u32>) -> Option<Vec<u8>> {
+    let tables: Vec<(u32, Vec<u8>)> = []
     if f.cff.glyphs.count > 0 {
         if f.cff.v2 { return .None }
-        tables.push(("CFF ", f.subset_cff(mut glyphs, mut places)))
+        tables.push((tag("CFF "), f.subset_cff(mut glyphs, mut places)))
     } else {
         if f.glyf.glyphs == 0 { return .None }
         let (outlines, list) = f.subset_glyf(mut glyphs, mut places)
-        tables.push(("glyf", move outlines))
-        tables.push(("loca", move list))
+        tables.push((tag("glyf"), move outlines))
+        tables.push((tag("loca"), move list))
     }
     let n = glyphs.len().to_u32()
     let metrics: Vec<u8> = []
@@ -34,6 +294,7 @@ pub fn Font.subset(f: Font, chars: [u32]) -> Option<Vec<u8>> {
     if across.len() < 36 { return .None }
     set16(mut across, 34, n)
     let most = f.table(f.span("maxp")).to_vec()
+    if most.len() < 6 { return .None }
     set16(mut most, 4, n)
     // programs for hinting are gone
     if most.len() >= 32 { for i in 7..14 { set16(mut most, 2 * i, if i == 7 { 1 } else { 0 }) } }
@@ -42,15 +303,15 @@ pub fn Font.subset(f: Font, chars: [u32]) -> Option<Vec<u8>> {
     set16(mut post, 0, 3)
     set16(mut post, 2, 0)
     let about = f.table(f.span("OS/2")).to_vec()
-    tables.push(("cmap", char_table(f, chars, places)))
-    tables.push(("head", move head))
-    tables.push(("hhea", move across))
-    tables.push(("hmtx", move metrics))
-    tables.push(("maxp", move most))
-    tables.push(("name", first_names(f.table(f.span("name")))))
-    tables.push(("post", move post))
-    if about.len() > 0 { tables.push(("OS/2", move about)) }
-    .Some(font_file(if f.cff.glyphs.count > 0 { 0x4F54544F } else { 0x10000 }, tables))
+    tables.push((tag("cmap"), char_table(f, chars, places)))
+    tables.push((tag("head"), move head))
+    tables.push((tag("hhea"), move across))
+    tables.push((tag("hmtx"), move metrics))
+    tables.push((tag("maxp"), move most))
+    tables.push((tag("name"), first_names(f.table(f.span("name")))))
+    tables.push((tag("post"), move post))
+    if about.len() > 0 { tables.push((tag("OS/2"), move about)) }
+    .Some(font_file_tags(if f.cff.glyphs.count > 0 { 0x4F54544F } else { 0x10000 }, tables))
 }
 
 fn Font.add_glyph(f: Font, mut glyphs: Vec<u32>, mut places: Map<u32, u32>, g: u32) {
@@ -66,10 +327,10 @@ fn checksum(d: [u8]) -> u32 {
     sum
 }
 
-/// Puts tables together to a file.
-fn font_file(kind: u32, tables: [(str, Vec<u8>)]) -> Vec<u8> {
+/// Puts tables together to a file, sorted by tag.
+fn font_file_tags(kind: u32, tables: [(u32, Vec<u8>)]) -> Vec<u8> {
     let order: Vec<u64> = [ i for i in 0..tables.len ]
-    order.sort_by_key(|i: u64| -> u64 { tag(tables[i].0).to_u64() })
+    order.sort_by_key(|i: u64| -> u64 { tables[i].0.to_u64() })
     let n = tables.len.to_u32()
     let (range, levels) = (1u32, 0u32)
     while range * 2 <= n { range *= 2; levels += 1 }
@@ -78,22 +339,25 @@ fn font_file(kind: u32, tables: [(str, Vec<u8>)]) -> Vec<u8> {
     for v in [n, 16 * range, levels, 16 * (n - range)] { push16(mut o, v) }
     let at = 12 + 16 * tables.len
     for i in order {
-        push32(mut o, tag(tables[i].0))
+        push32(mut o, tables[i].0)
         push32(mut o, checksum(tables[i].1))
         push32(mut o, at.to_u32())
         push32(mut o, tables[i].1.len().to_u32())
         at += (tables[i].1.len() + 3) / 4 * 4
     }
     let head: u64 = 0
+    let has_head = false
     for i in order {
-        if tables[i].0 == "head" { head = o.len() }
+        if tables[i].0 == tag("head") { head = o.len(); has_head = true }
         o.push_bytes(tables[i].1)
         while o.len() % 4 != 0 { o.push(0) }
     }
-    for i in 0..4 { o[head + 8 + i] = 0 }
-    let whole = 0xB1B0AFBAu32.wrapping_sub(checksum(o))
-    set16(mut o, head + 8, whole >> 16)
-    set16(mut o, head + 10, whole & 0xFFFF)
+    if has_head && head + 12 <= o.len() {
+        for i in 0..4 { o[head + 8 + i] = 0 }
+        let whole = 0xB1B0AFBAu32.wrapping_sub(checksum(o))
+        set16(mut o, head + 8, whole >> 16)
+        set16(mut o, head + 10, whole & 0xFFFF)
+    }
     o
 }
 
