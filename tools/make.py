@@ -6,7 +6,7 @@ usage: make.py [--quick] [--source DIR] [--bin DIR] [BINARY...]     all of NAMES
   --source DIR  take lib/ and cmd/ from another checkout
   --bin DIR     install into texlive-release/bin/DIR instead of bin/new
 Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
-so that they find the same fonts and macros. The engines, METAFONT, both Luas and dvipic are built twice: the first build counts what the
+so that they find the same fonts and macros. The engines, METAFONT, LuaJIT and dvipic are built twice: the first build counts what the
 files in tools/pgo do, the second is optimised for that.
 """
 import os, re, shutil, subprocess, sys, tempfile
@@ -34,11 +34,10 @@ NAMES = {
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
-    'lua': 'texlua texluac'.split(),
     'luajit': '''texluajit texluajitc mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit'''.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
-    'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev'.split(),
+    'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev texlua texluac'.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # binaries whose Lua machine also speaks LuaJIT's dialect
@@ -82,6 +81,7 @@ RUNS = {'engine': [
     ('luatex', ['-fmt=luaplain', 'prose']),
     ('luatex', ['-fmt=luaplain', 'program']),
     *[('luatex', ['--luaonly', 'lua_%s.lua' % x]) for x in ('code', 'data', 'libs', 'mplib')],
+    ('texluac', ['-p', 'lua_code.lua']),
 ], 'metafont': [
     ('mf-nowin', ['-ini', r'\input mf; dump']),
     *[('mf-nowin', ['-base=mf', '-progname=mf', r'\mode=%s; mag=%s; batchmode; input %s' % x]) for x in
@@ -91,11 +91,6 @@ RUNS = {'engine': [
     ('mpost', ['-interaction=batchmode', '-numbersystem=double', 'figures']),
     ('mpost', ['-interaction=batchmode', 'connections']),
     ('mpost', ['-interaction=batchmode', 'garrigues']),
-], 'lua': [
-    ('texlua', ['lua_code.lua']),
-    ('texlua', ['lua_data.lua']),
-    ('texlua', ['lua_libs.lua']),
-    ('texluac', ['-p', 'lua_code.lua']),
 ], 'luajit': [
     ('texluajitc', ['jit_code.lua']),
     ('texluajitc', ['jit_data.lua']),

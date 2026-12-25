@@ -2,9 +2,9 @@
 import io, os, random, re, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TESTS = os.path.join(ROOT, 'cmd/lua_cmd/tests')
+TESTS = os.path.join(ROOT, 'tools/parity/lua')
 
-# Scripts from cmd/lua_cmd/tests that are valid Lua 5.1 / LuaJIT 2.1 (no 5.3-only operators or utf8 lib).
+# Scripts from tools/parity/lua that are valid Lua 5.1 / LuaJIT 2.1 (no 5.3-only operators or utf8 lib).
 COMPAT_SCRIPTS = [
     'arguments', 'deflate-long', 'errors-traceback', 'gc', 'gzip',
     'lfs', 'loading', 'lpeg', 'luatex', 'metamethods', 'mime',

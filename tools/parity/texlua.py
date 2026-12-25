@@ -1,8 +1,8 @@
-"""texlua: the scripts of cmd/lua_cmd/tests, the command line, error messages, and the release's own Lua programs."""
+"""texlua: the scripts of tools/parity/lua, the command line, error messages, and the release's own Lua programs."""
 import io, os, random, re, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TESTS = os.path.join(ROOT, 'cmd/lua_cmd/tests')
+TESTS = os.path.join(ROOT, 'tools/parity/lua')
 SCRIPTS = os.path.join(ROOT, 'texlive-release/texmf-dist/scripts')
 
 # these print what `pairs` gives, whose order differs from run to run
