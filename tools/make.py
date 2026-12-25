@@ -19,7 +19,8 @@ SOURCE = ROOT
 NAMES = {
     'tl': '''kpsewhich kpseaccess kpsestat kpsereadlink bibtex upbibtex pbibtex makeindex mendex tftopl ptftopl uptftopl
              vftovp pltotf ppltotf uppltotf vptovf tangle weave mft wovp2ovf gftype gftopk gftodvi pktype pktogf dvicopy
-             updvitype pdvitype ptekf makejvf ttf2afm ttfdump t4ht synctex tex4ht dvips afm2tfm'''.split(),
+             updvitype pdvitype ptekf makejvf ttf2afm ttfdump t4ht synctex tex4ht dvips afm2tfm
+             xdvipsk hishrink histretch pdftosrc'''.split(),
     'dvitools': '''bbox chkdvifont disdvi dt2dv dv2dt dvi2tty dvibook dviconcat dvidvi dvilj dvilj2p dvilj4 dvilj4l
                  dvipos dviselect dvispc dvitodvi dvitype epsffit extconv gsftopk pk2bm ps2pk psbook psnup psresize
                  psselect pstops'''.split(),
@@ -30,7 +31,6 @@ NAMES = {
                  wovf2ovp'''.split(),
     'texttools': '''autosp axohelp bg5conv bibtex8 bibtexu cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
                   msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc texprofile upmendex vlna xml2pmx xsqueeze'''.split(),
-    'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
