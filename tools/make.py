@@ -5,7 +5,7 @@ usage: make.py [--quick] [--source DIR] [BINARY...]     all of NAMES when none i
   --quick       no profile-guided step
   --source DIR  take lib/ and cmd/ from another checkout
 Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
-so that they find the same fonts and macros. The engine, METAFONT, Lua and dvipic are built twice: the first build counts what the
+so that they find the same fonts and macros. The engine, METAFONT, both Luas and dvipic are built twice: the first build counts what the
 files in tools/pgo do, the second is optimised for that.
 """
 import os, re, shutil, subprocess, sys, tempfile
@@ -34,6 +34,7 @@ NAMES = {
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
     'lua': 'texlua texluac'.split(),
+    'luajit': 'texluajit texluajitc'.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex'''.split(),
 }
@@ -78,6 +79,10 @@ RUNS = {'engine': [
     ('texlua', ['lua_data.lua']),
     ('texlua', ['lua_libs.lua']),
     ('texluac', ['-p', 'lua_code.lua']),
+], 'luajit': [
+    ('texluajitc', ['jit_code.lua']),
+    ('texluajitc', ['jit_data.lua']),
+    ('texluajitc', ['-b', 'jit_code.lua', 'jit_code.luc']),
 ], 'dvipic': [
     ('dvisvgm', ['-p-', 'pages.dvi']),
     ('dvisvgm', ['-n', '-p-', 'pages.dvi']),
@@ -88,6 +93,10 @@ RUNS = {'engine': [
     ('dvipng', ['-T', 'tight', '-D', '300', '--truecolor', 'pages.dvi']),
     ('dvipng', ['--gif', '-D', '120', '-bg', 'Transparent', 'pages.dvi']),
 ]}
+
+# what LuaJIT writes in another way, in the scripts for Lua 5.3
+OLD_LUA = {'table.unpack': 'unpack', '(bits*31~i)&0xffffff': 'bit.band(bit.bxor(bits*31,i),0xffffff)', 'bits>>3&1': 'bit.band(bit.rshift(bits,3),1)',
+           'bits|0x10': 'bit.bor(bits,0x10)', 'seed//65536%n': 'math.floor(seed/65536)%n'}
 
 
 def stage(name):
@@ -145,6 +154,13 @@ def train(name, ws, tmp):
     for doc, kind in (('prose', 'plain'), ('report', 'latex'), ('japanese', 'japanese')):
         with open(os.path.join(work, doc + '.tex'), 'w') as f:
             subprocess.run([sys.executable, os.path.join(TRAIN, 'prose.py'), kind], stdout=f, check=True)
+    for part in 'code', 'data':
+        with open(os.path.join(work, 'lua_%s.lua' % part)) as f:
+            script = f.read()
+        for new, old in OLD_LUA.items():
+            script = script.replace(new, old)
+        with open(os.path.join(work, 'jit_%s.lua' % part), 'w') as f:
+            f.write(script)
     for i, (prog, args) in enumerate(RUNS[name]):
         env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work,
                    TEX=os.path.join(RELEASE, 'bin/universal-darwin/tex'))       # for the labels of MetaPost

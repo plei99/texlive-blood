@@ -1,0 +1,147 @@
+/// LuaJIT 2.1 extension libraries: `bit`, `jit`, `jit.opt`, `jit.util`, `jit.profile`, `string.buffer`, and `ffi`.
+namespace luajitlibs
+
+pub const BASE: u32 = 8000
+pub const CALLING: u32 = 8500
+pub const END: u32 = 9000
+
+const N_BIT: u32 = 8000
+const N_JIT: u32 = 8032
+const N_JIT_UTIL: u32 = 8064
+const N_JIT_PROF: u32 = 8080
+const N_BUF: u32 = 8100
+const N_FFI: u32 = 8200
+const N_FFI_META: u32 = 8240
+const N_FFI_CFUNC: u32 = 8280
+const N_FFI_CFUNC_DECL: u32 = 8340
+const N_FFI_PRELOAD: u32 = 8499
+
+const N_BUF_CALL: u32 = 8500
+const N_FFI_CALL: u32 = 8520
+
+/// UserData kinds owned by `luajitlibs`.
+const KIND_BUFFER: u32 = 150
+const KIND_CLIB: u32 = 151
+
+pub shareable extern service Libc {
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn realloc(ptr: u64, size: u64) -> u64 = "realloc"
+    fn free(ptr: u64) = "free"
+    fn getpid() -> i32 = "getpid"
+}
+
+/// State held outside `lua.State` for LuaJIT extension libraries.
+pub struct JitLibs {
+    pub jit_on: bool = true
+    /// Active optimization flags in order: fold cse dce fwd dse narrow loop abc sink fuse.
+    opt_bits: u32 = 0x3FF
+    buffers: Vec<SBuf> = []
+    buf_meta: u32 = 0xFFFFFFFF
+    ffi: FfiState
+}
+
+pub fn JitLibs.new(jit_on: bool) -> JitLibs {
+    JitLibs { jit_on, ffi: FfiState.new() }
+}
+
+/// Opens `bit`, `jit` (+ `jit.opt`), and registers preloaded modules `jit.util`, `jit.profile`, `string.buffer`, and `ffi`.
+pub fn open(mut l: lua.State, mut jl: JitLibs) {
+    open_bit(mut l)
+    open_jit(mut l, mut jl)
+    open_buffer_preload(mut l, mut jl)
+    open_ffi(mut l, mut jl)
+}
+
+/// Runs a non-calling native function in `BASE..CALLING`.
+pub fn run(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 needs { lua.C, Libc, std.sys.Stdio } {
+    let n = run_inner(mut l, mut jl, id, c) catch { lua.Raise { } => lua.RAISED }
+    if !l.released.is_empty() { jl.tidy(mut l) }
+    n
+}
+
+fn run_inner(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 needs { lua.C, Libc, std.sys.Stdio } fails { lua.Raise } {
+    if id < N_JIT { return bit_function(mut l, jl, id, c)? }
+    if id < N_JIT_UTIL { return jit_function(mut l, mut jl, id, c)? }
+    if id < N_JIT_PROF { return jit_util_function(mut l, id, c)? }
+    if id < N_BUF { return jit_profile_function(mut l, id, c)? }
+    if id < N_FFI { return buffer_function(mut l, mut jl, id, c)? }
+    ffi_function(mut l, mut jl, id, c)?
+}
+
+/// Action returned by `step_calling` when a calling native needs to invoke Lua code without holding `JitLibs`.
+pub enum CallAction {
+    Done(u64)
+    Invoke { func: lua.Value, args: Vec<lua.Value>, want: i32 }
+    GetIndex { tab: lua.Value, key: lua.Value }
+    BufPutf { buf_idx: u64, func: lua.Value, args: Vec<lua.Value> }
+    GcBoth { first: lua.Value, second: lua.Value, obj: lua.Value }
+}
+
+/// First half of a calling native in `CALLING..END`: uses `JitLibs` and returns either `Done(n)` or a Lua call to execute after releasing `JitLibs`.
+pub fn step_calling(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> CallAction needs { lua.C, Libc, std.sys.Stdio } {
+    let act = step_calling_inner(mut l, mut jl, id, c) catch { lua.Raise { } => .Done(lua.RAISED) }
+    if !l.released.is_empty() { jl.tidy(mut l) }
+    act
+}
+
+fn step_calling_inner(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> CallAction needs { lua.C, Libc, std.sys.Stdio } fails { lua.Raise } {
+    if id < N_FFI_CALL { return buffer_calling(mut l, id, c)? }
+    ffi_calling(mut l, mut jl, id, c)?
+}
+
+/// Executes a non-`BufPutf` `CallAction` without holding `JitLibs`.
+pub fn finish_invoke(mut l: lua.State, c: lua.Call, func: lua.Value, args: Vec<lua.Value>, want: i32, call: (mut lua.State, u32, lua.Call) -> u64) -> u64 needs { lua.C } {
+    let n = finish_invoke_inner(mut l, c, func, args, want, call) catch { lua.Raise { } => lua.RAISED }
+    n
+}
+
+fn finish_invoke_inner(mut l: lua.State, c: lua.Call, func: lua.Value, args: Vec<lua.Value>, want: i32, call: (mut lua.State, u32, lua.Call) -> u64) -> u64 needs { lua.C } fails { lua.Raise } {
+    let slot = l.free_slot()
+    l.put(slot, func)
+    for i in 0..args.len() { l.put(slot + 1 + i, args[i]) }
+    l.invoke(slot, args.len(), want, call)?
+    if want == 0 { return 0 }
+    let n = if want < 0 { l.given } else { want.to_u64() }
+    for i in 0..n { l.give_at(c, i, l.at(slot + i)) }
+    n
+}
+
+pub fn finish_get(mut l: lua.State, c: lua.Call, tab: lua.Value, key: lua.Value, call: (mut lua.State, u32, lua.Call) -> u64) -> u64 needs { lua.C } {
+    let v = l.get_calling(tab, key, call) catch { lua.Raise { } => return lua.RAISED }
+    l.give(c, v)
+}
+
+pub fn finish_gc_both(mut l: lua.State, first: lua.Value, second: lua.Value, obj: lua.Value, call: (mut lua.State, u32, lua.Call) -> u64) -> u64 needs { lua.C } {
+    if !(first is .Nil) { let _ = l.call_value(first, [obj], call) catch { lua.Raise { } => return lua.RAISED } }
+    if !(second is .Nil) { let _ = l.call_value(second, [obj], call) catch { lua.Raise { } => return lua.RAISED } }
+    0
+}
+
+pub fn eval_putf(mut l: lua.State, func: lua.Value, args: Vec<lua.Value>, call: (mut lua.State, u32, lua.Call) -> u64) -> Option<lua.Value> needs { lua.C } {
+    let slot = l.free_slot()
+    l.put(slot, func)
+    for i in 0..args.len() { l.put(slot + 1 + i, args[i]) }
+    l.invoke(slot, args.len(), 1, call) catch { lua.Raise { } => return .None }
+    .Some(l.at(slot))
+}
+
+pub fn finish_putf(mut l: lua.State, mut jl: JitLibs, c: lua.Call, buf_idx: u64, res: Option<lua.Value>) -> u64 {
+    let .Some(v) = res else { return lua.RAISED }
+    if buf_idx < jl.buffers.len() { jl.buffers[buf_idx].data.push_bytes(l.text(v)) }
+    l.give(c, l.arg(c, 1))
+}
+
+fn JitLibs.tidy(mut jl: JitLibs, mut l: lua.State) {
+    let i: u64 = 0
+    while i < l.released.len() {
+        let (kind, data) = l.released[i]
+        if kind == KIND_BUFFER {
+            if data < jl.buffers.len() { jl.buffers[data] = SBuf { } }
+            l.released[i] = l.released[l.released.len() - 1]
+            let _ = l.released.try_pop()
+            continue
+        }
+        i += 1
+    }
+}

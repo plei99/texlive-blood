@@ -103,4 +103,8 @@ There is no release binary; the reference is a native build. HINT files are equa
 - `xdvipdfmx`: `--kpathsea-debug` does nothing.
 - `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` always finishes a cycle, and count and line hooks may run a few times more or less.
+- `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
+  to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 4 to 27 times as long.
+  `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
+  has no prompt.
 - Text shaping (`lib/shape`): Graphite fonts, dictionary-based line breaks for Thai, Lao, Khmer and Burmese, extents of colour glyphs.

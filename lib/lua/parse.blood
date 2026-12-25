@@ -33,6 +33,8 @@ struct Proto {
     ready: Ready = Ready { }
     /// The closure made last, which is made again if it would be the same.
     last_closure: u32 = 0xFFFFFFFF
+    /// CData constants parsed as `(const_index, cd_kind, word0, word1)` and boxed by `State.add_protos`.
+    cdata_consts: Vec<(u32, u64, u64, u64)> = []
 }
 
 fn Proto.new() -> Proto { Proto { code: [], lines: [], constants: [], protos: [], upvals: [], locals: [] } }
@@ -89,6 +91,12 @@ struct Parser {
     gotos: Vec<Mark> = []
     /// How deep constructs are nested, counted from the calls of C functions PUC Lua would be in.
     depth: u32
+    /// Whether compiling in LuaJIT 2.1 dialect.
+    jit: bool = false
+    /// Most recently scanned cdata literal.
+    cdata_kind: u64 = 0
+    cdata_w0: u64 = 0
+    cdata_w1: u64 = 0
 }
 
 const MAX_DEPTH: u32 = 200
@@ -110,7 +118,7 @@ fn Parser.error_only(mut p: Parser, message: [u8]) -> () fails { SyntaxError } {
 }
 
 fn Parser.expected(mut p: Parser, t: u32) -> () fails { SyntaxError } {
-    let m = token_name(t)
+    let m = token_name_for(t, p.jit)
     m.push_bytes(" expected")
     p.error(m)?
 }
@@ -130,9 +138,9 @@ fn Parser.expect(mut p: Parser, t: u32) -> () fails { SyntaxError } {
 fn Parser.expect_match(mut p: Parser, t: u32, opener: u32, line: i64) -> () fails { SyntaxError } {
     if p.skip(t)? { return }
     if line == p.line { p.expected(t)? }
-    let m = token_name(t)
+    let m = token_name_for(t, p.jit)
     m.push_bytes(" expected (to close ")
-    m.push_bytes(token_name(opener))
+    m.push_bytes(token_name_for(opener, p.jit))
     m.push_bytes(" at line ")
     push_int(mut m, line)
     m.push(')')
@@ -223,7 +231,8 @@ fn Parser.find_variable(mut p: Parser, name: u32, level: u64, innermost: bool) -
     if e.kind == .Void { return e }
     let u = UpvalInfo { name, in_stack: e.kind == .Local, index: e.info.to_u32() }
     let count = if here { p.fun.proto.upvals.len() } else { p.outer[level].proto.upvals.len() }
-    if count + 1 > 255 { p.fail_limit(255, "upvalues")? }
+    let uv_limit: u64 = if p.jit { 249 } else { 255 }
+    if count + 1 > uv_limit { p.fail_limit(uv_limit.to_i64(), "upvalues")? }
     if here { p.fun.proto.upvals.push(u) } else { p.outer[level].proto.upvals.push(u) }
     Expr.new(.Upval, count.to_i64())
 }
@@ -232,6 +241,10 @@ fn Parser.variable(mut p: Parser) -> Expr fails { SyntaxError } {
     let name = p.name()?
     let e = p.find_variable(name, p.outer.len(), true)?
     if e.kind == .Void {
+        if p.jit {
+            let k = p.add_constant(.Str(name), .Str(name))?
+            return Expr.new(.Global, k.to_i64())
+        }
         e = p.find_variable(NAME_ENV, p.outer.len(), true)?
         let key = p.string_expr(name)?
         p.index(mut e, mut key)?
@@ -336,7 +349,16 @@ fn Parser.leave_block(mut p: Parser) -> () fails { SyntaxError } {
     } else if b.first_goto < p.gotos.len() {
         let g = p.gotos[b.first_goto]
         let m: Vec<u8> = []
-        if g.name < NAME_ENV && g.name >= FIRST_WORD {
+        if p.jit {
+            p.line = g.line
+            if g.name < NAME_ENV && g.name >= FIRST_WORD {
+                m.push_bytes("no loop to break")
+            } else {
+                m.push_bytes("undefined label '")
+                m.push_bytes(p.strings.get(g.name))
+                m.push(39)
+            }
+        } else if g.name < NAME_ENV && g.name >= FIRST_WORD {
             m.push_bytes("<break> at line ")
             push_int(mut m, g.line)
             m.push_bytes(" not inside a loop")
@@ -591,6 +613,12 @@ fn Parser.simple(mut p: Parser) -> Expr needs { C } fails { SyntaxError } {
     let e = match p.token.kind {
         T_FLOAT => Expr { kind: .Float, number: p.token.value }
         T_INT => Expr { kind: .Int, number: p.token.value }
+        T_CDATA => {
+            let k = p.fun.proto.constants.len().to_u32()
+            p.fun.proto.constants.push(.Nil)
+            p.fun.proto.cdata_consts.push((k, p.cdata_kind, p.cdata_w0, p.cdata_w1))
+            Expr.new(.K, k.to_i64())
+        }
         T_STRING => p.string_expr(if p.token.value is .Str(s) { s } else { 0 })?
         T_NIL => Expr.new(.Nil, 0)
         T_TRUE => Expr.new(.True, 0)
@@ -608,6 +636,11 @@ fn Parser.simple(mut p: Parser) -> Expr needs { C } fails { SyntaxError } {
     }
     p.next()?
     e
+}
+
+fn binary_operator_in(t: u32, jit: bool) -> u32 {
+    if jit && (t == '&' || t == '|' || t == '~' || t == T_IDIV || t == T_SHL || t == T_SHR) { return B_NONE }
+    binary_operator(t)
 }
 
 fn binary_operator(t: u32) -> u32 {
@@ -658,7 +691,7 @@ fn priority(op: u32) -> (u32, u32) {
 fn Parser.sub_expr(mut p: Parser, limit: u32) -> (Expr, u32) needs { C } fails { SyntaxError } {
     p.enter()?
     let e = Expr.new(.Void, 0)
-    let unary: u32 = match p.token.kind { '-' => 0, '~' => 1, T_NOT => 2, '#' => 3, _ => 4 }
+    let unary: u32 = match p.token.kind { '-' => 0, '~' if !p.jit => 1, T_NOT => 2, '#' => 3, _ => 4 }
     if unary < 4 {
         let line = p.line
         p.next()?
@@ -666,7 +699,7 @@ fn Parser.sub_expr(mut p: Parser, limit: u32) -> (Expr, u32) needs { C } fails {
         e = x
         p.prefix(unary, mut e, line)?
     } else { e = p.simple()? }
-    let op = binary_operator(p.token.kind)
+    let op = binary_operator_in(p.token.kind, p.jit)
     while op != B_NONE {
         let (left, right) = priority(op)
         if left <= limit { break }
@@ -718,7 +751,7 @@ fn Parser.save_conflict(mut p: Parser, mut targets: Vec<Expr>, e: Expr) -> () fa
 fn Parser.assignment(mut p: Parser, first: Expr) -> () needs { C } fails { SyntaxError } {
     let targets: Vec<Expr> = [first]
     loop {
-        if !(targets[targets.len() - 1].kind is .Local | .Upval | .Indexed) { p.error("syntax error")? }
+        if !(targets[targets.len() - 1].kind is .Local | .Upval | .Indexed | .Global) { p.error("syntax error")? }
         if !p.skip(',')? { break }
         let e = p.suffixed()?
         if e.kind != .Indexed { p.save_conflict(mut targets, e)? }
@@ -761,10 +794,16 @@ fn Parser.label_statement(mut p: Parser, line: i64) -> () needs { C } fails { Sy
     for i in p.fun.blocks[p.fun.blocks.len() - 1].first_label..p.labels.len() {
         if p.labels[i].name == name {
             let m: Vec<u8> = []
-            m.push_bytes("label '")
-            m.push_bytes(p.strings.get(name))
-            m.push_bytes("' already defined on line ")
-            push_int(mut m, p.labels[i].line)
+            if p.jit {
+                m.push_bytes("duplicate label '")
+                m.push_bytes(p.strings.get(name))
+                m.push(39)
+            } else {
+                m.push_bytes("label '")
+                m.push_bytes(p.strings.get(name))
+                m.push_bytes("' already defined on line ")
+                push_int(mut m, p.labels[i].line)
+            }
             p.error_only(m)?
         }
     }
@@ -850,7 +889,7 @@ fn Parser.for_statement(mut p: Parser, line: i64) -> () needs { C } fails { Synt
         p.expect(',')?
         p.expr_to_next()?
         if p.skip(',')? { p.expr_to_next()? } else {
-            let one = p.number_constant(.Int(1))?
+            let one = p.number_constant(if p.jit { .Float(1.0) } else { .Int(1) })?
             let _ = p.load_constant(p.fun.free, one)?
             p.reserve(1)?
         }
@@ -1019,7 +1058,7 @@ fn Parser.statement(mut p: Parser) -> () needs { C } fails { SyntaxError } {
 fn Parser.main_function(mut p: Parser) -> () needs { C } fails { SyntaxError } {
     p.enter_block(false)
     p.fun.proto.vararg = true
-    p.fun.proto.upvals.push(UpvalInfo { name: NAME_ENV, in_stack: true, index: 0 })
+    if !p.jit { p.fun.proto.upvals.push(UpvalInfo { name: NAME_ENV, in_stack: true, index: 0 }) }
     p.next()?
     p.statements()?
     if p.token.kind != T_EOS { p.expected(T_EOS)? }

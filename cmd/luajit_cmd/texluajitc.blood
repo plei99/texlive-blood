@@ -1,0 +1,340 @@
+/// `texluajitc`: LuaJIT standalone frontend (`-e`, `-l`, `-b`, `-j`, `-O`, `-i`, `-v`, `-E`, `--`, `-`, script).
+namespace luajit_cmd
+
+const LJ_BANNER: str = "LuaJIT 2.1.1736781742 -- Copyright (C) 2005-2025 Mike Pall. https://luajit.org/\n"
+
+const F_INTERACTIVE: u32 = 1
+const F_VERSION: u32 = 2
+const F_EXEC: u32 = 4
+const F_OPTION: u32 = 8
+const F_NOENV: u32 = 16
+
+fn lj_usage(me: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: $me [options]... [script [args]...].\nAvailable options are:\n  -e chunk  Execute string 'chunk'.\n  -l name   Require library 'name'.\n  -b ...    Save or list bytecode.\n  -j cmd    Perform LuaJIT control command.\n  -O[opt]   Control LuaJIT optimizations.\n  -i        Enter interactive mode after executing 'script'.\n  -v        Show version information.\n  -E        Ignore environment variables.\n  --        Stop handling options.\n  -         Execute stdin and stop handling options.")
+    1
+}
+
+fn lj_msg(me: str, msg: str) needs { std.sys.Stdio } {
+    if me.is_empty() { std.sys.Stdio.eprintln(msg) } else { std.sys.Stdio.eprintln("$me: $msg") }
+}
+
+fn lj_report(mut l: lua.State, me: str, failed: bool) -> bool needs { std.sys.Stdio } {
+    if !failed { return false }
+    if l.error is .Nil { return true }
+    let msg = if l.error is .Str(_) || l.is_jit_num(l.error) {
+        let s = l.text_or_number(l.error) ?? .Nil
+        std.text.from_utf8_lossy(l.text(s).to_vec())
+    } else { "(error object is not a string)" }
+    lj_msg(me, msg)
+    l.error = .Nil
+    true
+}
+
+/// Scans options as `texluajitc.c:collectargs` does; returns script index (`-1` on error, `args.len()` if no script).
+fn collect_args(args: Vec<str>, mut flags: u32) -> i64 {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !a.starts_with("-") { return i.to_i64() }
+        if a == "-" { return i.to_i64() }
+        if a == "--" { return if i + 1 < args.len() { (i + 1).to_i64() } else { args.len().to_i64() } }
+        let ch = a.byte(1)
+        match ch {
+            'i' => {
+                if a.len() != 2 { return -1 }
+                flags = flags | F_INTERACTIVE | F_VERSION
+            }
+            'v' => {
+                if a.len() != 2 { return -1 }
+                flags = flags | F_VERSION
+            }
+            'e' | 'j' | 'l' => {
+                if ch == 'e' { flags = flags | F_EXEC }
+                flags = flags | F_OPTION
+                if a.len() == 2 {
+                    i += 1
+                    if i >= args.len() { return -1 }
+                }
+            }
+            'O' => {}
+            'b' => {
+                if flags != 0 { return -1 }
+                flags = flags | F_EXEC
+                return args.len().to_i64()
+            }
+            'E' => { flags = flags | F_NOENV }
+            _ => { return -1 }
+        }
+        i += 1
+    }
+    args.len().to_i64()
+}
+
+fn call_jit_only(mut l: lua.State, mut jl: luajitlibs.JitLibs, id: u32, c: lua.Call) -> u64 needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    if id < luajitlibs.CALLING { return luajitlibs.run(mut l, mut jl, id, c) }
+    call_jit_only_calling(mut l, mut jl, id, c)
+}
+
+fn call_jit_only_calling(mut l: lua.State, mut jl: luajitlibs.JitLibs, id: u32, c: lua.Call) -> u64 needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    match luajitlibs.step_calling(mut l, mut jl, id, c) {
+        .Done(n) => n
+        .Invoke { func, args, want } => luajitlibs.finish_invoke(mut l, c, func, args, want) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+        .GetIndex { tab, key } => luajitlibs.finish_get(mut l, c, tab, key) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+        .BufPutf { buf_idx, func, args } => {
+            let res = luajitlibs.eval_putf(mut l, func, args) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+            luajitlibs.finish_putf(mut l, mut jl, c, buf_idx, res)
+        }
+        .GcBoth { first, second, obj } => luajitlibs.finish_gc_both(mut l, first, second, obj) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+    }
+}
+
+fn run_chunk(mut l: lua.State, mut jl: luajitlibs.JitLibs, me: str, move bytes: Vec<u8>, chunk_name: str, nargs: u64, arg_vals: Vec<lua.Value>) -> bool needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    let failed: bool = false
+    let nid = l.text_id(chunk_name)
+    let f = l.load_text(move bytes, nid, lua.NO_TEXT) catch { lua.Raise { } => { failed = true; .Nil } }
+    if !failed {
+        let at = l.push_call(f, arg_vals)
+        failed = !l.call_protected(at, nargs, 0, lua.TRACEBACK) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+    }
+    if l.exit is .Some(_) { return false }
+    lj_report(mut l, me, failed)
+}
+
+fn run_file(mut l: lua.State, mut jl: luajitlibs.JitLibs, me: str, fname: Option<str>, arg_vals: Vec<lua.Value>) -> bool needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    let failed: bool = false
+    let nid = if fname is .Some(n) { l.text_id(n) } else { lua.NO_TEXT }
+    let f = l.load_file(nid, lua.NO_TEXT) catch { lua.Raise { } => { failed = true; .Nil } }
+    if !failed {
+        let at = l.push_call(f, arg_vals)
+        failed = !l.call_protected(at, arg_vals.len(), 0, lua.TRACEBACK) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+    }
+    if l.exit is .Some(_) { return false }
+    lj_report(mut l, me, failed)
+}
+
+fn do_jit_cmd(mut l: lua.State, mut jl: luajitlibs.JitLibs, me: str, cmd: str) -> bool needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    let eq = std.bytes.find_byte(cmd, 0, cmd.len(), '=')
+    let name = cmd[..eq].clone()
+    let opt = if eq < cmd.len() { cmd[eq + 1..].clone() } else { "" }
+    let jit_tab = l.get_name(l.globals, "jit")
+    let func: lua.Value = .Nil
+    if jit_tab is .Table(jt) { func = l.get_name(jt, name) }
+    if !(func is .Func(_) | .Native(_)) {
+        // Try require("jit." .. name).start
+        let req = l.get_name(l.globals, "require")
+        let at = l.push_call(req, [l.text_value("jit.$name")])
+        let ok = l.call_protected(at, 1, 1, .Nil) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+        if !ok {
+            let err = if l.error is .Str(_) { std.text.from_utf8_lossy(l.text(l.error).to_vec()) } else { "" }
+            if err.starts_with("module ") {
+                l.error = .Nil
+                lj_msg(me, "unknown luaJIT command or jit.* modules not installed")
+                return true
+            }
+            return lj_report(mut l, me, true)
+        }
+        let mod_v = l.at(at)
+        if mod_v is .Table(mt) { func = l.get_name(mt, "start") }
+        if !(func is .Func(_) | .Native(_)) {
+            lj_msg(me, "unknown luaJIT command or jit.* modules not installed")
+            return true
+        }
+    }
+    let call_args: Vec<lua.Value> = []
+    if eq < cmd.len() {
+        for part in opt.split(",") {
+            call_args.push(if part.is_empty() { .Nil } else { l.text_value(part) })
+        }
+    }
+    let at = l.push_call(func, call_args)
+    let ok = l.call_protected(at, call_args.len(), 0, .Nil) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+    lj_report(mut l, me, !ok)
+}
+
+fn do_jit_opt(mut l: lua.State, mut jl: luajitlibs.JitLibs, me: str, opt: str) -> bool needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    if opt.is_empty() { return false }
+    for part in opt.split(",") {
+        let b: Vec<u8> = []
+        b.push_str(part)
+        if !jl.apply_opt(b) {
+            lj_msg(me, "unknown or malformed optimization flag '$part'")
+            return true
+        }
+    }
+    false
+}
+
+/// Handles `-b ...`: tries `require("jit.bcsave").start(...)`, and if not installed provides built-in LuaJIT `-bl`/`-b` listing & dumping.
+fn do_bytecode(mut l: lua.State, mut jl: luajitlibs.JitLibs, me: str, bargs: Vec<str>) -> bool needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    // Check if `jit.bcsave` module is installed on `package.path` first.
+    let req = l.get_name(l.globals, "require")
+    let at = l.push_call(req, [l.text_value("jit.bcsave")])
+    let ok = l.call_protected(at, 1, 1, .Nil) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+    if ok && l.at(at) is .Table(mt) {
+        let start = l.get_name(mt, "start")
+        if start is .Func(_) | .Native(_) {
+            let vals: Vec<lua.Value> = []
+            for i in 0..bargs.len() {
+                if i == 0 {
+                    if bargs[0].len() > 2 { vals.push(l.text_value("-${bargs[0][2..]}")) }
+                } else { vals.push(l.text_value(bargs[i])) }
+            }
+            let call_at = l.push_call(start, vals)
+            let rok = l.call_protected(call_at, vals.len(), 0, .Nil) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+            return lj_report(mut l, me, !rok)
+        }
+    }
+    l.error = .Nil
+    // Built-in `-b` support: `-bl` (list), `-bg` (keep debug), `-bs` (strip), `-b input [output]`
+    let list_bc = false
+    let strip = true
+    let files: Vec<str> = []
+    for i in 0..bargs.len() {
+        let a = bargs[i]
+        if i == 0 {
+            if a.len() > 2 {
+                for j in 2..a.len() {
+                    let c = a.byte(j)
+                    if c == 'l' { list_bc = true }
+                    else if c == 'g' { strip = false }
+                    else if c == 's' { strip = true }
+                }
+            }
+        } else if a.starts_with("-") && a.len() > 1 {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'l' { list_bc = true }
+                else if c == 'g' { strip = false }
+                else if c == 's' { strip = true }
+            }
+        } else {
+            files.push(a.clone())
+        }
+    }
+    if files.is_empty() {
+        lj_msg(me, "unknown luaJIT command or jit.* modules not installed")
+        return true
+    }
+    let inp = files[0]
+    let nid = if inp == "-" { lua.NO_TEXT } else { l.text_id(inp) }
+    let failed: bool = false
+    let f = l.load_file(nid, lua.NO_TEXT) catch { lua.Raise { } => { failed = true; .Nil } }
+    if failed { return lj_report(mut l, me, true) }
+    if list_bc {
+        let listing = l.list_lj_chunk(f)
+        l.print_text(listing)
+        return false
+    }
+    let out_name = if files.len() >= 2 { files[1].clone() } else { "luajit.out" }
+    let bytes = l.chunk_bytes(f, strip)
+    if out_name == "-" {
+        l.print_text(bytes)
+    } else {
+        let (problem, _) = lua.save_file(out_name, bytes)
+        if problem != 0 {
+            let why: Vec<u8> = []
+            lua.push_error_text(mut why, problem)
+            lj_msg(me, "cannot open $out_name: ${std.text.from_utf8_lossy(why)}")
+            return true
+        }
+    }
+    false
+}
+
+fn texluajitc(me: str, args: Vec<str>) -> u8 needs { lua.C, luajitlibs.Libc, std.sys.Stdio } {
+    let flags: u32 = 0
+    let script = collect_args(args, mut flags)
+    if script < 0 { return lj_usage(me) }
+    let l = lua.State.new_jit()
+    let jl = luajitlibs.JitLibs.new(true)
+    if flags & F_NOENV != 0 { l.set_registry("LUA_NOENV", .True) }
+    l.open_jit_pure()
+    luajitlibs.open(mut l, mut jl)
+
+    if flags & F_NOENV == 0 {
+        if lua.environment("LUA_INIT") is .Some(init) {
+            let failed = if init.len() > 0 && init[0] == '@' {
+                let fname = std.text.from_utf8_lossy(init[1..init.len()].to_vec())
+                run_file(mut l, mut jl, me, .Some(fname), [])
+            } else {
+                run_chunk(mut l, mut jl, me, move init, "=LUA_INIT", 0, [])
+            }
+            if l.exit is .Some(code) { l.flush_all(); return code }
+            if failed { l.flush_all(); return 1 }
+        }
+    }
+    if flags & F_VERSION != 0 { put(LJ_BANNER) }
+
+    // Execute `-e`, `-l`, `-j`, `-O`, `-b` options before `script`
+    let limit = script.to_u64()
+    let i: u64 = 0
+    while i < limit {
+        let a = args[i]
+        if !a.starts_with("-") || a == "-" || a == "--" { i += 1; continue }
+        let ch = a.byte(1)
+        match ch {
+            'e' => {
+                let chunk = if a.len() > 2 { a[2..].clone() } else { i += 1; args[i].clone() }
+                let b: Vec<u8> = []
+                b.push_str(chunk)
+                if run_chunk(mut l, mut jl, me, move b, "=(command line)", 0, []) { l.flush_all(); return 1 }
+                if l.exit is .Some(code) { l.flush_all(); return code }
+            }
+            'l' => {
+                let lib = if a.len() > 2 { a[2..].clone() } else { i += 1; args[i].clone() }
+                let req = l.get_name(l.globals, "require")
+                let at = l.push_call(req, [l.text_value(lib)])
+                let ok = l.call_protected(at, 1, 0, lua.TRACEBACK) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+                if l.exit is .Some(code) { l.flush_all(); return code }
+                if lj_report(mut l, me, !ok) { l.flush_all(); return 1 }
+            }
+            'j' => {
+                let cmd = if a.len() > 2 { a[2..].clone() } else { i += 1; args[i].clone() }
+                if do_jit_cmd(mut l, mut jl, me, cmd) { l.flush_all(); return 1 }
+                if l.exit is .Some(code) { l.flush_all(); return code }
+            }
+            'O' => {
+                let opt = if a.len() > 2 { a[2..].clone() } else { "" }
+                if do_jit_opt(mut l, mut jl, me, opt) { l.flush_all(); return 1 }
+            }
+            'b' => {
+                let rest = args.slice(i, args.len())
+                let failed = do_bytecode(mut l, mut jl, me, rest)
+                l.flush_all()
+                return if failed { 1 } else { 0 }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+
+    if script.to_u64() < args.len() {
+        let sidx = script.to_u64()
+        // Build `arg` table (`arg[0]` = script, `arg[-1]`..`arg[-n]` = prior args, `arg[1]`.. = script args)
+        let arg_tab = l.new_table(args.len() - sidx, sidx + 2)
+        l.raw_set(arg_tab, .Float((0 - (sidx.to_i64() + 1)).to_f64()), l.text_value(me))
+        for k in 0..args.len() {
+            l.raw_set(arg_tab, .Float((k.to_i64() - sidx.to_i64()).to_f64()), l.text_value(args[k]))
+        }
+        l.set_name(l.globals, "arg", .Table(arg_tab))
+        let script_args: Vec<lua.Value> = []
+        for k in sidx + 1..args.len() { script_args.push(l.text_value(args[k])) }
+        let fname: Option<str> = if args[sidx] == "-" && !(sidx > 0 && args[sidx - 1] == "--") { .None } else { .Some(args[sidx].clone()) }
+        let failed = run_file(mut l, mut jl, me, fname, script_args)
+        if l.exit is .Some(code) {
+            if l.exit_closes { l.close() { mut l, id, c => call_jit_only(mut l, mut jl, id, c) } }
+            l.flush_all()
+            return code
+        }
+        l.flush_all()
+        return if failed { 1 } else { 0 }
+    } else if flags & (F_EXEC | F_VERSION) == 0 && flags & F_INTERACTIVE == 0 {
+        let failed = run_file(mut l, mut jl, me, .None, [])
+        if l.exit is .Some(code) { l.flush_all(); return code }
+        l.flush_all()
+        return if failed { 1 } else { 0 }
+    }
+
+    l.flush_all()
+    0
+}

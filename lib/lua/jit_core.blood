@@ -1,0 +1,888 @@
+/// LuaJIT 2.1 dialect support: numbers, 64-bit/complex cdata, table layout, PRNG, and environment helpers.
+namespace lua
+
+/// Which Lua language dialect a `State` implements.
+@derive(Copy, Eq)
+pub enum Dialect { Lua53, Jit }
+
+/// UserData kinds reserved by the VM (below 100).
+pub const KIND_CDATA: u32 = 2
+pub const KIND_PROXY: u32 = 3
+
+/// Sub-kinds stored in `UserData.data` for `KIND_CDATA`.
+pub const CD_I64: u64 = 1
+pub const CD_U64: u64 = 2
+pub const CD_COMPLEX: u64 = 3
+pub const CD_FFI: u64 = 4
+pub const CD_CTYPE: u64 = 5
+
+/// Tausworthe PRNG (period 2^223) used by LuaJIT's `math.random`.
+@derive(Copy)
+struct Prng {
+    u: [u64; 4] = [0xA0D277570A345B8C, 0x764A296C5D4AA64F, 0x51220704070ADEAA, 0x2A2717B5A7B7B927]
+}
+
+@overflow(wrap)
+fn Prng.step_u64(mut rs: Prng) -> u64 {
+    let r: u64 = 0
+    let z = rs.u[0]
+    z = (((z << 31) ^ z) >> 45) ^ ((z & 0xFFFFFFFFFFFFFFFE) << 18)
+    r ^= z
+    rs.u[0] = z
+    z = rs.u[1]
+    z = (((z << 19) ^ z) >> 30) ^ ((z & 0xFFFFFFFFFFFFFFC0) << 28)
+    r ^= z
+    rs.u[1] = z
+    z = rs.u[2]
+    z = (((z << 24) ^ z) >> 48) ^ ((z & 0xFFFFFFFFFFFFFE00) << 7)
+    r ^= z
+    rs.u[2] = z
+    z = rs.u[3]
+    z = (((z << 21) ^ z) >> 39) ^ ((z & 0xFFFFFFFFFFFE0000) << 8)
+    r ^= z
+    rs.u[3] = z
+    r
+}
+
+@overflow(wrap)
+fn Prng.step_double(mut rs: Prng) -> f64 {
+    let r = rs.step_u64()
+    std.f64.from_bits((r & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000) - 1.0
+}
+
+@overflow(wrap)
+fn Prng.seed(mut rs: Prng, seed: f64) needs { C } {
+    let d = seed
+    let r: u32 = 0x11090601
+    for i in 0u64..4 {
+        let m: u64 = 1u64 << (r & 255).to_u64()
+        r = r >> 8
+        d = C.fma(d, 3.14159265358979323846, 2.7182818284590452354)
+        let u = d.to_bits()
+        if u < m { u = u + m }
+        rs.u[i] = u
+    }
+    for _ in 0..10 { let _ = rs.step_u64() }
+}
+
+/// LuaJIT `LJ_DUALNUM` helpers: exact 32-bit int multiply/negate produce `+0.0`, never `-0.0`.
+@inline(always)
+fn jit_is_i32(x: f64) -> bool { x.to_i32().to_f64() == x && x.to_bits() != 0x8000000000000000 }
+
+@inline(always)
+fn jit_mul(x: f64, y: f64) -> f64 {
+    let r = x * y
+    if r == 0.0 && jit_is_i32(x) && jit_is_i32(y) { 0.0 } else { r }
+}
+
+@inline(always)
+fn jit_unm(x: f64) -> f64 { if x == 0.0 { 0.0 } else { -x } }
+
+/// LuaJIT's Lua 5.1 modulo: `a - floor(a / b) * b` (matches `0 % inf == nan` and `1 % 1e-10 == 0`).
+@inline(always)
+fn jit_mod(a: f64, b: f64) -> f64 needs { C } { a - C.floor(a / b) * b }
+
+/// Whether this state runs in the LuaJIT 2.1 dialect.
+@inline(always)
+pub fn State.is_jit(l: State) -> bool { l.dialect == .Jit }
+
+/// A Lua value that is a number in this state's dialect: `.Float` in Jit, `.Int` in 5.3.
+@inline(always)
+fn State.int_value(l: State, n: i64) -> Value { if l.dialect == .Jit { .Float(n.to_f64()) } else { .Int(n) } }
+
+/// Creates a new state with the chosen dialect.
+pub fn State.new_dialect(dialect: Dialect) -> State {
+    let s = Strings.new()
+    for w in EVENTS.split(" ") { let _ = s.make(w) }
+    for w in WORDS.split(" ") { let _ = s.make(w) }
+    let _ = s.make("_ENV")
+    for i in 0..s.mark.len() { s.mark[i] = FIXED }
+    let l = State { strings: move s, dialect }
+    l.stack = Vec.filled(1024, .Nil)
+    l.threads.push(Thread { stack: [], frames: [], status: .Running })
+    l.registry = l.new_table(0, 0)
+    l.globals = l.new_table(0, 0)
+    l.loaded = l.new_table(0, 0)
+    l.threads[0].env = l.globals
+    l.set_name(l.registry, "_LOADED", .Table(l.loaded))
+    widen(mut l.constants, 512, .Nil)
+    widen(mut l.links, 512, 0)
+    l.open_base()
+    l.open_table()
+    l.open_string()
+    l.open_math()
+    l.open_debug()
+    move l
+}
+
+pub fn State.new_jit() -> State { State.new_dialect(.Jit) }
+
+/// Opens `io`, `os` and `package` for pure LuaJIT (`texluajitc`), without LuaTeX's `os`/`string` extensions.
+pub fn State.open_jit_pure(mut l: State) needs { C } {
+    l.files.push(File { fd: 0, standard: true, reads: true })
+    l.files.push(File { fd: 1, standard: true, writes: true, lines: C.isatty(1) == 1 })
+    l.files.push(File { fd: 2, standard: true, writes: true, direct: true })
+    l.open_io()
+    l.open_os_pure()
+    l.open_package()
+}
+
+/// Returns the environment table of a closure, thread, or userdata.
+pub fn State.env_of(l: State, v: Value) -> u32 {
+    match v {
+        .Func(c) => {
+            let e = l.closures[c.to_u64()].env
+            if e == NONE { l.globals } else { e }
+        }
+        .Native(_) => l.globals
+        .Thread(t) => {
+            let e = l.threads[t.to_u64()].env
+            if e == NONE { l.globals } else { e }
+        }
+        .User(u) => {
+            let e = l.users[u.to_u64()].env
+            if e == NONE { l.globals } else { e }
+        }
+        _ => NONE
+    }
+}
+
+/// Formats a double as LuaJIT's `tostring` / `%.14g` does (no trailing `.0`, `nan` without sign).
+pub fn push_jit_float(mut out: Vec<u8>, f: f64) {
+    if f != f { out.push_bytes("nan"); return }
+    if f.to_bits() >> 63 == 1 { out.push('-') }
+    let a = f.abs()
+    if a > 1.7976931348623157e308 { out.push_bytes("inf"); return }
+    if a < 1.0e14 {
+        let whole = a.to_u64()
+        if whole.to_f64() == a {
+            push_unsigned(mut out, whole)
+            return
+        }
+    }
+    push_general(mut out, a, 14, false, 'e')
+}
+
+/// Parses a number by LuaJIT's `tonumber` / string-to-number rules (decimal, hex, binary, optional inf/nan).
+@overflow(wrap)
+fn parse_jit_number(b: [u8], allow_special: bool) -> Option<f64> {
+    let from: u64 = 0
+    let to = b.len
+    while from < to && is_space(b[from]) { from += 1 }
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    let s = b[from..to]
+    if s.len == 0 { return .None }
+    let at: u64 = 0
+    let minus = s[0] == '-'
+    if s[0] == '-' || s[0] == '+' { at = 1 }
+    if at >= s.len { return .None }
+    let rest = s[at..]
+    if allow_special && rest.len >= 3 {
+        let c0 = rest[0] | 32
+        let c1 = rest[1] | 32
+        let c2 = rest[2] | 32
+        if c0 == 'i' && c1 == 'n' && c2 == 'f' {
+            if rest.len == 3 || rest.len == 8 && (rest[3] | 32) == 'i' && (rest[4] | 32) == 'n' && (rest[5] | 32) == 'i' && (rest[6] | 32) == 't' && (rest[7] | 32) == 'y' {
+                let inf = std.f64.from_bits(0x7FF0000000000000)
+                return .Some(if minus { -inf } else { inf })
+            }
+        }
+        if c0 == 'n' && c1 == 'a' && c2 == 'n' && rest.len == 3 {
+            return .Some(std.f64.from_bits(0x7FF8000000000000))
+        }
+    }
+    if rest[0] == '0' && rest.len >= 2 && (rest[1] | 32) == 'x' {
+        return parse_jit_hex_float(rest[2..], minus)
+    }
+    if rest[0] == '0' && rest.len >= 2 && (rest[1] | 32) == 'b' {
+        if rest.len == 2 { return .None }
+        let acc: f64 = 0.0
+        for i in 2..rest.len {
+            let c = rest[i]
+            if c != '0' && c != '1' { return .None }
+            acc = acc * 2.0 + (c - '0').to_f64()
+        }
+        return .Some(if minus { -acc } else { acc })
+    }
+    let i: u64 = 0
+    let seen: u64 = 0
+    while i < rest.len && is_digit(rest[i]) { i += 1; seen += 1 }
+    if i < rest.len && rest[i] == '.' {
+        i += 1
+        while i < rest.len && is_digit(rest[i]) { i += 1; seen += 1 }
+    }
+    if seen == 0 { return .None }
+    if i < rest.len && (rest[i] | 32) == 'e' {
+        i += 1
+        if i < rest.len && (rest[i] == '-' || rest[i] == '+') { i += 1 }
+        if i >= rest.len || !is_digit(rest[i]) { return .None }
+        while i < rest.len && is_digit(rest[i]) { i += 1 }
+    }
+    if i != rest.len { return .None }
+    let f = std.num.parse_f64_bytes(rest) ?? 0.0
+    .Some(if minus { -f } else { f })
+}
+
+@overflow(wrap)
+fn parse_jit_hex_float(s: [u8], minus: bool) -> Option<f64> {
+    let m: u64 = 0
+    let e: i64 = 0
+    let seen = false
+    let after = false
+    let i: u64 = 0
+    while i < s.len {
+        if s[i] == '.' && !after { after = true; i += 1; continue }
+        let .Some(d) = hex_digit(s[i]) else { break }
+        seen = true
+        if m >> 60 == 0 { m = m << 4 | d; if after { e -= 4 } } else {
+            if d != 0 { m |= 1 }
+            if !after { e += 4 }
+        }
+        i += 1
+    }
+    if !seen { return .None }
+    if i < s.len && (s[i] | 32) == 'p' {
+        i += 1
+        let down = i < s.len && s[i] == '-'
+        if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+        if i >= s.len || !is_digit(s[i]) { return .None }
+        let x: i64 = 0
+        while i < s.len && is_digit(s[i]) {
+            if x < 100000 { x = x * 10 + (s[i] - '0').to_i64() }
+            i += 1
+        }
+        e += if down { 0 - x } else { x }
+    }
+    if i != s.len { return .None }
+    let f = times_power(m, e)
+    .Some(if minus { -f } else { f })
+}
+
+/// Parses an unsigned 64-bit integer from decimal, hex (`0x`), or binary (`0b`) digits for `LL`/`ULL` literals.
+@overflow(wrap)
+fn parse_u64_literal(s: [u8]) -> Option<u64> {
+    if s.len == 0 { return .None }
+    let base: u64 = 10
+    let i: u64 = 0
+    if s[0] == '0' && s.len >= 2 {
+        let c = s[1] | 32
+        if c == 'x' { base = 16; i = 2 }
+        else if c == 'b' { base = 2; i = 2 }
+    }
+    if i >= s.len { return .None }
+    let n: u64 = 0
+    while i < s.len {
+        let d: u64 = if base == 2 {
+            if s[i] == '0' { 0 } else if s[i] == '1' { 1 } else { return .None }
+        } else if base == 10 {
+            if is_digit(s[i]) { (s[i] - '0').to_u64() } else { return .None }
+        } else {
+            hex_digit(s[i]) ?? return .None
+        }
+        n = n * base + d
+        i += 1
+    }
+    .Some(n)
+}
+
+/// Parses a `tonumber(s, base)` value in LuaJIT (returns `f64` so large values don't overflow 64-bit int).
+fn parse_jit_in_base(s: [u8], base: u64) -> Option<f64> {
+    let i: u64 = 0
+    while i < s.len && is_space(s[i]) { i += 1 }
+    let minus = i < s.len && s[i] == '-'
+    if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let n: f64 = 0.0
+    let from = i
+    while i < s.len && (is_digit(s[i]) || is_letter(s[i])) {
+        let d: u64 = if is_digit(s[i]) { (s[i] - '0').to_u64() } else { ((s[i] | 32) - 'a').to_u64() + 10 }
+        if d >= base { return .None }
+        n = n * base.to_f64() + d.to_f64()
+        i += 1
+    }
+    if i == from { return .None }
+    while i < s.len && is_space(s[i]) { i += 1 }
+    if i != s.len { return .None }
+    .Some(if minus { -n } else { n })
+}
+
+// ---- CData (64-bit integers, complex numbers, and FFI cdata hooks) ----
+
+/// Makes a boxed 64-bit signed integer cdata (`int64_t`).
+@overflow(wrap)
+pub fn State.new_i64(mut l: State, v: i64) -> Value {
+    let u = l.new_user(KIND_CDATA, CD_I64, NONE)
+    l.set_words(u, [v.to_u64()])
+    u
+}
+
+/// Makes a boxed 64-bit unsigned integer cdata (`uint64_t`).
+pub fn State.new_u64(mut l: State, v: u64) -> Value {
+    let u = l.new_user(KIND_CDATA, CD_U64, NONE)
+    l.set_words(u, [v])
+    u
+}
+
+/// Makes a boxed complex double cdata (`complex`).
+pub fn State.new_complex(mut l: State, re: f64, im: f64) -> Value {
+    let u = l.new_user(KIND_CDATA, CD_COMPLEX, NONE)
+    l.set_words(u, [re.to_bits(), im.to_bits()])
+    u
+}
+
+/// Whether `v` is any cdata or ctype object.
+@inline(always)
+pub fn State.is_cdata(l: State, v: Value) -> bool { v is .User(u) && l.users[u.to_u64()].kind == KIND_CDATA }
+
+/// The sub-kind (`CD_*`) of a cdata value, or 0 if not cdata.
+@inline(always)
+pub fn State.cdata_kind(l: State, v: Value) -> u64 {
+    if v is .User(u) && l.users[u.to_u64()].kind == KIND_CDATA { l.users[u.to_u64()].data } else { 0 }
+}
+
+/// Extracts a 64-bit integer value and whether it is unsigned from a `CD_I64`, `CD_U64`, or Lua number/numeric string.
+@overflow(wrap)
+fn State.as_cdata_int(l: State, v: Value) -> Option<(u64, bool)> {
+    match v {
+        .User(u) if l.users[u.to_u64()].kind == KIND_CDATA => {
+            let d = l.users[u.to_u64()].data
+            if d == CD_I64 { return .Some((l.users[u.to_u64()].words[0], false)) }
+            if d == CD_U64 { return .Some((l.users[u.to_u64()].words[0], true)) }
+            .None
+        }
+        .Float(f) => .Some((f.to_i64().to_u64(), false))
+        .Int(i) => .Some((i.to_u64(), false))
+        .Str(s) => {
+            if parse_jit_number(l.strings.get(s), true) is .Some(f) { .Some((f.to_i64().to_u64(), false)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Converts a double to u64 for unsigned 64-bit cdata arithmetic (matches C `(uint64_t)d`).
+@overflow(wrap)
+fn float_to_u64_wrap(f: f64) -> u64 {
+    if f >= 0.0 && f < 18446744073709551616.0 { f.to_u64() }
+    else if f >= -9223372036854775808.0 && f < 0.0 { f.to_i64().to_u64() }
+    else { 0 }
+}
+
+@overflow(wrap)
+fn State.as_cdata_u64(l: State, v: Value) -> Option<u64> {
+    match v {
+        .User(u) if l.users[u.to_u64()].kind == KIND_CDATA => {
+            let d = l.users[u.to_u64()].data
+            if d == CD_I64 || d == CD_U64 { return .Some(l.users[u.to_u64()].words[0]) }
+            .None
+        }
+        .Float(f) => .Some(float_to_u64_wrap(f))
+        .Int(i) => .Some(i.to_u64())
+        .Str(s) => {
+            if parse_jit_number(l.strings.get(s), true) is .Some(f) { .Some(float_to_u64_wrap(f)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+fn cdata_div_i64(a: i64, b: i64) -> i64 {
+    let min_i64: i64 = -0x7FFFFFFFFFFFFFFF - 1
+    if b == 0 || (a == min_i64 && b == -1) { return min_i64 }
+    a / b
+}
+
+@overflow(wrap)
+fn cdata_mod_i64(a: i64, b: i64) -> i64 {
+    let min_i64: i64 = -0x7FFFFFFFFFFFFFFF - 1
+    if b == 0 { return min_i64 }
+    if a == min_i64 && b == -1 { return 0 }
+    a % b
+}
+
+@overflow(wrap)
+fn cdata_div_u64(a: u64, b: u64) -> u64 { if b == 0 { 0x8000000000000000 } else { a / b } }
+
+@overflow(wrap)
+fn cdata_mod_u64(a: u64, b: u64) -> u64 { if b == 0 { 0x8000000000000000 } else { a % b } }
+
+@overflow(wrap)
+fn cdata_pow_u64(base: u64, exp: u64) -> u64 {
+    let x = base
+    let k = exp
+    if k == 0 { return 1 }
+    while k & 1 == 0 { x = x * x; k = k >> 1 }
+    let y = x
+    k = k >> 1
+    if k != 0 {
+        loop {
+            x = x * x
+            if k == 1 { break }
+            if k & 1 != 0 { y = y * x }
+            k = k >> 1
+        }
+        y = y * x
+    }
+    y
+}
+
+@overflow(wrap)
+fn cdata_pow_i64(x: i64, k: i64) -> i64 {
+    if k == 0 { return 1 }
+    if k < 0 {
+        if x == 0 { return 0x7FFFFFFFFFFFFFFF }
+        if x == 1 { return 1 }
+        if x == -1 { return if k & 1 != 0 { -1 } else { 1 } }
+        return 0
+    }
+    cdata_pow_u64(x.to_u64(), k.to_u64()).to_i64()
+}
+
+/// Built-in 64-bit integer cdata arithmetic. Returns `None` if operands aren't built-in i64/u64 + number.
+@overflow(wrap)
+fn State.cdata_arith(mut l: State, op: u32, x: Value, y: Value) -> Option<Value> {
+    let kx = l.cdata_kind(x)
+    let ky = l.cdata_kind(y)
+    let has_64 = kx == CD_I64 || kx == CD_U64 || ky == CD_I64 || ky == CD_U64
+    if !has_64 { return .None }
+    if kx >= CD_COMPLEX || ky >= CD_COMPLEX { return .None }
+    let unsigned = kx == CD_U64 || ky == CD_U64
+    let u0: u64 = 0
+    let u1: u64 = 0
+    if unsigned {
+        u0 = l.as_cdata_u64(x) ?? return .None
+        if op != A_UNM { u1 = l.as_cdata_u64(y) ?? return .None }
+    } else {
+        let (a, _) = l.as_cdata_int(x) ?? return .None
+        u0 = a
+        if op != A_UNM {
+            let (b, _) = l.as_cdata_int(y) ?? return .None
+            u1 = b
+        }
+    }
+    let res: u64 = match op {
+        B_ADD => u0 + u1
+        B_SUB => u0 - u1
+        B_MUL => u0 * u1
+        B_DIV => if unsigned { cdata_div_u64(u0, u1) } else { cdata_div_i64(u0.to_i64(), u1.to_i64()).to_u64() }
+        B_MOD => if unsigned { cdata_mod_u64(u0, u1) } else { cdata_mod_i64(u0.to_i64(), u1.to_i64()).to_u64() }
+        B_POW => if unsigned { cdata_pow_u64(u0, u1) } else { cdata_pow_i64(u0.to_i64(), u1.to_i64()).to_u64() }
+        A_UNM => 0u64 - u0
+        _ => return .None
+    }
+    .Some(if unsigned { l.new_u64(res) } else { l.new_i64(res.to_i64()) })
+}
+
+/// Built-in 64-bit / complex cdata equality (`==`).
+@overflow(wrap)
+fn State.cdata_equal(l: State, x: Value, y: Value) -> Option<bool> {
+    let kx = l.cdata_kind(x)
+    let ky = l.cdata_kind(y)
+    if kx == CD_FFI || ky == CD_FFI || kx == CD_CTYPE || ky == CD_CTYPE { return .None }
+    if kx == CD_I64 || kx == CD_U64 || ky == CD_I64 || ky == CD_U64 {
+        if kx == CD_COMPLEX || ky == CD_COMPLEX { return .Some(false) }
+        if !is_number(x) && kx == 0 || !is_number(y) && ky == 0 { return .Some(false) }
+        let unsigned = kx == CD_U64 || ky == CD_U64
+        if unsigned {
+            let a = l.as_cdata_u64(x) ?? return .Some(false)
+            let b = l.as_cdata_u64(y) ?? return .Some(false)
+            return .Some(a == b)
+        }
+        let (a, _) = l.as_cdata_int(x) ?? return .Some(false)
+        let (b, _) = l.as_cdata_int(y) ?? return .Some(false)
+        return .Some(a == b)
+    }
+    if kx == CD_COMPLEX && ky == CD_COMPLEX {
+        // Distinct complex cdata objects are never equal in LuaJIT (identical object already matched `same`).
+        return .Some(false)
+    }
+    if kx == CD_COMPLEX && is_number(y) { return .Some(false) }
+    if ky == CD_COMPLEX && is_number(x) { return .Some(false) }
+    .Some(false)
+}
+
+/// Built-in 64-bit cdata ordering (`<`, `<=`).
+@overflow(wrap)
+fn State.cdata_compare(l: State, x: Value, y: Value, or_equal: bool) -> Option<bool> {
+    let kx = l.cdata_kind(x)
+    let ky = l.cdata_kind(y)
+    if kx == CD_FFI || ky == CD_FFI || kx == CD_CTYPE || ky == CD_CTYPE { return .None }
+    if kx != CD_I64 && kx != CD_U64 && ky != CD_I64 && ky != CD_U64 { return .None }
+    if kx == CD_COMPLEX || ky == CD_COMPLEX { return .None }
+    if !is_number(x) && kx == 0 || !is_number(y) && ky == 0 { return .None }
+    let unsigned = kx == CD_U64 || ky == CD_U64
+    if unsigned {
+        let a = l.as_cdata_u64(x) ?? return .None
+        let b = l.as_cdata_u64(y) ?? return .None
+        return .Some(if or_equal { a <= b } else { a < b })
+    }
+    let (a, _) = l.as_cdata_int(x) ?? return .None
+    let (b, _) = l.as_cdata_int(y) ?? return .None
+    let sa = a.to_i64()
+    let sb = b.to_i64()
+    .Some(if or_equal { sa <= sb } else { sa < sb })
+}
+
+/// Indexing `.re` / `.im` / `[0]` / `[1]` on a built-in complex cdata.
+fn State.cdata_index(l: State, x: Value, key: Value) -> Option<Value> {
+    let .User(u) = x else { return .None }
+    if l.users[u.to_u64()].kind != KIND_CDATA || l.users[u.to_u64()].data != CD_COMPLEX { return .None }
+    if key is .Str(s) {
+        let name = l.strings.get(s)
+        let re: [u8] = "re"
+        let im: [u8] = "im"
+        if std.bytes.eq(name, re) { return .Some(.Float(std.f64.from_bits(l.users[u.to_u64()].words[0]))) }
+        if std.bytes.eq(name, im) { return .Some(.Float(std.f64.from_bits(l.users[u.to_u64()].words[1]))) }
+    } else if is_number(key) {
+        let n = number_of(key).to_i64()
+        if n == 0 { return .Some(.Float(std.f64.from_bits(l.users[u.to_u64()].words[0]))) }
+        if n == 1 { return .Some(.Float(std.f64.from_bits(l.users[u.to_u64()].words[1]))) }
+        return .Some(.Float(0.0))
+    }
+    .None
+}
+
+/// Formats a built-in cdata value for `tostring`.
+fn State.push_cdata_text(l: State, mut out: Vec<u8>, u: u32) {
+    let d = l.users[u.to_u64()].data
+    if d == CD_I64 {
+        push_int(mut out, l.users[u.to_u64()].words[0].to_i64())
+        out.push_bytes("LL")
+    } else if d == CD_U64 {
+        push_unsigned(mut out, l.users[u.to_u64()].words[0])
+        out.push_bytes("ULL")
+    } else if d == CD_COMPLEX {
+        let re = std.f64.from_bits(l.users[u.to_u64()].words[0])
+        let im = std.f64.from_bits(l.users[u.to_u64()].words[1])
+        push_jit_float(mut out, re)
+        if im.is_nan() {
+            out.push_bytes("+nanI")
+        } else {
+            if im.to_bits() >> 63 == 0 { out.push('+') }
+            push_jit_float(mut out, im)
+            out.push(if im.is_infinite() { 'I' } else { 'i' })
+        }
+    } else {
+        out.push_bytes("cdata: ")
+        push_address(mut out, .User(u))
+    }
+}
+
+/// Textual type name of a built-in cdata for error messages.
+fn State.cdata_type_label(l: State, v: Value) -> str {
+    match l.cdata_kind(v) {
+        CD_I64 => "int64_t"
+        CD_U64 => "uint64_t"
+        CD_COMPLEX => "complex"
+        _ => "cdata"
+    }
+}
+
+// ---- LuaJIT Table Layout & Hashing (lj_tab.h / lj_tab.c) ----
+
+@overflow(wrap) @inline(always)
+fn rotl32(x: u32, n: u32) -> u32 { x << n | x >> (32 - n) }
+
+/// LuaJIT's `hashrot` (arm64 / non-x86 variant, identical result).
+@overflow(wrap) @inline(always)
+fn jit_hashrot(lo_in: u32, hi_in: u32) -> u32 {
+    let lo = lo_in ^ hi_in
+    lo = lo - rotl32(hi_in, 14)
+    let hi = lo ^ rotl32(hi_in, 19)
+    hi - rotl32(lo, 13)
+}
+
+@overflow(wrap) @inline(always)
+fn jit_hash_num(f: f64) -> u32 {
+    let bits = if f == 0.0 { 0u64 } else { f.to_bits() }
+    jit_hashrot((bits & 0xFFFFFFFF).to_u32(), ((bits >> 32).to_u32()) << 1)
+}
+
+@overflow(wrap) @inline(always)
+fn jit_main_place(k: Value, s: Strings, size: u64) -> u64 {
+    let h: u32 = match k {
+        .Str(id) => if id < LONG { id } else { s.long_hash[(id - LONG).to_u64()] }
+        .Float(f) => jit_hash_num(f)
+        .Int(i) => jit_hash_num(i.to_f64())
+        .True => 1
+        .False | .Nil => 0
+        .Table(i) | .Func(i) | .Native(i) | .User(i) | .Thread(i) | .Cell(i) => jit_hashrot(i, i + 0xFB3EE249)
+        .Light(p) => jit_hashrot((p & 0xFFFFFFFF).to_u32(), (p >> 32).to_u32())
+    }
+    h.to_u64() & (size - 1)
+}
+
+/// Normalizes a table key in Jit dialect: all numbers are `.Float` and `-0.0` becomes `+0.0`.
+fn jit_normal_key(k: Value) -> Value {
+    match k {
+        .Int(i) => .Float(i.to_f64())
+        .Float(f) => if f == 0.0 { .Float(0.0) } else { k }
+        _ => k
+    }
+}
+
+/// Non-negative 32-bit integer array index if `k` represents one (`0 <= k < LJ_MAX_ASIZE`).
+fn jit_array_key(k: Value) -> Option<u64> {
+    match k {
+        .Int(i) if i >= 0 && i < 0x8000001 => .Some(i.to_u64())
+        .Float(f) => {
+            if f >= 0.0 && f < 134217729.0 {
+                let n = f.to_i64()
+                if n.to_f64() == f { return .Some(n.to_u64()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+fn Table.jit_find_num(t: Table, f: f64) -> u64 {
+    let nodes: [Node] = t.nodes
+    if nodes.len == 0 { return NOWHERE }
+    let i = jit_hash_num(f).to_u64() & (nodes.len - 1)
+    while i < nodes.len {
+        if nodes[i].key is .Float(x) && x == f { return i }
+        i = nodes[i].next.to_u64()
+    }
+    NOWHERE
+}
+
+@overflow(wrap) @inline(always)
+fn Table.jit_get_int(t: Table, k: i64) -> Value {
+    if k >= 0 && k.to_u64() < t.array.len() { return t.array[k.to_u64()] }
+    if t.nodes.is_empty() { return .Nil }
+    let at = t.jit_find_num(k.to_f64())
+    if at < t.nodes.len() { t.nodes[at].value } else { .Nil }
+}
+
+fn Table.jit_find(t: Table, s: Strings, k: Value) -> u64 {
+    if t.nodes.is_empty() { return NOWHERE }
+    match k {
+        .Str(id) => { if id < LONG { return t.find_name(id) } }
+        .Float(f) => { return t.jit_find_num(f) }
+        _ => {}
+    }
+    let i = jit_main_place(k, s, t.nodes.len())
+    while i < t.nodes.len() {
+        if s.same(t.nodes[i].key, k) { return i }
+        i = t.nodes[i].next.to_u64()
+    }
+    NOWHERE
+}
+
+@overflow(wrap)
+fn Table.jit_put(mut t: Table, s: Strings, raw_k: Value, v: Value) -> u64 {
+    let k = jit_normal_key(raw_k)
+    if jit_array_key(k) is .Some(at) && at < t.array.len() {
+        t.array[at] = v
+        return 0
+    }
+    let at = t.jit_find(s, k)
+    if at != NOWHERE { t.nodes[at].value = v; return 0 }
+    if v is .Nil { return 0 }
+    t.jit_insert(s, k, v)
+}
+
+@inline(never)
+fn Table.jit_insert(mut t: Table, s: Strings, k: Value, v: Value) -> u64 {
+    let n = t.nodes.len()
+    if n == 0 {
+        let grown = t.jit_rehash(s, k)
+        return grown + t.jit_put(s, k, v)
+    }
+    let at = jit_main_place(k, s, n)
+    let name = if k is .Str(id) && id < LONG { id } else { NONE }
+    if !(t.nodes[at].value is .Nil) {
+        let free: u64 = NOWHERE
+        while t.last_free > 0 {
+            t.last_free -= 1
+            if t.nodes[t.last_free.to_u64()].key is .Nil { free = t.last_free.to_u64(); break }
+        }
+        if free == NOWHERE {
+            let grown = t.jit_rehash(s, k)
+            return grown + t.jit_put(s, k, v)
+        }
+        let other = jit_main_place(t.nodes[at].key, s, n)
+        if other != at {
+            while t.nodes[other].next.to_u64() != at { other = t.nodes[other].next.to_u64() }
+            t.nodes[other].next = free.to_u32()
+            t.nodes[free] = t.nodes[at]
+            t.nodes[at] = Node { value: v, key: k, name, next: NONE }
+        } else {
+            t.nodes[free] = Node { value: v, key: k, name, next: t.nodes[at].next }
+            t.nodes[at].next = free.to_u32()
+        }
+        return 0
+    }
+    t.nodes[at] = Node { value: v, key: k, name, next: t.nodes[at].next }
+    0
+}
+
+fn lj_fls(x: u32) -> u64 { 31 - x.leading_zeros().to_u64() }
+
+/// Exact `rehashtab` from LuaJIT `lj_tab.c` (0-indexed array part, `asize = (2 << b) + 1`, `hsize2hbits`).
+fn Table.jit_rehash(mut t: Table, s: Strings, extra: Value) -> u64 {
+    let bins: [u32; 28] = [0; 28]
+    let na_arr: u64 = 0
+    if !t.array.is_empty() {
+        let i: u64 = 0
+        for b in 0u64..28 {
+            let top = 2u64 << b
+            if top >= t.array.len() {
+                top = t.array.len() - 1
+                if i > top { break }
+            }
+            let c: u32 = 0
+            while i <= top {
+                if !(t.array[i] is .Nil) { c += 1 }
+                i += 1
+            }
+            bins[b] += c
+            na_arr += c.to_u64()
+        }
+    }
+    let asize = na_arr
+    let total = 1 + asize
+    for n in t.nodes {
+        if !(n.value is .Nil) {
+            if jit_array_key(n.key) is .Some(k) {
+                let b: u64 = if k > 2 { lj_fls((k - 1).to_u32()) } else { 0 }
+                if b < 28 { bins[b] += 1; asize += 1 }
+            }
+            total += 1
+        }
+    }
+    if jit_array_key(extra) is .Some(k) {
+        let b: u64 = if k > 2 { lj_fls((k - 1).to_u32()) } else { 0 }
+        if b < 28 { bins[b] += 1; asize += 1 }
+    }
+    let nn = asize
+    let sum: u64 = 0
+    let kept: u64 = 0
+    let sz: u64 = 0
+    for b in 0u64..28 {
+        if 2 * nn <= (1u64 << b) || sum == nn { break }
+        if bins[b] > 0 {
+            sum += bins[b].to_u64()
+            if 2 * sum > (1u64 << b) {
+                sz = (2u64 << b) + 1
+                kept = sum
+            }
+        }
+    }
+    let nhash = total - kept
+    let hbits: u64 = if nhash == 0 { 0 } else if nhash == 1 { 1 } else { 1 + lj_fls((nhash - 1).to_u32()) }
+    t.jit_resize(s, sz, if hbits == 0 { 0 } else { 1u64 << hbits })
+}
+
+fn Table.jit_resize(mut t: Table, s: Strings, array: u64, hsize: u64) -> u64 {
+    let before = t.array.len()
+    if array > before {
+        t.array.reserve(array - before)
+        for _ in before..array { t.array.push(.Nil) }
+    }
+    let old = std.mem.take(mut t.nodes)
+    t.nodes = Vec.filled(hsize, NO_NODE)
+    t.last_free = hsize.to_u32()
+    if array < before {
+        let tail: Vec<Value> = t.array[array..].to_vec()
+        t.array = t.array[..array].to_vec()
+        for i in 0..tail.len() {
+            if !(tail[i] is .Nil) { let _ = t.jit_put(s, .Float((array + i).to_f64()), tail[i]) }
+        }
+    }
+    for i in 0..old.len() {
+        if !(old[i].value is .Nil) { let _ = t.jit_put(s, old[i].key, old[i].value) }
+    }
+    (if array > before { (array - before) * 16 } else { 0 }) + hsize * 40
+}
+
+/// LuaJIT's `lj_tab_len` (0-indexed array part: slots `1..asize-1`).
+@overflow(wrap)
+fn Table.jit_length(t: Table) -> i64 {
+    let j = if t.array.len() > 0 { t.array.len() - 1 } else { 0 }
+    if j > 0 && t.array[j] is .Nil {
+        let i: u64 = 0
+        while j - i > 1 {
+            let m = (i + j) / 2
+            if t.array[m] is .Nil { j = m } else { i = m }
+        }
+        return i.to_i64()
+    }
+    if t.nodes.is_empty() { return j.to_i64() }
+    let i = j.to_i64()
+    let k = i + 1
+    while !(t.jit_get_int(k) is .Nil) {
+        i = k
+        k *= 2
+        if k <= 0 {
+            let n: i64 = 1
+            while !(t.jit_get_int(n) is .Nil) { n += 1 }
+            return n - 1
+        }
+    }
+    while k - i > 1 {
+        let m = (i + k) / 2
+        if t.jit_get_int(m) is .Nil { k = m } else { i = m }
+    }
+    i
+}
+
+/// LuaJIT's `lj_tab_keyindex` (array indices `0..asize-1`, then hash nodes).
+fn Table.jit_place_after(t: Table, s: Strings, key: Value) -> Option<u64> {
+    if key is .Nil { return .Some(0) }
+    let k = jit_normal_key(key)
+    if jit_array_key(k) is .Some(i) && i < t.array.len() { return .Some(i + 1) }
+    let at = t.jit_find(s, k)
+    if at == NOWHERE { .None } else { .Some(t.array.len() + at + 1) }
+}
+
+/// Clears all entries of a table without deallocating (`table.clear`).
+pub fn State.clear_table(mut l: State, t: u32) {
+    let i = t.to_u64()
+    for j in 0..l.tables[i].array.len() { l.tables[i].array[j] = .Nil }
+    for j in 0..l.tables[i].nodes.len() { l.tables[i].nodes[j] = NO_NODE }
+    l.tables[i].last_free = l.tables[i].nodes.len().to_u32()
+    l.tables[i].absent = 0
+}
+
+/// Registers a preloaded module loader in `package.preload`.
+pub fn State.set_preload(mut l: State, name: str, loader: Value) {
+    if l.preload != 0 { l.set_name(l.preload, name, loader) }
+}
+
+/// Registers a loaded module value in `package.loaded` without adding it to `_G`.
+pub fn State.set_loaded(mut l: State, name: str, v: Value) {
+    l.set_name(l.loaded, name, v)
+}
+
+/// Sets a string field on a table.
+pub fn State.set_str_field(mut l: State, t: u32, name: str, value: [u8]) {
+    let v = l.text_value(value)
+    l.set_name(t, name, v)
+}
+
+/// Sets a key in the Lua registry (e.g. `LUA_NOENV`).
+pub fn State.set_registry(mut l: State, name: str, v: Value) {
+    l.set_name(l.registry, name, v)
+}
+
+/// Whether `v` is a LuaJIT 2.1 state's number value (helper for `luajitlibs`).
+pub fn State.is_jit_num(l: State, v: Value) -> bool { v is .Int(_) | .Float(_) }
+
+/// Allocates a table with LuaJIT `table.new(narr, nrec)` sizing.
+pub fn State.new_table_jit(mut l: State, narr: u64, nrec: u64) -> u32 {
+    let asize = if narr > 0 { narr + 1 } else { 0 }
+    let hbits: u64 = if nrec == 0 { 0 } else if nrec == 1 { 1 } else { 1 + lj_fls((nrec - 1).to_u32()) }
+    let hsize = if hbits == 0 { 0 } else { 1u64 << hbits }
+    let t = Table { array: [], nodes: [], mark: l.strings.live, jit: l.dialect == .Jit }
+    l.spent += 96
+    if asize > 0 || hsize > 0 {
+        l.spent += if t.jit { t.jit_resize(l.strings, asize, hsize) } else { t.resize(l.strings, narr, nrec) }
+    }
+    if l.free_tables.try_pop() is .Some(i) {
+        l.tables[i.to_u64()] = move t
+        return i
+    }
+    l.tables.push(move t)
+    (l.tables.len() - 1).to_u32()
+}

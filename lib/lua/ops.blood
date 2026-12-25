@@ -33,7 +33,8 @@ fn State.call_event(mut l: State, m: Value, x: Value, y: Value, z: Option<Value>
 @inline(never)
 fn State.index(mut l: State, object: Value, key: Value, to: u64) -> () needs { C } fails { Raise } {
     let o = object
-    for step in 0..CHAIN {
+    let limit = if l.dialect == .Jit { 100u64 } else { CHAIN }
+    for step in 0..limit {
         let m: Value = .Nil
         if o is .Table(t) {
             let v = l.raw_get(t, key)
@@ -46,20 +47,22 @@ fn State.index(mut l: State, object: Value, key: Value, to: u64) -> () needs { C
                 l.tables[meta.to_u64()].absent = l.tables[meta.to_u64()].absent | INDEX_KNOWN
             }
         } else {
+            if l.dialect == .Jit && l.cdata_index(o, key) is .Some(v) { l.stack[to] = v; return }
             m = l.metamethod(o, E_INDEX)
             if m is .Nil { l.index_error(o, step == 0)? }
         }
         if is_function(m) { l.call_event(m, o, key, .None, .Register, to.to_u32())?; return }
         o = m
     }
-    l.trouble("'__index' chain too long; possible loop")?
+    l.trouble(if l.dialect == .Jit { "loop in gettable" } else { "'__index' chain too long; possible loop" })?
 }
 
 /// `object[key] = v`.
 @inline(never)
 fn State.set_index(mut l: State, object: Value, key: Value, v: Value) -> () needs { C } fails { Raise } {
     let o = object
-    for step in 0..CHAIN {
+    let limit = if l.dialect == .Jit { 100u64 } else { CHAIN }
+    for step in 0..limit {
         let m: Value = .Nil
         if o is .Table(t) {
             let meta = l.tables[t.to_u64()].meta
@@ -72,7 +75,7 @@ fn State.set_index(mut l: State, object: Value, key: Value, v: Value) -> () need
         if is_function(m) { l.call_event(m, o, key, .Some(v), .Nothing, 0)?; return }
         o = m
     }
-    l.trouble("'__newindex' chain too long; possible loop")?
+    l.trouble(if l.dialect == .Jit { "loop in settable" } else { "'__newindex' chain too long; possible loop" })?
 }
 
 /// Sets a value in a table, without metamethods, if the key can be one.
@@ -95,6 +98,21 @@ fn State.compute(mut l: State, op: u32, x: Value, y: Value, to: u64) -> () needs
 
 /// Computes what needs no metamethod.
 fn State.try_compute(mut l: State, op: u32, x: Value, y: Value) -> Option<Value> needs { C } fails { Raise } {
+    if l.dialect == .Jit {
+        if l.is_cdata(x) || l.is_cdata(y) { return l.cdata_arith(op, x, y) }
+        let a = l.to_float(x) ?? return .None
+        let b = l.to_float(y) ?? return .None
+        return .Some(.Float(match op {
+            B_ADD => a + b
+            B_SUB => a - b
+            B_MUL => jit_mul(a, b)
+            B_MOD => jit_mod(a, b)
+            B_POW => float_pow(a, b)
+            B_DIV => a / b
+            A_UNM => jit_unm(a)
+            _ => return .None
+        }))
+    }
     let a = l.number_in(x)
     let b = l.number_in(y)
     if a is .Nil || b is .Nil { return .None }
@@ -113,7 +131,9 @@ fn State.try_compute(mut l: State, op: u32, x: Value, y: Value) -> Option<Value>
 fn State.number_in(l: State, v: Value) -> Value {
     match v {
         .Int(_) | .Float(_) => v
-        .Str(s) => parse_number(l.strings.get(s)) ?? .Nil
+        .Str(s) => if l.dialect == .Jit {
+            match parse_jit_number(l.strings.get(s), true) { .Some(f) => .Float(f), .None => .Nil }
+        } else { parse_number(l.strings.get(s)) ?? .Nil }
         _ => .Nil
     }
 }
@@ -122,10 +142,10 @@ fn State.number_in(l: State, v: Value) -> Value {
 @inline(never)
 fn State.measure(mut l: State, v: Value, to: u64) -> () needs { C } fails { Raise } {
     let m: Value = .Nil
-    if v is .Str(s) { l.stack[to] = .Int(l.strings.len(s).to_i64()); return }
+    if v is .Str(s) { l.stack[to] = l.int_value(l.strings.len(s).to_i64()); return }
     if v is .Table(t) {
         m = l.quick_event(l.tables[t.to_u64()].meta, E_LEN)
-        if m is .Nil { l.stack[to] = .Int(l.tables[t.to_u64()].length()); return }
+        if m is .Nil { l.stack[to] = l.int_value(l.tables[t.to_u64()].length()); return }
     } else {
         m = l.metamethod(v, E_LEN)
         if m is .Nil { l.type_error_of(v, "get length of")? }
@@ -148,6 +168,13 @@ fn State.branch(mut l: State, outcome: bool) {
 @inline(never)
 fn State.branch_equal(mut l: State, x: Value, y: Value) -> () needs { C } fails { Raise } {
     if l.strings.same(x, y) { l.branch(true); return }
+    if l.dialect == .Jit && (l.is_cdata(x) || l.is_cdata(y)) {
+        if l.cdata_equal(x, y) is .Some(b) { l.branch(b); return }
+        let m = l.metamethod(x, E_EQ)
+        if m is .Nil { m = l.metamethod(y, E_EQ) }
+        if m is .Nil { l.branch(false) } else { l.call_event(m, x, y, .None, .Test, 0)? }
+        return
+    }
     let m = l.equal_event(x, y)
     if m is .Nil { l.branch(false) } else { l.call_event(m, x, y, .None, .Test, 0)? }
 }
@@ -169,6 +196,7 @@ fn State.compare(l: State, x: Value, y: Value, or_equal: bool) -> Option<bool> {
         let o = std.bytes.cmp(l.strings.get(a), l.strings.get(b))
         return .Some(if or_equal { o != .Greater } else { o == .Less })
     }
+    if l.dialect == .Jit && (l.is_cdata(x) || l.is_cdata(y)) { return l.cdata_compare(x, y, or_equal) }
     .None
 }
 
@@ -196,7 +224,7 @@ fn State.push_text(l: State, mut out: Vec<u8>, v: Value) {
     match v {
         .Str(s) => { out.push_bytes(l.strings.get(s)) }
         .Int(i) => { push_int(mut out, i) }
-        .Float(f) => { push_float(mut out, f) }
+        .Float(f) => { if l.dialect == .Jit { push_jit_float(mut out, f) } else { push_float(mut out, f) } }
         _ => {}
     }
 }
@@ -237,6 +265,19 @@ fn State.prepare_for(mut l: State, at: u64, pc: u32) -> () fails { Raise } {
     let from = l.stack[at]
     let to = l.stack[at + 1]
     let by = l.stack[at + 2]
+    if l.dialect == .Jit {
+        let a = l.to_float(from)
+        if a is .None { l.trouble("'for' initial value must be a number")? }
+        let b = l.to_float(to)
+        if b is .None { l.trouble("'for' limit must be a number")? }
+        let c = l.to_float(by)
+        if c is .None { l.trouble("'for' step must be a number")? }
+        l.stack[at + 1] = .Float(b ?? 0.0)
+        l.stack[at + 2] = .Float(c ?? 0.0)
+        l.stack[at] = .Float((a ?? 0.0) - (c ?? 0.0))
+        l.frames[frame].pc = next
+        return
+    }
     if from is .Int(x) && by is .Int(step) && l.to_float(to) is .Some(f) {
         // an integer loop: the limit is cut to an integer
         let limit: i64 = 0
@@ -278,6 +319,15 @@ fn floor_int(f: f64) -> Option<i64> {
 fn State.set_list(mut l: State, at: u64, n: u64, from: u64) {
     let .Table(t) = l.stack[at] else { return }
     let i = t.to_u64()
+    if l.tables[i].jit {
+        let need = from + n + 1
+        if need > l.tables[i].array.len() {
+            let hash = l.tables[i].nodes.len()
+            l.spent += l.tables[i].jit_resize(l.strings, need, hash)
+        }
+        for j in 0..n { l.tables[i].array[from + 1 + j] = l.stack[at + 1 + j] }
+        return
+    }
     if from + n > l.tables[i].array.len() {
         let hash = l.tables[i].nodes.len()
         l.spent += l.tables[i].resize(l.strings, from + n, hash)
@@ -290,11 +340,15 @@ fn State.set_list(mut l: State, at: u64, n: u64, from: u64) {
 fn State.make_closure(mut l: State, id: u32, base: u64, a: u64, around: u32) {
     let p = id.to_u64()
     let count = l.protos[p].upvals.len()
+    let env = if l.dialect == .Jit && !l.frames.is_empty() {
+        let cur = l.frames[l.frames.len() - 1].closure
+        if cur != NONE { l.closures[cur.to_u64()].env } else { l.globals }
+    } else { NONE }
     // always a new variable or value, which may be shared with the function itself
     l.stack[base + a] = .Nil
     // the same closure again, if all it shares is the same
     let last = l.protos[p].last_closure
-    if last != NONE {
+    if last != NONE && l.closures[last.to_u64()].env == env {
         let same: bool = true
         let links = l.closures[last.to_u64()].links.to_u64()
         for i in 0..count {
@@ -306,7 +360,7 @@ fn State.make_closure(mut l: State, id: u32, base: u64, a: u64, around: u32) {
     }
     let c = l.add_closure(Closure {
         proto: id, count: count.to_u32(), entry: l.protos[p].ready.entry, constants: l.protos[p].ready.constants, size: l.protos[p].ready.size,
-        params: l.protos[p].params.to_u8(), vararg: l.protos[p].vararg
+        params: l.protos[p].params.to_u8(), vararg: l.protos[p].vararg, env
     })
     l.stack[base + a] = .Func(c)
     let links = l.closures[c.to_u64()].links.to_u64()

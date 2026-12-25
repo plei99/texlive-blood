@@ -1,0 +1,602 @@
+/// C declaration and type-name parser for `ffi.cdef` and `ffi.typeof`.
+namespace luajitlibs
+
+struct CParser {
+    src: Vec<u8>
+    at: u64 = 0
+    /// Optional `$` parameter substitutions (ctype IDs or integer sizes).
+    param_tids: Vec<u32> = []
+    param_ints: Vec<i64> = []
+    param_idx: u64 = 0
+    err: str = ""
+}
+
+fn is_c_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+fn is_c_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+fn is_c_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_c_alnum(c: u8) -> bool { is_c_alpha(c) || is_c_digit(c) }
+
+fn CParser.skip_ws(mut p: CParser, mut ffi: FfiState) {
+    loop {
+        while p.at < p.src.len() && is_c_space(p.src[p.at]) { p.at += 1 }
+        if p.at + 1 < p.src.len() && p.src[p.at] == '/' && p.src[p.at + 1] == '/' {
+            p.at += 2
+            while p.at < p.src.len() && p.src[p.at] != '\n' { p.at += 1 }
+            continue
+        }
+        if p.at + 1 < p.src.len() && p.src[p.at] == '/' && p.src[p.at + 1] == '*' {
+            p.at += 2
+            while p.at + 1 < p.src.len() && !(p.src[p.at] == '*' && p.src[p.at + 1] == '/') { p.at += 1 }
+            if p.at + 1 < p.src.len() { p.at += 2 }
+            continue
+        }
+        if p.at < p.src.len() && p.src[p.at] == '#' {
+            p.parse_pragma(mut ffi)
+            continue
+        }
+        break
+    }
+}
+
+fn CParser.parse_pragma(mut p: CParser, mut ffi: FfiState) {
+    let start = p.at
+    while p.at < p.src.len() && p.src[p.at] != '\n' { p.at += 1 }
+    let line = std.text.from_utf8_lossy(p.src[start..p.at].to_vec())
+    // Handle `#pragma pack(...)`
+    let idx: u64 = 0
+    while idx < line.len() && (line.byte(idx) == '#' || line.byte(idx) == ' ' || line.byte(idx) == '\t') { idx += 1 }
+    let rest = line[idx..]
+    if !rest.starts_with("pragma") { return }
+    let lp = std.bytes.find_byte(rest, 0, rest.len(), '(')
+    let rp = std.bytes.find_byte(rest, lp, rest.len(), ')')
+    if lp >= rest.len() || rp >= rest.len() { return }
+    let inner = rest[lp + 1..rp]
+    if inner.starts_with("push") {
+        ffi.pack_stack.push(ffi.pack_align)
+        let comma = std.bytes.find_byte(inner, 0, inner.len(), ',')
+        if comma < inner.len() {
+            let num_s = inner[comma + 1..]
+            let n = parse_simple_uint(num_s)
+            if n > 0 { ffi.pack_align = n }
+        }
+    } else if inner.starts_with("pop") {
+        ffi.pack_align = ffi.pack_stack.try_pop() ?? 0
+    } else {
+        ffi.pack_align = parse_simple_uint(inner)
+    }
+}
+
+fn parse_simple_uint(s: str) -> u64 {
+    let n: u64 = 0
+    let seen = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_c_digit(c) { n = n * 10 + (c - '0').to_u64(); seen = true }
+        else if seen { break }
+    }
+    n
+}
+
+fn CParser.peek(mut p: CParser, mut ffi: FfiState) -> u8 {
+    p.skip_ws(mut ffi)
+    if p.at < p.src.len() { p.src[p.at] } else { 0 }
+}
+
+fn CParser.eat(mut p: CParser, mut ffi: FfiState, ch: u8) -> bool {
+    p.skip_ws(mut ffi)
+    if p.at < p.src.len() && p.src[p.at] == ch { p.at += 1; return true }
+    false
+}
+
+fn CParser.read_ident(mut p: CParser, mut ffi: FfiState) -> str {
+    p.skip_ws(mut ffi)
+    let start = p.at
+    if start >= p.src.len() || !is_c_alpha(p.src[start]) { return "" }
+    while p.at < p.src.len() && is_c_alnum(p.src[p.at]) { p.at += 1 }
+    std.text.from_utf8_lossy(p.src[start..p.at].to_vec())
+}
+
+fn CParser.peek_ident(mut p: CParser, mut ffi: FfiState) -> str {
+    let saved = p.at
+    let s = p.read_ident(mut ffi)
+    p.at = saved
+    s
+}
+
+/// Reads an `asm("...")` redirection string if present; returns `Some(sym)`.
+fn CParser.read_asm_redir(mut p: CParser, mut ffi: FfiState) -> Option<str> {
+    let id = p.peek_ident(mut ffi)
+    if id != "asm" && id != "__asm" && id != "__asm__" { return .None }
+    let _ = p.read_ident(mut ffi)
+    if !p.eat(mut ffi, '(') { return .None }
+    let out: Vec<u8> = []
+    loop {
+        p.skip_ws(mut ffi)
+        if p.peek(mut ffi) == '"' {
+            p.at += 1
+            while p.at < p.src.len() && p.src[p.at] != '"' {
+                if p.src[p.at] == '\\' && p.at + 1 < p.src.len() { p.at += 1 }
+                out.push(p.src[p.at])
+                p.at += 1
+            }
+            if p.at < p.src.len() && p.src[p.at] == '"' { p.at += 1 }
+            continue
+        }
+        break
+    }
+    let _ = p.eat(mut ffi, ')')
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Skips `__attribute__((...))` or `__declspec(...)` or `asm(...)`.
+fn CParser.skip_attr(mut p: CParser, mut ffi: FfiState) -> bool {
+    let packed = false
+    loop {
+        let id = p.peek_ident(mut ffi)
+        if id == "__attribute__" || id == "__attribute" || id == "__declspec" || id == "__asm__" || id == "__asm" || id == "asm" {
+            let _ = p.read_ident(mut ffi)
+            if p.eat(mut ffi, '(') {
+                let depth: u64 = 1
+                let start = p.at
+                while p.at < p.src.len() && depth > 0 {
+                    if p.src[p.at] == '(' { depth += 1 }
+                    else if p.src[p.at] == ')' { depth -= 1 }
+                    p.at += 1
+                }
+                let txt = std.text.from_utf8_lossy(p.src[start..p.at].to_vec())
+                if txt.contains("packed") { packed = true }
+            }
+            continue
+        }
+        if id == "__extension__" { let _ = p.read_ident(mut ffi); continue }
+        break
+    }
+    packed
+}
+
+/// Parses an integer constant expression (for array lengths and enum values).
+@overflow(wrap)
+fn CParser.parse_const_expr(mut p: CParser, mut ffi: FfiState) -> i64 { p.parse_bit_or(mut ffi) }
+
+@overflow(wrap)
+fn CParser.parse_bit_or(mut p: CParser, mut ffi: FfiState) -> i64 {
+    let v = p.parse_bit_xor(mut ffi)
+    while p.peek(mut ffi) == '|' && !(p.at + 1 < p.src.len() && p.src[p.at + 1] == '|') {
+        p.at += 1
+        v = v | p.parse_bit_xor(mut ffi)
+    }
+    v
+}
+
+@overflow(wrap)
+fn CParser.parse_bit_xor(mut p: CParser, mut ffi: FfiState) -> i64 {
+    let v = p.parse_bit_and(mut ffi)
+    while p.eat(mut ffi, '^') { v = v ^ p.parse_bit_and(mut ffi) }
+    v
+}
+
+@overflow(wrap)
+fn CParser.parse_bit_and(mut p: CParser, mut ffi: FfiState) -> i64 {
+    let v = p.parse_shift(mut ffi)
+    while p.peek(mut ffi) == '&' && !(p.at + 1 < p.src.len() && p.src[p.at + 1] == '&') {
+        p.at += 1
+        v = v & p.parse_shift(mut ffi)
+    }
+    v
+}
+
+@overflow(wrap)
+fn CParser.parse_shift(mut p: CParser, mut ffi: FfiState) -> i64 {
+    let v = p.parse_add(mut ffi)
+    loop {
+        p.skip_ws(mut ffi)
+        if p.at + 1 < p.src.len() && p.src[p.at] == '<' && p.src[p.at + 1] == '<' {
+            p.at += 2
+            v = v << p.parse_add(mut ffi)
+        } else if p.at + 1 < p.src.len() && p.src[p.at] == '>' && p.src[p.at + 1] == '>' {
+            p.at += 2
+            v = v >> p.parse_add(mut ffi)
+        } else { break }
+    }
+    v
+}
+
+@overflow(wrap)
+fn CParser.parse_add(mut p: CParser, mut ffi: FfiState) -> i64 {
+    let v = p.parse_mul(mut ffi)
+    loop {
+        if p.eat(mut ffi, '+') { v = v + p.parse_mul(mut ffi) }
+        else if p.eat(mut ffi, '-') { v = v - p.parse_mul(mut ffi) }
+        else { break }
+    }
+    v
+}
+
+@overflow(wrap)
+fn CParser.parse_mul(mut p: CParser, mut ffi: FfiState) -> i64 {
+    let v = p.parse_unary(mut ffi)
+    loop {
+        if p.eat(mut ffi, '*') { v = v * p.parse_unary(mut ffi) }
+        else if p.eat(mut ffi, '/') {
+            let d = p.parse_unary(mut ffi)
+            v = if d == 0 { 0 } else { v / d }
+        } else if p.eat(mut ffi, '%') {
+            let d = p.parse_unary(mut ffi)
+            v = if d == 0 { 0 } else { v % d }
+        } else { break }
+    }
+    v
+}
+
+@overflow(wrap)
+fn CParser.parse_unary(mut p: CParser, mut ffi: FfiState) -> i64 {
+    if p.eat(mut ffi, '-') { return 0 - p.parse_unary(mut ffi) }
+    if p.eat(mut ffi, '+') { return p.parse_unary(mut ffi) }
+    if p.eat(mut ffi, '~') { return ~p.parse_unary(mut ffi) }
+    if p.eat(mut ffi, '!') { return if p.parse_unary(mut ffi) == 0 { 1 } else { 0 } }
+    if p.eat(mut ffi, '(') {
+        let v = p.parse_const_expr(mut ffi)
+        let _ = p.eat(mut ffi, ')')
+        return v
+    }
+    let ch = p.peek(mut ffi)
+    if ch == '$' {
+        p.at += 1
+        if p.param_idx < p.param_ints.len() {
+            let v = p.param_ints[p.param_idx]
+            p.param_idx += 1
+            return v
+        }
+        return 0
+    }
+    if ch == '\'' {
+        p.at += 1
+        let c: i64 = 0
+        if p.at < p.src.len() {
+            if p.src[p.at] == '\\' && p.at + 1 < p.src.len() {
+                p.at += 1
+                c = match p.src[p.at] { 'n' => 10, 'r' => 13, 't' => 9, '0' => 0, x => x.to_i64() }
+                p.at += 1
+            } else { c = p.src[p.at].to_i64(); p.at += 1 }
+        }
+        if p.at < p.src.len() && p.src[p.at] == '\'' { p.at += 1 }
+        return c
+    }
+    if is_c_digit(ch) {
+        let base: u64 = 10
+        if ch == '0' && p.at + 1 < p.src.len() {
+            let n = p.src[p.at + 1] | 32
+            if n == 'x' { base = 16; p.at += 2 }
+            else if n == 'b' { base = 2; p.at += 2 }
+            else if is_c_digit(p.src[p.at + 1]) { base = 8; p.at += 1 }
+        }
+        let val: u64 = 0
+        while p.at < p.src.len() {
+            let c = p.src[p.at]
+            let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+                else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u64() + 10 }
+                else { 99 }
+            if d >= base { break }
+            val = val * base + d
+            p.at += 1
+        }
+        while p.at < p.src.len() && ((p.src[p.at] | 32) == 'u' || (p.src[p.at] | 32) == 'l') { p.at += 1 }
+        return val.to_i64()
+    }
+    let id = p.read_ident(mut ffi)
+    if id == "sizeof" {
+        let _ = p.eat(mut ffi, '(')
+        let tid = p.parse_type_name(mut ffi)
+        let _ = p.eat(mut ffi, ')')
+        return ffi.types[tid.to_u64()].size.to_i64()
+    }
+    ffi.find_const(id) ?? 0
+}
+
+/// Parses base type specifiers (`const unsigned long long`, `struct Foo { ... }`, `enum { ... }`, typedef name, `$`).
+/// Returns `(base_tid, is_typedef, is_const, is_static)`.
+fn CParser.parse_specifiers(mut p: CParser, mut ffi: FfiState) -> (u32, bool, bool, bool) {
+    let is_typedef = false
+    let is_const = false
+    let is_static = false
+    let is_unsigned = false
+    let is_signed = false
+    let is_short = false
+    let longs: u32 = 0
+    let is_complex = false
+    let base: Option<u32> = .None
+    let packed = false
+
+    loop {
+        if p.skip_attr(mut ffi) { packed = true }
+        if p.peek(mut ffi) == '$' && base is .None {
+            p.at += 1
+            if p.param_idx < p.param_tids.len() {
+                base = .Some(p.param_tids[p.param_idx])
+                p.param_idx += 1
+            } else { base = .Some(CT_VOID) }
+            continue
+        }
+        let id = p.peek_ident(mut ffi)
+        if id.is_empty() { break }
+        if id == "typedef" { let _ = p.read_ident(mut ffi); is_typedef = true; continue }
+        if id == "extern" || id == "inline" || id == "__inline" || id == "__inline__" || id == "register" || id == "auto" { let _ = p.read_ident(mut ffi); continue }
+        if id == "static" { let _ = p.read_ident(mut ffi); is_static = true; continue }
+        if id == "const" || id == "__const" || id == "__const__" { let _ = p.read_ident(mut ffi); is_const = true; continue }
+        if id == "volatile" || id == "__volatile__" || id == "restrict" || id == "__restrict" || id == "__restrict__" { let _ = p.read_ident(mut ffi); continue }
+        if id == "unsigned" { let _ = p.read_ident(mut ffi); is_unsigned = true; continue }
+        if id == "signed" || id == "__signed" || id == "__signed__" { let _ = p.read_ident(mut ffi); is_signed = true; continue }
+        if id == "short" { let _ = p.read_ident(mut ffi); is_short = true; continue }
+        if id == "long" { let _ = p.read_ident(mut ffi); longs += 1; continue }
+        if id == "complex" || id == "_Complex" || id == "__complex__" { let _ = p.read_ident(mut ffi); is_complex = true; continue }
+        if id == "void" { let _ = p.read_ident(mut ffi); base = .Some(CT_VOID); continue }
+        if id == "bool" || id == "_Bool" { let _ = p.read_ident(mut ffi); base = .Some(CT_BOOL); continue }
+        if id == "char" { let _ = p.read_ident(mut ffi); base = .Some(CT_I8); continue }
+        if id == "int" { let _ = p.read_ident(mut ffi); if base is .None { base = .Some(CT_I32) }; continue }
+        if id == "float" { let _ = p.read_ident(mut ffi); base = .Some(CT_F32); continue }
+        if id == "double" { let _ = p.read_ident(mut ffi); base = .Some(CT_F64); continue }
+        if id == "struct" || id == "union" {
+            let _ = p.read_ident(mut ffi)
+            if p.skip_attr(mut ffi) { packed = true }
+            base = .Some(p.parse_record(mut ffi, id == "union", packed))
+            continue
+        }
+        if id == "enum" {
+            let _ = p.read_ident(mut ffi)
+            base = .Some(p.parse_enum(mut ffi))
+            continue
+        }
+        if base is .None && !is_unsigned && !is_signed && !is_short && longs == 0 && !is_complex {
+            if ffi.find_typedef(id) is .Some(tid) {
+                let _ = p.read_ident(mut ffi)
+                base = .Some(tid)
+                continue
+            }
+        }
+        break
+    }
+
+    let tid: u32 = if is_complex {
+        if base is .Some(b) && b == CT_F32 { CT_CF32 } else { CT_CF64 }
+    } else if base is .Some(b) {
+        if b == CT_I8 { if is_unsigned { CT_U8 } else { CT_I8 } }
+        else if b == CT_I32 {
+            if is_short { if is_unsigned { CT_U16 } else { CT_I16 } }
+            else if longs >= 1 { if is_unsigned { CT_U64 } else { CT_I64 } }
+            else { if is_unsigned { CT_U32 } else { CT_I32 } }
+        } else { b }
+    } else if is_short {
+        if is_unsigned { CT_U16 } else { CT_I16 }
+    } else if longs >= 1 {
+        if is_unsigned { CT_U64 } else { CT_I64 }
+    } else if is_unsigned { CT_U32 }
+    else { CT_I32 }
+    (tid, is_typedef, is_const, is_static)
+}
+
+fn CParser.parse_record(mut p: CParser, mut ffi: FfiState, is_union: bool, packed_in: bool) -> u32 {
+    let packed = packed_in
+    let tag = p.read_ident(mut ffi)
+    let key = if tag.is_empty() { "" } else if is_union { "union $tag" } else { "struct $tag" }
+    let tid: u32 = 0xFFFFFFFF
+    if !key.is_empty() {
+        if ffi.find_tag(key) is .Some(existing) { tid = existing }
+    }
+    if tid == 0xFFFFFFFF {
+        tid = ffi.types.len().to_u32()
+        ffi.types.push(CType { kind: if is_union { .Union } else { .Struct }, name: tag.clone(), complete: false })
+        if !key.is_empty() { ffi.tags.push((key, tid)) }
+    }
+    if !p.eat(mut ffi, '{') { return tid }
+    ffi.types[tid.to_u64()].fields.clear()
+    loop {
+        if p.eat(mut ffi, '}') { break }
+        if p.peek(mut ffi) == 0 { p.err = "unexpected EOF in struct/union"; break }
+        if p.eat(mut ffi, ';') { continue }
+        let (btid, _, fconst, _) = p.parse_specifiers(mut ffi)
+        // Anonymous nested struct/union member
+        if p.eat(mut ffi, ';') {
+            ffi.types[tid.to_u64()].fields.push(CField { name: "", tid: btid })
+            continue
+        }
+        loop {
+            let (ftid, fname) = p.parse_declarator(mut ffi, btid, fconst)
+            let bsz: u8 = 0
+            if p.eat(mut ffi, ':') { bsz = p.parse_const_expr(mut ffi).to_u8() }
+            if p.skip_attr(mut ffi) { packed = true }
+            ffi.types[tid.to_u64()].fields.push(CField { name: fname, tid: ftid, bit_size: bsz })
+            if !p.eat(mut ffi, ',') { break }
+        }
+        let _ = p.eat(mut ffi, ';')
+    }
+    if p.skip_attr(mut ffi) { packed = true }
+    ffi.layout_record(tid, packed)
+    tid
+}
+
+fn CParser.parse_enum(mut p: CParser, mut ffi: FfiState) -> u32 {
+    let tag = p.read_ident(mut ffi)
+    let key = if tag.is_empty() { "" } else { "enum $tag" }
+    let tid: u32 = 0xFFFFFFFF
+    if !key.is_empty() {
+        if ffi.find_tag(key) is .Some(existing) { tid = existing }
+    }
+    if tid == 0xFFFFFFFF {
+        tid = ffi.types.len().to_u32()
+        ffi.types.push(CType { kind: .Enum, size: 4, align: 4, elem: CT_I32, name: tag.clone() })
+        if !key.is_empty() { ffi.tags.push((key, tid)) }
+    }
+    if !p.eat(mut ffi, '{') { return tid }
+    let next_val: i64 = 0
+    let has_neg = false
+    loop {
+        if p.eat(mut ffi, '}') { break }
+        if p.peek(mut ffi) == 0 { break }
+        let name = p.read_ident(mut ffi)
+        if name.is_empty() { break }
+        if p.eat(mut ffi, '=') { next_val = p.parse_const_expr(mut ffi) }
+        if next_val < 0 { has_neg = true }
+        ffi.set_const(name, next_val)
+        next_val += 1
+        if !p.eat(mut ffi, ',') { let _ = p.eat(mut ffi, '}'); break }
+    }
+    ffi.types[tid.to_u64()].elem = if has_neg { CT_I32 } else { CT_U32 }
+    tid
+}
+
+/// Declarator wrapper applied inside-out after suffixes are parsed.
+enum DeclStep {
+    Ptr(bool)
+    Arr(u64, bool)
+    Fn(Vec<CField>, bool)
+}
+
+fn CParser.parse_decl_steps(mut p: CParser, mut ffi: FfiState, mut steps: Vec<DeclStep>) -> str {
+    let ptrs: Vec<bool> = []
+    while p.eat(mut ffi, '*') {
+        let ptr_const = false
+        loop {
+            let id = p.peek_ident(mut ffi)
+            if id == "const" || id == "__const" { let _ = p.read_ident(mut ffi); ptr_const = true; continue }
+            if id == "volatile" || id == "restrict" || id == "__restrict" { let _ = p.read_ident(mut ffi); continue }
+            let _ = p.skip_attr(mut ffi)
+            break
+        }
+        ptrs.push(ptr_const)
+    }
+    let inner_steps: Vec<DeclStep> = []
+    let name: str = ""
+    if p.peek(mut ffi) == '(' {
+        let saved = p.at
+        p.at += 1
+        let inner_ch = p.peek(mut ffi)
+        // Check if parenthesized declarator `(*...)` or `(name)` vs function parameter list `(void)`/`(int a)`.
+        let is_paren_decl = inner_ch == '*' || inner_ch == '(' || inner_ch == '['
+        if is_paren_decl {
+            name = p.parse_decl_steps(mut ffi, mut inner_steps)
+            let _ = p.eat(mut ffi, ')')
+        } else {
+            p.at = saved
+        }
+    } else {
+        name = p.read_ident(mut ffi)
+    }
+    // Suffixes: `[N]`, `[?]`, `[]`, or `(params...)`
+    let suffixes: Vec<DeclStep> = []
+    loop {
+        if p.eat(mut ffi, '[') {
+            if p.eat(mut ffi, '?') {
+                let _ = p.eat(mut ffi, ']')
+                suffixes.push(.Arr(0, true))
+            } else if p.eat(mut ffi, ']') {
+                suffixes.push(.Arr(0, true))
+            } else {
+                let n = p.parse_const_expr(mut ffi)
+                let _ = p.eat(mut ffi, ']')
+                suffixes.push(.Arr(if n > 0 { n.to_u64() } else { 0 }, false))
+            }
+            continue
+        }
+        if p.eat(mut ffi, '(') {
+            let params: Vec<CField> = []
+            let vararg = false
+            if !p.eat(mut ffi, ')') {
+                loop {
+                    if p.peek(mut ffi) == '.' {
+                        while p.peek(mut ffi) == '.' { p.at += 1 }
+                        vararg = true
+                        let _ = p.eat(mut ffi, ')')
+                        break
+                    }
+                    let (pt, _, pc, _) = p.parse_specifiers(mut ffi)
+                    let (pfull, pname) = p.parse_declarator(mut ffi, pt, pc)
+                    if !(pfull == CT_VOID && pname.is_empty() && params.is_empty() && p.peek(mut ffi) == ')') {
+                        params.push(CField { name: pname, tid: pfull })
+                    }
+                    if p.eat(mut ffi, ',') { continue }
+                    let _ = p.eat(mut ffi, ')')
+                    break
+                }
+            }
+            suffixes.push(.Fn(move params, vararg))
+            continue
+        }
+        break
+    }
+    // Order: inner steps come first (closest to identifier), then suffixes left-to-right, then ptrs right-to-left.
+    for st in inner_steps {
+        match st {
+            .Ptr(c) => steps.push(.Ptr(c))
+            .Arr(n, v) => steps.push(.Arr(n, v))
+            .Fn(ps, va) => steps.push(.Fn(ps.clone(), va))
+        }
+    }
+    for st in suffixes {
+        match st {
+            .Ptr(c) => steps.push(.Ptr(c))
+            .Arr(n, v) => steps.push(.Arr(n, v))
+            .Fn(ps, va) => steps.push(.Fn(ps.clone(), va))
+        }
+    }
+    let pi = ptrs.len()
+    while pi > 0 {
+        pi -= 1
+        steps.push(.Ptr(ptrs[pi]))
+    }
+    name
+}
+
+/// Parses a C declarator (`*name[10]`, `int (*(*[1][2])[3][4])[5][6]`, etc.) given `base_tid`.
+fn CParser.parse_declarator(mut p: CParser, mut ffi: FfiState, base_tid: u32, _base_const: bool) -> (u32, str) {
+    let steps: Vec<DeclStep> = []
+    let name = p.parse_decl_steps(mut ffi, mut steps)
+    let tid = base_tid
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        match steps[i] {
+            .Ptr(is_c) => { tid = ffi.ptr_of(tid, is_c) }
+            .Arr(nelem, is_vla) => { tid = ffi.array_of(tid, nelem, is_vla) }
+            .Fn(params, vararg) => {
+                let fid = ffi.types.len().to_u32()
+                ffi.types.push(CType { kind: .Func, size: 8, align: 8, elem: tid, fields: params.clone(), vararg })
+                tid = fid
+            }
+        }
+    }
+    (tid, name)
+}
+
+/// Parses a single C type name (used by `ffi.typeof`, `ffi.new`, `ffi.cast`, `ffi.sizeof`).
+fn CParser.parse_type_name(mut p: CParser, mut ffi: FfiState) -> u32 {
+    let (btid, _, is_c, _) = p.parse_specifiers(mut ffi)
+    let (tid, _) = p.parse_declarator(mut ffi, btid, is_c)
+    tid
+}
+
+/// Parses a sequence of C declarations (`ffi.cdef`).
+fn CParser.parse_cdef(mut p: CParser, mut ffi: FfiState) {
+    loop {
+        if p.peek(mut ffi) == 0 { break }
+        if p.eat(mut ffi, ';') { continue }
+        let (btid, is_typedef, is_const, is_static) = p.parse_specifiers(mut ffi)
+        if p.eat(mut ffi, ';') { continue }
+        loop {
+            let (tid, name) = p.parse_declarator(mut ffi, btid, is_const)
+            let asm_name = p.read_asm_redir(mut ffi)
+            let _ = p.skip_attr(mut ffi)
+            if asm_name is .None { asm_name = p.read_asm_redir(mut ffi) }
+            if p.eat(mut ffi, '=') {
+                let val = p.parse_const_expr(mut ffi)
+                if !name.is_empty() && (is_static || is_const) { ffi.set_const(name.clone(), val) }
+            }
+            if !name.is_empty() {
+                if asm_name is .Some(target) { ffi.set_redir(name.clone(), target) }
+                if is_typedef { ffi.set_typedef(name, tid) }
+                else { ffi.set_decl(name, tid) }
+            }
+            if !p.eat(mut ffi, ',') { break }
+        }
+        let _ = p.eat(mut ffi, ';')
+    }
+}
