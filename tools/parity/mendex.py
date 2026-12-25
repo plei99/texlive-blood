@@ -147,3 +147,29 @@ def cases():
     # Larger input to test hash dedup + sorting parity
     big = ''.join('\\indexentry{word%04d!sub%d}{%d}\n' % ((i * 73) % 500, i % 4, (i % 40) + 1) for i in range(1500))
     yield 'big-1500', {'big.idx': big}, ['--no-guess-input-enc', 'big.idx'], {}
+
+    # Damaged-input parity cases
+    yield 'no-trailing-nl-sty-dic', {
+        'a.idx': '\\indexentry{alpha}{1}\n',
+        's.ist': b'line_max 299',
+        'd.dic': b'\xe6\xbc\xa2 \xe3\x81\x8b\xe3\x82\x93',
+    }, ['--guess-input-enc', '-s', 's.ist', '-d', 'd.dic', 'a.idx'], {}
+    yield 'dup-incomplete-arg2-lnum', {
+        'a.idx': '\\indexentry{alpha}{1}\n\\indexentry{alpha}{2\n',
+    }, ['a.idx'], {}
+    yield 'euc-non-lead-high-byte', {
+        'a.idx': b'\\indexentry{\xe3\x81\x82\xe3\x81\x84}{1}\n\\indexentry{ok}{2}\n',
+    }, ['-E', '-I', 'euc', 'a.idx'], {}
+    yield 'broken-utf8-putc2-and-kana', {
+        'a.idx': b'\\indexentry{\xe3\x81\x82\xe3\x8b\xe3\x82\x93\xe3\x81\x98}{1}\n\\indexentry{\xe3\x82\xa2\xe3\x82\xe3\xa4\xe3\x82\xa6}{2}\n',
+    }, ['a.idx'], {}
+    yield 'sty-leading-space-unknown-and-nul', {
+        'a.idx': '\\indexentry{alpha}{1}\n',
+        's.ist': b' 1\nlet\x00head_prefix "X"\n',
+    }, ['-s', 's.ist', 'a.idx'], {}
+    yield 'sublevel-sortkey-warn', {
+        'a.idx': (
+            '\\indexentry{M!a@X!p@P}{1}\n'
+            '\\indexentry{M!b@X!q@Q}{2}\n'
+        ),
+    }, ['a.idx'], {}
