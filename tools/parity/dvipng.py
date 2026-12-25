@@ -114,8 +114,7 @@ for name in ('__main__', 'run'):
 
 
 def mask(b):
-    b = re.sub(rb'/[^ ]*/build/parity/dvipng/(ref|new)/', b'', b)
-    return re.sub(rb'  (?:COMPILED WITH FREETYPE|USING LIBFT) [^\n]*\n', b'', b)
+    return re.sub(rb'/[^ ]*/build/parity/dvipng/(ref|new|sg)/', b'', b)
 
 
 def png(wide, high, kind, bits=8, palette=b'', clear=b'', seed=1, extra=b'', filters=5, lace=0):
