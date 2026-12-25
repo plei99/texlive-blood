@@ -77,6 +77,25 @@ These differ:
 | An accented letter set from a font of size 0 | Never ends. |
 | Damaged PDF pictures | Are read by another library, so some files are refused by one and not by the other. |
 
+## Aleph (`aleph`, `lamed`)
+
+There is no release binary; the reference is a native build. `tools/refbuild/aleph-fixed.sh` builds it without the undefined
+behaviour below, and only then do random documents agree. `lamed` stops at the same place in LaTeX 2026 as the original, which has no `\pdfstrcmp`.
+
+| Input | What the original does |
+|---|---|
+| Changes of direction in a paragraph | At line ends uses a direction as the address of a table. The end of a direction that has no beginning writes over the first bytes of the box or frees node 0. |
+| `\insert` with a class above 255 | Never ends. |
+| `\parfillskip` with `filll` and `\lastlinefit` | Writes behind the end of an array. |
+| A direction where a number or glue is expected | Reads other memory; here it is 0. |
+| `\charwd` and the like of characters that the font lacks, one-character strings in comparisons, `\lastnodetype` | Read outside of their tables. |
+| Error messages after `^^^^abcd`; `\errhelp`; `\showgroups` | Print old bytes, `CLOBBERED`, or an address in memory. |
+| OCP programs with a table, state or index out of range | Read other memory. Here that is an error. |
+| Fonts with an offset or a charlist above 255; damaged OFM files | Go wrong in ligatures, hyphenation and delimiters; say that memory is exhausted. |
+| Files whose lines end with a carriage return | Ends the run. |
+| Printing to a log that is not open yet | Crashes. |
+| External OCPs | Run even if `\write18` is restricted. Here only if it is fully enabled. |
+
 ## HiTeX (`hitex`, `hinitex`, `hilatex`)
 
 There is no release binary; the reference is a native build. HINT files are equal in every byte with `-no-subset`. These differ:
