@@ -1,14 +1,240 @@
-/// Words in fonts of the system: each is shaped once and kept, and its nodes only refer to it.
+/// Words in fonts without TFM files. Every text is set once for each font; a node only names the result.
+///
+/// A word node is a whatsit of the size of a box's dimensions and one more word: its width, depth and height are where
+/// boxes have them, and in the last word stand the font and the word's number. A single glyph asked for by its number
+/// is the same with the glyph instead.
 namespace engine
 
-// Whatsits of XeTeX: a word, one with the spaces beside it shaped into it, a glyph by its number, and pictures.
-const WORD: u64 = 40
-const WORD_WITH_SPACES: u64 = 41
-const GLYPH: u64 = 42
-const PICTURE: u64 = 43
-const PDF_PICTURE: u64 = 44
+// Whatsits of XeTeX: a word, one whose text goes to the output too, a glyph by its number, and pictures.
+const WORD: u64 = 60
+const WORD_WITH_TEXT: u64 = 61
+const GLYPH: u64 = 62
+const PICTURE: u64 = 63
+const PDF_PICTURE: u64 = 64
 
-@inline fn is_word(sub: u64) -> bool { sub == WORD || sub == WORD_WITH_SPACES }
+@inline fn is_word(sub: u64) -> bool { sub == WORD || sub == WORD_WITH_TEXT }
 
 /// Prints the text of the word at `p`.
-fn Tex.print_word(mut t: Tex, p: u64) needs { Io } {}
+fn Tex.print_word(mut t: Tex, p: u64) needs { Io } {
+    let i = t.mem[p + 4].b.to_u64()
+    let text = t.xe.words.text_of(i).to_vec()
+    for c in text { t.uni_char(c.to_u64()) }
+}
+
+/// A glyph and its place, relative to the start of its word; y grows down.
+@derive(Copy) struct Placed { x: i32, y: i32, glyph: u32 }
+
+/// A text that was set in a font.
+@derive(Copy) struct SetWord {
+    font: u32, width: i32
+    text: u32, text_len: u32
+    glyphs: u32, count: u32
+    /// How high and deep its glyphs reach, once someone asked.
+    height: i32 = 0, depth: i32 = 0, measured: bool = false
+    /// What the font went by for text without a direction, and does from then on.
+    before: bool = false, after: bool = false
+    /// Whether the font is known to have all its characters.
+    whole: bool = false
+}
+
+struct Words {
+    list: Vec<SetWord> = []
+    text: Vec<u32> = []
+    glyphs: Vec<Placed> = []
+    /// Numbers of words plus one, by the hash of their font and text; as many as a power of two.
+    slots: Vec<u32> = []
+    buffer: shape.Buffer = shape.Buffer.new()
+    /// The width of each glyph that was just set.
+    moves: Vec<i32> = []
+    units: Vec<u16> = []
+    /// The script of the text that was set last.
+    script: u32 = 0
+}
+
+@inline fn Words.text_of(w: Words, i: u64) -> [u32] { let s = w.list[i]; w.text[s.text.to_u64()..(s.text + s.text_len).to_u64()] }
+@inline fn Words.glyphs_of(w: Words, i: u64) -> [Placed] { let s = w.list[i]; w.glyphs[s.glyphs.to_u64()..(s.glyphs + s.count).to_u64()] }
+
+@overflow(wrap) fn hash_word(font: u64, backward: bool, text: [u32]) -> u64 {
+    let h: u64 = (font << 1 | (if backward { 1 } else { 0 })) * 0x9E3779B97F4A7C15
+    for c in text { h = (h ^ c.to_u64()) * 0x9FB21C651E98DF25; h ^= h >> 29 }
+    h ^ h >> 32
+}
+
+/// Finds a word that was set already.
+fn Words.find(w: Words, font: u64, backward: bool, text: [u32]) -> Option<u64> {
+    if w.slots.len() == 0 { return .None }
+    let mask = w.slots.len() - 1
+    let at = hash_word(font, backward, text) & mask
+    while w.slots[at] != 0 {
+        let i = w.slots[at].to_u64() - 1
+        let s = w.list[i]
+        if s.font.to_u64() == font && s.before == backward && s.text_len.to_u64() == text.len && w.text_of(i) == text { return .Some(i) }
+        at = at + 1 & mask
+    }
+    .None
+}
+
+fn Words.note(mut w: Words, i: u64) {
+    if 2 * w.list.len() > w.slots.len() {
+        w.slots = Vec.filled(std.num.max(1024, 2 * w.slots.len()), 0u32)
+        for k in 0..w.list.len() { w.note_one(k) }
+    } else { w.note_one(i) }
+}
+
+fn Words.note_one(mut w: Words, i: u64) {
+    let s = w.list[i]
+    let mask = w.slots.len() - 1
+    let at = hash_word(s.font.to_u64(), s.before, w.text_of(i)) & mask
+    while w.slots[at] != 0 { at = at + 1 & mask }
+    w.slots[at] = i.to_u32() + 1
+}
+
+/// Whether a character may make text run to the left, or change its direction.
+@inline fn may_turn(c: u32) -> bool {
+    c >= 0x590 && (c < 0x900 || c == 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2066 && c <= 0x2069 || c >= 0xFB1D && c < 0xFE00 || c >= 0xFE70 && c < 0xFF00 || c >= 0x10800 && c < 0x11000 || c >= 0x1E800 && c < 0x1F000)
+}
+
+/// Whether a text runs to the right as a whole, for all that a quick look tells.
+fn plainly_forward(text: [u32], backward: bool) -> bool {
+    let letters = !backward
+    for c in text { if may_turn(c) { return false }; if c < 0x80 && (c | 32) >= 'a' && (c | 32) <= 'z' { letters = true } }
+    letters
+}
+
+fn push_units(mut out: Vec<u16>, text: [u32]) {
+    for c in text { if c < 0x10000 { out.push(c.to_u16()) } else { out.push((0xD7C0 + (c >> 10)).to_u16()); out.push((0xDC00 | c & 0x3FF).to_u16()) } }
+}
+
+/// The word that `text` makes in the native font with number `native`.
+fn Tex.word(mut t: Tex, native: u64, text: [u32]) -> u64 needs { Io } {
+    let backward = t.xe.fonts[native - 1].backward
+    if t.xe.words.find(native, backward, text) is .Some(i) { t.xe.fonts[native - 1].backward = t.xe.words.list[i].after; return i }
+    let s = SetWord { font: native.to_u32(), width: 0, text: t.xe.words.text.len().to_u32(), text_len: text.len.to_u32(), glyphs: t.xe.words.glyphs.len().to_u32(), count: 0, before: backward }
+    for c in text { t.xe.words.text.push(c) }
+    t.xe.set_word(native - 1, mut s)
+    t.xe.words.list.push(s)
+    let i = t.xe.words.list.len() - 1
+    t.xe.words.note(i)
+    i
+}
+
+/// Finds the glyphs of a new word and their places.
+fn Xe.set_word(mut x: Xe, native: u64, mut s: SetWord) needs { mac.Fonts, mac.TextRules } {
+    x.words.moves.clear()
+    let (start, end) = (s.text.to_u64(), (s.text + s.text_len).to_u64())
+    let n: view NativeFont = x.fonts[native]
+    if n.apple is .Some(a) {
+        x.words.units.clear()
+        push_units(mut x.words.units, x.words.text[start..end])
+        s.width = place_apple(a, .None, mut x.words)
+        s.after = s.before
+    } else {
+        let face = n.face
+        if plainly_forward(x.words.text[start..end], s.before) {
+            let (dx, _) = x.words.set_run(n, mut x.faces[face].font, start, end, start, end, false, 0.0, 0.0)
+            s.width = fix(dx)
+        } else {
+            x.words.units.clear()
+            push_units(mut x.words.units, x.words.text[start..end])
+            let (dx, dy) = (0.0f64, 0.0f64)
+            for r in mac.text_runs(x.words.units, s.before) {
+                // the run counts units of UTF-16
+                let (from, k) = (start, 0u64)
+                while k < r.from { k += if x.words.text[from] > 0xFFFF { 2 } else { 1 }; from += 1 }
+                let to = from
+                while k < r.from + r.len { k += if x.words.text[to] > 0xFFFF { 2 } else { 1 }; to += 1 }
+                let (ax, ay) = x.words.set_run(n, mut x.faces[face].font, from, to, start, end, r.backward, dx, dy)
+                dx = ax
+                dy = ay
+            }
+            s.width = fix(dx)
+        }
+        s.after = shape.script_direction(x.words.script) is .Some(.Rtl)
+    }
+    s.count = (x.words.glyphs.len() - s.glyphs.to_u64()).to_u32()
+    let (more, unit) = (0i32, n.letterspace)
+    x.fonts[native].backward = s.after
+    if unit == 0 { return }
+    for i in 0..s.count.to_u64() {
+        if x.words.moves[i] == 0 && more != 0 { more -= unit }
+        let g = s.glyphs.to_u64() + i
+        x.words.glyphs[g].x = x.words.glyphs[g].x.wrapping_add(more)
+        more = more.wrapping_add(unit)
+    }
+    if more != 0 { s.width = s.width.wrapping_add(more - unit) }
+}
+
+/// Lets macOS set the text in `units`; gives the width.
+fn place_apple(a: mac.AppleFont, width: Option<i32>, mut w: Words) -> i32 needs { mac.Fonts } {
+    let glyphs: Vec<mac.AppleGlyph> = []
+    let widths: Vec<f64> = []
+    a.lay(w.units, if width is .Some(v) { .Some((16384.0 * 72.0 / 72.27, real(v) * 72.0 / 72.27)) } else { .None }, mut glyphs, mut widths)
+    for g in glyphs {
+        w.glyphs.push(Placed { x: fix(g.x * 72.27 / 72.0), y: 0 - fix(g.y * 72.27 / 72.0), glyph: g.id.to_u32() })
+        w.moves.push(g.advance.to_i32())
+    }
+    let sum: f64 = 0.0
+    for v in widths { sum += fix(v * 72.27 / 72.0).to_f64() }
+    sum.to_i32()
+}
+
+/// Sets the characters from `from` to `to`, whose neighbors reach from `start` to `end`, beginning at a place; gives
+/// the place after them.
+fn Words.set_run(mut w: Words, n: NativeFont, mut font: shape.Font, from: u64, to: u64, start: u64, end: u64, backward: bool, x0: f64, y0: f64) -> (f64, f64) {
+    w.buffer.reset()
+    w.buffer.push_text(w.text[from..to])
+    for i in 0..std.num.min(5, from - start) { let c = w.text[from - 1 - i]; w.buffer.before.push(c) }
+    for i in to..std.num.min(end, to + 5) { let c = w.text[i]; w.buffer.after.push(c) }
+    w.buffer.direction = if n.vertical { .Ttb } else if backward { .Rtl } else { .Ltr }
+    w.script = if n.script != 0 { n.script } else { w.buffer.guess_script() }
+    font.shape(mut w.buffer, w.script, n.language, n.features)
+    let (x, y) = (0.0f32, 0.0f32)
+    let lean = n.extend != 1.0f32 || n.slant != 0.0f32
+    for i in 0..w.buffer.len + 1 {
+        let p = if i < w.buffer.len { w.buffer.places[i] } else { shape.Pos {} }
+        let (px, py) = if n.vertical { (-n.points(x + p.y_offset.to_f32()), n.points(y - p.x_offset.to_f32())) } else { (n.points(x + p.x_offset.to_f32()), -n.points(y + p.y_offset.to_f32())) }
+        if lean { px = px * n.extend - py * n.slant }
+        if i == w.buffer.len { return (x0 + px.to_f64(), y0 + py.to_f64()) }
+        w.glyphs.push(Placed { x: fix(px.to_f64() + x0), y: fix(py.to_f64() + y0), glyph: w.buffer.glyphs[i].id & 0xFFFF })
+        w.moves.push(n.length(if n.vertical { p.y_advance } else { p.x_advance }))
+        if n.vertical { x += p.y_advance.to_f32(); y += p.x_advance.to_f32() } else { x += p.x_advance.to_f32(); y += p.y_advance.to_f32() }
+    }
+    (x0, y0)
+}
+
+/// How wide `text` is in a native font.
+fn Tex.words_width(mut t: Tex, native: u64, text: [u32]) -> i32 needs { Io } { let i = t.word(native, text); t.xe.words.list[i].width }
+
+/// The smallest box around a glyph of the unslanted font, in points.
+@derive(Copy) struct GlyphBox { left: f32 = 0.0, right: f32 = 0.0, low: f32 = 0.0, high: f32 = 0.0 }
+
+fn Tex.glyph_box(t: Tex, native: u64, glyph: u32) -> GlyphBox needs { mac.Fonts } {
+    let n: view NativeFont = t.xe.fonts[native - 1]
+    if n.apple is .Some(a) {
+        let r = a.box_of((glyph & 0xFFFF).to_u16())
+        return GlyphBox { left: tex_length(r.x), right: tex_length(r.x + r.width), low: tex_length(r.y), high: tex_length(r.y + r.height) }
+    }
+    let b = t.xe.faces[n.face].font.control_box(glyph)
+    GlyphBox { left: n.points(b.left.to_f32()), right: n.points(b.right.to_f32()), low: n.points(b.low.to_f32()), high: n.points(b.high.to_f32()) }
+}
+
+fn tex_length(v: f64) -> f32 { (v * 72.27 / 72.0).to_f32() }
+
+/// How high and how deep the glyphs of word `i` reach.
+fn Tex.word_reach(mut t: Tex, i: u64) -> (i32, i32) needs { mac.Fonts } {
+    let s = t.xe.words.list[i]
+    if s.measured { return (s.height, s.depth) }
+    let (low, high) = (65536.0f32, -65536.0f32)
+    for k in s.glyphs.to_u64()..(s.glyphs + s.count).to_u64() {
+        let g = t.xe.words.glyphs[k]
+        let b = t.glyph_box(s.font.to_u64(), g.glyph)
+        let y = real(0 - g.y).to_f32()
+        if y + b.high > high { high = y + b.high }
+        if y + b.low < low { low = y + b.low }
+    }
+    s.height = fix(high.to_f64())
+    s.depth = 0 - fix(low.to_f64())
+    s.measured = true
+    t.xe.words.list[i] = s
+    (s.height, s.depth)
+}

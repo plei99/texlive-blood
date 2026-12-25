@@ -1,0 +1,524 @@
+/// The fonts of XeTeX that have no TFM file: how their names are taken apart, how they are loaded and what TeX has to
+/// know of them.
+namespace engine
+
+/// A font of a file. Fonts of all sizes made from it share it.
+struct FontFace { path: str, index: u32, font: shape.Font }
+
+/// Compiled TECkit rules that change the text before a font gets it.
+struct Mapping { name: str, bytes: bool, rules: tecmap.Converter }
+
+/// A font at its size, with all that the user asked of it.
+struct NativeFont {
+    /// Which of `Xe.faces` it is, unless macOS sets its text.
+    face: u64 = 0
+    apple: Option<mac.AppleFont> = .None
+    /// In points, and the number of units that make this size.
+    size: f32 = 0.0, upem: f32 = 1000.0
+    /// What layout has to know: the script as ISO 15924 has it, or 0 to look at the text.
+    script: u32 = 0, language: str = "", features: Vec<shape.Feature> = []
+    vertical: bool = false
+    /// Whether it has the tables for math.
+    math: bool = false
+    color: Option<u32> = .None
+    extend: f32 = 1.0, slant: f32 = 0.0, embolden: f32 = 0.0
+    /// Added after each glyph.
+    letterspace: i32 = 0
+    /// Which of `Xe.mappings` it uses, from 1 on.
+    mapping: u64 = 0
+    /// The height and depth of all words in it, unless the glyphs themselves are to be measured.
+    ascent: i32 = 0, depth: i32 = 0
+    /// Whether the last text was in a script that runs to the left, which then holds for text without a direction.
+    backward: bool = false
+}
+
+/// A native font that was found, the name to call it by, and its design size.
+struct Loading { font: NativeFont, name: Vec<u8>, design: i32 }
+
+const MATH_CONSTANTS: u64 = 56
+const CAP_HEIGHT: u64 = 8
+
+/// TeX's fixed-point numbers for real ones, rounded as XeTeX does it.
+@inline fn fix(d: f64) -> i32 { std.num.clamp(d * 65536.0 + 0.5, -2147483648.0, 2147483647.0).to_i32() }
+@inline fn real(n: i32) -> f64 { n.to_f64() / 65536.0 }
+
+/// A length in points, from one in units of the font.
+@inline fn NativeFont.points(n: NativeFont, units: f32) -> f32 { units * n.size / n.upem }
+@inline fn NativeFont.length(n: NativeFont, units: i32) -> i32 { fix(n.points(units.to_f32()).to_f64()) }
+
+@inline fn Tex.is_native(t: Tex, f: u64) -> bool { t.fonts[f].native != 0 }
+
+/// The parts of a font name: "[file:index]" or the name of a font, the variant after a slash, features after a colon.
+struct FontName { file: bool = false, name: Vec<u8> = [], index: u32 = 0, variant: Option<Vec<u8>> = .None, features: Option<Vec<u8>> = .None }
+
+fn FontName.cut(s: [u8]) -> FontName {
+    let n = FontName {}
+    let none = s.len
+    let (variant, features, i) = (none, none, 0u64)
+    if s.len > 0 && s[0] == '[' {
+        n.file = true
+        let inside = true
+        i = 1
+        while i < s.len {
+            if inside && s[i] == ']' { inside = false; if variant == none { variant = i } } else if s[i] == ':' {
+                if inside && variant == none {
+                    variant = i
+                    while i + 1 < s.len && s[i + 1] >= '0' && s[i + 1] <= '9' { i += 1; n.index = n.index.wrapping_mul(10).wrapping_add((s[i] - '0').to_u32()) }
+                } else if !inside && features == none { features = i }
+            }
+            i += 1
+        }
+    } else {
+        while i < s.len {
+            if s[i] == '/' && variant == none && features == none { variant = i } else if s[i] == ':' && features == none { features = i }
+            i += 1
+        }
+    }
+    if variant == none { variant = features }
+    n.name = s[(if n.file { 1u64 } else { 0 })..variant].to_vec()
+    if features > variant { n.variant = .Some(s[variant + 1..features].to_vec()) }
+    if s.len > features { n.features = .Some(s[features + 1..].to_vec()) }
+    n
+}
+
+fn text_bytes(s: str) -> Vec<u8> { let out: Vec<u8> = []; out.push_str(s); out }
+fn starts(s: [u8], word: str) -> bool { std.bytes.starts_with(s, word) }
+
+/// Prints what is in UTF-8 already, each byte taking a column.
+fn Tex.print_bytes(mut t: Tex, s: [u8]) needs { Io } { for c in s { t.raw_char(c.to_u64()) } }
+
+fn Tex.feature_warning(mut t: Tex, feature: [u8], setting: [u8]) needs { Io } {
+    t.begin_diagnostic()
+    t.say_nl("Unknown ")
+    if setting.len > 0 { t.say("selector `"); t.print_bytes(setting); t.say("' for ") }
+    t.say("feature `")
+    t.print_bytes(feature)
+    t.say("' in font `")
+    let name = t.xe.font_name.clone()
+    t.print_bytes(name)
+    t.say("'.")
+    t.end_diagnostic(false)
+}
+
+/// Loads a mapping; gives its number, or 0 if it can't be used.
+fn Tex.load_mapping(mut t: Tex, name: [u8], bytes: bool) -> u64 needs { Io } {
+    let file = "${std.text.from_utf8_lossy(name)}.tec"
+    let found: u64 = 0
+    for i in 0..t.xe.mappings.len() { if t.xe.mappings[i].bytes == bytes && t.xe.mappings[i].name == file { found = i + 1 } }
+    let missing = false
+    if found == 0 {
+        match t.kpse.find(file, .Miscfonts, true) {
+            .Some(path) => if read_file(path) is .Some(data) {
+                if tecmap.Converter.load(move data, bytes) is .Some(rules) {
+                    t.xe.mappings.push(Mapping { name: file.clone(), bytes, rules: move rules })
+                    found = t.xe.mappings.len()
+                }
+            }
+            .None => missing = true
+        }
+    }
+    if found != 0 && t.par(TRACINGFONTS) <= 1 { return found }
+    t.begin_diagnostic()
+    t.say_nl(if found != 0 { "Loaded mapping `" } else { "Font mapping `" })
+    t.print_bytes(file)
+    t.say("' for font `")
+    let shown = t.xe.font_name.clone()
+    t.print_bytes(shown)
+    if found != 0 { t.say("'.") } else if missing { t.say("' not found.") } else {
+        t.say("' not usable;")
+        t.say_nl("bad mapping file or incorrect mapping type.")
+    }
+    t.end_diagnostic(false)
+    found
+}
+
+/// A number such as "-1.5", and where it ends.
+fn read_real(s: [u8], from: u64) -> (f64, u64) {
+    let k = from
+    while k < s.len && (s[k] == ' ' || s[k] == '\t') { k += 1 }
+    let minus = k < s.len && s[k] == '-'
+    if k < s.len && (s[k] == '-' || s[k] == '+') { k += 1 }
+    let v = 0.0f64
+    while k < s.len && s[k] >= '0' && s[k] <= '9' { v = v * 10.0 + s[k].to_f64() - 48.0; k += 1 }
+    if k < s.len && s[k] == '.' {
+        k += 1
+        let ten = 10.0f64
+        while k < s.len && s[k] >= '0' && s[k] <= '9' { v += (s[k] - '0').to_f64() / ten; ten *= 10.0; k += 1 }
+    }
+    (if minus { -v } else { v }, k)
+}
+
+fn color_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if (c | 32) >= 'a' && (c | 32) <= 'f' { .Some(((c | 32) - 'a').to_u32() + 10) } else { .None }
+}
+
+/// A color of six digits, or of eight if it says how opaque it is.
+fn read_color(s: [u8]) -> Option<u32> {
+    let (v, n) = (0u32, 0u64)
+    while n < 8 && n < s.len { v = v << 4 | (color_digit(s[n]) ?? { break }); n += 1 }
+    if n == 8 { .Some(v) } else if n >= 6 { .Some(v >> 4 * (n - 6).to_u32() << 8 | 0xFF) } else { .None }
+}
+
+/// The tag that starts `s`, as HarfBuzz reads it: up to four characters, filled up with spaces.
+fn font_tag(s: [u8]) -> u32 {
+    if s.len == 0 { return 0 }
+    let v: u32 = 0
+    for i in 0..4u64 { v = v << 8 | (if i < s.len { s[i].to_u32() } else { 32 }) }
+    v
+}
+
+/// What came of an option.
+@derive(Eq) enum Taken { Yes, No, Bad }
+
+/// Takes an option that all fonts know.
+fn Tex.common_option(mut t: Tex, mut n: NativeFont, s: [u8]) -> Taken needs { Io } {
+    for name in ["mapping", "extend", "slant", "embolden", "letterspace", "color"] {
+        if !starts(s, name) { continue }
+        let at = name.len()
+        if at >= s.len || s[at] != '=' { return .Bad }
+        let rest = s[at + 1..]
+        if name == "mapping" { n.mapping = t.load_mapping(rest, false); return .Yes }
+        if name == "color" { let c = read_color(rest); n.color = c; return if c is .Some(_) { .Yes } else { .Bad } }
+        let v = read_real(rest, 0).0.to_f32()
+        match name { "extend" => n.extend = v, "slant" => n.slant = v, "embolden" => n.embolden = v, _ => t.xe.spacing = v }
+        return .Yes
+    }
+    .No
+}
+
+fn is_vertical(s: [u8]) -> bool {
+    let end = s.len
+    while end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t') { end -= 1 }
+    end == 8 && starts(s, "vertical")
+}
+
+/// ISO's name of a script for that of OpenType, as HarfBuzz has it.
+fn iso_script(script: u32) -> u32 {
+    let s = script
+    if s & 0xFF == '2' || s & 0xFF == '3' { s = s & 0xFFFFFF00 | '2' }
+    match s {
+        0x626E6732 => return 0x42656E67
+        0x64657632 => return 0x44657661
+        0x676A7232 => return 0x47756A72
+        0x67757232 => return 0x47757275
+        0x6B6E6432 => return 0x4B6E6461
+        0x6D6C6D32 => return 0x4D6C796D
+        0x6F727932 => return 0x4F727961
+        0x746D6C32 => return 0x54616D6C
+        0x74656C32 => return 0x54656C75
+        0x6D796D32 => return 0x4D796D72
+        0x6D617468 => return 0x5A6D7468
+        0x44464C54 => return 0
+        _ => {}
+    }
+    if script & 0xFF00 == 0x2000 { script | script >> 8 & 0xFF00 | script >> 16 & 0xFF } else { script & ~0x20000000 }
+}
+
+/// Reads the features of a font that is set with OpenType.
+fn Tex.opentype_options(mut t: Tex, mut n: NativeFont, s: [u8]) needs { Io } {
+    let i: u64 = 0
+    while i < s.len {
+        if s[i] == ':' || s[i] == ';' || s[i] == ',' { i += 1 }
+        while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+        if i >= s.len { break }
+        let end = i
+        while end < s.len && s[end] != ':' && s[end] != ';' && s[end] != ',' { end += 1 }
+        let o = s[i..end]
+        i = end
+        if starts(o, "script") || starts(o, "language") || starts(o, "shaper") {
+            let at: u64 = if starts(o, "language") { 8 } else { 6 }
+            if at >= o.len || o[at] != '=' { t.feature_warning(o, []); continue }
+            if starts(o, "script") { n.script = iso_script(font_tag(o[at + 1..])) } else if at == 8 { n.language = private_language(font_tag(o[at + 1..])) }
+            continue
+        }
+        let how = t.common_option(mut n, o)
+        if how == .Yes { continue }
+        if how == .Bad { t.feature_warning(o, []); continue }
+        if o[0] == '+' {
+            let k = std.num.min(std.bytes.find_byte(o, 0, o.len, '='), o.len)
+            let value: i32 = 0
+            if k < o.len {
+                k += 1
+                let minus = k < o.len && o[k] == '-'
+                if minus { k += 1 }
+                while k < o.len && o[k] >= '0' && o[k] <= '9' { value = value.wrapping_mul(10).wrapping_add((o[k] - '0').to_i32()); k += 1 }
+                if minus { value = value.wrapping_neg() }
+            }
+            if value >= 0 { value = value.wrapping_add(1) }
+            n.features.push(shape.Feature { tag: font_tag(o[1..std.num.min(std.bytes.find_byte(o, 0, o.len, '='), o.len)]), value: value.to_u32() })
+        } else if o[0] == '-' { n.features.push(shape.Feature { tag: font_tag(o[1..]), value: 0 }) }
+        else if is_vertical(o) { n.vertical = true } else { t.feature_warning(o, []) }
+    }
+}
+
+/// A language name that stands for a tag of OpenType.
+fn private_language(tag: u32) -> str {
+    if tag == 0x64666C74 { return "" }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("x-hbot-")
+    for i in 0..8u32 { out.push_byte(hex.byte((tag >> 28 - 4 * i & 15).to_u64())) }
+    out.to_str() ?? ""
+}
+
+/// Reads the features of a font that macOS sets, which are named in words.
+fn Tex.apple_options(mut t: Tex, mut n: NativeFont, mut m: mac.AppleMaker, s: [u8]) needs { Io } {
+    let i: u64 = 0
+    while i < s.len {
+        if s[i] == ':' || s[i] == ';' { i += 1 }
+        while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+        if i >= s.len { break }
+        let end = i
+        while end < s.len && s[end] != ':' && s[end] != ';' { end += 1 }
+        let o = s[i..end]
+        i = end
+        let at = std.num.min(std.bytes.find_byte(o, 0, o.len, '='), o.len)
+        if at < o.len {
+            let feature = m.feature(o[..at])
+            if feature != 0 {
+                let k = at + 1
+                while k < o.len {
+                    while k < o.len && (o[k] == ' ' || o[k] == '\t') { k += 1 }
+                    if k < o.len && o[k] == '!' { k += 1 }
+                    let stop = k
+                    while stop < o.len && o[stop] != ',' { stop += 1 }
+                    if !m.choose(feature, o[k..stop]) { t.feature_warning(o[..at], o[k..stop]) }
+                    k = stop + 1
+                }
+                continue
+            }
+            let how = t.common_option(mut n, o)
+            if how == .Yes { continue }
+            if how == .No && starts(o, "tracking=") { m.track(read_real(o, 9).0); continue }
+        }
+        if is_vertical(o) { m.set_vertical(); n.vertical = true } else { t.feature_warning(o, []) }
+    }
+}
+
+/// Finds or loads a font of a file.
+fn Tex.face(mut t: Tex, path: str, index: u32) -> Option<u64> needs { Io } {
+    for i in 0..t.xe.faces.len() { if t.xe.faces[i].index == index && t.xe.faces[i].path == path { return .Some(i) } }
+    let data = read_file(path) ?? return .None
+    let font = shape.Font.load(move data, index) catch { _ => return .None }
+    font.plain = true
+    t.xe.faces.push(FontFace { path: path.clone(), index, font: move font })
+    .Some(t.xe.faces.len() - 1)
+}
+
+/// The size that is wanted, for one that is negative if it is in thousandths of the design size.
+fn Tex.wanted_size(mut t: Tex, design: i32, s: i32) -> i32 { if s >= 0 { s } else if s == -1000 { design } else { t.xn_over_d(design, 0 - s, 1000) } }
+
+/// A font of the file `path` set with OpenType.
+fn Tex.opentype_font(mut t: Tex, path: str, index: u32, s: i32, options: Option<Vec<u8>>) -> Option<NativeFont> needs { Io } {
+    let face = t.face(path, index) ?? { return .None }
+    let n = NativeFont { face, size: real(s).to_f32(), upem: t.xe.faces[face].font.upem.to_f32(), language: private_language(0) }
+    t.xe.spacing = 0.0
+    if options is .Some(o) { t.opentype_options(mut n, o) }
+    t.finish_options(mut n, s)
+    .Some(move n)
+}
+
+fn Tex.finish_options(mut t: Tex, mut n: NativeFont, s: i32) {
+    if n.embolden != 0.0f32 { n.embolden = (n.embolden.to_f64() * real(s) / 100.0).to_f32() }
+    if t.xe.spacing != 0.0f32 { n.letterspace = (t.xe.spacing.to_f64() / 100.0 * s.to_f64()).to_i32() }
+}
+
+/// A font of the system that macOS sets.
+fn Tex.apple_font(mut t: Tex, descriptor: u64, s: i32, options: Option<Vec<u8>>) -> Option<NativeFont> needs { Io } {
+    let m = mac.AppleMaker.open(descriptor, real(s) * 72.0 / 72.27) ?? { return .None }
+    let n = NativeFont { size: real(s).to_f32() }
+    t.xe.spacing = 0.0
+    if options is .Some(o) { t.apple_options(mut n, mut m, o) }
+    t.finish_options(mut n, s)
+    n.apple = .Some(m.finish(n.extend.to_f64(), n.slant.to_f64(), n.color))
+    .Some(move n)
+}
+
+fn Tex.trace_font(mut t: Tex, path: str) needs { Io } {
+    if t.par(TRACINGFONTS) <= 0 { return }
+    t.begin_diagnostic()
+    t.say_nl(" ")
+    t.say("-> ")
+    t.say(path)
+    t.end_diagnostic(false)
+}
+
+/// The design size that a font names, or else 10 points.
+fn design_size(f: shape.Facts) -> i32 { fix(if f.size is .Some(s) { tex_points(s.design) } else { 10.0 }) }
+
+/// Finds a font by its file or its name in the system, and makes it.
+fn Tex.find_native_font(mut t: Tex, asked: [u8], s: i32) -> Option<Loading> needs { Io } {
+    t.xe.font_name = asked.to_vec()
+    let n = FontName.cut(asked)
+    let name = system_name(n.name.clone())
+    if n.file {
+        let path = t.kpse.find(name, .Opentype, false) ?? t.kpse.find(name, .Truetype, false) ?? t.kpse.find(name, .Type1, false) ?? { return .None }
+        let face = t.face(path, n.index) ?? { return .None }
+        let design = design_size(t.xe.faces[face].font.facts())
+        let font = t.opentype_font(path, n.index, t.wanted_size(design, s), n.features) ?? { return .None }
+        t.trace_font(path)
+        return .Some(Loading { font: move font, name: asked.to_vec(), design })
+    }
+    let variant: Option<str> = if n.variant is .Some(v) { .Some(system_name(v.clone())) } else { .None }
+    let m = t.xe.host.find(name, variant, real(s)) ?? { return .None }
+    let descriptor = t.xe.host.fonts[m.font].descriptor
+    let (path, own) = mac.font_file(descriptor) ?? ("[unknown]", "")
+    t.trace_font(path)
+    t.xe.font_name = text_bytes(t.xe.host.fonts[m.font].full)
+    let (index, facts) = facts_of_file(path, own) ?? { return .None }
+    let size = t.wanted_size(design_size(facts), s)
+    let font: Option<NativeFont> = .None
+    if m.wish == .OpenType || m.wish == .Graphite || m.wish == .None && facts.has_layout { font = t.opentype_font(path, index, size, n.features) }
+    if font is .None { font = t.apple_font(descriptor, size, n.features) }
+    let shown = t.xe.font_name.clone()
+    if !m.variant.is_empty() { shown.push('/'); shown.push_str(m.variant) }
+    if n.features is .Some(o) { if o.len() > 0 { shown.push(':'); shown.push_bytes(o) } }
+    .Some(Loading { font: move font ?? { return .None }, name: shown, design: fix(m.design) })
+}
+
+/// Loads a font without a TFM file for the control sequence `cs`; gives 0 if there is none of this name.
+fn Tex.load_native_font(mut t: Tex, cs: u64, name: u64, area: u64, s: i32) -> u64 needs { Io } {
+    let asked: Vec<u8> = []
+    for part in [area, name, t.cur_ext] { asked.push_bytes(t.text(part)) }
+    let Loading { font: n, name: shown, design } = move t.find_native_font(asked, s) ?? { return 0 }
+    let size = t.wanted_size(design, s)
+    for f in 1..t.fonts.len() {
+        if !t.is_native(f) || t.fonts[f].size != size || !std.bytes.eq(t.text(t.fonts[f].name), shown) { continue }
+        if (t.xe.fonts[t.fonts[f].native - 1].apple is .Some(_)) == (n.apple is .Some(_)) { return f }
+    }
+    let math = n.apple is .None && t.xe.faces[n.face].font.has_math()
+    n.math = math
+    let params: u64 = if math { MATH_CONSTANTS + 9 } else { 8 }
+    if t.fonts.len() > t.font_max || t.font_words + params > t.font_mem_size {
+        t.font_error(cs, name, area, s)
+        t.no_font_room()
+        return 0
+    }
+    let measures = t.measure_font(mut n)
+    let title = t.string_of(shown)
+    t.xe.fonts.push(move n)
+    let native = t.xe.fonts.len()
+    let f = t.fonts.len()
+    let base = t.font_info.len()
+    let font = Font { name: title, area: EMPTY_STRING, size, design_size: design, bc: 0, ec: 65535, native, params: params.to_i32() }
+    font.param_base = base - 1
+    font.hyphen_char = t.par(DEFAULTHYPHENCHAR)
+    font.skew_char = t.par(DEFAULTSKEWCHAR)
+    t.fonts.push(font)
+    for _ in 0..256 { t.chars.push(Metric {}) }
+    let space = t.words_width(native, [32]) + t.xe.fonts[native - 1].letterspace
+    for v in [measures.slant, space, space / 2, space / 3, measures.x_height, size, space / 3, measures.cap_height] { t.font_info.push(v) }
+    if math {
+        t.font_info.push(params.to_i32())
+        for i in 0..MATH_CONSTANTS { t.font_info.push(t.math_constant(f, i)) }
+    }
+    t.font_words += params
+    f
+}
+
+/// What a font needs to have in its parameters.
+struct NativeMeasures { slant: i32, x_height: i32, cap_height: i32 }
+
+fn Tex.measure_font(mut t: Tex, mut n: NativeFont) -> NativeMeasures needs { Io } {
+    if n.apple is .Some(a) {
+        let m = a.measures()
+        // these stay in big points, and the depth has the wrong sign, as in XeTeX
+        n.ascent = fix(m.ascent)
+        n.depth = 0 - fix(m.descent)
+        return NativeMeasures { slant: fix(std.f64.tan(-m.slant * std.f64.PI / 180.0)), x_height: fix(m.x_height), cap_height: fix(m.cap_height) }
+    }
+    let font: view shape.Font = t.xe.faces[n.face].font
+    let f = font.facts()
+    n.ascent = n.length(f.ascender)
+    n.depth = 0 - n.length(f.descender)
+    let lean = real(fix(std.f64.tan(-f.italic_angle.to_f32().to_f64() * std.f64.PI / 180.0)))
+    let m = NativeMeasures { slant: fix(lean * n.extend.to_f64() + n.slant.to_f64()), x_height: n.length(f.x_height), cap_height: n.length(f.cap_height) }
+    if m.x_height == 0 { let g = font.glyph('x'); m.x_height = if g != 0 { n.length(font.control_box(g).high) } else { n.ascent / 2 } }
+    if m.cap_height == 0 { let g = font.glyph('X'); m.cap_height = if g != 0 { n.length(font.control_box(g).high) } else { n.ascent } }
+    m
+}
+
+/// A constant of the MATH table of font `f`; those that are percentages stay as they are.
+fn Tex.math_constant(t: Tex, f: u64, i: u64) -> i32 {
+    let n: view NativeFont = t.xe.fonts[t.fonts[f].native - 1]
+    let v = t.xe.faces[n.face].font.math_constant(i)
+    if i <= 1 || i == 55 { v } else { n.length(v) }
+}
+
+/// Reads the metrics for a font of XeTeX, whose name may be that of a TFM file or of a font.
+fn Tex.read_any_font(mut t: Tex, cs: u64, name: u64, area: u64, s: i32) -> u64 needs { Io } {
+    let asked: Vec<u8> = []
+    for part in [area, name, t.cur_ext] { asked.push_bytes(t.text(part)) }
+    let tracing = t.par(TRACINGFONTS) > 0
+    if tracing {
+        t.begin_diagnostic()
+        t.say_nl("Requested font \"")
+        t.say(std.text.from_utf8_lossy(asked))
+        t.print_char('"')
+        if s < 0 { t.say(" scaled "); t.num32(0 - s) } else { t.say(" at "); t.dimension(s) }
+        t.end_diagnostic(false)
+    }
+    if t.xe.quoted { let g = t.load_native_font(cs, name, area, s); if g != 0 { return g } }
+    let bad: BadFont = .Missing
+    if utf16_length(t.text(name)) > 255 || utf16_length(t.text(area)) > 255 { bad = .LongName } else {
+        let file: Vec<u8> = []
+        for part in [area, name] { file.push_bytes(t.text(part)) }
+        let at: u64 = 0
+        while at < file.len() && !starts(file[at..], ":mapping=") { at += 1 }
+        let mapping: Vec<u8> = []
+        if at < file.len() {
+            let k = at + 9
+            while k < file.len() && file[k] <= ' ' { k += 1 }
+            mapping = file[k..].to_vec()
+            file.truncate(at)
+        }
+        t.xe.font_name = file.clone()
+        if t.open_metrics(system_name(file)) is .Some(found) {
+            match t.load_tfm(found.text, cs, name, area, s) {
+                .Ok(f) => {
+                    if mapping.len() > 0 { t.fonts[f].mapping = t.load_mapping(mapping, true) }
+                    t.trace_tfm(.Some(found.path))
+                    return f
+                }
+                .Err(why) => bad = why
+            }
+            if bad == .TooBig {
+                t.font_error(cs, name, area, s)
+                t.no_font_room()
+                t.trace_tfm(.None)
+                return 0
+            }
+        } else if !t.xe.quoted { let g = t.load_native_font(cs, name, area, s); if g != 0 { return g } }
+    }
+    if t.par(SUPPRESSFONTNOTFOUNDERROR) == 0 {
+        t.font_error(cs, name, area, s)
+        t.say(match bad { .Damaged => " not loadable: Bad metric (TFM) file", .LongName => " not loadable: Metric (TFM) file name too long", _ => " not loadable: Metric (TFM) file or installed font not found" })
+        t.no_metrics()
+    }
+    t.trace_tfm(.None)
+    0
+}
+
+/// The font already loaded with the current file name at size `s`; 0 if there is none.
+fn Tex.loaded_uni_font(mut t: Tex, s: i32) -> u64 {
+    let whole: Vec<u8> = []
+    for part in [t.cur_area, t.cur_name, t.cur_ext] { whole.push_bytes(t.text(part)) }
+    for f in 1..t.fonts.len() {
+        let native = t.is_native(f)
+        let name = t.fonts[f].name
+        let same = t.same_text(name, t.cur_name) && (t.cur_area == EMPTY_STRING && native || t.same_text(t.fonts[f].area, t.cur_area))
+        if !same && !(native && std.bytes.eq(t.text(name), whole)) { continue }
+        if s > 0 { if s == t.fonts[f].size { return f } } else {
+            t.arith_error = false
+            if t.xn_over_d(t.fonts[f].design_size, 0 - s, 1000) == t.fonts[f].size && !t.arith_error { return f }
+        }
+    }
+    0
+}
+
+fn Tex.trace_tfm(mut t: Tex, path: Option<str>) needs { Io } {
+    if t.par(TRACINGFONTS) <= 0 { return }
+    t.begin_diagnostic()
+    if path is .Some(p) { t.say_nl(" -> "); t.say(p) } else { t.say_nl(" -> font not found, using \"nullfont\"") }
+    t.end_diagnostic(false)
+}

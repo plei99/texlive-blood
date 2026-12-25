@@ -1,0 +1,441 @@
+/// Text in fonts without TFM files: how characters become words in lists, and how words are cut and joined again.
+namespace engine
+
+const EN_DASH: u32 = 0x2013
+const EM_DASH: u32 = 0x2014
+const SPACE_ADJUSTMENT: u64 = 3
+
+@inline fn Tex.word_at(t: Tex, p: u64) -> u64 { t.link(p + 4) }
+@inline fn Tex.native_of(t: Tex, p: u64) -> u64 { t.fonts[t.info(p + 4)].native }
+@inline fn Tex.is_word_node(t: Tex, p: u64) -> bool { p != 0 && !t.is_char(p) && t.typ(p) == WHATSIT && is_word(t.sub(p)) }
+/// Whether the node at `p` is a word in font `f`.
+@inline fn Tex.is_word_in(t: Tex, p: u64, f: u64) -> bool { t.is_word_node(p) && t.info(p + 4) == f }
+
+/// The glyph of a character in a native font, or 0.
+fn Tex.native_glyph(t: Tex, f: u64, c: u64) -> u32 needs { Io } {
+    if c > 0x10FFFF || c >= 0xD800 && c < 0xE000 { return 0 }
+    let n: view NativeFont = t.xe.fonts[t.fonts[f].native - 1]
+    if n.apple is .Some(a) { a.glyph(c.to_u32()) } else { t.xe.faces[n.face].font.glyph(c.to_u32()) }
+}
+
+/// Makes the node at `p` be word `i` of the table.
+fn Tex.set_word_node(mut t: Tex, p: u64, i: u64) needs { Io } {
+    let s = t.xe.words.list[i]
+    t.mem[p + 4].b = i.to_u32()
+    t.set_width(p, s.width)
+    let (h, d) = if t.par(USEGLYPHMETRICS) > 0 && s.count > 0 { t.word_reach(i) } else { let n: view NativeFont = t.xe.fonts[s.font.to_u64() - 1]; (n.ascent, n.depth) }
+    t.set_height(p, h)
+    t.set_depth(p, d)
+}
+
+/// A node of the given kind for word `i` of the table, which is in font `f`.
+fn Tex.new_word_node(mut t: Tex, f: u64, sub: u64, i: u64) -> u64 needs { Io } {
+    let p = t.get_node(5)
+    t.set_kind(p, WHATSIT, sub)
+    t.set_info(p + 4, f)
+    t.set_word_node(p, i)
+    p
+}
+
+/// The kind of new word nodes.
+@inline fn Tex.word_kind(t: Tex) -> u64 { if t.par(GENERATEACTUALTEXT) > 0 { WORD_WITH_TEXT } else { WORD } }
+
+fn push_all(mut out: Vec<u32>, more: [u32]) { for c in more { out.push(c) } }
+
+/// Appends a word to the current list.
+fn Tex.append_word(mut t: Tex, f: u64, text: [u32]) needs { Io } {
+    let i = t.word(t.fonts[f].native, text)
+    let p = t.new_word_node(f, t.word_kind(), i)
+    t.append(p)
+}
+
+/// The word that a single character makes, as in accents and discretionaries.
+fn Tex.new_native_character(mut t: Tex, f: u64, c: u64) -> u64 needs { Io } {
+    let mapping = t.xe.fonts[t.fonts[f].native - 1].mapping
+    let text: Vec<u32> = [c.to_u32()]
+    let kind = WORD
+    if mapping != 0 {
+        let out: Vec<u32> = []
+        t.xe.mappings[mapping - 1].rules.convert(text, mut out)
+        text = move out
+        kind = t.word_kind()
+    }
+    for c in text { if t.native_glyph(f, c.to_u64()) == 0 { t.char_warning(f, c.to_u64()) } }
+    let i = t.word(t.fonts[f].native, text)
+    t.new_word_node(f, kind, i)
+}
+
+/// Appends the text that starts with the current character, in native font `f`. True means that the current token has
+/// not been used.
+fn Tex.native_text(mut t: Tex, f: u64) -> bool needs { Io } {
+    if t.cur.mode > 0 && t.par(LANGUAGE).to_u32().to_u64() != t.cur.clang { t.fix_language() }
+    let hyphen = t.fonts[f].hyphen_char
+    let dashes = t.par(DASHBREAKSTATE) > 0
+    t.xe.run.clear()
+    let at_hyphen = false
+    let unused = false
+    loop {
+        t.note_space_factor()
+        if t.par(INTERCHARTOKENSTATE) > 0 && t.enter_class() { break }
+        t.xe.run.push(t.cur_chr.to_u32())
+        at_hyphen = is_hyphen(t.cur_chr.to_u32(), hyphen, dashes)
+        t.get_next()
+        if t.cur_cmd == LETTER || t.cur_cmd == OTHER_CHAR || t.cur_cmd == CHAR_GIVEN { continue }
+        t.x_token()
+        if t.cur_cmd == LETTER || t.cur_cmd == OTHER_CHAR || t.cur_cmd == CHAR_GIVEN { continue }
+        if t.cur_cmd == CHAR_NUM { t.scan_char_num(); t.cur_chr = t.val(); continue }
+        unused = t.par(INTERCHARTOKENSTATE) <= 0 || !t.leave_class()
+        break
+    }
+    if t.xe.run.len() > 0 { t.finish_run(f, at_hyphen) }
+    unused
+}
+
+/// Whether a discretionary goes after `c`.
+@inline fn is_hyphen(c: u32, hyphen: i32, dashes: bool) -> bool { c.to_i32() == hyphen || dashes && (c == EM_DASH || c == EN_DASH) }
+
+/// Where the part of `text` from `from` on ends that has a hyphen at its end only.
+fn hyphen_after(text: [u32], from: u64, hyphen: i32, dashes: bool) -> u64 {
+    for i in from..text.len { if is_hyphen(text[i], hyphen, dashes) { return i + 1 } }
+    text.len
+}
+
+/// Puts the collected text in the current list.
+fn Tex.finish_run(mut t: Tex, f: u64, at_hyphen: bool) needs { Io } {
+    let native = t.fonts[f].native
+    let mapping = t.xe.fonts[native - 1].mapping
+    if mapping != 0 {
+        t.xe.mapped.clear()
+        t.xe.mappings[mapping - 1].rules.convert(t.xe.run, mut t.xe.mapped)
+        let raw = std.mem.take(mut t.xe.run)
+        t.xe.run = std.mem.replace(mut t.xe.mapped, move raw)
+    }
+    let run = std.mem.take(mut t.xe.run)
+    if t.par(TRACINGLOSTCHARS) > 0 { t.look_for_lost(f, run) }
+    if t.cur.mode == HMODE { t.append_run(f, run, at_hyphen) } else {
+        let last = t.cur.tail
+        if t.is_word_in(last, f) && t.mergeable(last) is .Some(before) {
+            let text = t.xe.words.text_of(t.word_at(last)).to_vec()
+            push_all(mut text, run)
+            t.set_link(before, 0)
+            t.cur.tail = before
+            t.append_word(f, text)
+            t.free_node(last, 5)
+        } else { t.append_word(f, run) }
+    }
+    if t.par(INTERWORDSPACESHAPING) > 0 { t.widen_space(f) }
+    run.clear()
+    t.xe.run = move run
+}
+
+/// Warns of the characters that the font lacks.
+fn Tex.look_for_lost(mut t: Tex, f: u64, text: [u32]) needs { Io } {
+    let native = t.fonts[f].native
+    let known = t.xe.words.find(native, t.xe.fonts[native - 1].backward, text)
+    if known is .Some(i) && t.xe.words.list[i].whole { return }
+    let whole = true
+    for c in text { if t.native_glyph(f, c.to_u64()) == 0 { t.char_warning(f, c.to_u64()); whole = false } }
+    if whole && known is .Some(i) { t.xe.words.list[i].whole = true }
+}
+
+/// The node before `last`, the tail of the current list, if text may be added to `last`: it must not belong to a
+/// discretionary.
+fn Tex.mergeable(t: Tex, last: u64) -> Option<u64> {
+    let p = t.cur.head
+    while p != last && t.link(p) != last {
+        if !t.is_char(p) && t.typ(p) == DISC { for _ in 0..t.sub(p) { p = t.link(p) } }
+        if p != last { p = t.link(p) }
+    }
+    if p == last || !t.is_char(p) && t.typ(p) == DISC { .None } else { .Some(p) }
+}
+
+/// Appends text to a paragraph, with a discretionary after each hyphen.
+fn Tex.append_run(mut t: Tex, f: u64, run: [u32], at_hyphen: bool) needs { Io } {
+    let hyphen = t.fonts[f].hyphen_char
+    let dashes = t.par(DASHBREAKSTATE) > 0
+    let from: u64 = 0
+    while from < run.len {
+        let end = hyphen_after(run, from, hyphen, dashes)
+        let last = t.cur.tail
+        if from == 0 && t.is_word_in(last, f) && t.mergeable(last) is .Some(before) {
+            let text = t.xe.words.text_of(t.word_at(last)).to_vec()
+            push_all(mut text, run[..end])
+            t.set_link(before, 0)
+            t.cur.tail = before
+            t.append_words(f, text)
+            t.free_node(last, 5)
+        } else { t.append_words(f, run[from..end]) }
+        from = end
+        if from < run.len || at_hyphen { let d = t.new_disc(); t.append(d) }
+    }
+}
+
+/// Appends a word, or several where the locale for line breaks finds places for them in it.
+fn Tex.append_words(mut t: Tex, f: u64, text: [u32]) needs { Io } {
+    let locale = t.xe.break_locale
+    if locale == 0 || text.len == 1 { t.append_word(f, text); return }
+    let skip = t.equiv(LINEBREAKSKIP) != ZERO_GLUE
+    let penalty = t.par(LINEBREAKPENALTY) != 0 || !skip
+    t.open_breaker(locale)
+    t.xe.words.units.clear()
+    push_units(mut t.xe.words.units, text)
+    let breaks: Vec<u64> = []
+    if t.xe.breaker is .Some(b) { b.breaks(t.xe.words.units, mut breaks) }
+    let (from, at) = (0u64, 0u64)
+    for units in breaks {
+        let end = from
+        while end < text.len && at < units { at += if text[end] > 0xFFFF { 2 } else { 1 }; end += 1 }
+        if from > 0 {
+            if penalty { let p = t.new_penalty(t.par(LINEBREAKPENALTY)); t.append(p) }
+            if skip { let p = t.new_param_glue(LINEBREAKSKIP); t.append(p) }
+        }
+        t.append_word(f, text[from..end])
+        from = end
+    }
+}
+
+/// Gets ready to break lines by the rules of the locale that string `name` gives.
+fn Tex.open_breaker(mut t: Tex, name: u64) needs { Io } {
+    if t.xe.breaker is .Some(_) && t.xe.locale == name { return }
+    if t.xe.breaker.take() is .Some(b) { b.close() }
+    t.xe.locale = name
+    let locale = std.text.from_utf8_lossy(t.text(name))
+    match mac.LineBreaker.open(locale) {
+        .Ok(b) => { t.xe.breaker = .Some(move b); return }
+        .Err(code) => {
+            t.begin_diagnostic()
+            t.say_nl("Error ")
+            t.num32(code)
+            t.say(" creating linebreak iterator for locale `")
+            t.say(locale)
+            t.say("'; trying default locale `en_us'.")
+            t.end_diagnostic(true)
+        }
+    }
+    t.xe.breaker = match mac.LineBreaker.open("en_us") { .Ok(b) => .Some(move b), .Err(_) => .None }
+}
+
+/// Whether space between words reaches over the node at `p`.
+fn Tex.lies_under_space(t: Tex, p: u64) -> bool {
+    !t.is_char(p) && match t.typ(p) { PENALTY | INS | MARK_NODE | ADJUST => true, WHATSIT => t.sub(p) <= 4, _ => false }
+}
+
+/// Finds how wide the space between the last two words is when they are set as one text, and adds what the glue lacks.
+fn Tex.widen_space(mut t: Tex, f: u64) needs { Io } {
+    let last = t.cur.tail
+    let (p, before) = (t.cur.head, 0u64)
+    while p != last { if t.is_word_node(p) { before = p }; p = t.link(p) }
+    if before == 0 || !t.is_word_in(before, f) || !t.is_word_node(last) { return }
+    let glue = t.link(before)
+    while t.lies_under_space(glue) { glue = t.link(glue) }
+    if t.is_char(glue) || t.typ(glue) != GLUE { return }
+    let next = t.link(glue)
+    while next != last && t.lies_under_space(next) { next = t.link(next) }
+    let spec = t.fonts[f].glue
+    if next != last || spec == 0 { return }
+    let text = t.xe.words.text_of(t.word_at(before)).to_vec()
+    text.push(32)
+    push_all(mut text, t.xe.words.text_of(t.word_at(last)))
+    let space = t.words_width(t.fonts[f].native, text) - t.width(before) - t.width(last)
+    if space == t.width(spec) { return }
+    let k = t.new_kern(space - t.width(spec))
+    t.set_sub(k, SPACE_ADJUSTMENT)
+    t.set_link(k, t.link(glue))
+    t.set_link(glue, k)
+}
+
+/// Joins the word at `p` with those that follow it at once, now that no hyphen will separate them; `q` is a node
+/// before it.
+fn Tex.join_words(mut t: Tex, p: u64, mut q: u64, start: u64) -> u64 needs { Io } {
+    let k = if q != start && t.typ(q) == DISC && !t.is_char(q) { t.sub(q) } else { 0 }
+    while t.link(q) != p { q = t.link(q); if !t.is_char(q) && t.typ(q) == DISC { k = t.sub(q) } else if k > 0 { k -= 1 } }
+    if k > 0 { return p }
+    let f = t.info(p + 4)
+    let (last, next) = (p, t.link(p))
+    while next != 0 {
+        if t.is_word_in(next, f) { last = next; next = t.link(next) }
+        else if !t.is_char(next) && t.typ(next) == DISC && t.is_word_in(t.link(next), f) { last = t.link(next); next = t.link(last) }
+        else { break }
+    }
+    if last == p { return p }
+    let text: Vec<u32> = []
+    let r = p
+    while r != next { if t.typ(r) == WHATSIT { push_all(mut text, t.xe.words.text_of(t.word_at(r))) }; r = t.link(r) }
+    t.set_link(last, 0)
+    let i = t.word(t.fonts[f].native, text)
+    let one = t.new_word_node(f, t.sub(p), i)
+    t.flush_node_list(p)
+    t.set_link(q, one)
+    t.set_link(one, next)
+    one
+}
+
+/// Cuts the word at `p` after `n` characters.
+fn Tex.split_word(mut t: Tex, p: u64, n: u64) needs { Io } {
+    let f = t.info(p + 4)
+    let text = t.xe.words.text_of(t.word_at(p)).to_vec()
+    let rest = t.word(t.fonts[f].native, text[n..])
+    let q = t.new_word_node(f, t.sub(p), rest)
+    t.set_link(q, t.link(p))
+    t.set_link(p, q)
+    let start = t.word(t.fonts[f].native, text[..n])
+    t.set_word_node(p, start)
+}
+
+/// Whether a word node may be hyphenated, by its first letter.
+fn Tex.begins_word(t: Tex, p: u64) -> Option<bool> {
+    for c in t.xe.words.text_of(t.word_at(p)) {
+        let small = t.uni_lc(c.to_u64())
+        if small != 0 { return .Some(small == c.to_u64() || t.par(UCHYPH) > 0) }
+    }
+    .None
+}
+
+/// Puts discretionary hyphens in the word node `at`, which comes after `prev`.
+fn Tex.hyphenate_word(mut t: Tex, prev: u64, at: u64) needs { Io } {
+    let (before, p) = (prev, at)
+    let hf = t.info(p + 4)
+    let hyphen = t.fonts[hf].hyphen_char
+    let (left, right) = (t.language.left, t.language.right)
+    let longest = t.longest_word()
+    if hyphen < 0 || hyphen > 65535 || left + right > longest { return }
+    // what follows must allow the word to end here
+    let s = t.link(p)
+    while s != 0 {
+        if !t.is_char(s) {
+            match t.typ(s) {
+                LIGATURE => ()
+                KERN_NODE => if t.sub(s) != 0 { break }
+                WHATSIT | GLUE | PENALTY | INS | ADJUST | MARK_NODE => break
+                _ => return
+            }
+        }
+        s = t.link(s)
+    }
+    let n: u64 = 0
+    loop {
+        let again = false
+        let text = t.xe.words.text_of(t.word_at(p)).to_vec()
+        for l in 0..text.len() {
+            let c = text[l].to_u64()
+            let code = t.hyph_code(c)
+            if code == 0 {
+                if n > 0 { t.split_word(p, l); break }
+            } else if n == 0 && l > 0 {
+                // the letters start here
+                t.split_word(p, l)
+                before = p
+                p = t.link(p)
+                again = true
+                break
+            } else if n == longest { break } else {
+                n += 1
+                t.hy.chars[n] = c
+                t.hy.letters[n] = code
+            }
+        }
+        if !again { break }
+    }
+    if n < left + right { return }
+    t.hy.n = n
+    if !t.find_values() { return }
+    for j in 0..left { t.hy.values[j] = 0 }
+    for j in 0..right { t.hy.values[n - j] = 0 }
+    let text = t.xe.words.text_of(t.word_at(p)).to_vec()
+    let kind = t.sub(p)
+    let (last, passed) = (before, 0u64)
+    let after = t.link(p)
+    for j in left..n + 1 - right {
+        if t.hy.values[j] % 2 == 0 { continue }
+        let i = t.word(t.fonts[hf].native, text[passed..j])
+        let q = t.new_word_node(hf, kind, i)
+        let d = t.new_disc()
+        let h = t.new_native_character(hf, hyphen.to_u64())
+        t.set_info(d + 1, h)
+        t.set_link(last, q)
+        t.set_link(q, d)
+        last = d
+        passed = j
+    }
+    if passed == 0 { return }
+    let i = t.word(t.fonts[hf].native, text[passed..])
+    let q = t.new_word_node(hf, kind, i)
+    t.set_link(last, q)
+    t.set_link(q, after)
+    t.free_node(p, 5)
+}
+
+/// Whether a whatsit takes the place in a line that a box would.
+@inline fn has_size(sub: u64) -> bool { sub >= WORD && sub <= PDF_PICTURE }
+
+/// How much there is of a glyph beside its box on the left and the right, in points.
+fn Tex.side_bearings(t: Tex, f: u64, glyph: u32) -> (f32, f32) needs { Io } {
+    let native = t.fonts[f].native
+    let b = t.glyph_box(native, glyph)
+    let n: view NativeFont = t.xe.fonts[native - 1]
+    if n.apple is .Some(a) { return (b.left, (a.advance((glyph & 0xFFFF).to_u16()) * 72.27 / 72.0 - b.right.to_f64()).to_f32()) }
+    let width = n.points(t.xe.faces[n.face].font.advance(glyph).to_f32())
+    (b.left * n.extend, (width - b.right) * n.extend)
+}
+
+/// The width of a glyph; that of a character counts the extension of the font.
+fn Tex.glyph_width(t: Tex, f: u64, glyph: u32, extended: bool) -> i32 needs { Io } {
+    let n: view NativeFont = t.xe.fonts[t.fonts[f].native - 1]
+    if n.apple is .Some(a) { return fix(a.advance((glyph & 0xFFFF).to_u16()) * 72.27 / 72.0) }
+    let width = n.points(t.xe.faces[n.face].font.advance(glyph).to_f32())
+    fix((if extended { width * n.extend } else { width }).to_f64())
+}
+
+/// How far a glyph reaches beyond its width.
+fn Tex.glyph_correction(t: Tex, f: u64, glyph: u32) -> i32 needs { Io } { fix(std.num.max(0.0f32, -t.side_bearings(f, glyph).1).to_f64()) }
+
+/// Sets the size of a glyph node.
+fn Tex.measure_glyph(mut t: Tex, p: u64, exactly: bool) needs { Io } {
+    let (f, g) = (t.info(p + 4), t.mem[p + 4].b)
+    t.set_width(p, t.glyph_width(f, g, false))
+    let native = t.fonts[f].native
+    let (h, d) = (t.xe.fonts[native - 1].ascent, t.xe.fonts[native - 1].depth)
+    if exactly { let b = t.glyph_box(native, g); h = fix(b.high.to_f64()); d = fix((-b.low).to_f64()) }
+    t.set_height(p, h)
+    t.set_depth(p, d)
+}
+
+/// The height and depth of a character, which count as those of the font if they are close.
+fn Tex.native_char_reach(t: Tex, f: u64, c: u64) -> (i32, i32) needs { Io } {
+    let b = t.glyph_box(t.fonts[f].native, t.native_glyph(f, c))
+    let base = t.fonts[f].param_base
+    let near = t.font_info[base + 6] / 25
+    let (h, d) = (fix(b.high.to_f64()), fix((-b.low).to_f64()))
+    if d <= near && d >= 0 - near { d = 0 }
+    for zone in [0i32, t.font_info[base + 5], t.font_info[base + 8]] { let off = h.wrapping_sub(zone); if off <= near && off >= 0 - near { h = zone } }
+    (h, d)
+}
+
+fn Tex.native_char_correction(t: Tex, f: u64, c: u64) -> i32 needs { Io } {
+    let right = fix(t.side_bearings(f, t.native_glyph(f, c)).1.to_f64())
+    t.xe.fonts[t.fonts[f].native - 1].letterspace - std.num.min(right, 0)
+}
+
+/// `\/` after a word or glyph.
+fn Tex.native_correction(t: Tex, p: u64) -> i32 needs { Io } {
+    let f = t.info(p + 4)
+    if t.sub(p) == GLYPH { return t.glyph_correction(f, t.mem[p + 4].b) }
+    let s = t.xe.words.list[t.word_at(p)]
+    if s.count == 0 { return 0 }
+    t.glyph_correction(f, t.xe.words.glyphs[(s.glyphs + s.count - 1).to_u64()].glyph) + t.xe.fonts[t.fonts[f].native - 1].letterspace
+}
+
+/// Shows a word, a glyph or a picture.
+fn Tex.show_uni_whatsit(mut t: Tex, p: u64) needs { Io } {
+    let k = t.sub(p)
+    if k >= PICTURE {
+        t.esc(if k == PICTURE { "XeTeXpicfile" } else { "XeTeXpdffile" })
+        t.say(" \"")
+        let path = text_bytes(t.xe.pictures[t.word_at(p)].path)
+        t.print_bytes(path)
+        t.print_char('"')
+        return
+    }
+    t.print_font_id(t.info(p + 4))
+    if k == GLYPH { t.say(" glyph#"); t.unum(t.word_at(p)) } else { t.print_char(' '); t.print_word(p) }
+}
