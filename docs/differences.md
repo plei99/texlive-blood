@@ -37,6 +37,7 @@ these groups.
 | `dvicopy` | Setting a character before any font is selected emits the sentinel slot `font 400 =  scaled 0` before reporting `Bad DVI file`. |
 | `ptekf` | When the last line before EOF contains a NUL byte and no trailing newline, `ptekf.c` re-prints the stale buffer after `mfgets` returns `NULL`. |
 | `updvitype` | When a `xxx` special ends with an incomplete UTF-8 lead byte, `putc2` holds the pending bytes across a direct `fprintf` of `non-ASCII character in xxx command!`. |
+| `t1reencode`, `t1lint`, `t1testpage`, `t1rawafm` | Read behind the font when a charstring is longer than what is left of the file; `t1rawafm` prints the width of the glyph before for one that has none. |
 | `detex -n` | Crashes on an empty `\includeonly{}`. |
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |
 | `dvispc -d` | Keeps the stacks of `color` and `pdf:bcolor` in one buffer, where they overwrite each other. |

@@ -57,3 +57,10 @@ def cases():
         p = os.path.join(T1S, rel)
         if os.path.exists(p):
             yield (label, {}, [p], {})
+
+    # damaged fonts: charstrings without an end, blend and unknown commands, NULs and bytes that are not UTF-8 in names, a second glyph of a name
+    with open(uhv, 'rb') as f:
+        pfb = f.read()
+    for at, byte in ((8370, 0), (21365, 0), (11748, 255), (17368, 255), (8079, 255), (9158, 40), (300, 255), (5229, 0)):
+        yield (f'damaged_{at}_{byte}', {'bad.pfb': pfb[:at] + bytes([byte]) + pfb[at + 1:]}, ['bad.pfb'], {})
+    yield ('cut', {'bad.pfb': pfb[:9000]}, ['bad.pfb'], {})

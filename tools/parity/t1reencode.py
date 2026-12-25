@@ -30,3 +30,10 @@ def cases():
     cmr = os.path.join(T1S, 'public/amsfonts/cm/cmr10.pfb')
     if os.path.exists(cmr):
         yield ('cmr10_latin2', {}, ['-e', 'ISOLatin2Encoding', cmr, 'cmr.pfb'], {})
+
+    # damaged fonts: charstrings without an end, blend and unknown commands, NULs and bytes that are not UTF-8 in names, a second glyph of a name
+    with open(uhv, 'rb') as f:
+        pfb = f.read()
+    for at, byte in ((8370, 0), (20411, 0), (11748, 255), (17368, 255), (300, 255)):
+        yield (f'damaged_{at}_{byte}', {'bad.pfb': pfb[:at] + bytes([byte]) + pfb[at + 1:]}, ['-a', '-e', 'StandardEncoding', 'bad.pfb', 'out.pfa'], {})
+    yield ('cut', {'bad.pfb': pfb[:9000]}, ['-a', '-e', 'StandardEncoding', 'bad.pfb', 'out.pfa'], {})

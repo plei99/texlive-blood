@@ -29,3 +29,11 @@ def cases():
         if os.path.exists(p):
             yield (f'{label}_grid', {}, [p, '-o', f'{label}.ps'], {})
             yield (f'{label}_smoke', {}, ['-s', '-g', 'A g j zero', p, '-o', f'{label}_s.ps'], {})
+
+    # damaged fonts: charstrings without an end, blend and unknown commands, NULs and bytes that are not UTF-8 in names, a second glyph of a name
+    with open(uhv, 'rb') as f:
+        pfb = f.read()
+    for at, byte in ((8370, 0), (21365, 0), (11748, 255), (300, 255)):
+        yield (f'damaged_{at}_{byte}', {'bad.pfb': pfb[:at] + bytes([byte]) + pfb[at + 1:]}, ['bad.pfb', '-o', 'out.ps'], {})
+    yield ('cut', {'bad.pfb': pfb[:9000]}, ['bad.pfb', '-o', 'out.ps'], {})
+    yield ('two_damaged', {'bad.pfb': pfb[:9000]}, ['-g', 'space A', 'bad.pfb', uhv, '-o', 'out.ps'], {})
