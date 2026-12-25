@@ -1,0 +1,129 @@
+/// Mac `.dfont` / resource-fork SFNT extraction and FreeType-compatible `cmap` filtering for XeTeX.
+namespace engine
+
+@inline fn be_u16(b: [u8], at: u64) -> u32 {
+    if at + 2 > b.len { 0 } else { b[at].to_u32() << 8 | b[at + 1].to_u32() }
+}
+
+@inline fn be_u32(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len { 0 } else { b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32() }
+}
+
+fn is_sfnt_magic(tag: u32) -> bool {
+    tag == 0x00010000 || tag == 0x4F54544F || tag == 0x74727565 || tag == 0x74746366 || tag == 0x74797031
+}
+
+/// Reads a font file; if the data fork is empty, falls back to its macOS resource fork.
+fn read_font_data(path: str) -> Option<Vec<u8>> needs { Io } {
+    let data = read_file(path) ?? return .None
+    if data.len() > 0 { return .Some(move data) }
+    let rsrc = read_file("$path/..namedfork/rsrc") ?? return .Some(move data)
+    if rsrc.len() > 0 { .Some(move rsrc) } else { .Some(move data) }
+}
+
+/// Finds the `'sfnt'` resource table `(count, ref_list_offset, data_offset)` inside a Mac resource fork (`.dfont`).
+fn dfont_sfnt_table(data: [u8]) -> Option<(u32, u64, u64)> {
+    if data.len < 28 || is_sfnt_magic(be_u32(data, 0)) { return .None }
+    let data_off = be_u32(data, 0).to_u64()
+    let map_off = be_u32(data, 4).to_u64()
+    let data_len = be_u32(data, 8).to_u64()
+    let map_len = be_u32(data, 12).to_u64()
+    if data_off >= data.len || map_off + 28 > data.len { return .None }
+    if data_off + data_len > data.len || map_off + map_len > data.len { return .None }
+    let typelist = map_off + be_u16(data, map_off + 24).to_u64()
+    if typelist + 2 > data.len { return .None }
+    let raw_types = be_u16(data, typelist)
+    if raw_types == 0xFFFF { return .None }
+    let num_types = raw_types.to_u64() + 1
+    if typelist + 2 + 8 * num_types > data.len { return .None }
+    for i in 0..num_types {
+        let entry = typelist + 2 + 8 * i
+        if be_u32(data, entry) == 0x73666E74 {
+            let count = be_u16(data, entry + 4) + 1
+            let refs = typelist + be_u16(data, entry + 6).to_u64()
+            if refs + 12 * count.to_u64() > data.len { return .None }
+            return .Some((count, refs, data_off))
+        }
+    }
+    .None
+}
+
+/// Byte range `(start, len)` of the `index`-th `'sfnt'` resource inside a `.dfont` / resource fork.
+fn dfont_sfnt_range(data: [u8], index: u32) -> Option<(u64, u64)> {
+    let (count, refs, data_off) = dfont_sfnt_table(data) ?? return .None
+    if index >= count { return .None }
+    let ref_off = refs + 12 * index.to_u64()
+    let rel = (be_u32(data, ref_off + 4) & 0x00FFFFFF).to_u64()
+    let hdr = data_off + rel
+    if hdr + 4 > data.len { return .None }
+    let len = be_u32(data, hdr).to_u64()
+    let start = hdr + 4
+    if start + len > data.len { return .None }
+    .Some((start, len))
+}
+
+/// Extracts the `index`-th standalone SFNT from a `.dfont` / resource fork.
+fn extract_dfont_sfnt(data: [u8], index: u32) -> Option<Vec<u8>> {
+    let (start, len) = dfont_sfnt_range(data, index) ?? return .None
+    .Some(data[start..start + len].to_vec())
+}
+
+/// Whether a `cmap` `(platform, encoding)` pair is selected by FreeType's `find_unicode_charmap`
+/// or `find_variant_selector_charmap`.
+fn is_ft_unicode_cmap(platform: u32, encoding: u32) -> bool {
+    platform == 0 && encoding <= 6 || platform == 3 && (encoding == 1 || encoding == 10)
+}
+
+/// Rewrites the in-memory SFNT `cmap` directory in place (if needed) so `shape.Font.load` matches FreeType's
+/// Unicode-only charmap selection: FreeType ignores MS Symbol `(3,0)` and Mac Roman `(1,*)` when
+/// selecting the default charmap, whereas `shape.Cmap.load` prioritizes `(3,0)` and falls back to `(1,*)`.
+fn sanitize_sfnt_cmap(mut data: Vec<u8>, index: u32) {
+    let base: u64 = 0
+    let magic = be_u32(data, 0)
+    if magic == 0x74746366 {
+        let count = be_u32(data, 8)
+        if index >= count { return }
+        base = be_u32(data, 12 + 4 * index.to_u64()).to_u64()
+    } else if !is_sfnt_magic(magic) { return }
+    if base + 12 > data.len() { return }
+    let num_tables = be_u16(data, base + 4).to_u64()
+    if base + 12 + 16 * num_tables > data.len() { return }
+    let cmap_off: u64 = 0
+    let cmap_len: u64 = 0
+    for i in 0..num_tables {
+        let rec = base + 12 + 16 * i
+        if be_u32(data, rec) == 0x636D6170 {
+            cmap_off = be_u32(data, rec + 8).to_u64()
+            cmap_len = be_u32(data, rec + 12).to_u64()
+            break
+        }
+    }
+    if cmap_len < 4 || cmap_off + cmap_len > data.len() { return }
+    let n = be_u16(data, cmap_off + 2).to_u64()
+    if 4 + 8 * n > cmap_len { return }
+    let has_sym = false
+    let has_uni = false
+    for i in 0..n {
+        let r = cmap_off + 4 + 8 * i
+        let p = be_u16(data, r)
+        let e = be_u16(data, r + 2)
+        if p == 3 && e == 0 { has_sym = true }
+        if is_ft_unicode_cmap(p, e) && !(p == 0 && e == 5) { has_uni = true }
+    }
+    if !has_sym && has_uni { return }
+    let kept: u64 = 0
+    for i in 0..n {
+        let r = cmap_off + 4 + 8 * i
+        let p = be_u16(data, r)
+        let e = be_u16(data, r + 2)
+        if is_ft_unicode_cmap(p, e) {
+            if kept != i {
+                let dst = cmap_off + 4 + 8 * kept
+                for k in 0..8u64 { data[dst + k] = data[r + k] }
+            }
+            kept += 1
+        }
+    }
+    data[cmap_off + 2] = (kept >> 8).to_u8()
+    data[cmap_off + 3] = (kept & 0xFF).to_u8()
+}

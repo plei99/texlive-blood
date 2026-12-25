@@ -6,7 +6,7 @@ and ignores the one number that may differ, "words of memory out of". The docume
 xetex-latex.txt, each after a line `%%% NAME`; those of pdftex-latex.txt and the cases of tex.py run too.
 Fonts of macOS are used, so both programs must run on the same machine.
 """
-import argparse, difflib, gzip, os, re, subprocess, sys, tempfile
+import argparse, difflib, gzip, os, re, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,9 +41,27 @@ def make_formats(bin_dir):
                            cwd=d, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True, env=dict(os.environ, SOURCE_DATE_EPOCH='1700000000', FORCE_SOURCE_DATE='1'))
 
 
+def make_dfont(paths):
+    """Wrap one or more SFNT files in a Mac resource fork (.dfont)."""
+    data_off = 256
+    data_blob = bytearray()
+    refs = bytearray()
+    for idx, p in enumerate(paths):
+        blob = read(p)
+        rel = len(data_blob)
+        data_blob += struct.pack('>I', len(blob)) + blob
+        refs += struct.pack('>HhII', 128 + idx, -1, rel & 0xFFFFFF, 0)
+    map_off = data_off + len(data_blob)
+    typelist = struct.pack('>H4sHH', 0, b'sfnt', len(paths) - 1, 10) + refs
+    rmap = bytearray(24) + struct.pack('>HH', 28, 28 + len(typelist)) + typelist
+    hdr = struct.pack('>IIII', data_off, map_off, len(data_blob), len(rmap))
+    return hdr + bytes(data_off - 16) + bytes(data_blob) + bytes(rmap)
+
+
 def cases():
     """Name, files, arguments, more of the environment, what is typed."""
-    images = {'a.jpg': read(WEB2C, 'tests/1-4.jpg'), 'a.png': read(WEB2C, 'luatexdir/luasocket/test/luasocket.png'), 'a.pdf': read(WEB2C, 'pdftexdir/tests/test-13.pdf')}
+    images = {'a.jpg': read(WEB2C, 'tests/1-4.jpg'), 'a.png': read(WEB2C, 'luatexdir/luasocket/test/luasocket.png'), 'a.pdf': read(WEB2C, 'pdftexdir/tests/test-13.pdf'),
+              'pair.dfont': make_dfont(['/System/Library/Fonts/Supplemental/Georgia.ttf', '/System/Library/Fonts/Supplemental/Georgia Bold.ttf'])}
     images.update({'j.jpg': images['a.jpg'], 'p.png': images['a.png'], 'x.pdf': images['a.pdf']})
     plain, latex, other = documents('xetex-plain.txt'), documents('xetex-latex.txt'), documents('pdftex-latex.txt')
     for start, docs, fmt in (('plain', plain, 'xetex'), ('latex', latex, 'xelatex'), ('latex-pdftex', other, 'xelatex')):
@@ -52,7 +70,7 @@ def cases():
             yield '%s-%s' % (start, name), dict(files, **{name + '.tex': text}), ['-fmt=' + fmt, '-interaction=nonstopmode', '-no-pdf', name + '.tex'], {}, b''
         if start == 'latex-pdftex':
             continue
-        for name in ('words', 'fonts', 'pictures', 'formulas', 'cjk') if start == 'plain' else ('fonts', 'math', 'hyper'):
+        for name in ('words', 'fonts', 'pictures', 'formulas', 'cjk', 'dfont', 'symbols', 'type1') if start == 'plain' else ('fonts', 'math', 'hyper'):
             if name in docs:
                 yield '%s-pdf-%s' % (start, name), dict(files, **{name + '.tex': docs[name]}), ['-fmt=' + fmt, '-interaction=nonstopmode', name + '.tex'], {}, b''
         name = 'words' if start == 'plain' else 'fonts'

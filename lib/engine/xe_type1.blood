@@ -1,0 +1,1004 @@
+/// Type 1 (`.pfb` / `.pfa`) native font loader with optional `.afm` metrics and kerning for XeTeX.
+/// Parses the Type 1 font, interprets charstrings for advances and control-point bounding boxes,
+/// builds a FreeType-compatible Unicode `cmap` (via `xe_agl.blood`), and synthesizes an in-memory
+/// SFNT for `shape.Font.load`.
+namespace engine
+
+fn is_type1_data(data: [u8]) -> bool {
+    if data.len >= 8 && data[0] == 0x80 && (data[1] == 1 || data[1] == 2) {
+        if data.len >= 12 {
+            let s = data[6..]
+            return starts(s, "%!PS-AdobeFont") || starts(s, "%!FontType1") || starts(s, "%!PS")
+        }
+        return false
+    }
+    data.len >= 12 && (starts(data, "%!PS-AdobeFont") || starts(data, "%!FontType1") || starts(data, "%!PS-Adobe"))
+}
+
+fn t1_is_hex(c: u8) -> bool { c >= '0' && c <= '9' || (c | 32) >= 'a' && (c | 32) <= 'f' }
+
+fn t1_hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }
+}
+
+fn t1_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 12 || c == 0 }
+
+fn t1_is_delim(c: u8) -> bool {
+    t1_is_space(c) || c == '/' || c == '[' || c == ']' || c == '{' || c == '}' || c == '(' || c == ')' || c == '<' || c == '>' || c == '%'
+}
+
+/// Decrypts Type 1 eexec (`key = 55665`) or charstring (`key = 4330`) cipher bytes and drops `skip` prefix bytes.
+fn t1_decrypt(src: [u8], init_key: u32, skip: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(if src.len > skip { src.len - skip } else { 0 })
+    let key = init_key
+    for i in 0..src.len {
+        let c = src[i]
+        let p = c ^ (key >> 8).to_u8()
+        key = ((key + c.to_u32()).wrapping_mul(52845).wrapping_add(22719)) & 0xFFFF
+        if i >= skip { out.push(p) }
+    }
+    out
+}
+
+/// Extracts `(ascii_header, decrypted_eexec)` from a PFB or PFA buffer.
+fn t1_unwrap(data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if data.len >= 6 && data[0] == 0x80 {
+        let ascii: Vec<u8> = []
+        let cipher: Vec<u8> = []
+        let at: u64 = 0
+        while at + 2 <= data.len && data[at] == 0x80 {
+            let kind = data[at + 1]
+            if kind == 3 { break }
+            if at + 6 > data.len { break }
+            let n = data[at + 2].to_u64() | data[at + 3].to_u64() << 8 | data[at + 4].to_u64() << 16 | data[at + 5].to_u64() << 24
+            let start = at + 6
+            let end = std.num.min(start + n, data.len)
+            if kind == 1 { ascii.push_bytes(data[start..end]) }
+            else if kind == 2 { cipher.push_bytes(data[start..end]) }
+            at = end
+        }
+        if ascii.len() == 0 || cipher.len() < 4 { return .None }
+        return .Some((move ascii, t1_decrypt(cipher, 55665, 4)))
+    }
+    // PFA: locate `eexec` token followed by whitespace.
+    let pos: u64 = 0
+    let found = false
+    while pos + 6 <= data.len {
+        if data[pos] == 'e' && starts(data[pos..], "eexec") && t1_is_space(data[pos + 5]) && (pos == 0 || t1_is_delim(data[pos - 1])) {
+            found = true
+            break
+        }
+        pos += 1
+    }
+    if !found { return .None }
+    let ascii = data[..pos].to_vec()
+    let after = pos + 6
+    // Check if the first 4 non-space bytes are ASCII hex digits.
+    let probe = after
+    while probe < data.len && t1_is_space(data[probe]) { probe += 1 }
+    let is_hex = probe + 4 <= data.len && t1_is_hex(data[probe]) && t1_is_hex(data[probe + 1]) && t1_is_hex(data[probe + 2]) && t1_is_hex(data[probe + 3])
+    let cipher: Vec<u8> = []
+    if is_hex {
+        let hi: u8 = 0
+        let have_hi = false
+        let i = probe
+        while i < data.len {
+            let c = data[i]
+            if t1_is_hex(c) {
+                if !have_hi { hi = t1_hex_val(c); have_hi = true }
+                else { cipher.push(hi << 4 | t1_hex_val(c)); have_hi = false }
+            } else if !t1_is_space(c) { break }
+            i += 1
+        }
+    } else {
+        cipher = data[after..].to_vec()
+    }
+    if cipher.len() < 4 { return .None }
+    .Some((move ascii, t1_decrypt(cipher, 55665, 4)))
+}
+
+/// Minimal PostScript token scanner for Type 1 dictionaries.
+struct PsScan { b: [u8], at: u64 = 0 }
+
+fn PsScan.skip_ws(mut s: PsScan) {
+    while s.at < s.b.len {
+        let c = s.b[s.at]
+        if t1_is_space(c) { s.at += 1 }
+        else if c == '%' {
+            while s.at < s.b.len && s.b[s.at] != '\n' && s.b[s.at] != '\r' { s.at += 1 }
+        } else { break }
+    }
+}
+
+/// Returns `(kind, start, end)`: kind 0=EOF, 1=/Name, 2=word/number, 3=delimiter char (`[`, `]`, `{`, `}`, etc.), 4=string.
+fn PsScan.next_tok(mut s: PsScan) -> (u8, u64, u64) {
+    s.skip_ws()
+    if s.at >= s.b.len { return (0, s.at, s.at) }
+    let c = s.b[s.at]
+    if c == '/' {
+        let start = s.at + 1
+        s.at = start
+        while s.at < s.b.len && !t1_is_delim(s.b[s.at]) { s.at += 1 }
+        return (1, start, s.at)
+    }
+    if c == '(' {
+        let start = s.at
+        s.at += 1
+        let depth: i32 = 1
+        while s.at < s.b.len && depth > 0 {
+            if s.b[s.at] == '\\' && s.at + 1 < s.b.len { s.at += 2; continue }
+            if s.b[s.at] == '(' { depth += 1 }
+            else if s.b[s.at] == ')' { depth -= 1 }
+            s.at += 1
+        }
+        return (4, start, s.at)
+    }
+    if c == '[' || c == ']' || c == '{' || c == '}' || c == '<' || c == '>' || c == ')' {
+        let start = s.at
+        s.at += 1
+        return (3, start, s.at)
+    }
+    let start = s.at
+    while s.at < s.b.len && !t1_is_delim(s.b[s.at]) { s.at += 1 }
+    if s.at == start { s.at += 1 }
+    (2, start, s.at)
+}
+
+fn parse_ps_f64(tok: [u8]) -> Option<f64> {
+    if tok.len == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if tok[i] == '-' { neg = true; i += 1 } else if tok[i] == '+' { i += 1 }
+    let digits = false
+    let v = 0.0f64
+    while i < tok.len && tok[i] >= '0' && tok[i] <= '9' {
+        v = v * 10.0 + (tok[i] - '0').to_f64()
+        digits = true
+        i += 1
+    }
+    if i < tok.len && tok[i] == '.' {
+        i += 1
+        let frac = 0.1f64
+        while i < tok.len && tok[i] >= '0' && tok[i] <= '9' {
+            v += (tok[i] - '0').to_f64() * frac
+            frac *= 0.1
+            digits = true
+            i += 1
+        }
+    }
+    if !digits { return .None }
+    if i < tok.len && (tok[i] == 'e' || tok[i] == 'E') {
+        i += 1
+        let eneg = false
+        if i < tok.len && tok[i] == '-' { eneg = true; i += 1 } else if i < tok.len && tok[i] == '+' { i += 1 }
+        let exp: i32 = 0
+        while i < tok.len && tok[i] >= '0' && tok[i] <= '9' { exp = exp * 10 + (tok[i] - '0').to_i32(); i += 1 }
+        let p = 1.0f64
+        for _ in 0..std.num.min(exp, 30) { p *= 10.0 }
+        if eneg { v /= p } else { v *= p }
+    }
+    .Some(if neg { -v } else { v })
+}
+
+fn parse_ps_i64(tok: [u8]) -> Option<i64> {
+    if tok.len == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if tok[i] == '-' { neg = true; i += 1 } else if tok[i] == '+' { i += 1 }
+    if i >= tok.len { return .None }
+    let v: i64 = 0
+    while i < tok.len {
+        if tok[i] < '0' || tok[i] > '9' { return .None }
+        v = v * 10 + (tok[i] - '0').to_i64()
+        i += 1
+    }
+    .Some(if neg { -v } else { v })
+}
+
+fn PsScan.read_num_array(mut s: PsScan, expected: u64) -> Option<Vec<f64>> {
+    let (k, a, _) = s.next_tok()
+    if k != 3 || (s.b[a] != '[' && s.b[a] != '{') { return .None }
+    let out: Vec<f64> = []
+    loop {
+        let (tk, ta, tb) = s.next_tok()
+        if tk == 0 { return .None }
+        if tk == 3 && (s.b[ta] == ']' || s.b[ta] == '}') { break }
+        if tk == 2 {
+            if parse_ps_f64(s.b[ta..tb]) is .Some(v) { out.push(v) } else { return .None }
+        }
+    }
+    if out.len() >= expected { .Some(out) } else { .None }
+}
+
+/// Reads a `len RD <bytes>` (or `-|` or `... readstring`) binary charstring after its length token.
+fn PsScan.read_binary(mut s: PsScan, len: u64) -> Option<Vec<u8>> {
+    let (tk, ta, tb) = s.next_tok()
+    if tk != 2 { return .None }
+    let op = s.b[ta..tb]
+    if !std.bytes.eq(op, "RD") && !std.bytes.eq(op, "-|") {
+        // Long form: `string currentfile exch readstring pop`
+        let ok = false
+        for _ in 0..8u64 {
+            let (k2, a2, b2) = s.next_tok()
+            if k2 == 0 { break }
+            if k2 == 2 && std.bytes.eq(s.b[a2..b2], "readstring") { ok = true; break }
+        }
+        if !ok { return .None }
+    }
+    // Exactly one separator byte (space/newline) precedes the binary payload.
+    let start = s.at + 1
+    if start + len > s.b.len { return .None }
+    s.at = start + len
+    .Some(s.b[start..start + len].to_vec())
+}
+
+struct T1Parsed {
+    upem: u32 = 1000
+    ma: f64 = 1.0, mb: f64 = 0.0, mc: f64 = 0.0, md: f64 = 1.0
+    identity: bool = true
+    bbox: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    len_iv: i64 = 4
+    subrs: Vec<Vec<u8>> = []
+    names: Vec<Vec<u8>> = []
+    charstrings: Vec<Vec<u8>> = []
+}
+
+fn parse_type1(data: [u8]) -> Option<T1Parsed> {
+    let (ascii, eexec) = t1_unwrap(data) ?? return .None
+    let f = T1Parsed {}
+    let s1 = PsScan { b: ascii }
+    loop {
+        let (k, a, b) = s1.next_tok()
+        if k == 0 { break }
+        if k != 1 { continue }
+        let key = s1.b[a..b]
+        if std.bytes.eq(key, "FontMatrix") {
+            if s1.read_num_array(6) is .Some(m) {
+                let abs_d = m[3].abs()
+                if abs_d > 0.0 {
+                    let scale = abs_d * 1000.0
+                    let up = (1000.0 / scale + 0.5).to_u32()
+                    if up >= 16 && up <= 16384 { f.upem = up }
+                    f.ma = m[0] / abs_d
+                    f.mb = m[1] / abs_d
+                    f.mc = m[2] / abs_d
+                    f.md = m[3] / abs_d
+                    f.identity = (f.ma - 1.0).abs() < 1e-6 && f.mb.abs() < 1e-6 && f.mc.abs() < 1e-6 && (f.md - 1.0).abs() < 1e-6
+                }
+            }
+        } else if std.bytes.eq(key, "FontBBox") {
+            if s1.read_num_array(4) is .Some(bb) {
+                f.bbox = [bb[0], bb[1], bb[2], bb[3]]
+            }
+        }
+    }
+    let s2 = PsScan { b: eexec }
+    let saw_subrs = false
+    let saw_chars = false
+    loop {
+        let (k, a, b) = s2.next_tok()
+        if k == 0 { break }
+        if k != 1 { continue }
+        let key = s2.b[a..b]
+        if std.bytes.eq(key, "lenIV") {
+            let (tk, ta, tb) = s2.next_tok()
+            if tk == 2 { if parse_ps_i64(s2.b[ta..tb]) is .Some(v) { f.len_iv = v } }
+        } else if std.bytes.eq(key, "Subrs") && !saw_subrs {
+            let (tk, ta, tb) = s2.next_tok()
+            let count = if tk == 2 { parse_ps_i64(s2.b[ta..tb]) ?? -1 } else { -1 }
+            if count < 0 || count > 65536 { continue }
+            let (ak, aa, ab) = s2.next_tok()
+            if ak != 2 || !std.bytes.eq(s2.b[aa..ab], "array") { continue }
+            saw_subrs = true
+            let list: Vec<Vec<u8>> = []
+            let done: i64 = 0
+            while done < count {
+                let (wk, wa, wb) = s2.next_tok()
+                if wk == 0 { break }
+                if wk == 2 && (std.bytes.eq(s2.b[wa..wb], "ND") || std.bytes.eq(s2.b[wa..wb], "|-") || std.bytes.eq(s2.b[wa..wb], "def")) { break }
+                if wk != 2 || !std.bytes.eq(s2.b[wa..wb], "dup") { continue }
+                let (ik, ia, ib) = s2.next_tok()
+                let (lk, la, lb) = s2.next_tok()
+                let idx = if ik == 2 { parse_ps_i64(s2.b[ia..ib]) ?? -1 } else { -1 }
+                let len = if lk == 2 { parse_ps_i64(s2.b[la..lb]) ?? -1 } else { -1 }
+                if idx < 0 || idx >= count || len < 0 || len > 131072 { break }
+                let raw = s2.read_binary(len.to_u64()) ?? break
+                let plain = if f.len_iv < 0 { move raw } else { t1_decrypt(raw, 4330, f.len_iv.to_u64()) }
+                let uidx = idx.to_u64()
+                while list.len() <= uidx { list.push([]) }
+                list[uidx] = move plain
+                done += 1
+            }
+            f.subrs = move list
+        } else if std.bytes.eq(key, "CharStrings") && !saw_chars {
+            let (tk, ta, tb) = s2.next_tok()
+            let count = if tk == 2 { parse_ps_i64(s2.b[ta..tb]) ?? -1 } else { -1 }
+            if count <= 0 || count > 65535 { continue }
+            // Seek `begin`
+            let began = false
+            for _ in 0..8u64 {
+                let (bk, ba, bb) = s2.next_tok()
+                if bk == 0 { break }
+                if bk == 2 && std.bytes.eq(s2.b[ba..bb], "begin") { began = true; break }
+            }
+            if !began { continue }
+            saw_chars = true
+            let notdef_idx: Option<u64> = .None
+            loop {
+                let (nk, na, nb) = s2.next_tok()
+                if nk == 0 { break }
+                if nk == 2 && std.bytes.eq(s2.b[na..nb], "end") { break }
+                if nk != 1 { continue }
+                let gname = s2.b[na..nb].to_vec()
+                let (lk, la, lb) = s2.next_tok()
+                let len = if lk == 2 { parse_ps_i64(s2.b[la..lb]) ?? -1 } else { -1 }
+                if len < 0 || len > 131072 { break }
+                let raw = s2.read_binary(len.to_u64()) ?? break
+                let plain = if f.len_iv < 0 { move raw } else { t1_decrypt(raw, 4330, f.len_iv.to_u64()) }
+                if std.bytes.eq(gname, ".notdef") { notdef_idx = .Some(f.names.len()) }
+                f.names.push(move gname)
+                f.charstrings.push(move plain)
+                if f.names.len() >= 65534 { break }
+            }
+            if f.names.len() == 0 { return .None }
+            // FreeType `t1load.c` `.notdef` reordering: swap with index 0 if found elsewhere;
+            // if absent, move index 0 to the end and insert synthetic `.notdef` at index 0.
+            match notdef_idx {
+                .Some(idx) => if idx > 0 {
+                    let n0 = f.names[0].clone()
+                    let c0 = f.charstrings[0].clone()
+                    f.names[0] = f.names[idx].clone()
+                    f.charstrings[0] = f.charstrings[idx].clone()
+                    f.names[idx] = move n0
+                    f.charstrings[idx] = move c0
+                }
+                .None => {
+                    let n0 = f.names[0].clone()
+                    let c0 = f.charstrings[0].clone()
+                    f.names.push(move n0)
+                    f.charstrings.push(move c0)
+                    f.names[0] = text_bytes(".notdef")
+                    f.charstrings[0] = [0x8Bu8, 0xF7, 0xE1, 0x0D, 0x0E]
+                }
+            }
+            break
+        }
+    }
+    if f.names.len() == 0 { return .None }
+    .Some(move f)
+}
+
+/// PostScript StandardEncoding name for a code (0..255), used by Type 1 `seac`.
+fn ps_standard_encoding(code: i32) -> str {
+    match code {
+        32 => "space", 33 => "exclam", 34 => "quotedbl", 35 => "numbersign", 36 => "dollar"
+        37 => "percent", 38 => "ampersand", 39 => "quoteright", 40 => "parenleft", 41 => "parenright"
+        42 => "asterisk", 43 => "plus", 44 => "comma", 45 => "hyphen", 46 => "period", 47 => "slash"
+        48 => "zero", 49 => "one", 50 => "two", 51 => "three", 52 => "four"
+        53 => "five", 54 => "six", 55 => "seven", 56 => "eight", 57 => "nine"
+        58 => "colon", 59 => "semicolon", 60 => "less", 61 => "equal", 62 => "greater", 63 => "question", 64 => "at"
+        65 => "A", 66 => "B", 67 => "C", 68 => "D", 69 => "E", 70 => "F", 71 => "G", 72 => "H", 73 => "I"
+        74 => "J", 75 => "K", 76 => "L", 77 => "M", 78 => "N", 79 => "O", 80 => "P", 81 => "Q", 82 => "R"
+        83 => "S", 84 => "T", 85 => "U", 86 => "V", 87 => "W", 88 => "X", 89 => "Y", 90 => "Z"
+        91 => "bracketleft", 92 => "backslash", 93 => "bracketright", 94 => "asciicircum", 95 => "underscore", 96 => "quoteleft"
+        97 => "a", 98 => "b", 99 => "c", 100 => "d", 101 => "e", 102 => "f", 103 => "g", 104 => "h", 105 => "i"
+        106 => "j", 107 => "k", 108 => "l", 109 => "m", 110 => "n", 111 => "o", 112 => "p", 113 => "q", 114 => "r"
+        115 => "s", 116 => "t", 117 => "u", 118 => "v", 119 => "w", 120 => "x", 121 => "y", 122 => "z"
+        123 => "braceleft", 124 => "bar", 125 => "braceright", 126 => "asciitilde"
+        161 => "exclamdown", 162 => "cent", 163 => "sterling", 164 => "fraction", 165 => "yen", 166 => "florin"
+        167 => "section", 168 => "currency", 169 => "quotesingle", 170 => "quotedblleft", 171 => "guillemotleft"
+        172 => "guilsinglleft", 173 => "guilsinglright", 174 => "fi", 175 => "fl", 177 => "endash", 178 => "dagger"
+        179 => "daggerdbl", 180 => "periodcentered", 182 => "paragraph", 183 => "bullet", 184 => "quotesinglbase"
+        185 => "quotedblbase", 186 => "quotedblright", 187 => "guillemotright", 188 => "ellipsis", 189 => "perthousand"
+        191 => "questiondown", 193 => "grave", 194 => "acute", 195 => "circumflex", 196 => "tilde", 197 => "macron"
+        198 => "breve", 199 => "dotaccent", 200 => "dieresis", 202 => "ring", 203 => "cedilla", 205 => "hungarumlaut"
+        206 => "ogonek", 207 => "caron", 208 => "emdash", 225 => "AE", 227 => "ordfeminine", 232 => "Lslash"
+        233 => "Oslash", 234 => "OE", 235 => "ordmasculine", 241 => "ae", 245 => "dotlessi", 248 => "lslash"
+        249 => "oslash", 250 => "oe", 251 => "germandbls"
+        _ => ""
+    }
+}
+
+fn lookup_gid(m: Map<str, u32>, key: str) -> Option<u32> {
+    if m.contains(key) { .Some(m.get(key) ?? 0) } else { .None }
+}
+
+/// Metrics of one Type 1 glyph, computed by running its charstring.
+@derive(Copy) struct T1GlyphBox {
+    advance: i32 = 0
+    has_box: bool = false
+    xmin: i32 = 0, ymin: i32 = 0, xmax: i32 = 0, ymax: i32 = 0
+}
+
+struct T1Exec {
+    x: f64 = 0.0, y: f64 = 0.0
+    origin_x: f64 = 0.0, origin_y: f64 = 0.0
+    sbx: f64 = 0.0, sby: f64 = 0.0
+    adv_x: f64 = 0.0, adv_y: f64 = 0.0
+    have_width: bool = false
+    open: bool = false
+    has_box: bool = false
+    xmin: f64 = 1e30, ymin: f64 = 1e30, xmax: f64 = -1e30, ymax: f64 = -1e30
+    stack: Vec<f64> = []
+    ps_stack: Vec<f64> = []
+    in_flex: bool = false
+    flex_idx: u32 = 0
+    in_seac: bool = false
+    depth: u64 = 0
+}
+
+fn T1Exec.add_pt(mut e: T1Exec, f: T1Parsed, px: f64, py: f64) {
+    let (tx, ty) = if f.identity { (px, py) } else { (f.ma * px + f.mc * py, f.mb * px + f.md * py) }
+    if !e.has_box {
+        e.has_box = true
+        e.xmin = tx; e.xmax = tx; e.ymin = ty; e.ymax = ty
+    } else {
+        if tx < e.xmin { e.xmin = tx }
+        if tx > e.xmax { e.xmax = tx }
+        if ty < e.ymin { e.ymin = ty }
+        if ty > e.ymax { e.ymax = ty }
+    }
+}
+
+fn T1Exec.begin_contour(mut e: T1Exec, f: T1Parsed) {
+    if !e.open {
+        e.open = true
+        e.add_pt(f, e.x, e.y)
+    }
+}
+
+fn T1Exec.move_rel(mut e: T1Exec, dx: f64, dy: f64) {
+    if !e.in_flex { e.open = false }
+    e.x += dx
+    e.y += dy
+}
+
+fn T1Exec.line_rel(mut e: T1Exec, f: T1Parsed, dx: f64, dy: f64) {
+    e.begin_contour(f)
+    e.x += dx
+    e.y += dy
+    e.add_pt(f, e.x, e.y)
+}
+
+fn T1Exec.curve_rel(mut e: T1Exec, f: T1Parsed, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64) {
+    e.begin_contour(f)
+    let x1 = e.x + dx1; let y1 = e.y + dy1
+    let x2 = x1 + dx2; let y2 = y1 + dy2
+    let x3 = x2 + dx3; let y3 = y2 + dy3
+    e.add_pt(f, x1, y1)
+    e.add_pt(f, x2, y2)
+    e.add_pt(f, x3, y3)
+    e.x = x3
+    e.y = y3
+}
+
+fn T1Exec.run(mut e: T1Exec, f: T1Parsed, name_map: Map<str, u32>, code: [u8]) {
+    if e.depth > 32 { return }
+    let i: u64 = 0
+    while i < code.len {
+        let b = code[i]
+        i += 1
+        if b >= 32 {
+            if b <= 246 { e.stack.push((b.to_i32() - 139).to_f64()) }
+            else if b <= 250 {
+                if i >= code.len { break }
+                let next = code[i].to_i32(); i += 1
+                e.stack.push(((b.to_i32() - 247) * 256 + next + 108).to_f64())
+            } else if b <= 254 {
+                if i >= code.len { break }
+                let next = code[i].to_i32(); i += 1
+                e.stack.push(((251 - b.to_i32()) * 256 - next - 108).to_f64())
+            } else {
+                if i + 4 > code.len { break }
+                let v = be_u32(code, i).to_i32()
+                i += 4
+                e.stack.push(v.to_f64())
+            }
+            continue
+        }
+        let n = e.stack.len()
+        match b {
+            1 | 3 => e.stack.clear()
+            4 => { if n >= 1 { let dy = e.stack[n - 1]; e.move_rel(0.0, dy) }; e.stack.clear() }
+            5 => { if n >= 2 { let (dx, dy) = (e.stack[n - 2], e.stack[n - 1]); e.line_rel(f, dx, dy) }; e.stack.clear() }
+            6 => { if n >= 1 { let dx = e.stack[n - 1]; e.line_rel(f, dx, 0.0) }; e.stack.clear() }
+            7 => { if n >= 1 { let dy = e.stack[n - 1]; e.line_rel(f, 0.0, dy) }; e.stack.clear() }
+            8 => {
+                if n >= 6 {
+                    let (dx1, dy1, dx2, dy2, dx3, dy3) = (e.stack[n - 6], e.stack[n - 5], e.stack[n - 4], e.stack[n - 3], e.stack[n - 2], e.stack[n - 1])
+                    e.curve_rel(f, dx1, dy1, dx2, dy2, dx3, dy3)
+                }
+                e.stack.clear()
+            }
+            9 => { e.open = false; e.stack.clear() }
+            10 => {
+                if n == 0 { return }
+                let subr = e.stack[n - 1].to_i64()
+                e.stack.truncate(n - 1)
+                if subr >= 0 && subr.to_u64() < f.subrs.len() {
+                    e.depth += 1
+                    e.run(f, name_map, f.subrs[subr.to_u64()])
+                    e.depth -= 1
+                }
+            }
+            11 | 14 => return
+            12 => {
+                if i >= code.len { return }
+                let esc = code[i]; i += 1
+                match esc {
+                    0 | 1 | 2 => e.stack.clear()
+                    6 => {
+                        // seac: asb adx ady bchar achar
+                        if n >= 5 && !e.in_seac {
+                            let (asb, adx, ady) = (e.stack[n - 5], e.stack[n - 4], e.stack[n - 3])
+                            let bchar = e.stack[n - 2].to_i32()
+                            let achar = e.stack[n - 1].to_i32()
+                            e.stack.clear()
+                            let saved_have = e.have_width
+                            let saved_sbx = e.sbx
+                            let saved_adv_x = e.adv_x
+                            let saved_adv_y = e.adv_y
+                            let adj_adx = adx + saved_sbx
+                            let bname = ps_standard_encoding(bchar)
+                            let aname = ps_standard_encoding(achar)
+                            e.in_seac = true
+                            if !bname.is_empty() {
+                                if lookup_gid(name_map, bname) is .Some(bg) {
+                                    e.origin_x = 0.0; e.origin_y = 0.0; e.x = 0.0; e.y = 0.0; e.open = false
+                                    e.run(f, name_map, f.charstrings[bg.to_u64()])
+                                    if !saved_have { saved_adv_x = e.adv_x; saved_adv_y = e.adv_y }
+                                }
+                            }
+                            if !aname.is_empty() {
+                                if lookup_gid(name_map, aname) is .Some(ag) {
+                                    e.origin_x = adj_adx - asb; e.origin_y = ady
+                                    e.x = e.origin_x; e.y = e.origin_y; e.open = false
+                                    e.run(f, name_map, f.charstrings[ag.to_u64()])
+                                }
+                            }
+                            e.in_seac = false
+                            e.adv_x = saved_adv_x
+                            e.adv_y = saved_adv_y
+                            e.have_width = true
+                        }
+                        return
+                    }
+                    7 => {
+                        // sbw: sbx sby wx wy
+                        if n >= 4 {
+                            e.sbx = e.stack[n - 4]; e.sby = e.stack[n - 3]
+                            e.adv_x = e.stack[n - 2]; e.adv_y = e.stack[n - 1]
+                            e.have_width = true
+                            e.x = e.origin_x + e.sbx
+                            e.y = e.origin_y + e.sby
+                        }
+                        e.stack.clear()
+                    }
+                    12 => {
+                        if n >= 2 {
+                            let d = e.stack[n - 1]
+                            let q = if d != 0.0 { e.stack[n - 2] / d } else { 0.0 }
+                            e.stack.truncate(n - 2)
+                            e.stack.push(q)
+                        }
+                    }
+                    16 => {
+                        // callothersubr: arg_k ... arg_1 n othersubr#
+                        if n >= 2 {
+                            let which = e.stack[n - 1].to_i64()
+                            let cnt = std.num.max(e.stack[n - 2].to_i64(), 0).to_u64()
+                            let base = if n >= 2 + cnt { n - 2 - cnt } else { 0 }
+                            e.ps_stack.clear()
+                            // Popped in reverse order by `pop` (12 17): top of stack pushed first.
+                            let k = n - 2
+                            while k > base {
+                                k -= 1
+                                e.ps_stack.push(e.stack[k])
+                            }
+                            e.stack.truncate(base)
+                            if which == 1 {
+                                e.begin_contour(f)
+                                e.in_flex = true
+                                e.flex_idx = 0
+                            } else if which == 2 {
+                                if e.in_flex {
+                                    let idx = e.flex_idx
+                                    e.flex_idx += 1
+                                    if idx > 0 && idx < 7 { e.add_pt(f, e.x, e.y) }
+                                }
+                            } else if which == 0 {
+                                e.in_flex = false
+                                e.ps_stack.clear()
+                                e.ps_stack.push(e.y)
+                                e.ps_stack.push(e.x)
+                            }
+                        } else { e.stack.clear() }
+                    }
+                    17 => {
+                        let v = e.ps_stack.try_pop() ?? 0.0
+                        e.stack.push(v)
+                    }
+                    33 => {
+                        if n >= 2 { e.x = e.stack[n - 2]; e.y = e.stack[n - 1] }
+                        e.stack.clear()
+                    }
+                    _ => e.stack.clear()
+                }
+            }
+            13 => {
+                // hsbw: sbx wx
+                if n >= 2 {
+                    e.sbx = e.stack[n - 2]; e.sby = 0.0
+                    e.adv_x = e.stack[n - 1]; e.adv_y = 0.0
+                    e.have_width = true
+                    e.x = e.origin_x + e.sbx
+                    e.y = e.origin_y
+                }
+                e.stack.clear()
+            }
+            21 => { if n >= 2 { let (dx, dy) = (e.stack[n - 2], e.stack[n - 1]); e.move_rel(dx, dy) }; e.stack.clear() }
+            22 => { if n >= 1 { let dx = e.stack[n - 1]; e.move_rel(dx, 0.0) }; e.stack.clear() }
+            30 => {
+                if n >= 4 {
+                    let (dy1, dx2, dy2, dx3) = (e.stack[n - 4], e.stack[n - 3], e.stack[n - 2], e.stack[n - 1])
+                    e.curve_rel(f, 0.0, dy1, dx2, dy2, dx3, 0.0)
+                }
+                e.stack.clear()
+            }
+            31 => {
+                if n >= 4 {
+                    let (dx1, dx2, dy2, dy3) = (e.stack[n - 4], e.stack[n - 3], e.stack[n - 2], e.stack[n - 1])
+                    e.curve_rel(f, dx1, 0.0, dx2, dy2, 0.0, dy3)
+                }
+                e.stack.clear()
+            }
+            _ => e.stack.clear()
+        }
+    }
+}
+
+fn round_t1(v: f64) -> i32 {
+    if v >= 0.0 { (v + 0.5).to_i32() } else { -((-v) + 0.5).to_i32() }
+}
+
+fn trace_t1_glyph(f: T1Parsed, name_map: Map<str, u32>, gid: u64) -> T1GlyphBox {
+    let e = T1Exec {}
+    e.run(f, name_map, f.charstrings[gid])
+    let adv = if f.identity { e.adv_x } else { f.ma * e.adv_x + f.mc * e.adv_y }
+    let box = T1GlyphBox { advance: round_t1(adv) }
+    if e.has_box {
+        box.has_box = true
+        box.xmin = round_t1(e.xmin)
+        box.ymin = round_t1(e.ymin)
+        box.xmax = round_t1(e.xmax)
+        box.ymax = round_t1(e.ymax)
+    }
+    box
+}
+
+struct AfmMetrics {
+    has_bbox: bool = false
+    bbox: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    has_asc: bool = false, ascender: f64 = 0.0
+    has_desc: bool = false, descender: f64 = 0.0
+    kerns: Vec<(u32, i16)> = []
+}
+
+/// Derives the `.afm` lookup filename from a Type 1 path, matching `XeTeXFontInst.cpp`.
+fn afm_name_for(path: str) -> str {
+    let b: [u8] = path
+    let slash: u64 = 0
+    for i in 0..b.len { if b[i] == '/' { slash = i + 1 } }
+    let base = b[slash..]
+    let dot: Option<u64> = .None
+    for i in 0..base.len { if base[i] == '.' { dot = .Some(i) } }
+    if dot is .Some(d) {
+        if base.len - d == 4 && (base[d + 1] | 32) == 'p' && (base[d + 2] | 32) == 'f' {
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(base[..d])
+            out.push_str(".afm")
+            return out.to_str() ?? ""
+        }
+    }
+    std.text.from_utf8_lossy(base)
+}
+
+fn afm_next_word(line: [u8], mut at: u64) -> [u8] {
+    while at < line.len && (line[at] == ' ' || line[at] == '\t') { at += 1 }
+    let start = at
+    while at < line.len && line[at] != ' ' && line[at] != '\t' && line[at] != '\r' && line[at] != '\n' { at += 1 }
+    line[start..at]
+}
+
+fn parse_afm(data: [u8], name_map: Map<str, u32>) -> AfmMetrics {
+    let m = AfmMetrics {}
+    let pos: u64 = 0
+    while pos < data.len {
+        let start = pos
+        while pos < data.len && data[pos] != '\n' && data[pos] != '\r' { pos += 1 }
+        let line = data[start..pos]
+        while pos < data.len && (data[pos] == '\n' || data[pos] == '\r') { pos += 1 }
+        let at: u64 = 0
+        let key = afm_next_word(line, mut at)
+        if key.len == 0 { continue }
+        if std.bytes.eq(key, "FontBBox") {
+            let v0 = parse_ps_f64(afm_next_word(line, mut at))
+            let v1 = parse_ps_f64(afm_next_word(line, mut at))
+            let v2 = parse_ps_f64(afm_next_word(line, mut at))
+            let v3 = parse_ps_f64(afm_next_word(line, mut at))
+            if v0 is .Some(x0) && v1 is .Some(y0) && v2 is .Some(x1) && v3 is .Some(y1) {
+                m.has_bbox = true
+                m.bbox = [x0, y0, x1, y1]
+            }
+        } else if std.bytes.eq(key, "Ascender") {
+            if parse_ps_f64(afm_next_word(line, mut at)) is .Some(v) { m.has_asc = true; m.ascender = v }
+        } else if std.bytes.eq(key, "Descender") {
+            if parse_ps_f64(afm_next_word(line, mut at)) is .Some(v) { m.has_desc = true; m.descender = v }
+        } else if std.bytes.eq(key, "KPX") || std.bytes.eq(key, "KP") {
+            let g1w = afm_next_word(line, mut at)
+            let g2w = afm_next_word(line, mut at)
+            let dxw = afm_next_word(line, mut at)
+            if g1w.len > 0 && g2w.len > 0 {
+                if parse_ps_f64(dxw) is .Some(dx) {
+                    // FreeType `afmparse.c` parses KP/KPX values as `AFM_VALUE_TYPE_INTEGER` (truncating toward zero).
+                    let val = dx.to_i32()
+                    if val != 0 {
+                        let s1 = std.text.from_utf8_lossy(g1w)
+                        let s2 = std.text.from_utf8_lossy(g2w)
+                        if lookup_gid(name_map, s1) is .Some(gid1) {
+                            if lookup_gid(name_map, s2) is .Some(gid2) {
+                                let clamped = std.num.clamp(val, -32768, 32767).to_i16()
+                                m.kerns.push((gid1 << 16 | gid2, clamped))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+fn sort_kern_pairs(mut a: Vec<(u32, i16)>) {
+    let n = a.len()
+    if n < 2 { return }
+    let tmp: Vec<(u32, i16)> = Vec.filled(n, (0, 0))
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = std.num.min(left + width, n)
+            let right = std.num.min(left + 2 * width, n)
+            let (i, j, k) = (left, mid, left)
+            while i < mid && j < right {
+                if a[i].0 <= a[j].0 { tmp[k] = a[i]; i += 1 } else { tmp[k] = a[j]; j += 1 }
+                k += 1
+            }
+            while i < mid { tmp[k] = a[i]; i += 1; k += 1 }
+            while j < right { tmp[k] = a[j]; j += 1; k += 1 }
+            for m in left..right { a[m] = tmp[m] }
+            left += 2 * width
+        }
+        width *= 2
+    }
+}
+
+fn push_u16(mut out: Vec<u8>, v: u32) { out.push((v >> 8 & 0xFF).to_u8()); out.push((v & 0xFF).to_u8()) }
+fn push_i16(mut out: Vec<u8>, v: i32) { let u = std.num.clamp(v, -32768, 32767).to_u32(); push_u16(mut out, u) }
+fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24 & 0xFF).to_u8())
+    out.push((v >> 16 & 0xFF).to_u8())
+    out.push((v >> 8 & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn build_t1_cmap(pairs: Vec<(u32, u32)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if pairs.len() == 0 {
+        push_u16(mut out, 0); push_u16(mut out, 0)
+        return out
+    }
+    // Group contiguous runs `(start_char, end_char, start_gid)` for Format 12.
+    let groups: Vec<(u32, u32, u32)> = []
+    let i: u64 = 0
+    while i < pairs.len() {
+        let (c0, g0) = pairs[i]
+        let (c1, g1) = (c0, g0)
+        i += 1
+        while i < pairs.len() && pairs[i].0 == c1 + 1 && pairs[i].1 == g1 + 1 {
+            c1 = pairs[i].0; g1 = pairs[i].1; i += 1
+        }
+        groups.push((c0, c1, g0))
+    }
+    // Header: version=0, numTables=1, record=(3, 10, offset=12)
+    push_u16(mut out, 0); push_u16(mut out, 1)
+    push_u16(mut out, 3); push_u16(mut out, 10); push_u32(mut out, 12)
+    // Format 12 subtable
+    let sub_len = (16 + 12 * groups.len()).to_u32()
+    push_u16(mut out, 12); push_u16(mut out, 0)
+    push_u32(mut out, sub_len); push_u32(mut out, 0); push_u32(mut out, groups.len().to_u32())
+    for (c0, c1, g0) in groups {
+        push_u32(mut out, c0); push_u32(mut out, c1); push_u32(mut out, g0)
+    }
+    out
+}
+
+fn build_t1_kern(mut raw_kerns: Vec<(u32, i16)>) -> Vec<u8> {
+    if raw_kerns.len() == 0 { return [] }
+    sort_kern_pairs(mut raw_kerns)
+    // Deduplicate sorted pairs so `apple.blood` sees strictly increasing keys.
+    let pairs: Vec<(u32, i16)> = []
+    for (k, v) in raw_kerns {
+        if pairs.len() > 0 && pairs[pairs.len() - 1].0 == k { pairs[pairs.len() - 1] = (k, v) }
+        else { pairs.push((k, v)) }
+    }
+    // Split into chunks of at most 65535 pairs (Apple v1 format 0 `nPairs` is u16).
+    let n_tables = ((pairs.len() + 65534) / 65535).to_u32()
+    let out: Vec<u8> = []
+    push_u32(mut out, 0x00010000)
+    push_u32(mut out, n_tables)
+    let start: u64 = 0
+    while start < pairs.len() {
+        let end = std.num.min(start + 65535, pairs.len())
+        let n = (end - start).to_u32()
+        let len = 8 + 8 + 6 * n
+        push_u32(mut out, len)
+        out.push(0); out.push(0) // horizontal, format 0
+        push_u16(mut out, 0) // tupleIndex
+        let pow2: u32 = 1
+        let sel: u32 = 0
+        while pow2 * 2 <= n { pow2 *= 2; sel += 1 }
+        push_u16(mut out, n)
+        push_u16(mut out, pow2 * 6)
+        push_u16(mut out, sel)
+        push_u16(mut out, (n - pow2) * 6)
+        for i in start..end {
+            let (key, val) = pairs[i]
+            push_u16(mut out, key >> 16)
+            push_u16(mut out, key & 0xFFFF)
+            push_i16(mut out, val.to_i32())
+        }
+        start = end
+    }
+    out
+}
+
+fn pack_sfnt(tables: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let n = tables.len().to_u32()
+    let pow2: u32 = 1
+    let sel: u32 = 0
+    while pow2 * 2 <= n { pow2 *= 2; sel += 1 }
+    let out: Vec<u8> = []
+    push_u32(mut out, 0x00010000)
+    push_u16(mut out, n)
+    push_u16(mut out, pow2 * 16)
+    push_u16(mut out, sel)
+    push_u16(mut out, (n - pow2) * 16)
+    let off = (12 + 16 * tables.len()).to_u32()
+    for (tag, data) in tables {
+        let len = data.len().to_u32()
+        push_u32(mut out, tag)
+        push_u32(mut out, 0) // checksum (not required by shape.Font)
+        push_u32(mut out, off)
+        push_u32(mut out, len)
+        off += (len + 3) & ~3u32
+    }
+    for (_, data) in tables {
+        out.push_bytes(data)
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+/// Loads a Type 1 font (PFB/PFA) plus optional kpathsea-located `.afm` and synthesizes an SFNT for `shape.Font.load`.
+fn Tex.load_type1_sfnt(mut t: Tex, path: str, index: u32, data: [u8]) -> Option<Vec<u8>> needs { Io } {
+    if index != 0 { return .None }
+    let f = parse_type1(data) ?? return .None
+    let num_glyphs = f.names.len()
+    let name_map: Map<str, u32> = Map.new()
+    for i in 0..num_glyphs {
+        let s = std.text.from_utf8_lossy(f.names[i])
+        if !name_map.contains(s) { name_map.insert(move s, i.to_u32()) }
+    }
+    // Optional AFM lookup matching `XeTeXFontInst.cpp`.
+    let afm = AfmMetrics {}
+    let afm_req = afm_name_for(path)
+    if !afm_req.is_empty() {
+        if t.kpse.find(afm_req, .Afm, false) is .Some(afm_path) {
+            if read_file(afm_path) is .Some(afm_bytes) { afm = parse_afm(afm_bytes, name_map) }
+        }
+    }
+    let bbox = if afm.has_bbox { afm.bbox } else { f.bbox }
+    let ascender = std.f64.ceil(bbox[3]).to_i32()
+    let descender = std.f64.floor(bbox[1]).to_i32()
+    if (afm.has_asc || afm.has_desc) && afm.ascender > afm.descender {
+        ascender = std.f64.floor(afm.ascender + 0.5).to_i32()
+        descender = std.f64.floor(afm.descender + 0.5).to_i32()
+    }
+    // Trace every glyph for advance width and control-point bounding box.
+    let hmtx: Vec<u8> = Vec.with_capacity(4 * num_glyphs)
+    let loca: Vec<u8> = Vec.with_capacity(4 * (num_glyphs + 1))
+    let glyf: Vec<u8> = []
+    for g in 0..num_glyphs {
+        let b = trace_t1_glyph(f, name_map, g)
+        let adv = std.num.clamp(b.advance, 0, 65535).to_u32()
+        let lsb = if b.has_box { b.xmin } else { 0 }
+        push_u16(mut hmtx, adv)
+        push_i16(mut hmtx, lsb)
+        push_u32(mut loca, glyf.len().to_u32())
+        if b.has_box {
+            // Simple 1-contour, 2-point glyph `(xmin, ymin) -> (xmax, ymax)` for exact `control_box` and `glyph_extents`.
+            let xmin = std.num.clamp(b.xmin, -32768, 32767)
+            let ymin = std.num.clamp(b.ymin, -32768, 32767)
+            let xmax = std.num.clamp(b.xmax, -32768, 32767)
+            let ymax = std.num.clamp(b.ymax, -32768, 32767)
+            let dx = std.num.clamp(xmax - xmin, -32768, 32767)
+            let dy = std.num.clamp(ymax - ymin, -32768, 32767)
+            push_i16(mut glyf, 1) // numberOfContours
+            push_i16(mut glyf, xmin); push_i16(mut glyf, ymin); push_i16(mut glyf, xmax); push_i16(mut glyf, ymax)
+            push_u16(mut glyf, 1) // endPtsOfContours[0] = 1 (2 points)
+            push_u16(mut glyf, 0) // instructionLength = 0
+            glyf.push(1); glyf.push(1) // flags: both on-curve, 16-bit deltas
+            push_i16(mut glyf, xmin); push_i16(mut glyf, dx)
+            push_i16(mut glyf, ymin); push_i16(mut glyf, dy)
+        }
+    }
+    push_u32(mut loca, glyf.len().to_u32())
+
+    // `head` (54 bytes)
+    let head: Vec<u8> = Vec.filled(54, 0)
+    head[0] = 0; head[1] = 1 // version 1.0
+    head[12] = 0x5F; head[13] = 0x0F; head[14] = 0x3C; head[15] = 0xF5 // magicNumber
+    head[18] = (f.upem >> 8 & 0xFF).to_u8(); head[19] = (f.upem & 0xFF).to_u8()
+    let x0 = std.num.clamp(std.f64.floor(bbox[0]).to_i32(), -32768, 32767).to_u32()
+    let y0 = std.num.clamp(std.f64.floor(bbox[1]).to_i32(), -32768, 32767).to_u32()
+    let x1 = std.num.clamp(std.f64.ceil(bbox[2]).to_i32(), -32768, 32767).to_u32()
+    let y1 = std.num.clamp(std.f64.ceil(bbox[3]).to_i32(), -32768, 32767).to_u32()
+    head[36] = (x0 >> 8 & 0xFF).to_u8(); head[37] = (x0 & 0xFF).to_u8()
+    head[38] = (y0 >> 8 & 0xFF).to_u8(); head[39] = (y0 & 0xFF).to_u8()
+    head[40] = (x1 >> 8 & 0xFF).to_u8(); head[41] = (x1 & 0xFF).to_u8()
+    head[42] = (y1 >> 8 & 0xFF).to_u8(); head[43] = (y1 & 0xFF).to_u8()
+    head[50] = 0; head[51] = 1 // indexToLocFormat = 1 (long)
+
+    // `hhea` (36 bytes)
+    let hhea: Vec<u8> = Vec.filled(36, 0)
+    hhea[0] = 0; hhea[1] = 1
+    let ua = std.num.clamp(ascender, -32768, 32767).to_u32()
+    let ud = std.num.clamp(descender, -32768, 32767).to_u32()
+    hhea[4] = (ua >> 8 & 0xFF).to_u8(); hhea[5] = (ua & 0xFF).to_u8()
+    hhea[6] = (ud >> 8 & 0xFF).to_u8(); hhea[7] = (ud & 0xFF).to_u8()
+    hhea[34] = (num_glyphs >> 8 & 0xFF).to_u8(); hhea[35] = (num_glyphs & 0xFF).to_u8()
+
+    // `maxp` (6 bytes)
+    let maxp: Vec<u8> = []
+    push_u32(mut maxp, 0x00010000)
+    push_u16(mut maxp, num_glyphs.to_u32())
+
+    // `post` v2.0 (italicAngle = 0, exact glyph names starting at index 258)
+    let post: Vec<u8> = Vec.filled(32, 0)
+    post[0] = 0; post[1] = 2 // version 2.0
+    push_u16(mut post, num_glyphs.to_u32())
+    for g in 0..num_glyphs { push_u16(mut post, 258 + g.to_u32()) }
+    for g in 0..num_glyphs {
+        let name: [u8] = f.names[g]
+        let n = std.num.min(name.len, 255)
+        post.push(n.to_u8())
+        post.push_bytes(name[..n])
+    }
+
+    // `cmap` from FreeType's Adobe Glyph List mapping
+    let cmap = build_t1_cmap(ps_build_unicodes(f.names))
+    let kern = build_t1_kern(mut afm.kerns)
+
+    let tables: Vec<(u32, Vec<u8>)> = []
+    tables.push((0x636D6170, move cmap)) // cmap
+    tables.push((0x676C7966, move glyf)) // glyf
+    tables.push((0x68656164, move head)) // head
+    tables.push((0x68686561, move hhea)) // hhea
+    tables.push((0x686D7478, move hmtx)) // hmtx
+    if kern.len() > 0 { tables.push((0x6B65726E, move kern)) } // kern
+    tables.push((0x6C6F6361, move loca)) // loca
+    tables.push((0x6D617870, move maxp)) // maxp
+    tables.push((0x706F7374, move post)) // post
+    .Some(pack_sfnt(tables))
+}
