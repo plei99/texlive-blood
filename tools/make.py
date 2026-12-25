@@ -94,10 +94,21 @@ RUNS = {'engine': [
     ('mpost', ['-interaction=batchmode', '-numbersystem=double', 'figures']),
     ('mpost', ['-interaction=batchmode', 'connections']),
     ('mpost', ['-interaction=batchmode', 'garrigues']),
-], 'luajit': [
-    ('texluajitc', ['jit_code.lua']),
-    ('texluajitc', ['jit_data.lua']),
+], 'luajittex': [
+    ('luajithbtex', ['-ini', '-jobname=lualatex', '-progname=lualatex', 'lualatex.ini']),
+    ('luajithbtex', ['-fmt=lualatex', '-progname=lualatex', 'report']),
+    ('luajithbtex', ['-fmt=lualatex', '-progname=lualatex', 'unicode']),
+    ('luajithbtex', ['-fmt=lualatex', '-progname=lualatex', 'unicode']),
+    ('luajittex', ['-ini', '-jobname=luaplain', r'\input plain \dump']),
+    ('luajittex', ['-fmt=luaplain', 'prose']),
+    ('luajittex', ['-fmt=luaplain', 'program']),
+    *[('luajittex', ['--luaonly', x]) for x in ('jit_code.lua', 'jit_data.lua', 'lua_libs.lua', 'lua_mplib.lua')],
     ('texluajitc', ['-b', 'jit_code.lua', 'jit_code.luc']),
+], 'luajit': [
+    ('mflua-nowin', ['-ini', r'\input mf; dump']),
+    ('mflua-nowin', ['-base=mf', '-progname=mf', r'\mode=ljfour; mag=2; batchmode; input cmr10']),
+    ('mfluajit-nowin', ['-ini', r'\input mf; dump']),
+    ('mfluajit-nowin', ['-base=mf', '-progname=mf', r'\mode=ljfour; mag=1; batchmode; input cmti10']),
 ], 'dvipic': [
     ('dvisvgm', ['-p-', 'pages.dvi']),
     ('dvisvgm', ['-n', '-p-', 'pages.dvi']),
@@ -180,6 +191,11 @@ def train(name, where, ws, tmp):
     for doc, kind in (('prose', 'plain'), ('report', 'latex'), ('japanese', 'japanese'), ('program', 'program')):
         with open(os.path.join(work, doc + '.tex'), 'w') as f:
             subprocess.run([sys.executable, os.path.join(TRAIN, 'prose.py'), kind], stdout=f, check=True)
+    if name == 'luajittex':
+        # LaTeX's Lua files as LuaJIT can read them; found here before the others
+        sys.path.insert(0, os.path.join(ROOT, 'tools/parity'))
+        import lua51
+        lua51.write(os.path.join(RELEASE, 'texmf-dist'), work)
     for part in 'code', 'data':
         with open(os.path.join(work, 'lua_%s.lua' % part)) as f:
             script = f.read()
