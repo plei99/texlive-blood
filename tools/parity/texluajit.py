@@ -473,5 +473,5 @@ def cases():
 def mask(b):
     b = re.sub(rb'0x[0-9a-f]{6,}', b'ADDRESS', b)
     # Strip trailing [C]: at ADDRESS frame that LuaJIT's C main appends after main chunk
-    b = re.sub(rb'\n\t\[C\]: at ADDRESS', b'', b)
+    b = re.sub(rb'\n\t\[C\]: at ADDRESS(?=\n(?!\t)|$)', b'', b)
     return b.replace(b"'ffi.number'", b"'tonumber'").replace(b"'loadstring'", b"'load'").replace(b"'socket.core.", b"'socket.").replace(b"'mime.core.", b"'mime.")

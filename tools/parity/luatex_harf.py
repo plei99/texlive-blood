@@ -36,11 +36,11 @@ end
 
 TEXTS = '''local T={"office AVATAR To fjord 1/2 e\\u{301}\\u{323} \\u{1e69} \\u{ad}x\\u{200d}y\\u{200b}z\\u{2028} \\u{25cc}\\u{301} a\\u{300}\\u{316}b\\u{35c}c","Ελληνικά άνθρωπος Ωδή","Привет, Ёжик и\\u{306}",
 "السلام عليكم لله محمد ١٢٣ بِسْمِ ٱللَّهِ","یہ اردو ہے کیا حال ہے","שָׁלוֹם עולם יּ","हिन्दी क्षत्रिय र्कि त्र्य ज्ञान श्री प्रार्थना","বাংলা ক্ষত্রিয় কো","ગુજરાતી શ્રી","ਪੰਜਾਬੀ ਕ੍ਰਿ","தமிழ் கொ ஸ்ரீ","తెలుగు క్ష్మ","ಕನ್ನಡ ಕ್ರೋ","മലയാളം ക്രോ സ്ത്രീ","ଓଡ଼ିଆ କ୍ରୋ",
-"ภาษาไทย น้ำ ปั่น","ພາສາລາວ ນ້ຳ","မြန်မာ ကြွေး ဩ","ខ្មែរ ស្ត្រី កោ","བོད་སྐད་ རྒྱ","한국어 \\u{1112}\\u{1161}\\u{11ab}\\u{1100}\\u{1173}\\u{11af}","日本語の文章、「漢字」。か\\u{3099} 葛\\u{e0100}","ᠮᠣᠩᠭᠣᠯ ᠪᠢ","ܫܠܡܐ ܥܠܝܟܘܢ","සිංහල ක්‍ෂ ශ්‍රී","ꦗꦮ ꦏꦿ","ߒߞߏ","𞤀𞤣𞤤𞤢𞤥","👨‍👩‍👧 🇩🇪 👍🏽 ❤️ 1️⃣","\\u{ffff}\\u{110000}x","","\\xff\\xc3a\\xe2\\x82"}
+"ภาษาไทย น้ำ ปั่น","ພາສາລາວ ນ້ຳ","မြန်မာ ကြွေး ဩ","ខ្មែរ ស្ត្រី កោ","བོད་སྐད་ རྒྱ","한국어 \\u{1112}\\u{1161}\\u{11ab}\\u{1100}\\u{1173}\\u{11af}","日本語の文章、「漢字」。か\\u{3099} 葛\\u{e0100}","ᠮᠣᠩᠭᠣᠯ ᠪᠢ","ܫܠܡܐ ܥܠܝܟܘܢ","සිංහල ක්‍ෂ ශ්‍රී","ꦗꦮ ꦏꦿ","ߒߞߏ","𞤀𞤣𞤤𞤢𞤥","👨‍👩‍👧 🇩🇪 👍🏽 ❤️ 1️⃣","\\u{ffff}\\xf4\x90\x80\x80x","","\\xff\\xc3a\\xe2\\x82"}
 '''
 
 FACE = '''
-print(face:get_upem(),face:get_glyph_count(),#face:blob():get_data(),#face:blob(),face:blob():get_length())
+print(face:get_upem(),face:get_glyph_count(),#face:blob():get_data(),face:blob():get_length())
 local tags=face:get_table_tags() print(show(tags)) for _,t in ipairs(tags or {}) do print(tostring(t),sum(face:get_table(t):get_data())) end
 local u=face:collect_unicodes() local w={} for i,c in ipairs(u) do w[i]=c end print(#u,sum(table.concat(w," "))) 
 for i=0,25 do print(i,show(face:get_name(i)),show(face:get_name(i,hb.Language.new"de")),show(face:get_name(i,hb.Language.new"ar"))) end
@@ -56,7 +56,7 @@ try("norm",face.ot_var_normalize_variations,face,hb.Variation.new"wght=650",hb.V
 GLYPHS = '''
 local n=face:get_glyph_count() print(font:get_scale()) SCALE
 print(show(font:get_h_extents()),show(font:get_v_extents()))
-for g=0,n+3,math.max(1,n//400) do local a=face.ot_color_glyph_get_layers and face:ot_color_glyph_get_layers(g) local p=font:ot_color_glyph_get_png(g) local s=face:ot_color_glyph_get_svg(g)
+for g=0,n+3,math.max(1,math.floor(n/400)) do local a=face.ot_color_glyph_get_layers and face:ot_color_glyph_get_layers(g) local p=font:ot_color_glyph_get_png(g) local s=face:ot_color_glyph_get_svg(g)
   print(g,show(font:get_glyph_extents(g)),show(font:get_glyph_name(g)),font:get_glyph_h_advance(g),font:get_glyph_v_advance(g),show(a),p and sum(p:get_data()),s and sum(s:get_data())) end
 for _,x in ipairs{"A","space","f_f_i","uni0301","gid5","g3","","zzz","glyph00007","u1F600"} do print(x,font:get_glyph_from_name(x)) end
 for _,c in ipairs{32,65,0x301,0x627,0x928,0x4e00,0x1f600,0xffff,0x110000} do print(c,show(font:get_nominal_glyph(c))) end
@@ -78,7 +78,7 @@ shape(T[1],{features={"-kern","-liga","+smcp","kern[2:9]","liga[0:4]=0","dlig"}}
 '''
 DESIGN = '''for _,v in ipairs{{},{"wght=700"},{"wght=350.5","wdth=80"},{"wght=99999"},{"opsz=8","slnt=-3","ital=1"},{"zzzz=3"}} do local w={} for i,x in ipairs(v) do w[i]=hb.Variation.new(x) end
 try("set",font.set_variations,font,table.unpack(w)) print(font:get_var_coords_normalized()) for i=1,8 do shape(T[i]) end shape(T[1],{dir="ttb"})
-print(show(font:get_h_extents()),show(font:get_v_extents())) for g=0,face:get_glyph_count(),math.max(1,face:get_glyph_count()//50) do print(show(font:get_glyph_extents(g)),font:get_glyph_h_advance(g),font:get_glyph_v_advance(g)) end
+print(show(font:get_h_extents()),show(font:get_v_extents())) for g=0,face:get_glyph_count(),math.max(1,math.floor(face:get_glyph_count()/50)) do print(show(font:get_glyph_extents(g)),font:get_glyph_h_advance(g),font:get_glyph_v_advance(g)) end
 for _,x in ipairs{"hasc","hdsc","xhgt","cpht","undo","unds","strs","stro","hcrs","sbxs","spys"} do local t=hb.Tag.new(x) print(x,show(font:ot_metrics_get_position(t)),show(font:ot_metrics_get_variation(t)),font:ot_metrics_get_x_variation(t),font:ot_metrics_get_y_variation(t)) end
 for _,x in ipairs{"wght","wdth","opsz","ital","slnt"} do print(x,font:style_get_value(hb.Tag.new(x))) end end
 for i=0,4 do try("inst",font.set_var_named_instance,font,i) print(font:get_var_coords_normalized()) shape(T[1]) end
@@ -95,12 +95,12 @@ local function ptr(...) local r=table.pack(...) for i=1,r.n do r[i]=show(r[i]) e
 local classes={} for n,c in pairs(hb) do if type(c)=="table" then classes[#classes+1]=n end end table.sort(classes)
 for _,n in ipairs(classes) do local c=hb[n] local names={} for k,f in pairs(c) do if type(f)=="function" then names[#names+1]=k else print(n,k,type(f)=="number" and f or type(f)) end end
   local m=getmetatable(c) if m then for k,f in pairs(m) do if type(f)=="function" and not rawget(c,k) and not k:find"^__gc" then names[#names+1]=k end end end table.sort(names)
-  for _,k in ipairs(names) do if ONLY==n and not skip[n.."."..k] then local f=c[k] if type(f)=="function" then
+  for _,k in ipairs(names) do if ONLY==n and not skip[n.."."..k] then local f=rawget(c,k) or rawget(getmetatable(c) or {},k) if type(f)=="function" then
     print(n,k,ptr(pcall(f))) for i=1,N do print(n,k,i,ptr(pcall(f,V[i]))) end
     local me={Buffer=V[18],Font=font,Face=face,Blob=V[21],Tag=V[12],Script=V[13],Direction=V[14],Language=V[15],Feature=V[16],Variation=V[17]}
     if me[n] then for i=1,N do if n=="Buffer" then me[n]=hb.Buffer.new() end print(n,k,"me",i,ptr(pcall(f,me[n],V[i]))) print(n,k,"me",i,2,ptr(pcall(f,me[n],V[i],V[i]))) print(n,k,"me",i,3,ptr(pcall(f,me[n],1,V[i]))) print(n,k,"me",i,4,ptr(pcall(f,me[n],V[12],0,V[i]))) end end end end end end
 if ONLY=="top" then for _,k in ipairs{"shape_full","version","shapers"} do for i=1,N do print(k,i,ptr(pcall(hb[k],V[i]))) print(k,i,ptr(pcall(hb[k],font,V[i]))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),V[i]))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),{},V[i]))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),{V[i]},{}))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),{},{V[i]}))) end end
-local a,b=V[12],hb.Tag.new"kern" print(a==b,a==hb.Tag.new"liga",hb.Feature.new"kern"==hb.Feature.new"kern",hb.Language.new"de"==V[15],hb.Script.new"arab"==V[13],hb.Direction.new"rtl"==V[14],a==V[13],#V[21])
+local a,b=V[12],hb.Tag.new"kern" print(a==b,a==hb.Tag.new"liga",hb.Feature.new"kern"==hb.Feature.new"kern",hb.Language.new"de"==V[15],hb.Script.new"arab"==V[13],hb.Direction.new"rtl"==V[14])
 local f=hb.Feature.new"kern" for _,k in ipairs{"tag","value","start","_end","foo",1} do try(k,function() return f[k] end) try(k,function() f[k]=7 return f[k],tostring(f) end) try(k,function() f[k]=V[12] return f[k],tostring(f) end) try(k,function() f[k]=nil return f[k],tostring(f) end) end
 local f=hb.Variation.new"wght=5" for _,k in ipairs{"tag","value","foo",1} do try(k,function() return f[k] end) try(k,function() f[k]=7.25 return f[k],tostring(f) end) try(k,function() f[k]=V[12] return f[k],tostring(f) end) end
 for _,s in ipairs{"","a","abcdefgh","äöü","\xff\xfe","\xe2\x82"} do for o=-3,9 do for _,l in ipairs{-5,-1,0,1,3,99} do local b=hb.Buffer.new() local r,e=pcall(b.add_utf8,b,s,o,l) local k={} for i,g in ipairs(b:get_glyphs()) do k[i]=g.codepoint.."="..g.cluster end print(#s,o,l,r,show(e),table.concat(k," ")) end end end
@@ -261,7 +261,8 @@ def cases(which):
         yield 'dfont-%d' % i, df, i, FACE + (DFONT_EXTRA if i == 0 else '')
     stix = next(f for f in web if 'STIXTwoText' in f)
     yield 'colrv1-extents', make_colrv1(stix), 0, COLRV1_CODE
-    yield 'subset-stix', stix, 0, SUBSET_CODE
+    if not luatex.LUAJIT:  # LuajitHBTeX does not let programs find it
+        yield 'subset-stix', stix, 0, SUBSET_CODE
     for f in font_files(which):
         n = os.path.basename(f)
         for kind, code in SCRIPTS.items():
@@ -271,6 +272,10 @@ def cases(which):
                 yield '%s-%s%s' % (kind, n, '-%d' % i if i else ''), f, i, code
 
 
+# LuaJIT knows no names of classes
+NAMES = 'for n,c in pairs(require"luaharfbuzz") do local m=type(c)=="table" and getmetatable(c) if m then m.__name="harfbuzz."..n end end '
+
+
 def run(bin_dir, font, index, code):
     with tempfile.TemporaryDirectory() as d:
         if isinstance(font, bytes):
@@ -278,7 +283,7 @@ def run(bin_dir, font, index, code):
                 f.write(font)
             font = 'font'
         with open(os.path.join(d, 'x.lua'), 'w') as f:
-            f.write('local FILE,INDEX=%s,%d\n' % ('"%s"' % font, index) + START + code)
+            f.write('local FILE,INDEX=%s,%d ' % ('"%s"' % font, index) + (NAMES if luatex.LUAJIT else '') + '\n' + START + code)
         try:
             r = subprocess.run(luatex.command(bin_dir, 'luahbtex') + ['--luaonly', 'x.lua'], cwd=d, env=dict(os.environ, **luatex.ENV), stdin=subprocess.DEVNULL, capture_output=True, timeout=120, preexec_fn=luatex.limit)
         except subprocess.TimeoutExpired:

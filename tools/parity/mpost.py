@@ -18,10 +18,10 @@ x = span(1,2) * y; 3 = y; ends(x); 3a + b = span(6,7); showdependencies; b = 2; 
 '''
 
 
-def mask(data):
+def mask(data, digits=b'9'):
     """Drops the addresses of nodes in memory and the random names of temporary files."""
     address = b'\n?'.join(re.escape(bytes([c])) for c in b'CAPSULE0x')
-    data = re.sub(address + rb'(\n?[0-9a-f]){9}', lambda m: b'CAPSULE' + b'\n' * m.group().count(b'\n'), data)
+    data = re.sub(address + rb'(\n?[0-9a-f]){' + digits + b'}', lambda m: b'CAPSULE' + b'\n' * m.group().count(b'\n'), data)
     data = data.replace(os.path.join(ROOT, 'texlive-release/bin/universal-darwin').encode(), b'BIN')
     data = re.sub(rb'(?<=\n)( ?)D\(', rb'\1_D(', data)
     return re.sub(rb'mp[0-9A-Za-z]{6}(?=\.(tex|log|dvi))', b'mpXXXXXX', data)

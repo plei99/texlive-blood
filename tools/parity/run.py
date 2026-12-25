@@ -45,7 +45,7 @@ def run(bin_dir, program, files, args, env):
                     got[rel] = data
         # what a program's cases say can never be equal, such as addresses
         mask = getattr(importlib.import_module(program), 'mask', bytes)
-        return {k: mask(v).replace(os.path.realpath(d).encode(), b'WORK').replace(d.encode(), b'WORK').replace(bin_dir.encode(), b'BIN')
+        return {k: mask(v).replace(os.path.realpath(d).encode(), b'WORK').replace(d.encode(), b'WORK').replace(bin_dir.encode(), b'BIN').replace(os.path.realpath(bin_dir).encode(), b'BIN')
                 for k, v in got.items()}
 
 

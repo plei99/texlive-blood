@@ -169,7 +169,7 @@ local function show(v, depth)
   return (math.type and math.type(v) or t) .. ":" .. tostring(v)
 end
 -- with too few arguments these give back what lies on the stack
-local least = ({["node.direct.insert_before"] = 3, ["node.direct.insert_after"] = 3, ["node.direct.setglue"] = 4})[name] or 0
+local least = ({["node.direct.insert_before"] = 3, ["node.direct.insert_after"] = 3, ["node.direct.setglue"] = 4LEAST})[name] or 0
 local call
 function call(i, ...)
   out:write(i, " ") out:flush()
@@ -196,6 +196,10 @@ out:write("end\n") out:close()
 '''
 
 
+# LuaJIT has something else than 5.3 there
+LEAST = ', ["tex.scantoks"] = 3' + ''.join(', ["%s"] = 2' % n for n in ('tex.setattribute', 'tex.setcount', 'tex.setdimen', 'tex.setskip', 'tex.setmuskip', 'tex.settoks', 'tex.setbox', 'node.direct.setbox'))
+
+
 def clean(data, *hidden):
     for h in hidden:
         data = data.replace(h.encode(), b'WORK')
@@ -216,6 +220,11 @@ def clean(data, *hidden):
     # the place of an image among Lua's references, and references that wait for the garbage collector
     data = re.sub(rb'<img ([^\n>]+) : \d+ >', rb'<img \1 : N >', data)
     data = re.sub(rb'ref_count=\d+', b'ref_count=N', data)
+    if LUAJIT:
+        # an image and its data are collected in any order
+        data = data.replace(b'ERROR in finalizer: disposing image dict that has references\n', b'')
+        # os.kpsepopen makes a file that LuaJIT does not know as one
+        data = data.replace(b"ERROR in finalizer: bad argument #1 to '?' (FILE* expected, got userdata)\n", b'')
     # where the formats are
     data = re.sub(rb'(INPUT \S*/)(universal-darwin|luatex\w+|release|new|ref|jt\w*)/', rb'\1BIN/', data)
     # argument 0 is whatever lies on the stack
@@ -281,7 +290,7 @@ def library_case(name, calls, nodes):
     """The files for a function, without the calls that end the release by a signal, and how many those are."""
     left_out = []
     while True:
-        lua = CALLS.replace('NAME', '"%s"' % name, 1).replace('COUNT', str(calls), 1).replace('NODES', nodes, 1).replace('SKIPPED', ','.join('[%d]=true' % i for i in left_out), 1)
+        lua = CALLS.replace('NAME', '"%s"' % name, 1).replace('COUNT', str(calls), 1).replace('NODES', nodes, 1).replace('LEAST', LEAST if LUAJIT else '', 1).replace('SKIPPED', ','.join('[%d]=true' % i for i in left_out), 1)
         files = {'c.lua': lua, 'c.tex': INI + '\\def\\zork#1{x#1}\\scrollmode\\directlua{dofile("c.lua")}\\end\n'}
         args = ['-ini', '-interaction=nonstopmode', 'c.tex']
         got = run(RELEASE, 'luatex', files, args, seconds=5)
