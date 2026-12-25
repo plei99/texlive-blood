@@ -126,6 +126,12 @@ STOPS = (('text', 'abc'), ('no end', 'show 1;'), ('open if', 'if true: show 1; e
          ('open btex', 'draw btex abc; end'), ('stop', 'errorstopmode; show 1 2; end'), ('batch', 'batchmode; show 1 2; end'), ('long line', 'show "%s"; end' % ('abcdefghi ' * 60)), ('bytes', b'show "\xe9\xff\x01"; show a\xe9b; end'),
          ('nested input', 'input y; show 3; end'), ('missing input', 'input nothere; end'), ('quoted', 'input "sub/z w"; end'), ('hundred', 'show 1 for i = 1 upto 120: + "a" endfor; end'), ('recursion', 'def a = b enddef; def b = 1 + a enddef; show 3; end'))
 
+# When `a` goes away `c` becomes `b - 60000`, out of range: errors, and ends of the run, while memory is tidied up.
+LOST = 'numeric a,b,c; warningcheck := 0; %sb = .5a + 3000*10; c = .5a - 3000*10; %s; show b,c; showdependencies; end\n'
+LOSSES = (('numeric', 'numeric a'), ('assign', 'a := 3'), ('capsule', 'show whatever + a; numeric a'), ('macro', 'def f = numeric a; show 5; enddef; f'), ('scan', 'scantokens "numeric a; show 9;"'),
+          ('figure', 'beginfig(3); draw (0,0)--(1,1); numeric a; draw (3,3)--(9,9); endfig'), ('write', 'write "x" to "o"; numeric a; write "y" to "o"'), ('hundred', 'for i = 1 upto 120: numeric a,b,c; b = .5a + 3000*10; c = .5a - 3000*10; numeric a; endfor'),
+          ('group', 'show 3 + begingroup save a,b,c; b = .5a + 3000*10; c = .5a - 3000*10; 7 endgroup'))
+
 TEX = r'''
 verbatimtex \def\foo{Foo} %% comment
 etex
@@ -166,6 +172,10 @@ def cases():
                 text = 'randomseed := 5;\n' + text
             yield run('%s %d' % (name, i), text + '\nend\n')
         yield run(name + ' traced', 'tracingall; tracingonline := 0;' + body + 'end\n')
+    for name, body in LOSSES:
+        for trace in ('', 'tracingall; '):
+            for a in (['-halt-on-error'], ['-interaction=nonstopmode'], ['-numbersystem=double', '-halt-on-error']):
+                yield run('loss %s %s%s' % (name, trace, a[-1]), LOST % (trace, body), a)
     for t in TRACES:
         yield run('trace ' + t, t + ' := 2; beginfig(1)' + DRAWING + 'endfig; end\n')
     for f in ((0, 0, '%j.%c', 0, 0), (1, 0, '%j-%4c.mps', 1, 1), (2, 1, '%j%c.eps', 0, 1), (3, 0, '%j%c.eps', 1, 0), (3, 1, '%c', 0, 1), (-1, 0, '%j.%c', 0, 0)):
