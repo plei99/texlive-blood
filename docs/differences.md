@@ -22,6 +22,9 @@ these groups.
 | `bibtexu` | `change.case$` loses or repeats the end of a string when a letter's other case has another number of bytes, and prints `Error in icu_toUChars` for an accented letter after a colon. Bytes that are not UTF-8 make it print debugging lines. |
 | `upbibtex` | `is.kanji.str$` steps backwards through `str_pool` on an invalid UTF-8 lead byte (`multibytelen < 0`). |
 | `tangle` | Bytes above 127 inside strings or verbatim text are misinterpreted as two-byte tokens in `tok_mem`, reading arbitrary entries of `ilk`/`equiv` or corrupting module numbers. |
+| `weave` | When an unmatched change-file entry is reported at EOF, `buffer[change_limit]` is not reset, so a stale `\|` from formatting section names may be echoed on the context line. |
+| `tex4ht` | On damaged DVI files, indexing `font_tbl[-1]` or corrupting font/span tables triggers `SIGSEGV` (`Illegal storage address`) or reads memory before `font_tbl`; a missing `.tfm` name is passed unquoted to `system("kpsewhich ... > tex4ht.tmp")`, leaving an empty `tex4ht.tmp` or shell syntax errors. |
+| `t4ht` | A `<tag>` longer than 90 bytes in `tex4ht.env` overflows the stack buffer `cur_block[90]` and triggers `SIGSEGV` (`Illegal storage address`). |
 | `makeindex` | An unclosed string in a style file prints uninitialised stack bytes in `No closing delimiter`; a page number with more than 10 fields writes past `type_guess[10]`. |
 | `mendex` | A truncated multibyte UTF-8 sequence at the end of a line or before NUL reads past the line's NUL terminator in `copy_multibyte_char` and `convline`. |
 | `tftopl`, `ptftopl`, `uptftopl` | When the stated word count `lf` is smaller than the header table (`4 * lf < 24` for TFM or `< 28` for JFM/VFM), subfile sizes are read from uninitialised `xmalloc_array` memory. |
@@ -51,8 +54,11 @@ these groups.
 | `texprof` | Cannot make today's LaTeX format, as its list of open macro calls ends at 40,000; ours goes on, and counts calls deeper than 65,535 as made from there. `\special` writes nothing to the DVI file, and `\special shipout` ends the run. `\gluestretchorder` and `\glueshrinkorder` always give 140. `-pdf` spoils the name `\ifpdfprimitive`, and is forgotten by the format, so that `\meaning\pdfprimitive` says `\primitive`. `\strcmp` spoils the name of a control sequence that its second argument makes. After `\expanded` and `\input{…}`, a file that ends too early is not noticed. Some errors show the help of the error before. Quotes around a job name with spaces stay in the names of its files. More than 255 input files end the run; ours lists the rest as unknown. |
 | `texprofile` | Compares only 32 bits of the times, so commands and lines that took more than 4.29 seconds come at the wrong place. |
 | `xsqueeze`, `squeeze` | Never end if the last line is a comment without a line end. |
-| `histretch` | One case reads uninitialised memory. |
-| `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end. |
+| `histretch` | Reads past a damaged section into adjacent/uninitialised bytes; `flate` reports `(null)` rather than zlib's `strm.msg` wording on corrupt deflate streams. |
+| `hishrink` | Hand-written parser reports different syntax-error wording than Bison (`expected '...'` vs `unexpected ..., expecting ...`) on damaged `.hint` files. |
+| `pdftosrc` | Uses our PDF parser instead of `libxpdf`, so damaged PDFs report `Invalid PDF file` without `libxpdf` warnings or xref-table reconstruction. |
+| `synctex` | Silently skips malformed records instead of printing `! SyncTeX Error : Bad ... record.` / `Ignored record` warnings, and omits `gzread` zlib error text. |
+| `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end; damaged OpenType/`.dfont` files use our SFNT parser's error messages rather than FreeType's. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. After a `\pdfsetmatrix` without `\pdfsave`, the place of a destination depends on sizes that were never set; ours is the current point under the matrix. |
 
 ## Damaged files

@@ -199,3 +199,5 @@ def cases():
     corrupt = bytearray(rule_hnt)
     corrupt[-1] ^= 0x01
     yield 'corrupt-tag', {'bad.hnt': bytes(corrupt)}, ['bad.hnt'], {}
+    # Regression: valid banner followed by truncated directory still flushes stretched banner
+    yield 'banner-then-trunc-dir', {'bad.hnt': rule_hnt[:34]}, ['bad.hnt'], {}

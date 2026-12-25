@@ -785,3 +785,5 @@ def cases():
         yield 'cut-%d' % cut, {'doc.dvi': small[:cut]}, ['doc.dvi'], EPOCH
     for i, b in enumerate(damaged(small, 7, 15)):
         yield 'damaged-%d' % i, {'doc.dvi': b}, ['doc.dvi'], EPOCH
+    # Regression: bad bop on parse_maps pass fails before printing `'comment' -> out.ps`
+    yield 'bad-bop-before-comment', {'doc.dvi': small[:22] + b'\x00' + small[23:]}, ['doc.dvi'], EPOCH

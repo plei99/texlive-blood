@@ -20,5 +20,7 @@ def cases():
     yield 'bad-short', {'b.gf': b'\xf7\x83\x00\xdf\xdf'}, ['b.gf'], {}
     yield 'bad-223', {'b.gf': b'\xf7\x83' + b'\xdf' * 20}, ['b.gf'], {}
     yield 'bad-sig-id', {'b.gf': cmr[:-10] + b'\x00' * 6 + b'\xdf\xdf\xdf\xdf'}, ['b.gf'], {}
+    # Regression: xxx4 with negative signed 32-bit length (MSB >= 0x80) skips 0 bytes
+    yield 'neg-xxx4', {'b.gf': cmr[:20] + b'\xf2\xdf\x20\x00\x00' + cmr[20:]}, ['b.gf'], {}
     for a in ([], ['a', 'b', 'c'], ['--help'], ['--version'], ['-bogus', 'x'], ['nosuch.gf'], ['-verbose', 'nosuch.gf']):
         yield 'args-' + '_'.join(a), {}, a, {}

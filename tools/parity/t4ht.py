@@ -137,3 +137,15 @@ Gtrue fallback_cmd %%1 %%2 %%3
     yield ('sys_fail_ignore_g', {'my.env': env_fail, 'doc.lg': b'File: doc.html\n', 'doc.html': b'x'}, ['doc', '-emy.env', '-g'], {})
     # Kpathsea tex4ht.env discovery (no -e flag)
     yield ('kpse_env_lookup', {'doc.lg': b'Css: body{}\n', 'doc.css': b'/* css.sty */\n'}, ['doc'], {})
+    # Regression: non-UTF-8 raw bytes in .lg/.env/.css, CopyTo past EOF, missing CopyTo From on bad file, CSS without trailing newline, NUL truncation, env skip mismatched closing tag
+    yield ('raw_bytes_and_css_no_nl', {
+        'doc.lg': b'Css: .a{content:"\xe1"}\nFile: doc.html\n',
+        'doc.css': b'/* css.sty */',
+        'doc.html': b'',
+        'my.env': b'\xe3\x81\x82<default>\n<default>\nXtrue \xc0 %%1\n<alt>\n</default>\n</alt>\n</default>\n',
+    }, ['doc', '-emy.env', '-i'], {})
+    yield ('copy_to_past_eof_and_missing', {
+        'doc.lg': b'CopyTo: out.txt From g1 0 src.txt\nCopyTo: out.txt Until g1 25 src.txt\nCopyTo: out.txt Until g2 5 missing.txt\n',
+        'src.txt': b'0123456789',
+        'my.env': b'<default>\n</default>\n',
+    }, ['doc', '-emy.env'], {})

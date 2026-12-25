@@ -445,3 +445,7 @@ Ptrue
         pbody.extend(_xxx("t4ht=</div>"))
         big_pages.append(bytes(pbody))
     yield ("big_50pages", {"big.dvi": build_dvi(big_pages)}, ["big.dvi"], {})
+
+    # Regression: flush open html and .lg files when pass1 fails mid-document
+    dvi_mid_fail = build_dvi([_fnt_num(0) + _text("before") + _fnt_num(99) + _text("x")])
+    yield ("mid_fail_flush", {"doc.dvi": dvi_mid_fail}, ["doc.dvi"], {})
