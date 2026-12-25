@@ -31,3 +31,14 @@ def cases():
         p = os.path.join(OTFS, rel)
         if os.path.exists(p):
             yield (label, {}, [p, f'{label}.pfb'], {})
+
+    # damaged fonts: index elements and tables beyond the end of the data, a cut directory, charstrings with unknown commands
+    with open(tmf, 'rb') as f:
+        otf = f.read()
+    for at, byte in ((3, 255), (26, 255), (106, 40), (1414, 0), (1414, 40), (1497, 255)):
+        yield (f'damaged_{at}_{byte}', {'bad.otf': otf[:at] + bytes([byte]) + otf[at + 1:]}, ['-a', 'bad.otf'], {})
+    yield ('cut_directory', {'bad.otf': otf[:60]}, ['bad.otf'], {})
+    with open(ant, 'rb') as f:
+        otf = f.read()
+    for at in (7603, 17307, 33213):
+        yield (f'ant_damaged_{at}', {'bad.otf': otf[:at] + b'\xff' + otf[at + 1:]}, ['bad.otf'], {})
