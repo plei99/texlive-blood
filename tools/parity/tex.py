@@ -858,6 +858,8 @@ Two & 2 \\
         ],
     })
 
+    for c in out:
+        c.setdefault('files', {})
     return out
 
 
