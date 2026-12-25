@@ -34,13 +34,15 @@ def make_format(bin_dir, way):
 
 
 def same(got):
-    """Without a number that changes from run to run in the release: the size of fonts whose tables come from luaotfload."""
+    """Without what changes from run to run in the release: the size of fonts whose tables come from luaotfload, and names of temporary directories."""
+    got = {k: re.sub(rb'/luatex\.\w{6}/', rb'/luatex.N/', v) if k.endswith('.log') or k == 'terminal' else v for k, v in got.items()}
     return {k: re.sub(rb'( fonts using )\d+ bytes', rb'\1N bytes', v) if k.endswith('.log') else v for k, v in got.items()}
 
 
 def cases(ways):
     images = {'j.jpg': read(WEB2C, 'tests/1-4.jpg'), 'p.png': read(WEB2C, 'luatexdir/luasocket/test/luasocket.png'), 'x.pdf': read(WEB2C, 'pdftexdir/tests/test-13.pdf')}
     images.update({'a.jpg': images['j.jpg'], 'a.png': images['p.png'], 'a.pdf': images['x.pdf']})
+    harf = {n: read(WEB2C, 'luatexdir/luaharfbuzz/fonts', n) for n in os.listdir(os.path.join(WEB2C, 'luatexdir/luaharfbuzz/fonts'))}
     for start, file in (('', 'luatex-latex.txt'), ('xe-', 'xetex-latex.txt'), ('pdf-', 'pdftex-latex.txt')):
         docs = documents(file)
         shared = {n + '.tex': docs[n] for n in ('para', 'story', 'text') if n in docs}
@@ -48,7 +50,7 @@ def cases(ways):
             if name + '.tex' in shared:
                 continue
             for way in ways:
-                yield '%s-%s%s' % (way, start, name), way, dict(images, **shared, **{name + '.tex': text}), ['-interaction=nonstopmode', name + '.tex']
+                yield '%s-%s%s' % (way, start, name), way, dict(images, **shared, **{n: d for n, d in harf.items() if n in text}, **{name + '.tex': text}), ['-interaction=nonstopmode', name + '.tex']
 
 
 def main():

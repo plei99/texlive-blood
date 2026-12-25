@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""The library luaharfbuzz of luahbtex against the release: what it says about fonts and how it shapes text.
+
+`python3 tools/parity/luatex_harf.py [-k SUBSTRING] [-v] [--bin DIR] [-j N] [--fonts dist|web|mac|all]`
+Each case is one font with one script: `face-`, `glyphs-`, `text-` (the usual size), `size-` (other sizes), `features-`,
+`design-` (variations) and `damaged-` (copies with a few bytes changed). `calls` tries every function with good and bad arguments.
+"""
+import argparse, glob, os, re, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+import fonts, luatex
+
+START = r'''
+local hb=require"luaharfbuzz"
+local function show(v,deep)
+  if type(v)=="table" then local k={} for n in pairs(v) do k[#k+1]=n end
+    table.sort(k,function(a,b) if type(a)==type(b) then return a<b end return type(a)=="number" end)
+    for i,n in ipairs(k) do k[i]=(type(n)=="number" and "" or tostring(n).."=")..show(v[n]) end return "{"..table.concat(k," ").."}" end
+  if type(v)=="string" then return (string.format("%q",v):gsub("\n","n")) end
+  if type(v)=="userdata" then local n=getmetatable(v) n=n and n.__name or "?" if n:find"Tag" or n:find"Script" or n:find"Direction" or n:find"Language" or n:find"Feature" or n:find"Variation" then return n:sub(10)..":"..tostring(v) end return n end
+  if type(v)=="function" then return "function" end
+  return tostring(v)
+end
+local function try(n,f,...) local r=table.pack(pcall(f,...)) for i=1,r.n do r[i]=show(r[i]) end print(n,table.concat(r," ")) end
+local function sum(s) if type(s)~="string" then return show(s) end local a=0 for i=1,#s do a=(a*31+s:byte(i))%4294967291 end return #s..":"..a end
+local face=FILE and hb.Face.new(FILE,INDEX or 0) if FILE and not face then print"no face" return end
+local font=face and hb.Font.new(face)
+local function shape(text,o)
+  o=o or {} local b=hb.Buffer.new() if o.level then b:set_cluster_level(o.level) end if o.flags then b:set_flags(o.flags) end
+  b:add_utf8(text) if o.dir then b:set_direction(hb.Direction.new(o.dir)) end if o.script then b:set_script(hb.Script.new(o.script)) end if o.lang then b:set_language(hb.Language.new(o.lang)) end
+  b:guess_segment_properties() local fs={} for i,f in ipairs(o.features or {}) do fs[i]=hb.Feature.new(f) end
+  local r=hb.shape_full(font,b,fs,o.shapers or {}) local out={}
+  for i,g in ipairs(b:get_glyphs()) do out[i]=g.codepoint..(g.cluster and "="..g.cluster or "").."@"..tostring(g.x_offset)..","..tostring(g.y_offset).."+"..tostring(g.x_advance)..","..tostring(g.y_advance)..(g.flags and "#"..tostring(g.flags) or "") end
+  print(tostring(r),tostring(b:get_direction()),tostring(b:get_script()),tostring(b:get_language()),table.concat(out," "))
+end
+'''
+
+TEXTS = '''local T={"office AVATAR To fjord 1/2 e\\u{301}\\u{323} \\u{1e69} \\u{ad}x\\u{200d}y\\u{200b}z\\u{2028} \\u{25cc}\\u{301} a\\u{300}\\u{316}b\\u{35c}c","Ελληνικά άνθρωπος Ωδή","Привет, Ёжик и\\u{306}",
+"السلام عليكم لله محمد ١٢٣ بِسْمِ ٱللَّهِ","یہ اردو ہے کیا حال ہے","שָׁלוֹם עולם יּ","हिन्दी क्षत्रिय र्कि त्र्य ज्ञान श्री प्रार्थना","বাংলা ক্ষত্রিয় কো","ગુજરાતી શ્રી","ਪੰਜਾਬੀ ਕ੍ਰਿ","தமிழ் கொ ஸ்ரீ","తెలుగు క్ష్మ","ಕನ್ನಡ ಕ್ರೋ","മലയാളം ക്രോ സ്ത്രീ","ଓଡ଼ିଆ କ୍ରୋ",
+"ภาษาไทย น้ำ ปั่น","ພາສາລາວ ນ້ຳ","မြန်မာ ကြွေး ဩ","ខ្មែរ ស្ត្រី កោ","བོད་སྐད་ རྒྱ","한국어 \\u{1112}\\u{1161}\\u{11ab}\\u{1100}\\u{1173}\\u{11af}","日本語の文章、「漢字」。か\\u{3099} 葛\\u{e0100}","ᠮᠣᠩᠭᠣᠯ ᠪᠢ","ܫܠܡܐ ܥܠܝܟܘܢ","සිංහල ක්‍ෂ ශ්‍රී","ꦗꦮ ꦏꦿ","ߒߞߏ","𞤀𞤣𞤤𞤢𞤥","👨‍👩‍👧 🇩🇪 👍🏽 ❤️ 1️⃣","\\u{ffff}\\u{110000}x","","\\xff\\xc3a\\xe2\\x82"}
+'''
+
+FACE = '''
+print(face:get_upem(),face:get_glyph_count(),#face:blob():get_data(),#face:blob(),face:blob():get_length())
+local tags=face:get_table_tags() print(show(tags)) for _,t in ipairs(tags or {}) do print(tostring(t),sum(face:get_table(t):get_data())) end
+local u=face:collect_unicodes() local w={} for i,c in ipairs(u) do w[i]=c end print(#u,sum(table.concat(w," "))) 
+for i=0,25 do print(i,show(face:get_name(i)),show(face:get_name(i,hb.Language.new"de")),show(face:get_name(i,hb.Language.new"ar"))) end
+for _,t in ipairs{"GSUB","GPOS"} do t=hb.Tag.new(t) local s=face:ot_layout_get_script_tags(t) or {} print(show(s))
+  for i=1,math.min(#s,12) do local ls=face:ot_layout_get_language_tags(t,i-1) or {} print(tostring(s[i]),show(ls),show(face:ot_layout_get_feature_tags(t,i-1,65535))) for k=1,math.min(#ls,6) do print(show(face:ot_layout_get_feature_tags(t,i-1,k-1))) print(face:ot_layout_find_feature(t,i-1,k-1,hb.Tag.new"kern")) print(face:ot_layout_find_feature(t,i-1,k-1,hb.Tag.new"locl")) end end
+  for _,x in ipairs{"latn","arab","DFLT","dev2","zzzz"} do print(x,face:ot_layout_find_script(t,hb.Tag.new(x))) print(face:ot_layout_find_language(t,0,hb.Tag.new(x))) print(face:ot_layout_find_language(t,1,hb.Tag.new"TRK ")) end end
+print(show(face:ot_color_has_palettes()),show(face:ot_color_palette_get_count()),show(face:ot_color_palette_get_colors()),show(face:ot_color_palette_get_colors(1)),show(face:ot_color_palette_get_colors(2)),show(face:ot_color_has_layers()),show(face:ot_color_has_png()),show(face:ot_color_has_svg()))
+print(show(face:ot_var_has_data()),show(face:ot_var_get_axis_infos())) for _,x in ipairs{"wght","wdth","opsz"} do print(show(face:ot_var_find_axis_info(hb.Tag.new(x)))) end
+print(show(face:ot_var_named_instance_get_infos())) for i=0,3 do try("inst",face.ot_var_named_instance_get_design_coords,face,i) end
+try("norm",face.ot_var_normalize_variations,face,hb.Variation.new"wght=650",hb.Variation.new"wdth=90") try("norm",face.ot_var_normalize_coords,face,500,80,3)
+'''
+
+GLYPHS = '''
+local n=face:get_glyph_count() print(font:get_scale()) SCALE
+print(show(font:get_h_extents()),show(font:get_v_extents()))
+for g=0,n+3,math.max(1,n//400) do local a=face.ot_color_glyph_get_layers and face:ot_color_glyph_get_layers(g) local p=font:ot_color_glyph_get_png(g) local s=face:ot_color_glyph_get_svg(g)
+  print(g,show(font:get_glyph_extents(g)),show(font:get_glyph_name(g)),font:get_glyph_h_advance(g),font:get_glyph_v_advance(g),show(a),p and sum(p:get_data()),s and sum(s:get_data())) end
+for _,x in ipairs{"A","space","f_f_i","uni0301","gid5","g3","","zzz","glyph00007","u1F600"} do print(x,font:get_glyph_from_name(x)) end
+for _,c in ipairs{32,65,0x301,0x627,0x928,0x4e00,0x1f600,0xffff,0x110000} do print(c,show(font:get_nominal_glyph(c))) end
+for _,x in ipairs{"wght","wdth","opsz","ital","slnt"} do try(x,font.style_get_value,font,hb.Tag.new(x)) end
+for _,x in ipairs{"hasc","hdsc","hlgp","hcla","hcld","vasc","vdsc","vlgp","hcrs","hcrn","hcof","vcrs","vcrn","vcof","xhgt","cpht","sbxs","sbys","sbxo","sbyo","spxs","spys","spxo","spyo","strs","stro","unds","undo","zzzz"} do local t=hb.Tag.new(x) print(x,show(font:ot_metrics_get_position(t)),show(font:ot_metrics_get_variation(t)),show(font:ot_metrics_get_x_variation(t)),show(font:ot_metrics_get_y_variation(t))) end
+'''
+
+TEXT = '''for _,s in ipairs(T) do shape(s) shape(s,{level=1}) end
+for _,s in ipairs(T) do shape(s,{dir="ttb"}) end
+for i=1,4 do shape(T[i],{dir="btt",level=2}) shape(T[i],{dir="rtl"}) shape(T[i],{shapers={"fallback"}}) shape(T[i],{shapers={"fallback"},dir="ttb"}) shape(T[i],{shapers={"nothing","ot"},lang="tr"}) end
+for f=0,63 do shape(T[1],{flags=f}) end
+'''
+SIZE = '''for _,z in ipairs{{655360,655360},{1234,-567},{1048576,300000},{0,0},{-1000,1000},{face:get_upem(),7}} do font:set_scale(z[1],z[2]) print(font:get_scale()) for _,s in ipairs(T) do shape(s) end for i=1,10 do shape(T[i],{dir="ttb"}) end end
+'''
+FEATURES = '''local t={} for _,x in ipairs{"GSUB","GPOS"} do x=hb.Tag.new(x) for i=0,#(face:ot_layout_get_script_tags(x) or {})-1 do for _,f in ipairs(face:ot_layout_get_feature_tags(x,i,65535) or {}) do t[tostring(f)]=true end end end
+local k={"liga","kern","smcp","frac","aalt"} for f in pairs(t) do k[#k+1]=f end table.sort(k)
+for _,f in ipairs(k) do print(f) if #f==4 then for _,s in ipairs{T[1],T[4],T[7],"The quick brown Fox 0123456789 ffi 3/4"} do shape(s,{features={"+"..f}}) shape(s,{features={"-"..f}}) shape(s,{features={f.."[3:7]=2"}}) end end end
+shape(T[1],{features={"-kern","-liga","+smcp","kern[2:9]","liga[0:4]=0","dlig"}})
+'''
+DESIGN = '''for _,v in ipairs{{},{"wght=700"},{"wght=350.5","wdth=80"},{"wght=99999"},{"opsz=8","slnt=-3","ital=1"},{"zzzz=3"}} do local w={} for i,x in ipairs(v) do w[i]=hb.Variation.new(x) end
+try("set",font.set_variations,font,table.unpack(w)) print(font:get_var_coords_normalized()) for i=1,8 do shape(T[i]) end shape(T[1],{dir="ttb"})
+print(show(font:get_h_extents()),show(font:get_v_extents())) for g=0,face:get_glyph_count(),math.max(1,face:get_glyph_count()//50) do print(show(font:get_glyph_extents(g)),font:get_glyph_h_advance(g),font:get_glyph_v_advance(g)) end
+for _,x in ipairs{"hasc","hdsc","xhgt","cpht","undo","unds","strs","stro","hcrs","sbxs","spys"} do local t=hb.Tag.new(x) print(x,show(font:ot_metrics_get_position(t)),show(font:ot_metrics_get_variation(t)),font:ot_metrics_get_x_variation(t),font:ot_metrics_get_y_variation(t)) end
+for _,x in ipairs{"wght","wdth","opsz","ital","slnt"} do print(x,font:style_get_value(hb.Tag.new(x))) end end
+for i=0,4 do try("inst",font.set_var_named_instance,font,i) print(font:get_var_coords_normalized()) shape(T[1]) end
+try("norm",font.set_var_coords_normalized,font,8192,-4096) print(font:get_var_coords_normalized()) shape(T[1])
+'''
+SMALL = '''for i,s in ipairs(T) do shape(s) if i<8 then shape(s,{dir="ttb"}) end end
+'''
+
+CALLS = r'''
+local V={nil,1,-1,1.5,"x","kern",{},{1,2},{"a"},true,print,hb.Tag.new"kern",hb.Script.new"arab",hb.Direction.new"rtl",hb.Language.new"de",hb.Feature.new"kern=3",hb.Variation.new"wght=3",hb.Buffer.new(),font,face,face:blob(),io.stdout}
+local N=22
+local skip={["Buffer.pre_allocate"]=true}
+local function ptr(...) local r=table.pack(...) for i=1,r.n do r[i]=show(r[i]) end return (table.concat(r," "):gsub("0x%x+","P")) end
+local classes={} for n,c in pairs(hb) do if type(c)=="table" then classes[#classes+1]=n end end table.sort(classes)
+for _,n in ipairs(classes) do local c=hb[n] local names={} for k,f in pairs(c) do if type(f)=="function" then names[#names+1]=k else print(n,k,type(f)=="number" and f or type(f)) end end
+  local m=getmetatable(c) if m then for k,f in pairs(m) do if type(f)=="function" and not rawget(c,k) and not k:find"^__gc" then names[#names+1]=k end end end table.sort(names)
+  for _,k in ipairs(names) do if ONLY==n and not skip[n.."."..k] then local f=c[k] if type(f)=="function" then
+    print(n,k,ptr(pcall(f))) for i=1,N do print(n,k,i,ptr(pcall(f,V[i]))) end
+    local me={Buffer=V[18],Font=font,Face=face,Blob=V[21],Tag=V[12],Script=V[13],Direction=V[14],Language=V[15],Feature=V[16],Variation=V[17]}
+    if me[n] then for i=1,N do if n=="Buffer" then me[n]=hb.Buffer.new() end print(n,k,"me",i,ptr(pcall(f,me[n],V[i]))) print(n,k,"me",i,2,ptr(pcall(f,me[n],V[i],V[i]))) print(n,k,"me",i,3,ptr(pcall(f,me[n],1,V[i]))) print(n,k,"me",i,4,ptr(pcall(f,me[n],V[12],0,V[i]))) end end end end end end
+if ONLY=="top" then for _,k in ipairs{"shape_full","version","shapers"} do for i=1,N do print(k,i,ptr(pcall(hb[k],V[i]))) print(k,i,ptr(pcall(hb[k],font,V[i]))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),V[i]))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),{},V[i]))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),{V[i]},{}))) print(k,i,ptr(pcall(hb[k],font,hb.Buffer.new(),{},{V[i]}))) end end
+local a,b=V[12],hb.Tag.new"kern" print(a==b,a==hb.Tag.new"liga",hb.Feature.new"kern"==hb.Feature.new"kern",hb.Language.new"de"==V[15],hb.Script.new"arab"==V[13],hb.Direction.new"rtl"==V[14],a==V[13],#V[21])
+local f=hb.Feature.new"kern" for _,k in ipairs{"tag","value","start","_end","foo",1} do try(k,function() return f[k] end) try(k,function() f[k]=7 return f[k],tostring(f) end) try(k,function() f[k]=V[12] return f[k],tostring(f) end) try(k,function() f[k]=nil return f[k],tostring(f) end) end
+local f=hb.Variation.new"wght=5" for _,k in ipairs{"tag","value","foo",1} do try(k,function() return f[k] end) try(k,function() f[k]=7.25 return f[k],tostring(f) end) try(k,function() f[k]=V[12] return f[k],tostring(f) end) end
+for _,s in ipairs{"","a","abcdefgh","äöü","\xff\xfe","\xe2\x82"} do for o=-3,9 do for _,l in ipairs{-5,-1,0,1,3,99} do local b=hb.Buffer.new() local r,e=pcall(b.add_utf8,b,s,o,l) local k={} for i,g in ipairs(b:get_glyphs()) do k[i]=g.codepoint.."="..g.cluster end print(#s,o,l,r,show(e),table.concat(k," ")) end end end
+local b=hb.Buffer.new() b:add(65,3) b:add(66,4) b:add_codepoints({67,68,69},1,1) b:add_codepoints({70,71}) b:reverse() print(show(b:get_glyphs()),b:get_length()) b:reset() print(b:get_length()) b:set_flags(3) print(b:get_flags()) b:clear_contents() print(b:get_flags()) b:reset() print(b:get_flags())
+b=hb.Buffer.new() b:add_codepoints{0x627,0x628} b:guess_segment_properties() print(b:get_direction(),b:get_script()) b:set_invisible_glyph(3) print(b:get_invisible_glyph()) b:set_replacement_codepoint(63) b:add_utf8"\xff" print(show(b:get_glyphs()))
+end
+'''
+CLASSES = ['Blob', 'Buffer', 'Direction', 'Face', 'Feature', 'Font', 'Language', 'Script', 'Tag', 'Variation', 'ot', 'unicode', 'top']
+SCRIPTS = {'face': FACE, 'glyphs': GLYPHS.replace('SCALE', ''), 'zoomed': GLYPHS.replace('SCALE', 'font:set_scale(655360,-123456) print(font:get_scale())'),
+           'text': TEXTS + TEXT, 'size': TEXTS + SIZE, 'features': TEXTS + FEATURES, 'design': TEXTS + DESIGN}
+
+
+def font_files(which):
+    web = sorted(glob.glob(os.path.join(fonts.WEB, 'luatexdir/luaharfbuzz/fonts/*')))
+    dist = sorted(glob.glob(os.path.join(fonts.DIST, 'opentype/**/*.otf'), recursive=True) + glob.glob(os.path.join(fonts.DIST, 'truetype/**/*.tt[fc]'), recursive=True))
+    mac = sorted(glob.glob('/System/Library/Fonts/*.[to]t[fc]') + glob.glob('/System/Library/Fonts/Supplemental/*.[to]t[fc]'))
+    lists = {'web': web, 'dist': dist[::5], 'mac': [f for f in mac if os.path.getsize(f) < 30000000][::3], 'dist+': dist, 'mac+': mac}
+    return [f for w in (which.split(',')) for f in lists[w]]
+
+
+def cases(which):
+    web = font_files('web')
+    for c in CLASSES:
+        yield 'calls-' + c, web[1 if c != 'Font' else 0], 0, 'local ONLY="%s"\n' % c + CALLS
+    for f in font_files(which):
+        n = os.path.basename(f)
+        for kind, code in SCRIPTS.items():
+            if kind == 'design' and b'fvar' not in fonts.read(f)[:600]:
+                continue
+            for i in (0, 2) if f.endswith('.ttc') else (0,):
+                yield '%s-%s%s' % (kind, n, '-%d' % i if i else ''), f, i, code
+
+
+def run(bin_dir, font, index, code):
+    with tempfile.TemporaryDirectory() as d:
+        if isinstance(font, bytes):
+            with open(os.path.join(d, 'font'), 'wb') as f:
+                f.write(font)
+            font = 'font'
+        with open(os.path.join(d, 'x.lua'), 'w') as f:
+            f.write('local FILE,INDEX=%s,%d\n' % ('"%s"' % font, index) + START + code)
+        try:
+            r = subprocess.run([os.path.join(bin_dir, 'luahbtex'), '--luaonly', 'x.lua'], cwd=d, env=dict(os.environ, **luatex.ENV), stdin=subprocess.DEVNULL, capture_output=True, timeout=120, preexec_fn=luatex.limit)
+        except subprocess.TimeoutExpired:
+            return 'timeout', b''
+        return r.returncode, re.sub(rb'0x[0-9a-f]{6,}', b'PTR', r.stdout + r.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('-k', default='')
+    ap.add_argument('-v', action='store_true')
+    ap.add_argument('--bin', default='new')
+    ap.add_argument('--fonts', default='web,dist,mac', help='web, dist, mac (samples), dist+, mac+ (everything)')
+    ap.add_argument('--damaged', type=int, default=0, help='how many damaged copies of each font')
+    ap.add_argument('--lines', type=int, default=6)
+    ap.add_argument('-j', type=int, default=8)
+    a = ap.parse_args()
+    mine, release = os.path.join(luatex.ROOT, 'texlive-release/bin', a.bin), fonts.BINS[0]
+    todo = [c for c in cases(a.fonts) if a.k in c[0]]
+    if a.damaged:
+        todo = [('damaged-%s-%s-%d' % (k, os.path.basename(f), i), b, 0, c) for f in font_files(a.fonts) if os.path.getsize(f) < 600000
+                for i, b in enumerate(fonts.damaged(fonts.read(f), 7, a.damaged)) for k, c in (('face', FACE), ('glyphs', SCRIPTS['glyphs']), ('text', TEXTS + SMALL))]
+        todo = [c for c in todo if a.k in c[0]]
+
+    def one(c):
+        return c[0], run(release, *c[1:]), run(mine, *c[1:])
+    bad = crashed = 0
+    with ThreadPoolExecutor(a.j) as pool:
+        for name, want, got in pool.map(one, todo):
+            if isinstance(want[0], int) and want[0] < 0 or want[0] == 'timeout':
+                crashed += 1
+                if isinstance(got[0], int) and got[0] >= 0:
+                    # as far as the release came
+                    k = want[1].rfind(b'\n') + 1
+                    if got[1][:k] == want[1][:k]:
+                        continue
+            if want != got:
+                bad += 1
+                print('DIFF %s (%s, %s)' % (name, want[0], got[0]))
+                w, g = want[1].split(b'\n'), got[1].split(b'\n')
+                n = 0
+                for i in range(max(len(w), len(g))):
+                    x, y = (w[i:i + 1] or [b'-'])[0], (g[i:i + 1] or [b'-'])[0]
+                    if x != y:
+                        n += 1
+                        if a.v or n <= a.lines:
+                            # from shortly before the first difference
+                            at = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), min(len(x), len(y)))
+                            s = max(0, at - 60)
+                            print('  %d: %s\n  %s  %s' % (i + 1, x[s:s + 200].decode('latin-1'), ' ' * len(str(i + 1)), y[s:s + 200].decode('latin-1')))
+                print('  %d lines of %d' % (n, len(w)))
+    print('%d cases, %d differ%s' % (len(todo), bad, ', the release crashes in %d' % crashed if crashed else ''))
+    sys.exit(bad > 0)
+
+
+if __name__ == '__main__':
+    main()
