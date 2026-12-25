@@ -7,6 +7,7 @@
 /// - A field name is right in the instruction.
 /// - A local variable that an inner function shares moves to a cell when that function is made. Which registers this
 ///   can happen to is known here, and only their reads and writes go through `GETCELL` and `SETCELL`.
+/// - Common sequences are joined to one, with the single ones still behind it.
 /// Jump targets count from the start of the function's segment, see `SEGMENT`.
 namespace lua
 
@@ -115,6 +116,17 @@ const M_FSETINT: u64 = 90
 /// Multiplication without a negative zero.
 const M_JITMUL: u64 = 91
 const M_JITMULK: u64 = 92
+
+// Joined instructions stand where several common ones follow each other and do the work of all, see `join`. `D0` to `D3`
+// are the bytes of `d`.
+/// Three moves `a = b`, `c = D0`, `D1 = D2`; the last one may do nothing. `D3` instructions follow that are done too.
+const M_MOVES: u64 = 93
+/// `GETUPVAL a b`, then moves `c = D0` and `D1 = D2` as above.
+const M_UPMOVE: u64 = 94
+/// `MOVE a b` and a jump to `IFNOT a` at `d`.
+const M_MOVEIF: u64 = 95
+/// `GETUPVAL c b` and `EQ a c` or `EQ c a`, which jumps to `d`; `FLAG` is the outcome to jump at.
+const M_EQUP: u64 = 96
 
 /// The machine sees this many instructions at a time. Longer functions are cut in segments; the second half of each
 /// holds jumps that lead out of it.
@@ -309,6 +321,7 @@ fn State.lower(mut l: State, id: u32) {
         w.put(ins(M_JMP, 0, 0, 0, if target.to_u64() < count { starts[target.to_u64()] } else { 0 }))
     }
     if w.out.len() > SEGMENT { cut_segments(mut w) }
+    if !l.hooked { join(mut w.out) }
     let n = w.out.len()
     let entry = l.code_rooms.take(n)
     widen(mut l.code, l.code_rooms.used + SEGMENT, 0)
@@ -356,6 +369,72 @@ fn cut_segments(mut w: Lower) {
     }
     w.out = move out
     w.origins = move origins
+}
+
+fn is_move(i: u64) -> bool { i & 127 == M_MOVE }
+
+/// Joins common sequences: their first instruction then does the work of all. The others stay, for jumps that lead to them
+/// and for a joined one that finds an unusual case, does only the first part and goes on.
+fn join(mut out: Vec<u64>) {
+    let from = out.clone()
+    let joined: Vec<bool> = Vec.filled(from.len(), false)
+    for at in 0..from.len() { if from[at] & 255 == M_CALL { join_call(mut out, mut joined, from, at) } }
+    let at: u64 = 0
+    while at + 1 < from.len() {
+        let used = if joined[at] { 1 } else { join_moves(mut out, from, joined, at) }
+        at += used
+    }
+}
+
+/// A call takes along up to three instructions that set the function from an upvalue and the last arguments from registers.
+/// `D3` is how many, plus 128 if the first is the upvalue `D0`; else the registers are `D0`, `D1` and `D2`, with the last one in `D2`.
+fn join_call(mut out: Vec<u64>, mut joined: Vec<bool>, from: Vec<u64>, at: u64) {
+    let (a, b) = (field(from[at], 8), field(from[at], 16))
+    if b == 0 { return }
+    let (n, d, up) = (0u64, 0u64, 0u64)
+    while n < 3 && n < b && n < at {
+        let i = from[at - n - 1]
+        let to = a + b - 1 - n
+        if field(i, 8) != to || joined[at - n - 1] { break }
+        if is_move(i) { d |= field(i, 16) << 48 - 8 * n; n += 1 }
+        else if i & 127 == M_GETUPVAL && to == a { d |= field(i, 16) << 32; n += 1; up = 128; break }
+        else { break }
+    }
+    if n == 0 { return }
+    out[at - n] = from[at] | FLAG | d | (n | up) << 56
+    for i in at - n..at + 1 { joined[i] = true }
+}
+
+/// Joins what begins at `at`, and gives how many instructions that covers.
+fn join_moves(mut out: Vec<u64>, from: Vec<u64>, joined: Vec<bool>, at: u64) -> u64 {
+    let i = from[at]
+    let first = i & 0xFFFFFF
+    if i & 127 == M_GETUPVAL {
+        let next = from[at + 1]
+        let to = field(i, 8)
+        if next & 255 == M_EQ && (field(next, 8) == to) != (field(next, 16) == to) {
+            let other = if field(next, 8) == to { field(next, 16) } else { field(next, 8) }
+            out[at] = M_EQUP | (if field(next, 24) != 0 { FLAG } else { 0 }) | other << 8 | i & 0xFF0000 | to << 24 | next >> 32 << 32
+            return 2
+        }
+    } else if !is_move(i) { return 1 }
+    // the moves after the first; the last one before a jump goes with that
+    let n: u64 = 1
+    while n < 4 && at + n < from.len() && is_move(from[at + n]) && !joined[at + n] { n += 1 }
+    let jump = if at + n < from.len() { from[at + n] } else { 0 }
+    if jump & 127 == M_JMP && is_move(from[at + n - 1]) {
+        if n == 1 {
+            let check = from[(jump >> 32) + (at & ~(SEGMENT - 1))]
+            out[at] = (if check & 127 == M_IFNOT && field(check, 8) == field(i, 8) { M_MOVEIF } else { M_JMP }) | first & 0xFFFF00 | jump >> 32 << 32
+            return 2
+        }
+        n -= 1
+    }
+    n = std.num.min(n, 3)
+    if n == 1 { return 1 }
+    out[at] = (if is_move(i) { M_MOVES } else { M_UPMOVE }) | first & 0xFFFF00 | field(from[at + 1], 8) << 24 | field(from[at + 1], 16) << 32 | (n - 1) << 56
+    if n == 3 { out[at] |= field(from[at + 2], 8) << 40 | field(from[at + 2], 16) << 48 }
+    n
 }
 
 /// Whether a constant can be the name in a field instruction.
