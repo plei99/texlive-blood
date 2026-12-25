@@ -243,3 +243,21 @@ def cases():
     # Large input (> 1500 entries, triggers multiple progress dots in scan, sort, gen)
     big = ''.join('\\indexentry{word%04d!sub%d}{%d}\n' % ((i * 73) % 800, i % 5, (i % 50) + 1) for i in range(2500))
     yield 'big-2500', {'big.idx': big}, ['big.idx'], {}
+
+    # Damaged-input parity cases: raw non-UTF-8 bytes in .ilg, sign-without-digit int, NUL truncation, log starting with '['
+    yield 'raw-bytes-ilg', {
+        'a.idx': b'\\index\xe6entry{a}{1}\n\\indexentry{a}{\xff}\n\\indexentry{ok}{1}\n',
+        's.ist': b'unknown_\xff "x"\npage_precedence "rn\xff"\n',
+    }, ['-s', 's.ist', 'a.idx'], {}
+    yield 'sty-sign-nondigit', {
+        'a.idx': BASIC_IDX,
+        'a.mst': b'headings_flag -d1\n',
+    }, ['a.idx'], {}
+    yield 'nul-in-inputs', {
+        'a.idx': b'\\indexentr\x00y{a}{1}\n\\indexentry{alph\x00a}{1}\n\\indexentry{b}{\x001}\n',
+        's.ist': b'indent_length\x00 2\n',
+    }, ['-s', 's.ist', 'a.idx'], {}
+    yield 'log-leading-bracket', {
+        'a.idx': BASIC_IDX,
+        'a.log': b'[\xab',
+    }, ['-p', 'even', 'a.idx'], {}
