@@ -81,7 +81,7 @@ RUNS = {'engine': [
     ('luatex', ['-ini', '-jobname=luaplain', r'\input plain \dump']),
     ('luatex', ['-fmt=luaplain', 'prose']),
     ('luatex', ['-fmt=luaplain', 'program']),
-    *[('luatex', ['--luaonly', 'lua_%s.lua' % x]) for x in ('code', 'data', 'libs')],
+    *[('luatex', ['--luaonly', 'lua_%s.lua' % x]) for x in ('code', 'data', 'libs', 'mplib')],
 ], 'metafont': [
     ('mf-nowin', ['-ini', r'\input mf; dump']),
     *[('mf-nowin', ['-base=mf', '-progname=mf', r'\mode=%s; mag=%s; batchmode; input %s' % x]) for x in

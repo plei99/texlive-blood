@@ -113,6 +113,24 @@ There is no release binary; the reference is a native build. HINT files are equa
 
 `hitex` cannot make a format of the LaTeX of TeX Live 2026, the original neither, so there `hilatex` was not compared.
 
+## LuaTeX (`luatex`, `luahbtex`, `lualatex`)
+
+Files that hold the same but are made in another way: formats have a layout of their own and are not compressed (4.3 MB instead of 1.35 MB), and
+`.synctex.gz` is packed differently. The memory figures of `status` and of the log are our own.
+
+| Input | What the original does |
+|---|---|
+| Extensible characters without a height, callbacks with an error in `show_error_hook`, `tex.definefont` out of range, a restricted shell in some cases, `tex.run` without input | Crashes or hangs. |
+| `tex.scantoks`, `tex.fontidentifier(-1)`, `node.direct` functions with too few arguments, numbers that name no node | Reads unset memory. Ours count as 0 or give the error. |
+| `pdf.setfontattributes` with a font that does not exist | Spoils its memory. |
+| Map lines above 1,024 bytes, CFF characters with more than 48 operands or 65,536 bytes | Cuts them off or refuses them. |
+| A fatal error in the middle of a PDF file | Leaves half of the file. |
+| `-recorder` without a job | Calls the list `luatexPID.fls`; ours is `luatex.fls`. |
+| `luaharfbuzz`: shaping a buffer twice, adding codepoints after text | Ends with an assertion. |
+| `mplib`: endless recursion ("input stack overflow") | Ends the whole program; ours ends the instance, with status 3. |
+| `mplib`: `math_mode="binary"`, `get_string` and `get_boolean` for a command or an internal quantity, dash patterns of copied figures | Crashes, or shows unset memory. |
+| `mplib`: `figure:postscript()` after `finish` | Uses freed memory; ours gives nil. |
+
 ## Versions
 
 - `upmendex` and `bibtexu` sort with the system's ICU, so their logs name another version of ICU. The output is the same.
@@ -131,4 +149,6 @@ There is no release binary; the reference is a native build. HINT files are equa
   to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 4 to 27 times as long.
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
   has no prompt.
+- `luatex`, `luahbtex`: `luaharfbuzzsubset.subset` raises an error, and `luaharfbuzz` reads no `dfont` files. `mplib` was not tested with the package `luamplib`,
+  which the release's tree does not have.
 - Text shaping (`lib/shape`): dictionary-based line breaks for Thai, Lao, Khmer and Burmese, extents of colour glyphs.
