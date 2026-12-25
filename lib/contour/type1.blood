@@ -1,0 +1,506 @@
+/// Type 1 fonts: the parts of the file that drawing and naming glyphs need.
+namespace contour
+
+/// Where a charstring lies. `sealed` means that it is still encrypted, with `skip` bytes to be dropped.
+@derive(Copy)
+struct Code { from: u64 = 0, len: u64 = 0, sealed: bool = false }
+
+/// The heights that matter for hinting, as 16.16 numbers. Odd entries end what even ones begin.
+@derive(Copy)
+struct Zones { n: u64 = 0, v: [i32; 14] = [0; 14] }
+
+/// What a font (or a part of a CFF font) says about all its glyphs.
+@derive(Copy)
+struct Private {
+    blues: Zones = Zones {}
+    others: Zones = Zones {}
+    family: Zones = Zones {}
+    family_others: Zones = Zones {}
+    /// 1000 times the scale below which overshoot is left out.
+    blue_scale: i64 = 2596864
+    blue_shift: i64 = 7
+    blue_fuzz: i64 = 1
+    language: i64 = 0
+    default_width: i32 = 0
+    nominal_width: i32 = 0
+    /// The subroutines of this part of the font.
+    subrs: Index = Index {}
+}
+
+@derive(Copy, Eq) pub enum Coding { None, Standard, Expert, Latin1, Own }
+
+/// A font whose glyphs are drawn by charstrings, either Type 1 or CFF.
+pub struct PsFont {
+    pub type1: bool = true
+    /// The font as read, with what was encrypted in clear.
+    data: Vec<u8>
+    chars: Vec<Code> = []
+    /// Names of the glyphs, as places in `data`.
+    names: Vec<(u64, u64)> = []
+    subrs: Vec<Code> = []
+    /// The number of each subroutine, if there are gaps.
+    numbers: Vec<i64> = []
+    sparse: bool = false
+    skip: i64 = 4
+    private: Private = Private {}
+    pub coding: Coding = Coding.None
+    /// Names by character code, as places in `data`.
+    codes: Vec<(u64, u64)> = []
+    pub units: i64 = 1000
+    pub matrix: Matrix = Matrix {}
+    pub offset: Point = Point {}
+    pub font_name: str = ""
+    pub family: str = ""
+    pub full_name: str = ""
+    pub weight: str = ""
+    pub slant: i64 = 0
+    pub fixed_pitch: bool = false
+    /// The box around all glyphs, in 16.16 numbers.
+    pub bounds: [i64; 4] = [0; 4]
+    cff: Option<Cff> = .None
+}
+
+const NOTDEF: str = ".notdef"
+/// Draws nothing, and is 0 wide.
+const NOTDEF_CODE: [u8; 5] = [0x8B, 0xF7, 0xE1, 0x0D, 0x0E]
+
+@overflow(wrap)
+fn unseal(mut d: Vec<u8>, from: u64, end: u64, key: u32) {
+    let r = key
+    let i = from
+    while i < end {
+        let c = d[i].to_u32()
+        d[i] = (c ^ (r >> 8)).to_u8()
+        r = ((c + r) * 52845 + 22719) & 0xFFFF
+        i += 1
+    }
+}
+
+/// Which parts of the font have been met.
+struct Loader { private: bool = false, directory: bool = false, glyphs: bool = false, subrs: bool = false }
+
+pub fn PsFont.type1(move file: Vec<u8>) -> PsFont fails { Broken } {
+    let at: u64 = 0
+    let marked = file.len() >= 6 && file[0] == 128 && file[1] == 1
+    let end = file.len()
+    if marked { at = 6; end = std.num.min(file.len(), 6 + std.bytes.load_u32_le(file, 2).to_u64()) }
+    if !starts(file, at, file.len(), "%!PS-AdobeFont") && !starts(file, at, file.len(), "%!FontType") { fail Broken.Broken }
+    let (data, from) = opened(file, at, end, marked)?
+    let f = PsFont { data: move data }
+    let l = Loader {}
+    f.dictionary(mut l, 0, from)?
+    f.dictionary(mut l, from, f.data.len())?
+    f.private.blues.n &= 14
+    if f.private.blue_shift > 1000 || f.private.blue_shift < 0 { f.private.blue_shift = 7 }
+    if f.private.blue_fuzz > 1000 || f.private.blue_fuzz < 0 { f.private.blue_fuzz = 1 }
+    if !l.glyphs { fail Broken.Broken }
+    f
+}
+
+/// The clear part of the file followed by the encrypted one, now in clear, and where that begins.
+fn opened(d: [u8], from: u64, end: u64, marked: bool) -> (Vec<u8>, u64) fails { Broken } {
+    let out: Vec<u8> = Vec.with_capacity(d.len + 8)
+    out.push_bytes(d[from..end])
+    let split = out.len()
+    if marked {
+        let at = end
+        while at + 6 <= d.len && d[at] == 128 && d[at + 1] == 2 {
+            let n = std.bytes.load_u32_le(d, at + 2).to_u64()
+            if at + 6 + n > d.len { fail Broken.Broken }
+            out.push_bytes(d[at + 6..at + 6 + n])
+            at += 6 + n
+        }
+    } else {
+        let s = Scan { at: from, end }
+        while !(s.at + 9 < end && starts(d, s.at, end, "eexec")) {
+            if s.at >= end { fail Broken.Broken }
+            s.skip(d)?
+            s.spaces(d)
+        }
+        s.skip(d)?
+        let at = s.at
+        let line = std.bytes.find_byte(d, at, end, 10)
+        // A return ends the line only if no line feed comes before it.
+        let returns = line >= end || line > std.bytes.find_byte(d, at, end, 13)
+        while at < end && (d[at] == ' ' || d[at] == 9 || (returns && d[at] == 13) || d[at] == 10) { at += 1 }
+        if at >= end { fail Broken.Broken }
+        if at + 3 < end && digit(d[at]) < 16 && digit(d[at + 1]) < 16 && digit(d[at + 2]) < 16 && digit(d[at + 3]) < 16 {
+            let half: i64 = -1
+            while at < end {
+                let c = d[at]
+                at += 1
+                if is_space(c) { continue }
+                let v = digit(c)
+                if v > 15 { break }
+                if half < 0 { half = v } else { out.push((half * 16 + v).to_u8()); half = -1 }
+            }
+            if half >= 0 { out.push((half * 16).to_u8()) }
+        } else { out.push_bytes(d[at..end]) }
+    }
+    let n = out.len()
+    if n < split + 4 { fail Broken.Broken }
+    unseal(mut out, split, n, 55665)
+    let i: u64 = 0
+    while i < 4 { out[split + i] = ' '; i += 1 }
+    (move out, split)
+}
+
+fn PsFont.dictionary(mut f: PsFont, mut l: Loader, from: u64, end: u64) fails { Broken } {
+    let s = Scan { at: from, end }
+    let number: Option<u64> = .None
+    s.spaces(f.data)
+    while s.at < end {
+        let at = s.at
+        let c = f.data[at]
+        if c == 'e' && is_word(f.data, at, end, "eexec") { break }
+        if c == 'c' && is_word(f.data, at, end, "closefile") { break }
+        if c == 'F' && is_word(f.data, at, end, "FontDirectory") {
+            if l.private { l.directory = true }
+            s.at += 13
+        } else if is_digit(c) {
+            s.skip(f.data)?
+            number = .Some(at)
+            s.spaces(f.data)
+            continue
+        } else if at + 6 < end && ((c == 'R' && f.data[at + 1] == 'D') || (c == '-' && f.data[at + 1] == '|')) && number is .Some(n) {
+            s.at = n
+            let _ = s.binary(f.data)?
+        } else if c == '/' && at + 2 < end {
+            s.at += 1
+            let start = s.at
+            s.skip(f.data)?
+            let n = s.at - start
+            if n > 0 && n < 22 && s.at < end {
+                let key = f.data.to_str_range(start, start + n) catch { _ => "" }
+                if !l.directory || key == "CharStrings" { f.entry(mut l, mut s, key)? }
+            }
+        } else { s.skip(f.data)? }
+        number = .None
+        s.spaces(f.data)
+    }
+}
+
+fn is_word(d: [u8], at: u64, end: u64, word: str) -> bool {
+    let after = at + word.len()
+    starts(d, at, end, word) && (after + 1 == end || (after + 1 < end && is_delimiter(d[after])))
+}
+
+/// The bytes that follow a number and one more word.
+fn Scan.binary(mut s: Scan, d: [u8]) -> (u64, u64) fails { Broken } {
+    s.spaces(d)
+    if s.at < s.end && is_digit(d[s.at]) {
+        let n = s.integer(d)
+        s.skip(d)?
+        let from = s.at + 1
+        if n >= 0 && from <= s.end && n.to_u64() < s.end - from {
+            s.at = from + n.to_u64()
+            return (from, n.to_u64())
+        }
+    }
+    fail Broken.Broken
+}
+
+/// Reads what belongs to `key`, if it is of use here.
+fn PsFont.entry(mut f: PsFont, mut l: Loader, mut s: Scan, key: str) fails { Broken } {
+    if l.private {
+        match key {
+            "Subrs" => f.read_subrs(mut l, mut s)?
+            "CharStrings" => f.read_chars(mut l, mut s)?
+            "lenIV" => { f.skip = s.whole_number(f.data)?.to_i32().to_i64() }
+            "LanguageGroup" => { f.private.language = s.whole_number(f.data)? }
+            "BlueScale" => { let t = s.one(f.data)?; f.private.blue_scale = t.fixed(f.data, 3) }
+            "BlueShift" => { f.private.blue_shift = s.whole_number(f.data)?.to_i32().to_i64() }
+            "BlueFuzz" => { f.private.blue_fuzz = s.whole_number(f.data)?.to_i32().to_i64() }
+            "BlueValues" => s.zones(f.data, mut f.private.blues, 14)?
+            "OtherBlues" => s.zones(f.data, mut f.private.others, 10)?
+            "FamilyBlues" => s.zones(f.data, mut f.private.family, 14)?
+            "FamilyOtherBlues" => s.zones(f.data, mut f.private.family_others, 10)?
+            _ => {}
+        }
+        return
+    }
+    match key {
+        "Private" => { l.private = true }
+        "FontMatrix" => f.read_matrix(mut s)?
+        "Encoding" => f.read_encoding(mut s)?
+        "FontName" => s.words(f.data, mut f.font_name)?
+        "FamilyName" => s.words(f.data, mut f.family)?
+        "FullName" => s.words(f.data, mut f.full_name)?
+        "Weight" => s.words(f.data, mut f.weight)?
+        "ItalicAngle" => { f.slant = s.whole_number(f.data)? }
+        "isFixedPitch" => { let t = s.one(f.data)?; f.fixed_pitch = t.at + 3 < t.end && starts(f.data, t.at, t.end, "true") }
+        "FontBBox" => {
+            let t = s.token(f.data)
+            if t.kind == .None { fail Broken.Broken }
+            let inner = Scan { at: t.from, end: t.to }
+            let v = inner.fixed_list(f.data, 4, 0)?
+            if v.len() < 4 { fail Broken.Broken }
+            f.bounds = [round_fix(v[0]), round_fix(v[1]), round_fix(v[2]), round_fix(v[3])]
+        }
+        _ => {}
+    }
+}
+
+fn round_fix(a: i64) -> i64 { whole(a) << 16 }
+
+/// The next thing, which must not be an array.
+fn Scan.one(mut s: Scan, d: [u8]) -> Scan fails { Broken } {
+    let t = s.token(d)
+    if t.kind == .None || t.kind == .Array { fail Broken.Broken }
+    Scan { at: t.from, end: t.to }
+}
+
+fn Scan.whole_number(mut s: Scan, d: [u8]) -> i64 fails { Broken } {
+    let t = s.one(d)?
+    t.integer(d)
+}
+
+/// A string or a name.
+fn Scan.words(mut s: Scan, d: [u8], mut out: str) fails { Broken } {
+    let t = s.token(d)
+    let (from, to) = match t.kind { .Text => (t.from + 1, t.to - 1), .Key => (t.from + 1, t.to), _ => { fail Broken.Broken } }
+    out = std.text.from_utf8_lossy(d[from..to])
+}
+
+fn Scan.zones(mut s: Scan, d: [u8], mut z: Zones, most: u64) fails { Broken } {
+    let list = s.integers(d)? ?? return
+    z.n = std.num.min(list.len(), most)
+    let i: u64 = 0
+    while i < z.n { z.v[i] = list[i].to_i16().to_i32() << 16; i += 1 }
+}
+
+fn PsFont.read_matrix(mut f: PsFont, mut s: Scan) fails { Broken } {
+    let m = s.fixed_list(f.data, 6, 3)?
+    if m.len() < 6 { fail Broken.Broken }
+    let scale = if m[3] < 0 { -m[3] } else { m[3] }
+    if scale == 0 { fail Broken.Broken }
+    if scale != ONE {
+        f.units = div_fix(1000, scale) & 0xFFFF
+        for v in mut m { v = div_fix(v, scale) }
+        m[3] = if m[3] < 0 { -ONE } else { ONE }
+    }
+    f.matrix = Matrix { xx: m[0], yx: m[1], xy: m[2], yy: m[3] }
+    if m[0] * m[3] == m[1] * m[2] { fail Broken.Broken }
+    f.offset = Point { x: (m[4] >> 16).to_i32(), y: (m[5] >> 16).to_i32() }
+}
+
+fn PsFont.read_encoding(mut f: PsFont, mut s: Scan) fails { Broken } {
+    let end = s.end
+    s.spaces(f.data)
+    let at = s.at
+    if at >= end { fail Broken.Broken }
+    if !is_digit(f.data[at]) && f.data[at] != '[' {
+        if at + 17 < end && starts(f.data, at, end, "StandardEncoding") { f.coding = .Standard }
+        else if at + 15 < end && starts(f.data, at, end, "ExpertEncoding") { f.coding = .Expert }
+        else if at + 18 < end && starts(f.data, at, end, "ISOLatin1Encoding") { f.coding = .Latin1 }
+        return
+    }
+    let plain = f.data[at] == '['
+    let count: i64 = 256
+    if plain { s.at += 1 } else { count = s.integer(f.data) }
+    s.spaces(f.data)
+    if s.at >= end { return }
+    f.codes = Vec.filled(std.num.clamp(count, 0, 256).to_u64(), (0u64, 0u64))
+    let n: i64 = 0
+    while s.at < end {
+        let cur = s.at
+        if f.data[cur] == 'd' && cur + 3 < end && starts(f.data, cur, end, "def") && is_delimiter(f.data[cur + 3]) { s.at = cur + 3; break }
+        if f.data[cur] == ']' { s.at = cur + 1; break }
+        if is_digit(f.data[cur]) || plain {
+            let code = n
+            if !plain {
+                code = s.integer(f.data)
+                s.spaces(f.data)
+                if s.at == cur { fail Broken.Broken }
+            }
+            cur = s.at
+            if cur + 2 < end && f.data[cur] == '/' && n < count {
+                s.at += 1
+                s.skip(f.data)?
+                if s.at >= end { return }
+                if n < 256 {
+                    if code < 0 || code >= f.codes.len().to_i64() { fail Broken.Broken }
+                    f.codes[code.to_u64()] = (cur + 1, s.at - cur - 1)
+                }
+                n += 1
+            } else if plain { fail Broken.Broken }
+        } else { s.skip(f.data)? }
+        s.spaces(f.data)
+    }
+    f.coding = .Own
+}
+
+fn PsFont.read_subrs(mut f: PsFont, mut l: Loader, mut s: Scan) fails { Broken } {
+    s.spaces(f.data)
+    if s.at < s.end && f.data[s.at] == '[' {
+        s.skip(f.data)?
+        s.spaces(f.data)
+        if s.at >= s.end || f.data[s.at] != ']' { fail Broken.Broken }
+        return
+    }
+    let count = s.integer(f.data)
+    if count < 0 { fail Broken.Broken }
+    let most = ((s.end - s.at) >> 3).to_i64()
+    if count > most { count = most; f.sparse = true }
+    s.skip(f.data)?
+    s.spaces(f.data)
+    let again = l.subrs
+    if !again { f.subrs = Vec.filled(count.to_u64(), Code {}) }
+    let n: u64 = 0
+    while s.at + 4 < s.end && starts(f.data, s.at, s.end, "dup") {
+        s.skip(f.data)?
+        let i = s.integer(f.data)
+        let (from, len) = s.binary(f.data)?
+        // `NP`, `|` or `noaccess`, and maybe `put` after it.
+        s.skip(f.data)?
+        s.spaces(f.data)
+        if s.at + 4 < s.end && starts(f.data, s.at, s.end, "put") { s.skip(f.data)?; s.spaces(f.data) }
+        if !again {
+            if f.sparse { f.numbers.push(i); i = n.to_i64() }
+            if i < 0 || i >= count { fail Broken.Broken }
+            f.subrs[i.to_u64()] = f.code(from, len)?
+        }
+        n += 1
+    }
+    l.subrs = l.subrs || count > 0
+}
+
+fn PsFont.code(f: PsFont, from: u64, len: u64) -> Code fails { Broken } {
+    if f.skip < 0 { return Code { from, len } }
+    if len < f.skip.to_u64() { fail Broken.Broken }
+    Code { from, len, sealed: true }
+}
+
+/// Glyphs beyond the number announced that are still taken.
+const EXTRA: u64 = 6
+
+fn PsFont.read_chars(mut f: PsFont, mut l: Loader, mut s: Scan) fails { Broken } {
+    let end = s.end
+    let most = ((end - s.at) >> 3).to_i64()
+    let count = s.integer(f.data)
+    if count < 0 { fail Broken.Broken }
+    count = std.num.min(count, most)
+    if count == 0 { return }
+    let room = count.to_u64() + EXTRA
+    let missing: Option<u64> = .None
+    let n: u64 = 0
+    if !l.glyphs { f.chars = Vec.with_capacity(room); f.names = Vec.with_capacity(room) }
+    loop {
+        s.spaces(f.data)
+        let at = s.at
+        if at >= end { break }
+        if at + 3 < end && is_delimiter(f.data[at + 3]) {
+            if n > 0 && starts(f.data, at, end, "def") { break }
+            if starts(f.data, at, end, "end") { break }
+        }
+        s.skip(f.data)?
+        if s.at >= end { fail Broken.Broken }
+        if f.data[at] == '/' {
+            if at + 3 >= end { fail Broken.Broken }
+            let name = (at + 1, s.at - at - 1)
+            let (from, len) = s.binary(f.data)?
+            if l.glyphs { continue }
+            if n >= room { fail Broken.Broken }
+            let c = f.code(from, len)?
+            if c.sealed && len == f.skip.to_u64() { fail Broken.Broken }
+            f.names.push(name)
+            f.chars.push(c)
+            if std.bytes.eq(f.data[name.0..name.0 + name.1], NOTDEF) { missing = .Some(n) }
+            n += 1
+        }
+    }
+    if n == 0 { fail Broken.Broken }
+    l.glyphs = true
+    // The first glyph has to be the one for missing characters.
+    if missing is .Some(i) {
+        f.names.swap(0, i)
+        f.chars.swap(0, i)
+    } else {
+        let from = f.data.len()
+        f.data.push_bytes(NOTDEF_CODE)
+        f.data.push_str(NOTDEF)
+        f.names.push((from + 5, 7))
+        f.chars.push(Code { from, len: 5 })
+        f.names.swap(0, n)
+        f.chars.swap(0, n)
+    }
+}
+
+/// The number of glyphs.
+pub fn PsFont.len(f: PsFont) -> u64 { if f.cff is .Some(c) { c.chars.count } else { f.chars.len() } }
+
+/// The glyph called `name`, or 0.
+pub fn PsFont.find(f: PsFont, name: [u8]) -> u64 { f.lookup(name) ?? 0 }
+
+fn PsFont.lookup(f: PsFont, name: [u8]) -> Option<u64> {
+    if f.cff is .Some(c) { return c.lookup(f.data, name) }
+    let i: u64 = 0
+    for n in f.names {
+        if n.1 == name.len && std.bytes.eq(f.data[n.0..n.0 + n.1], name) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The glyph for a character of the font's own encoding, or 0.
+pub fn PsFont.glyph_of(f: PsFont, code: u64) -> u64 {
+    if f.cff is .Some(c) { return c.glyph_of(f.data, code) }
+    if f.coding == .Standard { return if code < 256 { f.find(standard_name(code)) } else { 0 } }
+    let (from, len) = f.codes.get(code) ?? return 0
+    if len == 0 { 0 } else { f.find(f.data[from..from + len]) }
+}
+
+/// The charstring of glyph `g`, now in clear.
+fn PsFont.char(mut f: PsFont, g: u64) -> (u64, u64) {
+    if f.cff is .Some(c) { return c.chars.at(f.data, g) }
+    let c = f.chars[g]
+    f.chars[g] = f.unsealed(c)
+    let u = f.chars[g]
+    (u.from, u.from + u.len)
+}
+
+fn PsFont.unsealed(mut f: PsFont, c: Code) -> Code {
+    if !c.sealed { return c }
+    unseal(mut f.data, c.from, c.from + c.len, 4330)
+    let n = f.skip.to_u64()
+    Code { from: c.from + n, len: c.len - n }
+}
+
+/// Subroutine `i` of a Type 1 font.
+fn PsFont.subr(mut f: PsFont, i: i64) -> (u64, u64) fails { Broken } {
+    let k = i
+    if f.sparse { k = -1; let j: u64 = 0; for n in f.numbers { if n == i { k = j.to_i64() }; j += 1 } }
+    if k < 0 || k >= f.subrs.len().to_i64() { fail Broken.Broken }
+    let c = f.subrs[k.to_u64()]
+    if c.from == 0 { fail Broken.Broken }
+    f.subrs[k.to_u64()] = f.unsealed(c)
+    let u = f.subrs[k.to_u64()]
+    (u.from, u.from + u.len)
+}
+
+/// The glyph of a character of Unicode.
+pub fn PsFont.find_unicode(f: PsFont, _c: i64) -> u64 { let _ = f; 0 }
+
+/// What glyph `g` is called.
+pub fn PsFont.name(f: PsFont, g: u64) -> [u8] {
+    if f.cff is .Some(c) {
+        if g < c.ids.len() && c.string(f.data, c.ids[g].to_u64()) is .Some(s) { return f.data[s.0..s.1] }
+        return f.data[0..0]
+    }
+    let (from, len) = f.names.get(g) ?? (0, 0)
+    f.data[from..from + len]
+}
+
+/// Whether glyphs have numbers instead of names.
+pub fn PsFont.numbered(f: PsFont) -> bool { if f.cff is .Some(c) { c.top.registry != NONE } else { false } }
+
+/// The number of glyphs that may be asked for.
+pub fn PsFont.count(f: PsFont) -> u64 { if f.cff is .Some(c) && !c.by_cid.is_empty() { return c.by_cid.len() }; f.len() }
+
+/// How wide glyph `g` is, in the units of its charstring.
+pub fn PsFont.advance(mut f: PsFont, g: u64) -> i64 fails { Broken } {
+    if g >= f.len() { fail Broken.Broken }
+    let d = Glyph { scale_x: 0x400 }
+    f.run(mut d, g, 0x400, true, 0, 0, false)?
+    whole(d.advance_x.to_i64())
+}

@@ -28,6 +28,8 @@ these groups.
 | `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
 | `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. With `-numbersystem=interval`, `uniformdeviate` gives back something that was never computed. For troff, calls the macro for lines `D` though it defines `_D`, takes the absolute value where it means to round down (so arcs with negative angles come out wrong), and crashes on characters made by a macro of `charlib`. In PNG files, a flat pen, a singular text matrix or an invalid dash pattern drops everything drawn after it, and text in a font that cannot be read leaves its transformation in force. |
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. |
+| `dvipng`, `dvigif` | Crash with a bus error in some runs with raw PostScript specials, always with `--gamma -1`, and crash or hang on damaged files. |
+| `dvisvgm` | Crashes on some damaged files; `dvisvgm:bbox` with some arguments never ends. |
 | `dvips` | A message about a missing figure cuts its name off after 500 characters. |
 | `xdvipdfmx` | Fixed limits on the DVI and PostScript stacks, Type 1 stems and charstrings, ligatures, long names; vertical text in some fonts writes uninitialised memory; `-M` without a file crashes; a failed converter leaves temporary files and is not reported as one. |
 | `texprof` | Cannot make today's LaTeX format, as its list of open macro calls ends at 40,000; ours goes on, and counts calls deeper than 65,535 as made from there. `\special` writes nothing to the DVI file, and `\special shipout` ends the run. `\gluestretchorder` and `\glueshrinkorder` always give 140. `-pdf` spoils the name `\ifpdfprimitive`, and is forgotten by the format, so that `\meaning\pdfprimitive` says `\primitive`. `\strcmp` spoils the name of a control sequence that its second argument makes. After `\expanded` and `\input{…}`, a file that ends too early is not noticed. Some errors show the help of the error before. Quotes around a job name with spaces stay in the names of its files. More than 255 input files end the run; ours lists the rest as unknown. |
@@ -64,7 +66,8 @@ A Japanese character takes one word of memory instead of two, so that memory fig
 - `mpost`: in PNG files, a line cut by a clip path with corners may differ in a single pixel (seen in 1 of about 1,000 figures).
 - `mf`: the window that shows characters on the screen (`mf-nowin` is complete).
 - `xdvipsk`: Lua callbacks, OpenType and CID fonts, PNG, JPEG and TIFF images.
-- `ttf2pk`: hinted glyphs may differ by single pixels.
+- `dvipng`: the text that `-d` prints, OpenType and TrueType fonts.
+- `dvisvgm`: variable fonts are drawn in their default shape, and fonts in WOFF files are not read.
 - `xdvipdfmx`: `--kpathsea-debug` does nothing.
 - `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` always finishes a cycle, and count and line hooks may run a few times more or less.

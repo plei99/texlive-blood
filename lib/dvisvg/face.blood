@@ -1,0 +1,869 @@
+/// Font files: outlines, names, widths and character maps, as FreeType gives them unscaled.
+namespace dvisvg
+
+@derive(Copy, Eq) enum MapKind { Unicode, Symbol, Custom, Other }
+
+/// A character map of a font. `at` is where it is in the file, 0 for one made from the glyphs' names,
+/// 1 for the font's own encoding.
+@derive(Copy)
+struct CharMap { platform: u8, encoding: u8, kind: MapKind, at: u64 = 0 }
+
+@derive(Copy) struct Tab { from: u64 = 0, len: u64 = 0 }
+
+struct Face {
+    ps: Vec<contour.PsFont> = []
+    data: Vec<u8> = []
+    sfnt: bool = false
+    units: i64 = 0
+    ascent: i64 = 0
+    descent: i64 = 0
+    count: u64 = 0
+    maps: Vec<CharMap> = []
+    now: Option<u64> = .None
+    /// Characters and glyphs of the map `read`.
+    pairs: Vec<(u32, u32)> = []
+    read: Option<u64> = .None
+    named: bool = false
+    family: Vec<u8> = []
+    style: Vec<u8> = []
+    vertical: bool = false
+    /// OS/2's average width.
+    average: i64 = 0
+    /// The widths that `hmtx` and `vmtx` have.
+    wide: u64 = 0
+    tall: u64 = 0
+    /// How high lines are if no table says so for the glyphs.
+    line: i64 = 0
+    hmtx: Tab = Tab {}
+    vmtx: Tab = Tab {}
+    glyf: Tab = Tab {}
+    loca: Tab = Tab {}
+    long: bool = false
+    post: Tab = Tab {}
+    /// Where names of `post` are, for glyphs that have their own.
+    names: Vec<u32> = []
+    outline: contour.Outline = contour.Outline {}
+}
+
+@inline(always) fn two(d: [u8], i: u64) -> u64 { if i + 2 <= d.len { d[i].to_u64() << 8 | d[i + 1].to_u64() } else { 0 } }
+@inline(always) fn half(d: [u8], i: u64) -> i64 { two(d, i).to_i16().to_i64() }
+@inline(always) fn four(d: [u8], i: u64) -> u64 { two(d, i) << 16 | two(d, i + 2) }
+
+/// Reads a font file; the `index`-th font of a collection.
+fn read_face(move file: Vec<u8>, index: u64) -> Option<Face> {
+    if file.len() < 16 { return .None }
+    let tag = four(file, 0)
+    if tag == 0x74746366 {
+        if index >= four(file, 8) { return .None }
+        let at = four(file, 12 + 4 * index)
+        return sfnt_face(move file, at)
+    }
+    if tag == 0x10000 || tag == 0x4F54544F || tag == 0x74727565 { return sfnt_face(move file, 0) }
+    let f = Face {}
+    if file[0] == 1 && file[1] < 4 && file[2] >= 4 {
+        let p = contour.PsFont.cff(move file, 0, 0) catch { _ => return .None }
+        f.finish_cff(p, true)
+        f.ps = [move p]
+    } else {
+        let p = contour.PsFont.type1(move file) catch { _ => return .None }
+        f.units = 1000
+        f.count = p.len()
+        f.named = true
+        f.boxed(p.bounds)
+        if !p.family.is_empty() {
+            f.family = bytes_of(p.family)
+            f.style = style_in(p.full_name, p.family, "Regular")
+        } else { f.family = bytes_of(p.font_name) }
+        if f.style.is_empty() { f.style = bytes_of(if p.weight.is_empty() { "Regular" } else { p.weight }) }
+        f.ps = [move p]
+        f.maps.push(CharMap { platform: 3, encoding: 1, kind: .Unicode })
+        if f.ps.len() > 0 {
+            let q = f.ps[0].coding
+            if q == .Standard { f.maps.push(CharMap { platform: 7, encoding: 0, kind: .Other, at: 1 }) }
+            else if q == .Expert { f.maps.push(CharMap { platform: 7, encoding: 1, kind: .Other, at: 1 }) }
+            else if q == .Own { f.maps.push(CharMap { platform: 7, encoding: 2, kind: .Custom, at: 1 }) }
+            else if q == .Latin1 { f.maps.push(CharMap { platform: 7, encoding: 3, kind: .Other }) }
+        }
+        f.settle_names()
+    }
+    f.choose_unicode()
+    .Some(f)
+}
+
+fn Face.boxed(mut f: Face, b: [i64; 4]) {
+    f.ascent = ((b[3] + 0xFFFF) >> 16).to_i16().to_i64()
+    f.descent = (b[1] >> 16).to_i16().to_i64()
+}
+
+fn Face.finish_cff(mut f: Face, p: contour.PsFont, alone: bool) {
+    if alone {
+        f.units = p.units
+        f.count = p.count()
+        f.boxed(p.bounds)
+        f.family = bytes_of(if p.family.is_empty() { p.font_name } else { p.family })
+        f.style = style_in(p.full_name, p.family, "")
+        if f.style.is_empty() { f.style = bytes_of("Regular") }
+    }
+    if !p.numbered() { f.named = true }
+    let has = false
+    for m in f.maps { if (m.platform == 3 && m.encoding == 1) || m.platform == 0 { has = true } }
+    if !has && !p.numbered() { f.maps.push(CharMap { platform: 3, encoding: 1, kind: .Unicode }) }
+    if alone && p.numbered() { return }
+    if p.coding == .Standard { f.maps.push(CharMap { platform: 7, encoding: 0, kind: .Other, at: 1 }) }
+    else if p.coding == .Expert { f.maps.push(CharMap { platform: 7, encoding: 1, kind: .Other, at: 1 }) }
+    else if p.coding == .Own { f.maps.push(CharMap { platform: 7, encoding: 2, kind: .Custom, at: 1 }) }
+}
+
+/// What the full name of a font has after the name of its family.
+fn style_in(full: str, family: str, none: str) -> Vec<u8> {
+    let a: [u8] = full
+    let b: [u8] = family
+    let i: u64 = 0
+    let k: u64 = 0
+    if a.len == 0 { return [] }
+    while i < a.len {
+        if k < b.len && a[i] == b[k] { i += 1; k += 1 }
+        else if a[i] == ' ' || a[i] == '-' { i += 1 }
+        else if k < b.len && (b[k] == ' ' || b[k] == '-') { k += 1 }
+        else { return if k == b.len { a[i..].to_vec() } else { [] } }
+    }
+    bytes_of(none)
+}
+
+/// Drops a map from names that no glyph's name has a character for.
+fn Face.settle_names(mut f: Face) {
+    let i: u64 = 0
+    while i < f.maps.len() {
+        if f.maps[i].at == 0 && f.maps[i].kind == .Unicode {
+            f.read_map(i)
+            if f.pairs.is_empty() { let _ = f.maps.remove(i) catch { _ => return }; f.read = .None; continue }
+        }
+        i += 1
+    }
+}
+
+fn sfnt_face(move d: Vec<u8>, at: u64) -> Option<Face> {
+    let f = Face { sfnt: true }
+    let n = two(d, at + 4)
+    let i: u64 = 0
+    let cff = Tab {}
+    let head = Tab {}
+    let hhea = Tab {}
+    let vhea = Tab {}
+    let maxp = Tab {}
+    let os2 = Tab {}
+    let cmap = Tab {}
+    let name = Tab {}
+    while i < n {
+        let e = at + 12 + 16 * i
+        let t = Tab { from: four(d, e + 8), len: four(d, e + 12) }
+        i += 1
+        if t.from > d.len() || t.len == 0 { continue }
+        if t.from + t.len > d.len() { t.len = d.len() - t.from }
+        match four(d, e) {
+            0x68656164 => { head = t }
+            0x68686561 => { hhea = t }
+            0x76686561 => { vhea = t }
+            0x6D617870 => { maxp = t }
+            0x4F532F32 => { os2 = t }
+            0x636D6170 => { cmap = t }
+            0x6E616D65 => { name = t }
+            0x43464620 => { cff = t }
+            0x686D7478 => { f.hmtx = t }
+            0x766D7478 => { f.vmtx = t }
+            0x676C7966 => { f.glyf = t }
+            0x6C6F6361 => { f.loca = t }
+            0x706F7374 => { f.post = t }
+            _ => {}
+        }
+    }
+    if head.len == 0 || maxp.len == 0 || hhea.len == 0 { return .None }
+    f.units = two(d, head.from + 18).to_i64()
+    f.long = two(d, head.from + 50) != 0
+    f.count = two(d, maxp.from + 4)
+    f.wide = two(d, hhea.from + 34)
+    if vhea.len > 0 && f.vmtx.len > 0 { f.vertical = true; f.tall = two(d, vhea.from + 34) }
+    f.ascent = half(d, hhea.from + 4)
+    f.descent = half(d, hhea.from + 6)
+    f.line = f.ascent - f.descent
+    let select: u64 = 0
+    if os2.len > 0 {
+        f.average = half(d, os2.from + 2)
+        select = two(d, os2.from + 62)
+        let up = half(d, os2.from + 68)
+        let down = half(d, os2.from + 70)
+        f.line = up - down
+        if select & 128 != 0 { f.ascent = up; f.descent = down }
+        else if f.ascent == 0 && f.descent == 0 {
+            if up != 0 || down != 0 { f.ascent = up; f.descent = down }
+            else { f.ascent = half(d, os2.from + 74); f.descent = -half(d, os2.from + 76) }
+        }
+    }
+    let ids: [u64; 6] = if os2.len > 0 && select & 256 != 0 { [16u64, 1, 1, 17, 2, 2] } else { [21u64, 16, 1, 22, 17, 2] }
+    let k: u64 = 0
+    while k < 3 { if f.family.is_empty() { f.family = name_of(d, name, ids[k]) }; if f.style.is_empty() { f.style = name_of(d, name, ids[k + 3]) }; k += 1 }
+    let version = four(d, f.post.from)
+    f.named = f.post.len > 0 && version != 0x30000
+    if cmap.len > 0 {
+        let m = two(d, cmap.from + 2)
+        i = 0
+        while i < m {
+            let e = cmap.from + 4 + 8 * i
+            let from = cmap.from + four(d, e + 4)
+            i += 1
+            let form = two(d, from)
+            if from + 4 > d.len() || !(form == 0 || form == 2 || form == 4 || form == 6 || form == 8 || form == 10 || form == 12 || form == 13) { continue }
+            let p = two(d, e - 0)
+            let k2 = two(d, e + 2)
+            let kind: MapKind = if p == 2 || p == 0 || (p == 3 && (k2 == 1 || k2 == 10)) { .Unicode } else if p == 3 && k2 == 0 { .Symbol } else { .Other }
+            f.maps.push(CharMap { platform: p.to_u8(), encoding: k2.to_u8(), kind, at: from })
+        }
+    }
+    if cff.len > 0 && f.glyf.len == 0 {
+        let p = contour.PsFont.cff(d.clone(), cff.from, f.units) catch { _ => return .None }
+        f.data = move d
+        f.finish_cff(p, false)
+        f.ps = [move p]
+        f.settle_names()
+    } else {
+        f.data = move d
+        if f.named && version == 0x20000 { f.list_names() }
+        let has = false
+        for m in f.maps { if m.kind == .Unicode || m.kind == .Symbol { has = true } }
+        if f.named && !has { f.maps.push(CharMap { platform: 3, encoding: 1, kind: .Unicode }); f.settle_names() }
+    }
+    f.choose_unicode()
+    .Some(f)
+}
+
+/// Notes where the names in `post` are.
+fn Face.list_names(mut f: Face) {
+    let p = f.post
+    let i = p.from + 34 + 2 * two(f.data, p.from + 32)
+    while i < p.from + p.len { f.names.push(i.to_u32()); i += 1 + f.data[i].to_u64() }
+}
+
+fn name_of(d: [u8], t: Tab, id: u64) -> Vec<u8> {
+    if t.len == 0 { return [] }
+    let n = two(d, t.from + 2)
+    let store = t.from + two(d, t.from + 4)
+    let win: Option<u64> = .None
+    let apple: Option<u64> = .None
+    let roman: Option<u64> = .None
+    let other: Option<u64> = .None
+    let english = false
+    let i: u64 = 0
+    while i < n {
+        let e = t.from + 6 + 12 * i
+        i += 1
+        if two(d, e + 6) != id || two(d, e + 8) == 0 { continue }
+        let (p, k, l) = (two(d, e), two(d, e + 2), two(d, e + 4))
+        if p == 0 || p == 2 { other = .Some(e) }
+        else if p == 1 { if l == 0 { apple = .Some(e) } else if k == 0 { roman = .Some(e) } }
+        else if p == 3 && (win is .None || l & 0x3FF == 9) && (k == 0 || k == 1 || k == 10) { english = l & 0x3FF == 9; win = .Some(e) }
+    }
+    if apple is .None { apple = roman }
+    let wide = true
+    let e: u64 = 0
+    if win is .Some(w) && !(!(apple is .None) && !english) { e = w }
+    else if apple is .Some(a) { e = a; wide = false }
+    else if other is .Some(o) { e = o }
+    else { return [] }
+    let from = store + two(d, e + 10)
+    let len = two(d, e + 8)
+    if from + len > d.len { return [] }
+    let r: Vec<u8> = []
+    let k: u64 = 0
+    while k + (if wide { 1u64 } else { 0u64 }) < len {
+        let c = if wide { two(d, from + k) } else { d[from + k].to_u64() }
+        k += if wide { 2 } else { 1 }
+        if c == 0 { break }
+        r.push(if c < 32 || c > 127 { '?' } else { c.to_u8() })
+    }
+    r
+}
+
+/// Selects the map of Unicode characters. `false` if there is none.
+fn Face.choose_unicode(mut f: Face) -> bool {
+    let i = f.maps.len()
+    while i > 0 { i -= 1; let m = f.maps[i]; if m.kind == .Unicode && ((m.platform == 3 && m.encoding == 10) || (m.platform == 0 && m.encoding == 4)) { f.now = .Some(i); return true } }
+    i = f.maps.len()
+    while i > 0 { i -= 1; if f.maps[i].kind == .Unicode { f.now = .Some(i); return true } }
+    false
+}
+
+fn Face.choose_custom(mut f: Face) -> bool {
+    let i: u64 = 0
+    while i < f.maps.len() { if f.maps[i].kind == .Custom { f.now = .Some(i); return true }; i += 1 }
+    false
+}
+
+fn Face.choose(mut f: Face, platform: u8, encoding: u8) {
+    let i: u64 = 0
+    while i < f.maps.len() { if f.maps[i].platform == platform && f.maps[i].encoding == encoding { f.now = .Some(i); return }; i += 1 }
+}
+
+/// The glyph of character `c` in the map in use, or 0.
+fn Face.glyph_of(mut f: Face, c: u32) -> u32 {
+    let m = f.now ?? return 0
+    if f.read != .Some(m) { f.read_map(m) }
+    let a: u64 = 0
+    let b = f.pairs.len()
+    while a < b { let k = (a + b) / 2; if f.pairs[k].0 < c { a = k + 1 } else { b = k } }
+    if a < f.pairs.len() && f.pairs[a].0 == c { f.pairs[a].1 } else { 0 }
+}
+
+/// Lists the characters of map `i` that have glyphs.
+fn Face.read_map(mut f: Face, i: u64) {
+    f.read = .Some(i)
+    let r: Vec<(u32, u32)> = []
+    let at = f.maps[i].at
+    if at == 1 {
+        if f.ps.len() > 0 {
+            let c: u64 = 0
+            while c < 256 { let g = f.ps[0].glyph_of(c); if g != 0 { r.push((c.to_u32(), g.to_u32())) }; c += 1 }
+        }
+    }
+    else if at == 0 { r = f.named_pairs() }
+    else { r = map_pairs(f.data, at, f.count.to_u32()) }
+    f.pairs = move r
+}
+
+fn Face.named_pairs(f: Face) -> Vec<(u32, u32)> {
+    // Variants, such as `a.alt`, only count if the plain character isn't there.
+    let list: Vec<(u32, u32, u32)> = []
+    let extra: [(u32, u32); 10] = [(0x394, 0), (0x3A9, 0), (0x2215, 0), (0xAD, 0), (0x2C9, 0), (0x3BC, 0), (0x2219, 0), (0xA0, 0), (0x21A, 0), (0x21B, 0)]
+    let names: [str; 10] = ["Delta", "Omega", "fraction", "hyphen", "macron", "mu", "periodcentered", "space", "Tcommaaccent", "tcommaaccent"]
+    let state: [u8; 10] = [0u8; 10]
+    let g: u64 = 0
+    while g < f.count {
+        let name = f.name(g)
+        if !name.is_empty() {
+            let k: u64 = 0
+            while k < 10 { if same(name, names[k]) && state[k] == 0 { state[k] = 1; extra[k].1 = g.to_u32() }; k += 1 }
+            let (c, variant) = char_for_free_type(name)
+            if c != 0 {
+                k = 0
+                while k < 10 { if extra[k].0 == c && !variant { state[k] = 2 }; k += 1 }
+                list.push((c, if variant { 1 } else { 0 }, g.to_u32()))
+            }
+        }
+        g += 1
+    }
+    let k: u64 = 0
+    while k < 10 { if state[k] == 1 { list.push((extra[k].0, 0, extra[k].1)) }; k += 1 }
+    let table = [Named { key: c * 2 + v, glyph: g } for (c, v, g) in list]
+    sort_as_mac(mut table, 0, table.len())
+    // FreeType's walk through the table: a character with several glyphs has the one that its search meets.
+    let r: Vec<(u32, u32)> = []
+    let c: u32 = 0
+    loop {
+        let (next, g) = next_named(table, c)
+        if g == 0 { break }
+        r.push((next, g))
+        c = next + 1
+    }
+    r
+}
+
+/// A glyph for a character. The key is twice the character, and 1 more if the glyph is only a variant for it.
+@derive(Copy)
+struct Named { key: u32, glyph: u32 }
+
+/// The first character from `c` on that has a glyph.
+fn next_named(t: Vec<Named>, c: u32) -> (u32, u32) {
+    let (low, high) = (0i64, t.len().to_i64())
+    let i = high / 2
+    let found: u32 = 0
+    while low < high {
+        let m = t[i.to_u64()]
+        if m.key == 2 * c { return (c, m.glyph) }
+        let here = m.key / 2
+        if here == c { found = m.glyph }
+        if here < c { low = i + 1 } else { high = i }
+        i += c.to_i64() - here.to_i64()
+        if i >= high || i < low { i = low + (high - low) / 2 }
+    }
+    if found != 0 { return (c, found) }
+    if low < t.len().to_i64() { let m = t[low.to_u64()]; return (m.key / 2, m.glyph) }
+    (0, 0)
+}
+
+fn middle_of(t: Vec<Named>, a: u64, b: u64, c: u64) -> u64 {
+    if t[a].key < t[b].key { if t[b].key < t[c].key { b } else if t[a].key < t[c].key { c } else { a } }
+    else if t[b].key > t[c].key { b } else if t[a].key < t[c].key { a } else { c }
+}
+
+fn swap_some(mut t: Vec<Named>, a: u64, b: u64, n: u64) { for i in 0..n { t.swap(a + i, b + i) } }
+
+/// Sorts `n` of the glyphs. Those of equal keys end up in the order that the `qsort` of macOS leaves them in.
+fn sort_as_mac(mut t: Vec<Named>, from: u64, n: u64) {
+    let end = from + n
+    if n <= 7 { let _ = insert_all(mut t, from, end, 100); return }
+    let m = from + n / 2
+    let (low, high) = (from, end - 1)
+    if n > 40 {
+        let d = n / 8
+        low = middle_of(t, low, low + d, low + 2 * d)
+        m = middle_of(t, m - d, m, m + d)
+        high = middle_of(t, high - 2 * d, high - d, high)
+    }
+    t.swap(from, middle_of(t, low, m, high))
+    // Those equal to the first one gather at both ends.
+    let key = t[from].key
+    let (a, b) = (from + 1, from + 1)
+    let (c, d) = (end, end)
+    let moved = false
+    loop {
+        while b < c && t[b].key <= key { if t[b].key == key { moved = true; t.swap(a, b); a += 1 }; b += 1 }
+        while b < c && t[c - 1].key >= key { if t[c - 1].key == key { moved = true; t.swap(c - 1, d - 1); d -= 1 }; c -= 1 }
+        if b >= c { break }
+        t.swap(b, c - 1)
+        moved = true
+        b += 1
+        c -= 1
+    }
+    let k = std.num.min(a - from, b - a)
+    swap_some(mut t, from, b - k, k)
+    k = std.num.min(d - c, end - d)
+    swap_some(mut t, b, end - k, k)
+    if !moved && insert_all(mut t, from, end, 1 + n / 4) { return }
+    if b - a > 1 { sort_as_mac(mut t, from, b - a) }
+    if d - c > 1 { sort_as_mac(mut t, end - (d - c), d - c) }
+}
+
+/// Sorts by insertion, unless that takes more than `most` swaps.
+fn insert_all(mut t: Vec<Named>, from: u64, end: u64, most: u64) -> bool {
+    let swaps: u64 = 0
+    for m in from + 1..end {
+        let i = m
+        while i > from && t[i - 1].key > t[i].key {
+            t.swap(i, i - 1)
+            i -= 1
+            swaps += 1
+            if swaps > most { return false }
+        }
+    }
+    true
+}
+
+/// The character for a glyph's name, and whether the name has something after a dot.
+fn char_for_free_type(name: [u8]) -> (u32, bool) {
+    let dot = std.bytes.find_byte(name, 0, name.len, '.')
+    let from: u64 = if starts(name, "uni") { 3 } else { 1 }
+    while name[0] == 'u' && from > 0 {
+        let i = from
+        let v: u32 = 0
+        let most: u64 = if from == 3 { 7 } else { 7 }
+        while i < name.len && i < most && big_hex(name[i]) { v = v * 16 + hex_value(name[i]); i += 1 }
+        if (from == 3 && i == 7) || (from == 1 && i >= 5) { if i == name.len || name[i] == '.' { return (v, i < name.len) } }
+        from = if from == 3 { 1 } else { 0 }
+    }
+    if dot == 0 { return (0, false) }
+    (listed_char(name[..dot]), dot < name.len)
+}
+
+fn listed_char(name: [u8]) -> u32 {
+    let v = hashed_char(name)
+    if v != 0 && !(v >= 0x239B && v <= 0x23AD) {
+        let h = xxh32(name)
+        for n in NEW_NAMES { if n == h { return 0 } }
+        return v
+    }
+    let odd: [u8] = ODD_NAMES
+    let a: u64 = 0
+    let b = odd.len - 1
+    // `a` and `b` are at bars.
+    while a < b {
+        let m = (a + b) / 2
+        while odd[m] != '|' { m -= 1 }
+        let e = std.bytes.find_byte(odd, m + 1, odd.len, ' ')
+        let end = std.bytes.find_byte(odd, e, odd.len, '|')
+        if std.bytes.eq(odd[m + 1..e], name) { return hex_at(odd[e + 1..end], 0).0.to_u32() }
+        if before(odd[m + 1..e], name) { if m == a && end >= b { return v }; a = if m == a { end } else { m } } else { b = m }
+    }
+    v
+}
+
+fn map_pairs(d: [u8], at: u64, count: u32) -> Vec<(u32, u32)> {
+    let r: Vec<(u32, u32)> = []
+    let form = two(d, at)
+    if form == 0 { let c: u64 = 0; while c < 256 && at + 6 + c < d.len { let g = d[at + 6 + c].to_u32(); if g != 0 && g < count { r.push((c.to_u32(), g)) }; c += 1 } }
+    else if form == 2 {
+        let c: u64 = 0
+        while c < 0x10000 {
+            let g = high_glyph(d, at, c)
+            if g != 0 && g < count { r.push((c.to_u32(), g)) }
+            c += 1
+        }
+    }
+    else if form == 4 {
+        let n = two(d, at + 6) / 2
+        let i: u64 = 0
+        let next: u64 = 0
+        while i < n {
+            let end = two(d, at + 14 + 2 * i)
+            let c = std.num.max(two(d, at + 16 + 2 * (n + i)), next)
+            let delta = two(d, at + 16 + 2 * (2 * n + i))
+            let here = at + 16 + 2 * (3 * n + i)
+            let off = two(d, here)
+            let first = two(d, at + 16 + 2 * (n + i))
+            i += 1
+            if off == 0xFFFF { continue }
+            while c <= end {
+                let g: u64 = 0
+                if off != 0 { g = two(d, here + off + 2 * (c - first)); if g != 0 { g = (g + delta) & 0xFFFF } }
+                else { g = (c + delta) & 0xFFFF }
+                if g != 0 && g < count.to_u64() { r.push((c.to_u32(), g.to_u32())) }
+                c += 1
+            }
+            next = std.num.max(next, end + 1)
+        }
+    }
+    else if form == 6 || form == 10 {
+        let (first, n, from) = if form == 6 { (two(d, at + 6), two(d, at + 8), at + 10) } else { (four(d, at + 12), four(d, at + 16), at + 20) }
+        let i: u64 = 0
+        while i < n && from + 2 * i < d.len { let g = two(d, from + 2 * i).to_u32(); if g != 0 && g < count { r.push(((first + i).to_u32(), g)) }; i += 1 }
+    }
+    else {
+        let from = if form == 8 { at + 12 + 8192 } else { at + 12 }
+        let n = four(d, from)
+        let i: u64 = 0
+        while i < n && from + 4 + 12 * i < d.len {
+            let e = from + 4 + 12 * i
+            let c = four(d, e)
+            let end = std.num.min(four(d, e + 4), 0x10FFFF)
+            let g = four(d, e + 8)
+            while c <= end {
+                if g != 0 && g < count.to_u64() { r.push((c.to_u32(), g.to_u32())) }
+                else if form != 13 && g >= count.to_u64() { break }
+                if form != 13 { g += 1 }
+                c += 1
+            }
+            i += 1
+        }
+    }
+    r
+}
+
+/// A glyph of a map with one or two bytes per character.
+fn high_glyph(d: [u8], at: u64, c: u64) -> u32 {
+    let hi = c >> 8
+    let lo = c & 255
+    let keys = at + 6
+    let sub = at + 518
+    if hi == 0 { if two(d, keys + 2 * lo) != 0 { return 0 } }
+    else { sub += two(d, keys + 2 * hi) & ~7u64; if sub == at + 518 { return 0 } }
+    let first = two(d, sub)
+    let n = two(d, sub + 2)
+    let off = two(d, sub + 6)
+    if lo < first || lo >= first + n || off == 0 { return 0 }
+    let g = two(d, sub + 6 + off + 2 * (lo - first))
+    if g == 0 { 0 } else { ((g + two(d, sub + 4)) & 0xFFFF).to_u32() }
+}
+
+/// What glyph `g` is called.
+fn Face.name(f: Face, g: u64) -> Vec<u8> {
+    if g >= f.count { return [] }
+    if f.ps.len() > 0 { return f.ps[0].name(g).to_vec() }
+    let version = four(f.data, f.post.from)
+    let k = g
+    if version == 0x20000 {
+        k = if g < two(f.data, f.post.from + 32) { two(f.data, f.post.from + 34 + 2 * g) } else { 0 }
+        if k >= 258 {
+            if k - 258 >= f.names.len() { return bytes_of(".notdef") }
+            let at = f.names[k - 258].to_u64()
+            let len = f.data[at].to_u64()
+            return f.data[at + 1..std.num.min(at + 1 + len, f.data.len())].to_vec()
+        }
+    }
+    else if version == 0x25000 || version == 0x28000 { k = if g < two(f.data, f.post.from + 32) { (g.to_i64() + f.data[f.post.from + 34 + g].to_i8().to_i64()).to_u64() } else { 0 } }
+    else if version != 0x10000 { return [] }
+    if k >= 258 { return bytes_of(".notdef") }
+    bytes_of(if k == 2 { "nonmarkingreturn" } else if k == 153 { "summation" } else if k == 154 { "product" } else if k == 172 { "nonbreakingspace" }
+        else if k == 210 { "apple" } else if k == 250 { "Idotaccent" } else if k == 257 { "dcroat" } else { sfnt.MAC_GLYPH_NAMES[k] })
+}
+
+/// The glyph called `name`, or 0.
+fn Face.find(f: Face, name: [u8]) -> u32 {
+    if f.ps.len() > 0 { return f.ps[0].find(name).to_u32() }
+    if !f.named { return 0 }
+    let g: u64 = 0
+    while g < f.count { if std.bytes.eq(f.name(g), name) { return g.to_u32() }; g += 1 }
+    0
+}
+
+fn metric(d: [u8], t: Tab, k: u64, g: u64) -> i64 {
+    if k == 0 { return 0 }
+    let at = 4 * std.num.min(g, k - 1)
+    if at + 2 > t.len { 0 } else { two(d, t.from + at).to_i64() }
+}
+
+fn Face.advance(mut f: Face, g: u64, down: bool) -> i64 {
+    if g >= f.count { return 0 }
+    if down && f.vertical { return metric(f.data, f.vmtx, f.tall, g) }
+    if f.sfnt && f.wide > 0 { return metric(f.data, f.hmtx, f.wide, g) }
+    if f.ps.len() > 0 {
+        if !f.ps[0].type1 { return f.ps[0].draw(g, contour.Size {}, .Units, mut f.outline) catch { _ => 0 } }
+        return f.ps[0].advance(g) catch { _ => 0 }
+    }
+    0
+}
+
+/// Puts the outline of glyph `g` in `outline`. `false` if that fails.
+fn Face.load(mut f: Face, g: u64) -> bool {
+    f.outline.clear()
+    if f.ps.len() > 0 { let _ = f.ps[0].draw(g, contour.Size {}, .Units, mut f.outline) catch { _ => return false }; return true }
+    let path: Vec<u64> = []
+    let left = f.true_type(g, mut path) ?? return false
+    if left != 0 { f.outline.shift((-left).to_i32(), 0) }
+    true
+}
+
+/// Adds a TrueType glyph to `outline`, and returns where it begins.
+@overflow(wrap)
+fn Face.true_type(mut f: Face, g: u64, mut path: Vec<u64>) -> Option<i64> {
+    if g >= f.count || path.len() > 32 { return .None }
+    for p in path { if p == g { return .None } }
+    let from: u64 = 0
+    let to: u64 = 0
+    if f.long { from = four(f.data, f.loca.from + 4 * g); to = four(f.data, f.loca.from + 4 * g + 4) }
+    else { from = 2 * two(f.data, f.loca.from + 2 * g); to = 2 * two(f.data, f.loca.from + 2 * g + 2) }
+    if to > f.glyf.len { to = f.glyf.len }
+    let bearing = f.bearing(g)
+    if from >= to { return .Some(-bearing) }
+    let at = f.glyf.from + from
+    let end = f.glyf.from + to
+    if to - from < 10 { return .None }
+    let n = half(f.data, at)
+    let left = half(f.data, at + 2) - bearing
+    if n == 0 { return .Some(-bearing) }
+    at += 10
+    if n > 0 { return if f.simple(at, end, n.to_u64()) { .Some(left) } else { .None } }
+    path.push(g)
+    let begin = f.outline.at.len()
+    loop {
+        if at + 4 > end { return .None }
+        let flags = two(f.data, at)
+        let part = two(f.data, at + 2)
+        at += 4
+        let need: u64 = (if flags & 1 != 0 { 4u64 } else { 2u64 }) + (if flags & 8 != 0 { 2u64 } else if flags & 0x40 != 0 { 4u64 } else if flags & 0x80 != 0 { 8u64 } else { 0u64 })
+        if at + need > end { return .None }
+        let a: i64 = 0
+        let b: i64 = 0
+        if flags & 3 == 3 { a = half(f.data, at); b = half(f.data, at + 2); at += 4 }
+        else if flags & 1 != 0 { a = two(f.data, at).to_i64(); b = two(f.data, at + 2).to_i64(); at += 4 }
+        else if flags & 2 != 0 { a = f.data[at].to_i8().to_i64(); b = f.data[at + 1].to_i8().to_i64(); at += 2 }
+        else { a = f.data[at].to_i64(); b = f.data[at + 1].to_i64(); at += 2 }
+        let m = contour.Matrix {}
+        if flags & 8 != 0 { m.xx = half(f.data, at) * 4; m.yy = m.xx; at += 2 }
+        else if flags & 0x40 != 0 { m.xx = half(f.data, at) * 4; m.yy = half(f.data, at + 2) * 4; at += 4 }
+        else if flags & 0x80 != 0 { m.xx = half(f.data, at) * 4; m.yx = half(f.data, at + 2) * 4; m.xy = half(f.data, at + 4) * 4; m.yy = half(f.data, at + 6) * 4; at += 8 }
+        let first = f.outline.at.len()
+        let l = f.true_type(part, mut path) ?? return .None
+        if flags & 0x200 != 0 { left = l }
+        let last = f.outline.at.len()
+        if last > first {
+            let turned = flags & 0xC8 != 0
+            if turned { for k in first..last { f.outline.at[k] = turned_point(f.outline.at[k], m) } }
+            let (x, y) = (a, b)
+            if flags & 2 == 0 {
+                let k = begin + a.to_u64()
+                let q = first + b.to_u64()
+                if k >= first || q >= last { return .None }
+                x = f.outline.at[k].x.to_i64() - f.outline.at[q].x.to_i64()
+                y = f.outline.at[k].y.to_i64() - f.outline.at[q].y.to_i64()
+            }
+            else if turned && flags & 0x800 != 0 {
+                x = contour.mul_fix(x, contour.long_side(m.xx, m.xy))
+                y = contour.mul_fix(y, contour.long_side(m.yy, m.yx))
+            }
+            if x != 0 || y != 0 { for k in first..last { let p = f.outline.at[k]; f.outline.at[k] = contour.Point { x: p.x + x.to_i32(), y: p.y + y.to_i32() } } }
+        }
+        if flags & 0x20 == 0 { break }
+    }
+    let _ = path.try_pop()
+    .Some(left)
+}
+
+@overflow(wrap)
+fn turned_point(p: contour.Point, m: contour.Matrix) -> contour.Point {
+    let x = p.x.to_i64()
+    let y = p.y.to_i64()
+    contour.Point { x: (contour.mul_fix(x, m.xx) + contour.mul_fix(y, m.xy)).to_i32(), y: (contour.mul_fix(x, m.yx) + contour.mul_fix(y, m.yy)).to_i32() }
+}
+
+fn Face.bearing(f: Face, g: u64) -> i64 {
+    if f.wide == 0 { return 0 }
+    let at = if g < f.wide { 4 * g + 2 } else { 4 * f.wide + 2 * (g - f.wide) }
+    if at + 2 > f.hmtx.len { 0 } else { half(f.data, f.hmtx.from + at) }
+}
+
+fn Face.simple(mut f: Face, from: u64, end: u64, n: u64) -> bool {
+    let at = from
+    if at + 2 * n + 2 > end { return false }
+    let first = f.outline.at.len()
+    let i: u64 = 0
+    let last: i64 = -1
+    while i < n {
+        let e = two(f.data, at + 2 * i).to_i64()
+        if e < last { return false }
+        last = e
+        f.outline.ends.push((first.to_i64() + e).to_u32())
+        i += 1
+    }
+    let count = (last + 1).to_u64()
+    at += 2 * n
+    at += 2 + two(f.data, at)
+    if at > end { return false }
+    let flags: Vec<u8> = Vec.with_capacity(count)
+    while flags.len() < count {
+        if at >= end { return false }
+        let c = f.data[at]
+        at += 1
+        flags.push(c)
+        if c & 8 != 0 {
+            if at >= end { return false }
+            let k = f.data[at].to_u64()
+            at += 1
+            while k > 0 && flags.len() < count { flags.push(c); k -= 1 }
+        }
+    }
+    let v: i32 = 0
+    for c in flags {
+        if c & 2 != 0 { if at >= end { return false }; let k = f.data[at].to_i32(); at += 1; v += if c & 16 != 0 { k } else { -k } }
+        else if c & 16 == 0 { if at + 2 > end { return false }; v += half(f.data, at).to_i32(); at += 2 }
+        f.outline.add(contour.Point { x: v, y: 0 }, if c & 1 != 0 { contour.ON } else { contour.CONIC })
+    }
+    v = 0
+    let k = first
+    for c in flags {
+        if c & 4 != 0 { if at >= end { return false }; let q = f.data[at].to_i32(); at += 1; v += if c & 32 != 0 { q } else { -q } }
+        else if c & 32 == 0 { if at + 2 > end { return false }; v += half(f.data, at).to_i32(); at += 2 }
+        f.outline.at[k].y = v
+        k += 1
+    }
+    true
+}
+
+/// Walks along an outline as FreeType does.
+fn draw_path(o: contour.Outline, mut p: Path) {
+    p.ops.clear()
+    p.points.clear()
+    let first: u64 = 0
+    for e in o.ends {
+        let last = e.to_u64()
+        let limit = last
+        if last < first || last >= o.at.len() { return }
+        let start = spot(o, first)
+        let i = first
+        if o.tag[first] == contour.CONIC {
+            if o.tag[last] == contour.ON { start = spot(o, last); limit -= 1 }
+            else { start = middle(o.at[first], o.at[last]) }
+            // The first point is still to come.
+            i = first
+            p.to('M', start)
+        } else { p.to('M', start); i = first + 1 }
+        let shut = false
+        while i <= limit && !shut {
+            let t = o.tag[i]
+            if t == contour.ON { p.line(spot(o, i)); i += 1 }
+            else if t == contour.CONIC {
+                let c = o.at[i]
+                i += 1
+                loop {
+                    if i > limit { p.quad(at(c.x.to_f64(), c.y.to_f64()), start); shut = true; break }
+                    if o.tag[i] == contour.ON { p.quad(at(c.x.to_f64(), c.y.to_f64()), spot(o, i)); i += 1; break }
+                    p.quad(at(c.x.to_f64(), c.y.to_f64()), middle(c, o.at[i]))
+                    c = o.at[i]
+                    i += 1
+                }
+            } else {
+                if i + 1 > limit { return }
+                if i + 2 <= limit { p.cubic(spot(o, i), spot(o, i + 1), spot(o, i + 2)); i += 3 }
+                else { p.cubic(spot(o, i), spot(o, i + 1), start); shut = true }
+            }
+        }
+        if !shut { p.line(start) }
+        first = last + 1
+    }
+}
+
+@inline(always) fn spot(o: contour.Outline, i: u64) -> Point { at(o.at[i].x.to_f64(), o.at[i].y.to_f64()) }
+
+fn middle(a: contour.Point, b: contour.Point) -> Point { at(((a.x + b.x) / 2).to_f64(), ((a.y + b.y) / 2).to_f64()) }
+
+@overflow(wrap)
+fn embolden(mut o: contour.Outline, strength: i64) {
+    let s = strength / 2
+    if s == 0 { return }
+    let way = orientation(o)
+    if way == 0 { return }
+    let first: u64 = 0
+    for e in o.ends.clone() {
+        let last = e.to_u64()
+        let i = last
+        let j = first
+        let k: Option<u64> = .None
+        let a: (i64, i64, i64) = (0, 0, 0)
+        let anchor: (i64, i64, i64) = (0, 0, 0)
+        while j != i && Option.Some(i) != k {
+            let b = anchor
+            if Option.Some(j) != k {
+                b = contour.unit(o.at[j].x.to_i64() - o.at[i].x.to_i64(), o.at[j].y.to_i64() - o.at[i].y.to_i64())
+                if b.2 == 0 { j = if j < last { j + 1 } else { first }; continue }
+            }
+            if a.2 != 0 {
+                if k is .None { k = .Some(i); anchor = a }
+                let d = contour.mul_fix(a.0, b.0) + contour.mul_fix(a.1, b.1)
+                let x: i64 = 0
+                let y: i64 = 0
+                if d > -0xF000 {
+                    d += 0x10000
+                    x = a.1 + b.1
+                    y = a.0 + b.0
+                    if way < 0 { x = -x } else { y = -y }
+                    let q = contour.mul_fix(b.0, a.1) - contour.mul_fix(b.1, a.0)
+                    if way < 0 { q = -q }
+                    let l = std.num.min(a.2, b.2)
+                    if contour.mul_fix(s, q) <= contour.mul_fix(l, d) { x = contour.mul_div(x, s, d); y = contour.mul_div(y, s, d) }
+                    else { x = contour.mul_div(x, l, q); y = contour.mul_div(y, l, q) }
+                }
+                while i != j {
+                    o.at[i] = contour.Point { x: (o.at[i].x.to_i64() + s + x).to_i32(), y: (o.at[i].y.to_i64() + s + y).to_i32() }
+                    i = if i < last { i + 1 } else { first }
+                }
+            } else { i = j }
+            a = b
+            j = if j < last { j + 1 } else { first }
+        }
+        first = last + 1
+    }
+}
+
+/// 1 for outlines of PostScript, -1 for those of TrueType, 0 for neither.
+@overflow(wrap)
+fn orientation(o: contour.Outline) -> i32 {
+    if o.at.len() == 0 { return -1 }
+    let b = o.extent()
+    if b.left == b.right || b.bottom == b.top { return 0 }
+    let dx = std.num.max(31 - (b.right.abs() | b.left.abs()).to_u32().leading_zeros().to_i32() - 14, 0)
+    let dy = std.num.max(31 - (b.top - b.bottom).to_u32().leading_zeros().to_i32() - 14, 0)
+    let area: i64 = 0
+    let first: u64 = 0
+    for e in o.ends {
+        let last = e.to_u64()
+        let (px, py) = ((o.at[last].x >> dx).to_i64(), (o.at[last].y >> dy).to_i64())
+        let i = first
+        while i <= last {
+            let x = (o.at[i].x >> dx).to_i64()
+            let y = (o.at[i].y >> dy).to_i64()
+            area += (y - py) * (x + px)
+            px = x
+            py = y
+            i += 1
+        }
+        first = last + 1
+    }
+    if area > 0 { 1 } else if area < 0 { -1 } else { 0 }
+}

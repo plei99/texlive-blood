@@ -24,6 +24,8 @@ RUNS = {
     'bbox': ('img', ['F', '-l F', '-r 300 F']),
     'epsffit': ('eps', ['0 0 500 700 F O', '-c -a 10 10 400 600 F O', '-r -m 0 0 300 400 F O']),
     'odvicopy': ('dvi', ['F O']),
+    'dvipng': ('dvi', ['F', '-T tight -D 200 --depth --height F', '--gif -bg Transparent -l 5 F']),
+    'dvisvgm': ('dvi', ['-p1-5 F', '-n -b papersize -p1-5 F', '-f woff2 -Oall -p1-2 F', '-f ttf -L -a -p1-2 F']),
     'xdvipdfmx': ('xdv', ['-q -o O F', '-vv -z 1 -V 4 -d 5 -o O F', '--dvipdfm -r 300 -o O F']),
     'dvitodvi': ('dvi', ['-q 2:0(5cm,1cm),1(3cm,2cm) F O', '-q 0 F O']),
     'dvibook': ('dvi', ['F O', '-s4 -q F O', '-r -q F O']),
@@ -148,8 +150,8 @@ def one(exe, args, src):
         bdir = os.path.dirname(exe).encode()
         try:
             p = subprocess.run([exe] + a, cwd=w, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-            out = re.sub(rb'0x[0-9a-f]+', b'0x', p.stdout) if exe.endswith('texluac') else p.stdout     # addresses
-            r = [p.returncode, out, p.stderr.replace(bdir, b'BIN')]
+            out = re.sub(rb'0x[0-9a-f]+', b'0x', p.stdout) if exe.endswith('texluac') else p.stdout.replace(bdir, b'BIN')     # addresses
+            r = [p.returncode, out, re.sub(rb'converted in [0-9.e-]+ sec', b'converted in T sec', p.stderr.replace(bdir, b'BIN'))]
         except subprocess.TimeoutExpired:
             r = ['timeout', b'', b'']
         for f in sorted(os.listdir(w)):
@@ -171,7 +173,7 @@ def main(argv):
         else: names.append(a)
     names = names or list(RUNS)
     os.environ['TEX'] = os.path.join(BIN, 'universal-darwin/tex')      # what mpost has its labels set with
-    if 'xdvipdfmx' in names:
+    if {'xdvipdfmx', 'dvipng', 'dvisvgm'} & set(names):
         os.environ.update(SOURCE_DATE_EPOCH='1700000000', MKTEXPK='0', MKTEXTFM='0')
     with tempfile.TemporaryDirectory(prefix='wide-in') as d, cf.ThreadPoolExecutor(jobs) as pool:
         kinds = prepare(d, [RUNS[p][0] for p in names])

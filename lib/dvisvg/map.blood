@@ -1,0 +1,791 @@
+/// Font maps, encodings, subfonts and character maps of PostScript.
+namespace dvisvg
+
+/// What a map file says about a font.
+struct Entry {
+    file: Vec<u8> = []
+    code: Vec<u8> = []
+    index: i32 = 0
+    slant: f64 = 0.0
+    bold: f64 = 0.0
+    extend: f64 = 1.0
+    /// The part of a font that's cut in pieces.
+    part: Option<(u64, u64)> = .None
+    locked: bool = false
+    /// Taken out again.
+    gone: bool = false
+}
+
+struct Parts { name: Vec<u8>, path: Vec<u8> = [], known: bool = false, list: Vec<Part> = [] }
+struct Part { id: Vec<u8>, read: bool = false, map: Vec<u16> = [] }
+
+struct Maps {
+    entries: Map<Vec<u8>, Entry> = Map.new()
+    /// The big map of the system. Its lines are only read when asked for: `slots` has where they start, plus 1.
+    big: Vec<u8> = []
+    slots: Vec<u32> = []
+    held: u64 = 0
+    parts: Vec<Parts> = []
+    codes: Vec<Codes> = []
+    /// 0 for not met, 1 while reading, 2 for done with `#includefirst`.
+    first: u8 = 0
+    /// Character maps being read, for the error if one uses itself.
+    reading: Vec<Vec<u8>> = []
+    depth: i32 = 0
+}
+
+@derive(Copy, Eq) enum CodesKind { Names, Identity, Unicode, Map, Missing }
+
+/// An encoding: names, or a character map.
+struct Codes {
+    name: Vec<u8>
+    kind: CodesKind
+    names: Vec<Vec<u8>> = []
+    registry: Vec<u8> = []
+    ordering: Vec<u8> = []
+    base: Option<u64> = .None
+    vertical: bool = false
+    to_cid: bool = true
+    cids: Ranges = Ranges {}
+    chars: Ranges = Ranges {}
+}
+
+/// What an encoding makes of a character.
+enum Meaning { Code(u32), Index(u32), Name(Vec<u8>), NoName }
+
+/// What the map has for `name`, if it was looked for.
+fn Maps.entry(m: Maps, name: [u8]) -> Option<Entry> { let i = m.entries.index_of_slice(name) catch { _ => return .None }; .Some(m.entries.values_view()[i].clone()) }
+
+fn Codes.to_unicode(c: Codes) -> bool {
+    if c.kind == .Unicode { return true }
+    if c.kind != .Map { return false }
+    for s in ["UTF8", "UTF16", "UCS2", "UCS4", "UCS32"] { if found(c.name, s) is .Some(p) { if p == 0 || c.name[p - 1] == '-' { return true } } }
+    false
+}
+
+fn Codes.to_index(c: Codes) -> bool { c.kind == .Identity || (c.kind == .Map && c.to_cid) }
+
+fn Maps.cid(m: Maps, k: u64, c: u32) -> u32 {
+    let e = m.codes[k]
+    if e.kind != .Map { return c }
+    if e.cids.find(c) is .Some(v) { v } else if e.base is .Some(b) { m.cid(b, c) } else { 0 }
+}
+
+fn Maps.char(m: Maps, k: u64, c: u32) -> u32 {
+    let e = m.codes[k]
+    if e.kind == .Unicode { return c }
+    if e.kind != .Map { return 0 }
+    if e.chars.find(c) is .Some(v) { v } else if e.base is .Some(b) { m.char(b, c) } else { 0 }
+}
+
+fn Maps.decode(m: Maps, k: u64, c: u32) -> Meaning {
+    let e = m.codes[k]
+    if e.kind == .Names { return if c.to_u64() < e.names.len() && !e.names[c.to_u64()].is_empty() { .Name(e.names[c.to_u64()].clone()) } else { .NoName } }
+    if e.to_index() { .Index(m.cid(k, c)) } else { .Code(m.char(k, c)) }
+}
+
+@derive(Copy) struct Range { from: u32, to: u32, value: u32 }
+
+fn Range.at(r: Range, c: u32) -> u32 { r.value.wrapping_add(c.wrapping_sub(r.from)) }
+
+/// Characters in order with their values, neighbours joined.
+struct Ranges { list: Vec<Range> = [] }
+
+fn Ranges.find(r: Ranges, c: u32) -> Option<u32> {
+    let a: u64 = 0
+    let b = r.list.len()
+    while a < b { let k = (a + b) / 2; if r.list[k].to < c { a = k + 1 } else { b = k } }
+    if a < r.list.len() && r.list[a].from <= c { .Some(r.list[a].at(c)) } else { .None }
+}
+
+/// Puts `r` together with `o` if both say the same where they meet.
+@overflow(wrap)
+fn Range.join(mut r: Range, o: Range) -> bool {
+    if r.to + 1 < o.from || r.from - 1 > o.to { return false }
+    if o.from - 1 == r.to { if r.at(o.from) == o.value { r.to = o.to; return true }; return false }
+    if o.to + 1 == r.from { if o.at(r.from) == r.value { r.value = r.at(o.from); r.from = o.from; return true }; return false }
+    if o.from <= r.from && o.to >= r.to { r = o; return true }
+    if o.from < r.from { if o.at(r.from) == r.value { r.from = o.from; r.value = o.value; return true }; return false }
+    if o.to > r.to { if r.at(o.from) == o.value { r.to = o.to; return true }; return false }
+    r.at(o.from) == o.value
+}
+
+/// Sets the values of `from` to `to`, `value` and up. Which neighbours get joined matters to `fill_gaps`.
+@overflow(wrap)
+fn Ranges.set(mut r: Ranges, from0: u32, to0: u32, value: u32) {
+    let from = std.num.min(from0, to0)
+    let to = std.num.max(from0, to0)
+    let new = Range { from, to, value }
+    let n = r.list.len()
+    if n == 0 { r.list.push(new); return }
+    if from > r.list[n - 1].to { if !r.list[n - 1].join(new) { r.list.push(new) }; return }
+    if to < r.list[0].from { if !r.list[0].join(new) { r.list.insert(0, new) catch { _ => {} } }; return }
+    let i: u64 = 0
+    let b = n
+    while i < b { let k = (i + b) / 2; if r.list[k].from < from { i = k + 1 } else { b = k } }
+    let last = i == n
+    if last { i -= 1 }
+    if !r.list[i].join(new) && (i == 0 || !r.list[i - 1].join(new)) {
+        let l = r.list[i]
+        if l.from < from && l.to > to {
+            r.list[i].to = from - 1
+            i += 1
+            r.list.insert(i, Range { from: to + 1, to: l.to, value: l.at(to + 1) }) catch { _ => {} }
+        } else if last { i = r.list.len() }
+        r.list.insert(i, new) catch { _ => {} }
+    }
+    r.adapt(i)
+}
+
+@overflow(wrap)
+fn Ranges.adapt(mut r: Ranges, at: u64) {
+    let i = at
+    if i >= r.list.len() { return }
+    if i > 0 && r.list[i].from <= r.list[i - 1].to {
+        let ok = r.list[i].from > 0 && r.list[i].from - 1 >= r.list[i - 1].from
+        if ok { r.list[i - 1].to = r.list[i].from - 1 }
+        let l = r.list[i - 1]
+        if !ok || r.list[i].join(l) { let _ = r.list.remove(i - 1) catch { _ => return }; i -= 1 }
+    }
+    while i + 1 < r.list.len() && r.list[i].to >= r.list[i + 1].to { let _ = r.list.remove(i + 1) catch { _ => return } }
+    if i + 1 < r.list.len() {
+        if r.list[i].to >= r.list[i + 1].from { let f = r.list[i].to + 1; r.list[i + 1].value = r.list[i + 1].at(f); r.list[i + 1].from = f }
+        let o = r.list[i + 1]
+        if r.list[i].join(o) { let _ = r.list.remove(i + 1) catch { _ => return } }
+    }
+}
+
+fn bytes_text(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+/// Where file `name` is. The kind comes from its suffix unless `kind` says something else.
+fn Job.look(mut j: Job, name: [u8], kind: str = "") -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if name.len == 0 { return .None }
+    let text = bytes_text(name)
+    if name[0] != '/' && host.may_read(text) { return .Some(joined(host.current_dir(), "/", name)) }
+    let dot = std.bytes.rfind_byte(name, '.')
+    let ext = if kind.len() > 0 { bytes_of(kind) } else if dot is .Some(p) { lower(name[p + 1..]) } else { return .None }
+    let f: kpath.Format = if same(ext, "tfm") { .Tfm } else if same(ext, "ofm") { .Ofm } else if same(ext, "pfb") { .Type1 } else if same(ext, "vf") { .Vf }
+        else if same(ext, "mf") { .Mf } else if same(ext, "ttc") || same(ext, "ttf") { .Truetype } else if same(ext, "otf") { .Opentype }
+        else if same(ext, "map") { .Fontmap } else if same(ext, "cmap") { .Cmap } else if same(ext, "sty") || same(ext, "pdf") { .Tex }
+        else if same(ext, "enc") { .Enc } else if same(ext, "pro") { .TexPsHeader } else if same(ext, "sfd") { .Sfd }
+        else if same(ext, "eps") || same(ext, "png") || same(ext, "jpg") || same(ext, "jpeg") || same(ext, "svg") { .Pict } else { return .None }
+    if j.kpse.find(text, f, false) is .Some(p) { .Some(bytes_of(p)) } else { .None }
+}
+
+/// As `look`, but tries the font map and making the file too.
+fn Job.seek(mut j: Job, name: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if j.look(name) is .Some(p) { return .Some(p) }
+    let dot = std.bytes.rfind_byte(name, '.') ?? return .None
+    if j.known(name[..dot]) {
+        let file = if j.maps.entry(name[..dot]) is .Some(e) { e.file.clone() } else { [] }
+        if !(std.bytes.rfind_byte(file, '.') is .None) { if j.look(file) is .Some(p) { return .Some(p) } }
+        else {
+            let full = joined(file, ".", name[dot + 1..])
+            if j.look(full) is .Some(p) { return .Some(p) }
+            if j.make(full) is .Some(p) { return .Some(p) }
+        }
+    }
+    j.make(name)
+}
+
+fn Job.make(mut j: Job, name: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if !j.making { return .None }
+    let f: kpath.Format = if ends(name, ".tfm") { .Tfm } else if ends(name, ".mf") { .Mf } else { return .None }
+    j.log.flush()
+    if j.kpse.make(f, bytes_text(name)) is .Some(p) { .Some(bytes_of(p)) } else { .None }
+}
+
+fn read_file(path: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } { .Some(std.sys.Fs.read(bytes_text(path)) catch { _ => return .None }) }
+
+/// Reads the map files of a list with commas. Each may have `+`, `-` or `=` before it.
+fn Job.read_maps(mut j: Job, list: [u8], warn: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let any = false
+    let i: u64 = 0
+    while i < list.len {
+        let mode: u8 = '+'
+        if list[i] == '+' || list[i] == '-' || list[i] == '=' { mode = list[i]; i += 1 }
+        let end = std.bytes.find_byte(list, i, list.len, ',')
+        if end > i {
+            let name = list[i..end]
+            if !j.read_map(name, mode, .None)? {
+                if j.look(name) is .Some(p) { any = any || j.read_map(p, mode, .None)? }
+                else if warn { j.log.warn_of("map file '", name, "' not found\n") }
+            }
+        }
+        i = end + 1
+    }
+    any
+}
+
+fn Job.read_map(mut j: Job, name: [u8], mode: u8, from: Option<Vec<Vec<u8>>>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let d = read_file(name) ?? return false
+    let within = from ?? []
+    if within.is_empty() && mode == '+' && j.maps.big.is_empty() && d.len() > 50000 && j.maps.entries.len() == 0 {
+        if first_line(d) { j.maps.big = move d; return j.read_big(name)? }
+    }
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        let c = d[i]
+        if c == '\n' || c == '&' || c == '%' || c == ';' || c == '*' || c == 0 { i = end + 1; line += 1; continue }
+        // Longer lines end the file for the reference.
+        let long = end - i > 254
+        let text = d[i..std.num.min(end, i + 255)]
+        i = if long { d.len() } else { end + 1 }
+        if c != '#' {
+            let e = j.map_line(text) catch { f => {
+                let w = f.text.clone()
+                let place = short_path(host.current_dir(), name)
+                j.log.warn(joined(place, ", line ${line}: ", w))
+                j.log.put("\n")
+                continue
+            } }
+            j.apply(e, mode)
+        }
+        else if starts(text, "#include ") || starts(text, "#includefirst ") {
+            if within.is_empty() { within.push(full_path(host.current_dir(), name)) }
+            if starts(text, "#include ") { j.include(text[9..], name, within)? }
+            else if j.maps.first == 0 {
+                j.maps.first = 1
+                j.include(text[14..], name, within) catch { f => { if f.kind == .Dvi { j.maps.first = 0; line += 1; continue } else { fail f } } }
+                j.maps.first = 2
+            }
+        }
+        line += 1
+    }
+    true
+}
+
+/// Whether all lines are plain, with fonts named as dvips has them.
+fn first_line(d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len {
+        let end = std.bytes.find_byte(d, i, d.len, '\n')
+        let c = d[i]
+        if !(c == '\n' || c == '&' || c == '%' || c == ';' || c == '*' || c == 0) {
+            if end - i > 254 { return false }
+            if c == '#' { if starts(d[i..end], "#include") { return false } }
+            else if std.bytes.find_byte(d, i, end, '<') == end && std.bytes.find_byte(d, i, end, '"') == end { return false }
+        }
+        i = end + 1
+    }
+    true
+}
+
+@overflow(wrap)
+fn name_hash(d: [u8]) -> u32 { let h: u32 = 0x811C9DC5; for c in d { h = (h ^ c.to_u32()) * 0x1000193 }; h ^ h >> 15 }
+
+fn Maps.slot(m: Maps, name: [u8]) -> (u64, bool) {
+    let mask = m.slots.len() - 1
+    let i = name_hash(name).to_u64() & mask
+    while m.slots[i] != 0 {
+        let p = (m.slots[i] - 1).to_u64()
+        if p + name.len < m.big.len() && std.bytes.eq(m.big[p..p + name.len], name) && space(m.big[p + name.len].to_i32()) { return (i, true) }
+        i = (i + 1) & mask
+    }
+    (i, false)
+}
+
+fn Job.read_big(mut j: Job, name: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let size: u64 = 1024
+    while size < j.maps.big.len() / 40 { size *= 2 }
+    j.maps.slots = Vec.filled(size, 0u32)
+    let i: u64 = 0
+    let n = j.maps.big.len()
+    while i < n {
+        let end = std.bytes.find_byte(j.maps.big, i, n, '\n')
+        let c = j.maps.big[i]
+        let from = i
+        i = end + 1
+        if c == '\n' || c == '&' || c == '%' || c == ';' || c == '*' || c == '#' || c == 0 { continue }
+        let k = from
+        let odd = false
+        while k < end && !space(j.maps.big[k].to_i32()) { if j.maps.big[k] == '@' || j.maps.big[k] == '<' || j.maps.big[k] == '"' { odd = true }; k += 1 }
+        if odd || k == from || k == end {
+            let text = j.maps.big[from..end].to_vec()
+            let l = j.map_line(text)?
+            j.apply(l, '+')
+            continue
+        }
+        if 2 * j.maps.held >= j.maps.slots.len() { return true }
+        let (at, there) = j.maps.slot(j.maps.big[from..k])
+        if !there { j.maps.slots[at] = from.to_u32() + 1; j.maps.held += 1 }
+    }
+    let _ = name
+    true
+}
+
+/// Whether the font map has `name`. If so, `entries` has it from now on.
+fn Job.known(mut j: Job, name: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if j.maps.entry(name) is .Some(e) { return !e.gone }
+    if j.maps.slots.is_empty() || name.len == 0 { return false }
+    let (at, there) = j.maps.slot(name)
+    if !there { return false }
+    let from = (j.maps.slots[at] - 1).to_u64()
+    let end = std.bytes.find_byte(j.maps.big, from, j.maps.big.len(), '\n')
+    let text = j.maps.big[from..end].to_vec()
+    let l = j.map_line(text) catch { _ => return false }
+    if l.entry.file.is_empty() && l.entry.code.is_empty() { return false }
+    let _ = j.maps.entries.insert(name.to_vec(), l.entry)
+    true
+}
+
+/// A file that can't be read fails with the kind `Dvi`.
+fn Job.include(mut j: Job, text: [u8], includer: [u8], within: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let i: u64 = 0
+    while i < text.len && space(text[i].to_i32()) { i += 1 }
+    let mode: u8 = '+'
+    if i < text.len && (text[i] == '+' || text[i] == '-' || text[i] == '=') { mode = text[i]; i += 1 }
+    let name = trimmed(text[i..]).to_vec()
+    if name.len() > 1 && name[0] == '"' && name[name.len() - 1] == '"' { name = name[1..name.len() - 1].to_vec() }
+    if name.is_empty() { fail oops("file name missing after #include") }
+    let path = name.clone()
+    if name[0] != '/' {
+        if std.bytes.find_byte(name, 0, name.len(), '/') == name.len() {
+            path = j.look(name) ?? { fail Fault { kind: .Dvi, text: joined("include file '", name, "' not found") } }
+        } else {
+            let base = full_path(host.current_dir(), includer)
+            let cut = std.bytes.rfind_byte(base, '/') ?? 0
+            name = full_path(bytes_text(base[..cut]), name)
+            path = name.clone()
+        }
+    }
+    for w in within { if std.bytes.eq(w, path) { fail Fault { kind: .Other, text: joined("circular inclusion of file '", short_path(host.current_dir(), path), "'") } } }
+    let deeper = within.clone()
+    deeper.push(path.clone())
+    if !j.read_map(path, mode, .Some(deeper))? { fail Fault { kind: .Dvi, text: joined("include file '", name, "' not found") } }
+}
+
+struct Line { name: Vec<u8> = [], entry: Entry = Entry {}, parts: Option<u64> = .None }
+
+fn Job.apply(mut j: Job, l: Line, mode: u8) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if l.name.is_empty() { return }
+    let empty = l.entry.file.is_empty() && l.entry.code.is_empty()
+    let n: u64 = if l.parts is .Some(p) { j.maps.parts[p].list.len() } else { 1 }
+    let i: u64 = 0
+    while i < n {
+        let name = l.name.clone()
+        let part: Option<(u64, u64)> = .None
+        if l.parts is .Some(p) { name.push_bytes(j.maps.parts[p].list[i].id); part = .Some((p, i)) }
+        i += 1
+        let key = name.clone()
+        if mode == '+' && empty { continue }
+        let there = j.known(name)
+        let locked = if j.maps.entry(name) is .Some(e) { e.locked } else { false }
+        let e = l.entry
+        if mode == '-' || empty { if there && !locked { let _ = j.maps.entries.insert(key, Entry { gone: true }) } }
+        else if !there || (mode == '=' && !locked) {
+            let _ = j.maps.entries.insert(key, Entry { file: e.file.clone(), code: e.code.clone(), index: e.index, slant: e.slant, bold: e.bold, extend: e.extend, part })
+        }
+    }
+}
+
+/// Forgets all fonts, or all but the locked ones.
+fn Maps.clear(mut m: Maps, all: bool) {
+    m.slots.clear()
+    m.held = 0
+    if all { m.entries.clear(); return }
+    let left: Map<Vec<u8>, Entry> = Map.new()
+    for k in m.entries.keys_view() { if m.entry(k) is .Some(e) { if e.locked { let _ = left.insert(k.clone(), e) } } }
+    m.entries = move left
+}
+
+fn dvips_line(d: [u8]) -> bool {
+    let last: u8 = ' '
+    let words: u64 = 0
+    for c in d { if c == '"' || c == '<' { return true } }
+    for c in d {
+        if space(last.to_i32()) { if c == '-' { return false }; if !space(c.to_i32()) { words += 1 } }
+        last = c
+    }
+    words == 2
+}
+
+fn Job.map_line(mut j: Job, text: [u8]) -> Line needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let zero = std.bytes.find_byte(text, 0, text.len, 0)
+    let d = text[..zero]
+    let s = Scan.of(d)
+    let l = Line {}
+    let name = s.run()
+    let a = std.bytes.find_byte(name, 0, name.len(), '@')
+    let b = std.bytes.find_byte(name, std.num.min(a + 1, name.len()), name.len(), '@')
+    if a > 0 && b < name.len() && b > a + 1 {
+        l.name = joined(name[..a], name[b + 1..], [])
+        l.parts = j.parts_of(name[a + 1..b])
+    } else { l.name = move name }
+    s.skip_space()
+    if dvips_line(d) {
+        if !s.is('<') && !s.is('"') { let _ = s.run() }
+        s.skip_space()
+        while s.is('<') || s.is('"') {
+            if s.is('<') {
+                let _ = s.next()
+                if s.is('[') || s.is('<') { let _ = s.next() }
+                let name = s.run()
+                if name.len() > 4 && ends(name, ".enc") { l.entry.code = name[..name.len() - 4].to_vec() } else { l.entry.file = name }
+            } else {
+                let o = Scan.of(s.quoted("\""))
+                while !o.done() {
+                    if o.real() is .Some(v) {
+                        let op = o.run()
+                        if same(op, "SlantFont") { l.entry.slant = v.0 } else if same(op, "ExtendFont") { l.entry.extend = v.0 }
+                    } else { let _ = o.run() }
+                }
+            }
+            s.skip_space()
+        }
+        return l
+    }
+    if !s.is('-') {
+        l.entry.code = s.run()
+        if same(l.entry.code, "default") || same(l.entry.code, "none") { l.entry.code = [] }
+    }
+    s.skip_space()
+    if !s.is('-') { l.entry.file = s.run() }
+    if !l.entry.file.is_empty() { l.entry.file_options()? }
+    s.skip_space()
+    while s.is('-') {
+        let _ = s.next()
+        let o = s.next()
+        if o < 32 || o > 126 { fail oops("option character expected") }
+        s.skip_space()
+        let c = o.to_u8()
+        if c == 's' || c == 'e' || c == 'b' {
+            let v = s.real() ?? { fail wanted(c, "floating point") }
+            if c == 's' { l.entry.slant = v.0 } else if c == 'e' { l.entry.extend = v.0 } else { l.entry.bold = v.0 }
+        }
+        else if c == 'i' || c == 'p' || c == 'v' || c == 'w' { let v = s.whole(c == 'v') ?? { fail wanted(c, "integer") }; if c == 'i' { l.entry.index = v } }
+        else if c == 'u' { let _ = s.run() }
+        else if c == 'm' { while !s.done() && !s.is('-') { let _ = s.next() }; if s.is('-') { let _ = s.next() } }
+        else if c != 'r' { fail Fault { kind: .Other, text: joined("invalid option: -", [c], []) } }
+        s.skip_space()
+    }
+    l
+}
+
+fn wanted(c: u8, what: str) -> Fault { Fault { kind: .Other, text: joined("option -", [c], ": $what value expected") } }
+
+/// Takes the index and the style off the name of a file.
+fn Entry.file_options(mut e: Entry) fails { Fault } {
+    let s = Scan.of(e.file)
+    if s.is(':') && digit(s.peek(1)) {
+        let _ = s.next()
+        e.index = s.a_whole()
+        if s.is(':') { let _ = s.next() } else { e.index = 0 }
+    }
+    if s.is('!') { let _ = s.next() }
+    let slash = std.bytes.find_byte(s.d, s.at, s.d.len(), '/')
+    let comma = std.bytes.find_byte(s.d, s.at, s.d.len(), ',')
+    let style = false
+    if slash < s.d.len() {
+        e.file = s.d[s.at..slash].to_vec()
+        s.at = slash
+        if comma < s.d.len() && comma >= s.at { style = true; s.at = comma }
+        else if s.done() { fail oops("CSI specifier expected") }
+        else { let _ = s.run() }
+    }
+    else if comma < s.d.len() { style = true; e.file = s.d[s.at..comma].to_vec(); s.at = comma }
+    else { e.file = s.run() }
+    if style {
+        let _ = s.next()
+        if !s.take("BoldItalic") && !s.take("Bold") { let _ = s.take("Italic") }
+        if !s.done() { fail oops("invalid style given") }
+    }
+}
+
+/// The definition of subfonts called `name`.
+fn Job.parts_of(mut j: Job, name: [u8]) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let i: u64 = 0
+    for p in j.maps.parts { if std.bytes.eq(p.name, name) { return .Some(i) }; i += 1 }
+    let path = j.look(joined(name, ".sfd", [])) ?? return .None
+    let p = Parts { name: name.to_vec(), path }
+    let d = read_file(p.path) ?? []
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] == '#' { at = std.bytes.find_byte(d, at, d.len(), '\n') + 1 }
+        else if space(d[at].to_i32()) { at += 1 }
+        else {
+            let from = at
+            while at < d.len() && !space(d[at].to_i32()) { at += 1 }
+            let id = d[from..at]
+            let k: u64 = 0
+            while k < p.list.len() && before(p.list[k].id, id) { k += 1 }
+            if k == p.list.len() || !std.bytes.eq(p.list[k].id, id) { p.list.insert(k, Part { id: id.to_vec() }) catch { _ => {} } }
+            at = skip_part(d, at).0
+        }
+    }
+    j.maps.parts.push(p)
+    .Some(j.maps.parts.len() - 1)
+}
+
+/// Passes a mapping, whose lines go on after a backslash.
+fn skip_part(d: [u8], from: u64) -> (u64, u64) {
+    let at = from
+    let lines: u64 = 0
+    while at < d.len {
+        let end = std.bytes.find_byte(d, at, d.len, '\n')
+        if end > at { lines += 1 }
+        let k = end
+        while k > at && space(d[k - 1].to_i32()) { k -= 1 }
+        let more = k > at && d[k - 1] == '\\'
+        at = end + 1
+        if !more { break }
+    }
+    (std.num.min(at, d.len), lines)
+}
+
+/// The character for `c` of a part of a font.
+fn Job.part_char(mut j: Job, part: (u64, u64), c: u32) -> u32 needs { std.sys.Fs } fails { Fault } {
+    let (p, i) = part
+    if !j.maps.parts[p].list[i].read {
+        j.maps.parts[p].list[i].read = true
+        let d = read_file(j.maps.parts[p].path) ?? []
+        let m = read_part(d, j.maps.parts[p].list[i].id, joined(j.maps.parts[p].name, ".sfd", []))?
+        j.maps.parts[p].list[i].map = m
+    }
+    (j.maps.parts[p].list[i].map.get((c & 255).to_u64()) ?? 0).to_u32()
+}
+
+fn read_part(d: [u8], id: [u8], file: [u8]) -> Vec<u16> fails { Fault } {
+    let at: u64 = 0
+    let line: u64 = 1
+    while at < d.len {
+        if d[at] == '#' || d[at] == '\n' { at = std.bytes.find_byte(d, at, d.len, '\n') + 1; line += 1; continue }
+        if space(d[at].to_i32()) { at += 1; continue }
+        let from = at
+        while at < d.len && !space(d[at].to_i32()) { at += 1 }
+        if !std.bytes.eq(d[from..at], id) { let (a, n) = skip_part(d, at); at = a; line += n; continue }
+        let m: Vec<u16> = Vec.filled(256, 0u16)
+        let place: i64 = 0
+        while at < d.len {
+            let end = std.bytes.find_byte(d, at, d.len, '\n')
+            if !scan_part(d[at..end], mut m, mut place)? { break }
+            at = end + 1
+        }
+        return m
+    }
+    let _ = file
+    []
+}
+
+/// Reads one line of a mapping. `true` if it goes on.
+fn scan_part(d: [u8], mut m: Vec<u16>, mut place: i64) -> bool fails { Fault } {
+    let i: u64 = 0
+    while i < d.len {
+        if space(d[i].to_i32()) { i += 1; continue }
+        if d[i] == '\\' { i += 1; while i < d.len { if !space(d[i].to_i32()) { fail oops("unexpected backslash in mapping table") }; i += 1 }; return true }
+        let (a, next) = c_number(d, i)
+        let b = a
+        if next == i { fail Fault { kind: .Other, text: joined("unexpected character '", whole_text(d[i].to_i64()), "'") } }
+        if next < d.len && d[next] == ':' {
+            if a < 0 || a > 255 { fail Fault { kind: .Other, text: joined("offset value ", whole_text(a), " out of range (0-255)") } }
+            place = a
+            i = next + 1
+            continue
+        }
+        if next < d.len && d[next] == '_' {
+            let (e, after) = c_number(d, next + 1)
+            b = e
+            if a < 0 || a > 0xFFFF { fail Fault { kind: .Other, text: joined("table value ", whole_text(a), " out of range") } }
+            if b < 0 || b > 0xFFFF { fail Fault { kind: .Other, text: joined("table value ", whole_text(b), " out of range") } }
+            next = after
+        }
+        if next < d.len && !space(d[next].to_i32()) && d[next] != '\\' { fail Fault { kind: .Other, text: joined("unexpected character '", whole_text(d[next].to_i64()), "'") } }
+        if a < 0 || a > 0xFFFF { fail oops("invalid character code") }
+        if a > b || place + b - a > 255 { fail oops("invalid range in mapping table") }
+        let v = a
+        while v <= b {
+            if m[place.to_u64()] != 0 { fail Fault { kind: .Other, text: joined("mapping of character ", whole_text(place), " already defined") } }
+            m[place.to_u64()] = v.to_u16()
+            place += 1
+            v += 1
+        }
+        i = next
+    }
+    false
+}
+
+/// A number as in C: decimal, octal after 0, hexadecimal after 0x. Gives where it ends too.
+fn c_number(d: [u8], from: u64) -> (i64, u64) {
+    let i = from
+    while i < d.len && space(d[i].to_i32()) { i += 1 }
+    let minus = i < d.len && d[i] == '-'
+    if minus || (i < d.len && d[i] == '+') { i += 1 }
+    let base: i64 = 10
+    let start = i
+    if i + 1 < d.len && d[i] == '0' {
+        if (d[i + 1] == 'x' || d[i + 1] == 'X') && i + 2 < d.len && hex_value(d[i + 2]) < 16 { base = 16; i += 2 } else { base = 8 }
+    }
+    let v: i64 = 0
+    while i < d.len && hex_value(d[i]) < 16 && hex_value(d[i]).to_i64() < base { if v < 0x1000000000000 { v = v * base + hex_value(d[i]).to_i64() }; i += 1 }
+    if i == start { return (0, from) }
+    (if minus { -v } else { v }, i)
+}
+
+/// The encoding called `name`, read when first asked for.
+fn Job.codes_of(mut j: Job, name: [u8]) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    if name.len == 0 { return .None }
+    let i: u64 = 0
+    for c in j.maps.codes { if c.kind == .Names && std.bytes.eq(c.name, name) { return .Some(i) }; i += 1 }
+    if j.look(joined(name, ".enc", [])) is .Some(p) {
+        let d = read_file(p) ?? []
+        j.maps.codes.push(Codes { name: name.to_vec(), kind: .Names, names: read_names(d) })
+        return .Some(j.maps.codes.len() - 1)
+    }
+    j.char_map(name)?
+}
+
+fn read_names(d: [u8]) -> Vec<Vec<u8>> {
+    let s = Scan.of(d)
+    while !s.done() {
+        s.skip_space()
+        if s.is('%') { s.at = std.num.min(std.bytes.find_byte(s.d, s.at, s.d.len(), '\n') + 1, s.d.len()) } else if s.next() == 91 { break }
+    }
+    let r: Vec<Vec<u8>> = []
+    while !s.done() {
+        s.skip_space()
+        if s.is('%') { s.at = std.num.min(std.bytes.find_byte(s.d, s.at, s.d.len(), '\n') + 1, s.d.len()); continue }
+        if s.is(']') { break }
+        let e: Vec<u8> = []
+        let slashes = true
+        let from = s.at
+        while !s.done() && ((s.is('/') && slashes) || name_char(s.d[s.at])) { if !s.is('/') { slashes = false }; e.push(s.d[s.at]); s.at += 1 }
+        if s.at == from { break }
+        if e.len() > 1 { let k: u64 = 0; while k < e.len() && e[k] == '/' { k += 1 }; e = e[k..].to_vec() }
+        if same(e, ".notdef") { e = [] }
+        if r.len() < 256 { r.push(e) }
+    }
+    while r.len() > 1 && r[r.len() - 1].is_empty() { r.truncate(r.len() - 1) }
+    r
+}
+
+fn name_char(c: u8) -> bool { c > 32 && c < 127 && !(c == '<' || c == '>' || c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']' || c == '/' || c == '~' || c == '%') }
+
+fn Job.char_map(mut j: Job, name: [u8]) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let i: u64 = 0
+    for c in j.maps.codes { if c.kind != .Names && std.bytes.eq(c.name, name) { return if c.kind == .Missing { .None } else { .Some(i) } }; i += 1 }
+    for r in j.maps.reading { if std.bytes.eq(r, name) { j.maps.depth = 0; fail Fault { kind: .Sum, text: joined("circular reference of CMap ", name, []) } } }
+    let c = Codes { name: name.to_vec(), kind: .Map }
+    if same(name, "Identity-H") || same(name, "Identity-V") { c.kind = .Identity; c.registry = bytes_of("Adobe"); c.ordering = bytes_of("Identity"); c.vertical = same(name, "Identity-V") }
+    else if same(name, "unicode") { c.kind = .Unicode }
+    if c.kind != .Map { j.maps.codes.push(c); return .Some(j.maps.codes.len() - 1) }
+    j.maps.reading.push(name.to_vec())
+    j.maps.depth += 1
+    let r: Option<u64> = .None
+    if j.look(name, "cmap") is .Some(p) {
+        let d = read_file(p) ?? []
+        let ok = true
+        j.read_char_map(d, mut c) catch { f => { ok = false; let t = joined("CMap file ", name, ": "); t.push_bytes(f.text); t.push('\n'); j.log.error(t) } }
+        if ok { j.maps.codes.push(c); r = .Some(j.maps.codes.len() - 1) }
+    } else {
+        j.maps.depth = 1
+        j.log.warn_of("CMap file '", name, "' not found\n")
+        c.kind = .Missing
+        j.maps.codes.push(c)
+    }
+    j.maps.depth -= 1
+    if j.maps.depth == 0 { j.maps.reading.clear() }
+    r
+}
+
+@derive(Copy, Eq) enum TokenKind { End, Delim, Number, Name, String, Operator }
+
+fn token(mut s: Scan) -> (TokenKind, Vec<u8>) {
+    s.skip_space()
+    while s.is('%') { s.at = std.bytes.find_byte(s.d, s.at, s.d.len(), '\n'); s.skip_space() }
+    if s.done() { return (.End, []) }
+    let c = s.d[s.at]
+    let v: Vec<u8> = []
+    if c == '/' {
+        s.at += 1
+        while !s.done() && !bracket(s.d[s.at]) && !space(s.peek()) { v.push(s.d[s.at]); s.at += 1 }
+        return (.Name, v)
+    }
+    if c == '(' {
+        s.at += 1
+        let level: i64 = 0
+        while !s.done() && (!s.is(')') || level > 0) { if s.is('(') { level += 1 } else if s.is(')') { level -= 1 }; v.push(s.d[s.at]); s.at += 1 }
+        let _ = s.next()
+        return (.String, v)
+    }
+    if bracket(c) { s.at += 1; return (.Delim, [c]) }
+    if digit(c.to_i32()) { if s.real() is .Some(x) { put_real(mut v, x.0) }; return (.Number, v) }
+    while !s.done() && !bracket(s.d[s.at]) && !space(s.peek()) { v.push(s.d[s.at]); s.at += 1 }
+    if v.is_empty() { s.at += 1 }
+    (.Operator, v)
+}
+
+fn bracket(c: u8) -> bool { c == '[' || c == ']' || c == '{' || c == '}' || c == '<' || c == '>' || c == 0 }
+
+fn hex_entry(mut s: Scan) -> u32 fails { Fault } {
+    s.skip_space()
+    if s.next() != 60 { fail oops("invalid range entry ('<' expected)") }
+    let v: u32 = 0
+    let from = s.at
+    while !s.done() && hex_value(s.d[s.at]) < 16 { v = (v << 4) + hex_value(s.d[s.at]); s.at += 1 }
+    if s.at == from { fail oops("invalid range entry (hexadecimal value expected)") }
+    if s.next() != 62 { fail oops("invalid range entry ('>' expected)") }
+    v
+}
+
+/// The character that UTF-16 writes as `c`, if it's two halves.
+fn whole_char(c: u32) -> u32 {
+    let hi = c >> 16
+    let lo = c & 0xFFFF
+    if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF { ((hi - 0xD800) << 10) + (lo - 0xDC00) + 0x10000 } else { c }
+}
+
+fn Job.read_char_map(mut j: Job, d: [u8], mut c: Codes) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let s = Scan.of(d)
+    let inside = false
+    let held: Vec<(TokenKind, Vec<u8>)> = []
+    loop {
+        let (kind, text) = token(mut s)
+        if kind == .End { return }
+        if !inside { if kind == .Operator && same(text, "begincmap") { inside = true }; continue }
+        if kind != .Operator { held.push((kind, text)); continue }
+        let n = held.len()
+        if same(text, "def") {
+            if n >= 2 {
+                let v = held[n - 1].1.clone()
+                let k = held[n - 2].1.clone()
+                if same(k, "WMode") { if same(v, "0") || same(v, "1") { c.vertical = same(v, "1") } else { fail oops("invalid WMode (0 or 1 expected)") } }
+                else if same(k, "Registry") { c.registry = v }
+                else if same(k, "Ordering") { c.ordering = v }
+            }
+        }
+        else if same(text, "endcmap") { inside = false }
+        else if same(text, "usecmap") {
+            if n == 0 { fail oops("stack underflow while processing usecmap") }
+            let name = held[n - 1].1.clone()
+            let b = j.char_map(name)?
+            if b is .None { fail Fault { kind: .Other, text: joined("CMap file '", name, "' not found") } }
+            c.base = b
+        }
+        else if starts(text, "begincid") || starts(text, "beginbf") {
+            let cids = starts(text, "begincid")
+            let range = ends(text, "range")
+            if (range || ends(text, "char")) && n > 0 && held[n - 1].0 == .Number {
+                s.skip_space()
+                let many = (leading_real(held[n - 1].1) ?? 0.0) > 0.0
+                while many && s.is('<') {
+                    let a = hex_entry(mut s)?
+                    let b = if range { hex_entry(mut s)? } else { a }
+                    s.skip_space()
+                    if cids {
+                        let v = s.whole(false) ?? { fail oops("invalid char entry (decimal value expected)") }
+                        c.cids.set(whole_char(a), whole_char(b), v.to_u32())
+                    } else {
+                        if !range && s.is('/') { fail oops("mapping of named characters is not supported") }
+                        let v = hex_entry(mut s)?
+                        c.chars.set(a, b, whole_char(v))
+                    }
+                    s.skip_space()
+                }
+                if !cids { c.to_cid = false }
+            }
+        }
+        held.clear()
+    }
+}

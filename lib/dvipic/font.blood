@@ -1,0 +1,277 @@
+namespace dvipic
+
+@derive(Copy, Eq) enum Kind { None, Bitmap, Virtual, Outline }
+
+@derive(Default)
+struct Char {
+    here: bool = false
+    /// In DVI units.
+    width: i32 = 0
+    /// Where a virtual or packed character is in the font's file.
+    from: u64 = 0
+    len: u64 = 0
+    flag: u8 = 0
+    /// The rest is known once the character has been drawn. `x` and `y` are in pixels before shrinking.
+    ready: bool = false
+    x: i32 = 0
+    y: i32 = 0
+    across: u64 = 0
+    down: u64 = 0
+    gray: Vec<u8> = []
+}
+
+/// A font number of the DVI file or of a virtual font.
+@derive(Copy)
+struct Number { k: i32, font: u64 }
+
+struct Font {
+    kind: Kind = .None
+    name: Vec<u8>
+    sum: u32
+    size: u32
+    design: u32
+    dpi: u32
+    /// Where it was found; none until it is used.
+    path: Option<str> = .None
+    data: Vec<u8> = []
+    /// The design size in a virtual font's own units.
+    units: u32 = 0
+    chars: Vec<Char>
+    numbers: Vec<Number> = []
+    /// The number of the font a virtual font starts with.
+    first: i32 = 0
+    entry: Option<u64> = .None
+    face: Option<contour.PsFont> = .None
+    scale: contour.Size = contour.Size {}
+}
+
+/// The magnification `m` thousandths stands for: TeX's magsteps are not quite round.
+fn magnification(m: u32) -> f64 {
+    let steps: [(i64, f64); 7] = [(1095, 1.095445115), (1315, 1.31453414), (1577, 1.57744097), (1893, 1.89292916), (2074, 2.0736), (2488, 2.48832), (2986, 2.985984)]
+    for s in steps { let d = m.to_i64() - s.0; if d > -2 && d < 2 { return s.1 } }
+    m.to_f64() / 1000.0
+}
+
+fn Dvipng.check_sum(mut p: Dvipng, a: u32, b: u32, path: str) needs { std.sys.Env, std.sys.Stdio } {
+    if a != 0 && b != 0 && a != b && !kpath.hushed("checksum") { p.warn("checksum mismatch in $path") }
+}
+
+/// Defines a font for the DVI file, or for virtual font `within`.
+@overflow(wrap)
+fn Dvipng.define_font(mut p: Dvipng, o: Op, within: Option<u64>) needs { std.sys.Stdio } fails { Quit } {
+    let d: Vec<u8> = []
+    let mag = p.source.mag
+    if within is .None { d.push_bytes(p.source.bytes[o.text - 14..o.end]) }
+    if within is .Some(f) { d.push_bytes(p.fonts[f].data[std.num.min(o.text - 14, p.fonts[f].data.len())..std.num.min(o.end, p.fonts[f].data.len())]) }
+    let sum = number_at(d, 0, 4)
+    let size = number_at(d, 4, 4)
+    let design = number_at(d, 8, 4)
+    if within is .Some(f) {
+        let units = p.fonts[f].units.to_u64()
+        size = (size.to_u64() * p.fonts[f].size.to_u64() / 1048576).to_u32()
+        design = if units == 0 { 0 } else { (design.to_u64() * p.fonts[f].design.to_u64() / units).to_u32() }
+    }
+    if number_at(d, 12, 1) + number_at(d, 13, 1) > 254 { fail p.fatal("too long font name for font ${o.a}") }
+    let name = c_text(d[std.num.min(14, d.len())..])
+    let known: Option<u64> = .None
+    let i = p.fonts.len()
+    while i > 0 && known is .None {
+        i -= 1
+        if p.fonts[i].size == size && p.fonts[i].design == design && std.bytes.eq(p.fonts[i].name, name) { known = .Some(i) }
+    }
+    let font = known ?? p.fonts.len()
+    if known is .None {
+        let ratio = (1000.0 * size.to_f64() / design.to_f64() + 0.5).to_u32()
+        let dpi = std.f64.fma(magnification(ratio) * magnification(mag) * p.dpi.to_f64(), p.shrink.to_f64(), 0.5).to_u32()
+        let chars: Vec<Char> = Vec.with_capacity(256)
+        for _ in 0u64..256 { chars.push(Char {}) }
+        p.fonts.push(Font { name, sum, size, design, dpi, chars })
+    }
+    if within is .Some(f) { number(mut p.fonts[f].numbers, o.a, font) }
+    else { number(mut p.source.numbers, o.a, font) }
+}
+
+fn number(mut all: Vec<Number>, k: i32, font: u64) {
+    for n in mut all { if n.k == k { n.font = font; return } }
+    all.push(Number { k, font })
+}
+
+/// Makes the font with number `k` current, and reads it if this is the first time.
+fn Dvipng.set_font(mut p: Dvipng, k: i32, within: Option<u64>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Quit } {
+    let font: Option<u64> = .None
+    if within is .Some(f) { for n in p.fonts[f].numbers { if n.k == k { font = .Some(n.font); break } } }
+    else { for n in p.source.numbers { if n.k == k { font = .Some(n.font); break } } }
+    let f = font ?? fail p.fatal("font $k undefined")
+    p.font = .Some(f)
+    if p.fonts[f].path is .None { p.find_font(f)? }
+}
+
+fn Dvipng.find_font(mut p: Dvipng, f: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Quit } {
+    let name = text(p.fonts[f].name)
+    if p.kpse.find(name, .Vf, false) is .Some(path) {
+        p.fonts[f].path = .Some(path.clone())
+        p.open_virtual(f, path)?
+        return
+    }
+    if p.faces {
+        p.fonts[f].entry = p.map_entry(p.fonts[f].name.clone())
+        let file = if p.fonts[f].entry is .Some(e) { text(p.maps.entries[e].file) } else { name.clone() }
+        let found = p.kpse.find(file, .Type1, false)
+        if found is .None { found = p.kpse.find(file, .Truetype, false) }
+        if found is .Some(path) {
+            p.fonts[f].path = .Some(path.clone())
+            if p.kpse.find(name, .Tfm, false) is .Some(metrics) {
+                if !p.read_widths(f, metrics)? { p.warn("unable to read tfm file $metrics"); p.fonts[f].path = .None }
+                else if !p.open_face(f, path)? { p.fonts[f].path = .None }
+            }
+        }
+    }
+    if p.fonts[f].path is .Some(_) { return }
+    let dpi = p.fonts[f].dpi
+    let .Some(g) = p.kpse.find_glyphs(name, dpi.to_u64(), .Pk) else {
+        p.warn_page("font $name at $dpi dpi not found, characters will be left blank")
+        p.fonts[f].units = 0
+        return
+    }
+    p.fonts[f].path = .Some(g.path.clone())
+    if g.name != name {
+        p.warn_page("font $name not found, using ${g.name} at ${g.dpi} dpi instead")
+        p.fonts[f].sum = 0
+    } else {
+        let slack = dpi.to_u64() / 500 + 1
+        if g.dpi + slack < dpi.to_u64() || g.dpi > dpi.to_u64() + slack { p.warn_page("font $name at $dpi dpi not found, using ${g.dpi} dpi instead") }
+    }
+    p.open_bitmaps(f, g.path)?
+}
+
+@overflow(wrap)
+fn Dvipng.open_virtual(mut p: Dvipng, f: u64, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Quit } {
+    if p.verbose { p.said.push_str("<$path>") }
+    p.fonts[f].data = p.read_file(path) ?? fail p.fatal("font file $path unusable")
+    if number_at(p.fonts[f].data, 0, 1) != 247 { fail p.fatal("unknown font format in file $path") }
+    let version = number_at(p.fonts[f].data, 1, 1)
+    if version != 202 { fail p.fatal("wrong version $version of vf file $path (should be 202)") }
+    let pos = 3 + number_at(p.fonts[f].data, 2, 1).to_u64()
+    p.check_sum(p.fonts[f].sum, number_at(p.fonts[f].data, pos, 4), path)
+    p.fonts[f].units = number_at(p.fonts[f].data, pos + 4, 4)
+    p.fonts[f].kind = .Virtual
+    pos += 8
+    let end = p.fonts[f].data.len()
+    while pos < end && p.fonts[f].data[pos] >= 243 && p.fonts[f].data[pos] <= 246 {
+        let o = op_at(p.fonts[f].data, pos)
+        p.define_font(o, .Some(f))?
+        pos = o.end
+    }
+    if !p.fonts[f].numbers.is_empty() { p.fonts[f].first = p.fonts[f].numbers[0].k }
+    let size = p.fonts[f].size.to_i64()
+    while pos < end && p.fonts[f].data[pos] < 243 {
+        let d = p.fonts[f].data
+        let g = Char { here: true }
+        let c: u32 = 0
+        if d[pos] == 242 {
+            g.len = number_at(d, pos + 1, 4).to_u64()
+            c = number_at(d, pos + 5, 4)
+            g.width = number_at(d, pos + 9, 4).to_i32()
+            pos += 13
+        } else {
+            g.len = d[pos].to_u64()
+            c = number_at(d, pos + 1, 1)
+            g.width = number_at(d, pos + 2, 3).to_i32()
+            pos += 5
+        }
+        g.width = (g.width.to_i64() * size / 1048576).to_i32()
+        g.from = pos
+        pos += g.len
+        if c > 255 { fail p.fatal("VF font $path exceeds char numbering limit") }
+        p.fonts[f].chars[c.to_u64()] = g
+    }
+}
+
+/// Takes the widths of the characters from a TFM file. Says whether it could be read.
+@overflow(wrap)
+fn Dvipng.read_widths(mut p: Dvipng, f: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Quit } {
+    let d = p.read_file(path) ?? return false
+    if d.len() < 10 { fail p.fatal("TFM file $path ends prematurely") }
+    let first = number_at(d, 4, 2).to_u64()
+    let last = number_at(d, 6, 2).to_u64()
+    let many = number_at(d, 8, 2).to_u64()
+    let infos = 24 + number_at(d, 2, 2).to_u64() * 4
+    if many == 0 { return true }
+    let widths = infos + (last + 1 - first) * 4
+    if widths + many * 4 + 1 > d.len() { fail p.fatal("TFM file $path ends prematurely") }
+    let c = first
+    while c.to_i64() <= last.to_i64() {
+        let at = infos + (c - first) * 4
+        if at >= d.len() { fail p.fatal("TFM file $path ends prematurely") }
+        let i = d[at].to_u64()
+        if i >= many { fail p.fatal("TFM file $path lacks width for char $i") }
+        if c > 255 { fail p.fatal("tfm file $path exceeds char numbering limit 256") }
+        p.fonts[f].chars[c] = Char { here: true, width: (signed_at(d, widths + i * 4, 4).to_i64() * p.fonts[f].size.to_i64() / 1048576).to_i32() }
+        c += 1
+    }
+    true
+}
+
+/// Is every segment of a PFB file there? FreeType takes one that is cut short for something else.
+fn whole_file(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 6 <= d.len && d[at] == 0x80 && (d[at + 1] == 1 || d[at + 1] == 2) {
+        if at > 0 && d[at + 1] == 1 { return true }
+        at += 6 + std.bytes.load_u32_le(d, at + 2).to_u64()
+    }
+    at > 0 && at + 2 <= d.len
+}
+
+/// Opens the outline font of `f`. Says whether it can be used.
+fn Dvipng.open_face(mut p: Dvipng, f: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Quit } {
+    let bytes = std.sys.Fs.read(path) catch { _ => { p.warn("font file $path could not be opened"); return false } }
+    let from: u64 = if bytes.len() > 6 && bytes[0] == 0x80 && bytes[1] == 1 { 6 } else { 0 }
+    let known = starts(bytes, from, "%!PS-AdobeFont") || starts(bytes, from, "%!FontType")
+    if !known { p.warn("font file $path has unknown format"); return false }
+    let whole = whole_file(bytes)
+    let face = contour.PsFont.type1(move bytes) catch { _ => { p.warn(if whole { "font file $path could not be opened" } else { "font file $path has unknown format" }); return false } }
+    if p.verbose { p.said.push_str("<$path>") }
+    let coded = false
+    let parted = false
+    if p.fonts[f].entry is .Some(e) { coded = p.maps.entries[e].encoding is .Some(_); parted = p.maps.entries[e].subfont is .Some(_) }
+    if !coded && !parted && face.coding != .Own {
+        p.warn("unable to set font encoding for $path")
+        if face.coding != .Standard { p.warn("unable to set fallback font encoding for $path"); return false }
+    }
+    let points = p.fonts[f].design.to_i64() * 64 * 7200 / 7227 / 65536
+    let dpi = p.fonts[f].dpi.to_i64() / std.num.max(p.shrink.to_i64(), 1)
+    p.fonts[f].scale = contour.sized(face.units, std.num.max(points, 64), if dpi == 0 { 72 } else { dpi })
+    p.fonts[f].face = .Some(move face)
+    p.fonts[f].kind = .Outline
+    true
+}
+
+/// Draws character `i` of outline font `f`, in 16 shades of grey.
+@overflow(wrap)
+fn Dvipng.load_outline(mut p: Dvipng, f: u64, i: u64) needs { std.sys.Stdio } fails { Quit } {
+    let .Some(face) = std.mem.take(mut p.fonts[f].face) else { return }
+    let scale = p.fonts[f].scale
+    let glyph: u64 = 0
+    let matrix: Option<contour.Matrix> = .None
+    if p.fonts[f].entry is .Some(e) {
+        matrix = p.maps.entries[e].matrix
+        if p.maps.entries[e].encoding is .Some(n) { if i < p.maps.encodings[n].names.len() { glyph = face.find(p.maps.encodings[n].names[i]) } }
+        else if p.maps.entries[e].subfont is .Some(n) { glyph = face.find_unicode(p.maps.subfonts[n].chars[i]) }
+        else { glyph = face.glyph_of(i) }
+    } else { glyph = face.glyph_of(i) }
+    let _: i64 = face.draw(glyph, scale, .Light, mut p.outline) catch { _ => face.draw(glyph, scale, .Scaled, mut p.outline) catch { _ => fail p.fatal("cannot load FT char $i") } }
+    if matrix is .Some(m) { p.outline.transform(m) }
+    p.fonts[f].face = .Some(move face)
+    let g = Char { here: true, ready: true, width: p.fonts[f].chars[i].width }
+    // FreeType draws nothing at less than half a pixel.
+    let picture: Option<contour.Bitmap> = if scale.pixels == 0 { .None } else { p.filler.render(p.outline) }
+    if picture is .Some(b) {
+        g.x = -b.left * p.shrink
+        g.y = (b.top - 1) * p.shrink
+        g.across = b.width.to_u64()
+        g.down = b.rows.to_u64()
+        g.gray = Vec.with_capacity(b.gray.len())
+        for v in b.gray { g.gray.push((v >> 4) * 17) }
+    } else { g.x = 0; g.y = -p.shrink }
+    p.fonts[f].chars[i] = move g
+}

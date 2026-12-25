@@ -5,7 +5,7 @@ usage: make.py [--quick] [--source DIR] [BINARY...]     all of NAMES when none i
   --quick       no profile-guided step
   --source DIR  take lib/ and cmd/ from another checkout
 Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
-so that they find the same fonts and macros. The engine and METAFONT are built twice: the first build counts what the
+so that they find the same fonts and macros. The engine, METAFONT, Lua and dvipic are built twice: the first build counts what the
 files in tools/pgo do, the second is optimised for that.
 """
 import os, re, shutil, subprocess, sys, tempfile
@@ -32,13 +32,14 @@ NAMES = {
     'hint': '''hishrink histretch pdftosrc xdvipsk'''.split(),
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
+    'dvipic': 'dvipng dvigif dvisvgm'.split(),
     'lua': 'texlua texluac'.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev texprof'''.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'metafont': '2'}
+LEVEL = {'metafont': '2', 'dvipic': '2'}
 # program, arguments, whether the run makes a format
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
@@ -71,6 +72,15 @@ RUNS = {'engine': [
     ('texlua', ['lua_data.lua']),
     ('texlua', ['lua_libs.lua']),
     ('texluac', ['-p', 'lua_code.lua']),
+], 'dvipic': [
+    ('dvisvgm', ['-p-', 'pages.dvi']),
+    ('dvisvgm', ['-n', '-p-', 'pages.dvi']),
+    ('dvisvgm', ['-f', 'woff2', '-p-', 'pages.dvi']),
+    ('dvisvgm', ['-f', 'woff', '-p1', '-e', 'pages.dvi']),
+    ('dvisvgm', ['-Oall', '-p1', '-a', '--cache=none', 'pages.dvi']),
+    ('dvipng', ['pages.dvi']),
+    ('dvipng', ['-T', 'tight', '-D', '300', '--truecolor', 'pages.dvi']),
+    ('dvipng', ['--gif', '-D', '120', '-bg', 'Transparent', 'pages.dvi']),
 ]}
 
 

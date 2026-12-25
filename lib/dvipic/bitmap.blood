@@ -1,0 +1,186 @@
+namespace dvipic
+
+/// Bits four at a time.
+struct Nybbles { at: u64, half: bool = false, dyn: u32, repeat: u32 = 0 }
+
+@inline(always)
+fn Nybbles.next(mut n: Nybbles, d: [u8]) -> u32 {
+    let b = if n.at < d.len { d[n.at] } else { 0 }
+    n.half = !n.half
+    if n.half { return (b >> 4).to_u32() }
+    n.at += 1
+    (b & 15).to_u32()
+}
+
+/// The length of a run.
+@overflow(wrap)
+fn Nybbles.run(mut n: Nybbles, d: [u8]) -> u32 {
+    let i = n.next(d)
+    if i >= 14 {
+        n.repeat = if i == 14 { n.run(d) } else { 1 }
+        return n.run(d)
+    }
+    if i == 0 {
+        let j: u32 = 0
+        while j == 0 && n.at < d.len { j = n.next(d); i += 1 }
+        while i > 0 { j = j * 16 + n.next(d); i -= 1 }
+        return j - 15 + (13 - n.dyn) * 16 + n.dyn
+    }
+    if i <= n.dyn { i } else { (i - n.dyn - 1) * 16 + n.next(d) + n.dyn + 1 }
+}
+
+/// Reads over specials between characters.
+fn Dvipng.skip_specials(mut p: Dvipng, d: [u8], mut at: u64) needs { std.sys.Stdio } fails { Quit } {
+    while at < d.len && d[at] >= 240 && d[at] != 245 {
+        let c = d[at]
+        at += 1
+        if c > 246 { fail p.fatal("unexpected PK flagbyte ${number_at(d, at, 1)}") }
+        if c == 246 { continue }
+        if c == 244 { at += 4; continue }
+        let n = (c - 239).to_u64()
+        at += n + number_at(d, at, n).to_u64()
+    }
+}
+
+/// Reads the bitmap font of `f`.
+fn Dvipng.open_bitmaps(mut p: Dvipng, f: u64, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Quit } {
+    if p.verbose { p.said.push_str("<$path>") }
+    let d = p.read_file(path) ?? fail p.fatal("font file $path unusable")
+    let short = "PK file $path ends prematurely"
+    if d.len() < 3 || d.len() < 3 + d[2].to_u64() + 16 { fail p.fatal(short) }
+    if d[0] != 247 { fail p.fatal("unknown font format in file $path") }
+    if d[1] != 89 { fail p.fatal("wrong version ${d[1]} of PK file $path (should be 89)") }
+    let at = 3 + d[2].to_u64()
+    p.fonts[f].units = number_at(d, at, 4)
+    p.fonts[f].kind = .Bitmap
+    p.check_sum(p.fonts[f].sum, number_at(d, at + 4, 4), path)
+    let across = number_at(d, at + 8, 4)
+    let down = number_at(d, at + 12, 4)
+    if across != down { p.warn("aspect ratio is ${across.to_i32()}:${down.to_i32()} (should be 1:1)") }
+    at += 16
+    let end = d.len()
+    p.skip_specials(d, mut at)?
+    while at < end && d[at] != 245 {
+        let flag = d[at]
+        let g = Char { here: true, flag }
+        let c: u32 = 0
+        if flag & 7 == 7 {
+            if at + 9 >= end { fail p.fatal(short) }
+            g.len = number_at(d, at + 1, 4).to_u64()
+            c = number_at(d, at + 5, 4)
+            at += 9
+        } else if flag & 4 != 0 {
+            if at + 4 >= end { fail p.fatal(short) }
+            g.len = (flag & 3).to_u64() * 65536 + number_at(d, at + 1, 2).to_u64()
+            c = number_at(d, at + 3, 1)
+            at += 4
+        } else {
+            if at + 3 >= end { fail p.fatal(short) }
+            g.len = (flag & 3).to_u64() * 256 + number_at(d, at + 1, 1).to_u64()
+            c = number_at(d, at + 2, 1)
+            at += 3
+        }
+        if c > 255 { fail p.fatal("PK font $path exceeds char numbering limit") }
+        g.from = at
+        at += g.len
+        p.fonts[f].chars[c.to_u64()] = g
+        p.skip_specials(d, mut at)?
+    }
+    if at >= end { fail p.fatal(short) }
+    p.fonts[f].data = move d
+}
+
+/// Unpacks character `i` of font `f` and shrinks it to shades of grey.
+@overflow(wrap)
+fn Dvipng.load_bitmap(mut p: Dvipng, f: u64, i: u64) needs { std.sys.Stdio } fails { Quit } {
+    let d = std.mem.take(mut p.fonts[f].data)
+    let g = std.mem.take(mut p.fonts[f].chars[i])
+    let problem = shrink_bitmap(d, mut g, p.fonts[f].size, p.shrink, i.to_u8())
+    p.fonts[f].data = move d
+    p.fonts[f].chars[i] = move g
+    let path = p.fonts[f].path ?? ""
+    if problem is .Some(t) { fail p.fatal(t.replace("@", path)) }
+}
+
+/// `v` as C keeps it in 16 bits.
+@overflow(wrap)
+fn short(v: i32) -> i32 { (v << 16) >> 16 }
+
+fn remains(a: i32, s: i32) -> i32 { if s == 0 { a } else { a % s } }
+
+/// Gives what is wrong with the character, with `@` for the name of the file.
+@overflow(wrap)
+fn shrink_bitmap(d: [u8], mut g: Char, size: u32, s: i32, c: u8) -> Option<str> {
+    let n: u64 = if g.flag & 7 == 7 { 4 } else if g.flag & 4 == 4 { 2 } else { 1 }
+    let at = g.from
+    if n == 4 { g.width = number_at(d, at, 4).to_i32(); at += 12 } else { g.width = number_at(d, at, 3).to_i32(); at += 3 + n }
+    g.width = (g.width.to_i64() * size.to_i64() / 0x100000).to_i32()
+    let width = number_at(d, at, n) & 0xFFFF
+    let height = number_at(d, at + n, n) & 0xFFFF
+    if width > 0x7FFF || height > 0x7FFF { return .Some("character $c too large in file @") }
+    let x = short(signed_at(d, at + 2 * n, n))
+    let left = remains(s - remains(x, s), s).to_u32() & 0xFFFF
+    width = (width + left) & 0xFFFF
+    g.x = short(x + left.to_i32())
+    let y = short(signed_at(d, at + 3 * n, n))
+    let above = remains(s - remains(y - (s - 1), s), s).to_u32() & 0xFFFF
+    height = (height + above) & 0xFFFF
+    g.y = short(y + above.to_i32())
+    at += 4 * n
+    g.across = quot(width.to_i32() + s - 1, s).to_u64()
+    g.down = quot(height.to_i32() + s - 1, s).to_u64()
+    let sums: Vec<u32> = Vec.filled(g.across * g.down, 0u32)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let k = std.num.max(s, 1).to_u64()
+    let dyn = (g.flag >> 4).to_u32()
+    let black = g.flag & 8 != 0
+    let j = above.to_u64()
+    let l = left.to_u64()
+    if dyn == 14 {
+        let bit: u8 = 0
+        while j < h {
+            let q = l
+            let row = j / k * g.across
+            while q < w {
+                bit >>= 1
+                if bit == 0 { bit = 128; at += 1 }
+                if at - 1 < d.len && d[at - 1] & bit != 0 { sums[row + q / k] += 1 }
+                q += 1
+            }
+            j += 1
+        }
+    } else {
+        let bits = Nybbles { at, dyn }
+        // How many black pixels the row being read adds to each pixel below it.
+        let line: Vec<u32> = Vec.filled(g.across, 0u32)
+        let q = l
+        while j < h {
+            let count = bits.run(d).to_i32().to_i64()
+            if bits.at > d.len && count > 0 { return .Some("bad PK file @, too many bits") }
+            while count > 0 {
+                let end = std.num.min(q + count.to_u64(), w)
+                if black { let v = q; while v < end { line[v / k] += 1; v += 1 } }
+                if q + count.to_u64() < w { q += count.to_u64(); break }
+                count -= (w - q).to_i64()
+                let times = 1 + bits.repeat.to_u64()
+                bits.repeat = 0
+                while times > 0 {
+                    if j < h { let row = j / k * g.across; let v: u64 = 0; while v < g.across { sums[row + v] += line[v]; v += 1 } }
+                    j += 1
+                    times -= 1
+                }
+                for v in mut line { v = 0 }
+                q = l
+                if w == l { break }
+            }
+            black = !black
+        }
+        if q > l { return .Some("wrong number of bits stored: char. ${text([c])}, font @") }
+        if j > h { return .Some("bad PK file @, too many bits") }
+    }
+    g.gray = Vec.with_capacity(sums.len())
+    for v in sums { g.gray.push(quot(quot((v & 0xFF).to_i32() * 255, s), s).to_u8()) }
+    g.ready = true
+    .None
+}

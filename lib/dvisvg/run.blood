@@ -1,0 +1,680 @@
+/// The program: from a DVI file to pictures.
+namespace dvisvg
+
+/// Runs dvisvgm and gives its exit code.
+pub fn dvisvgm(move kpse: kpath.Kpse, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, host.Darwin, brotlify.Libm, std.tasks.Tasks } {
+    let j = Job { kpse, born: std.sys.Clock.now() }
+    let code: u8 = 0
+    j.main(args) catch {
+        f => {
+            match f.kind {
+                .Dvi => { j.log.error_on("\nDVI error: "); j.log.error_on(f.text); j.log.error_on("\n"); code = 255 }
+                .Xml => { j.log.error_on("\nXML error: "); j.log.error_on(f.text); j.log.error_on("\n"); code = 251 }
+                _ => { let t = joined(f.text, "\n", []); j.log.error(t); code = 252 }
+            }
+        }
+    }
+    j.leave_workshop()
+    j.log.finish()
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(j.out) catch { _ => false }
+    code
+}
+
+const RULER: str = "----------------------------------------"
+
+fn Job.main(mut j: Job, args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, host.Darwin, brotlify.Libm, std.tasks.Tasks } fails { Fault } {
+    let a = read_args([ std.bytes.of_str(t) for t in args ])?
+    if args.is_empty() || a.given("help") { put_help(mut j.out, a); return }
+    j.making = !a.given("no-mktexmf")
+    j.kpse.allow_making(.Tfm, true)
+    j.kpse.allow_making(.Mf, true)
+    j.kpse.hide_making = true
+    if a.given("version") {
+        if a.number("version") == 0.0 { j.out.push_str("dvisvgm 3.6\n"); return }
+        j.out.push_str("dvisvgm 3.6 (aarch64-apple-darwin27.3.0)\n$RULER\n")
+        j.out.push_str("brotli:   1.2.0\nclipper:  6.2.1\nfreetype: 2.14.1\nkpathsea: 6.4.2\npotrace:  1.16\nxxhash:   0.8.3\nzlib:     1.3.2\n")
+        return
+    }
+    if a.given("list-specials") {
+        j.out.push_str("bgcolor    background color special\ncolor      complete support of color specials\ndvisvgm    special set for embedding raw SVG fragments\n")
+        j.out.push_str("em         line drawing statements of the emTeX special set\nhtml       hyperref specials\npapersize  special to set the page size\n")
+        j.out.push_str("pdf        PDF hyperlink, font map, and pagesize specials\ntpic       TPIC specials\n")
+        return
+    }
+    if same(a.text("optimize"), "list") { list_modules(mut j.out); return }
+    if !j.set_cache(a) { return }
+    if a.given("tmpdir") {
+        j.style.temp = a.text("tmpdir")
+        if j.style.temp.is_empty() {
+            let d = bytes_of(std.sys.Env.var("TMPDIR") ?? "/tmp")
+            if d.len() > 2 && ends(d, "//") { let _ = d.try_pop() }
+            if d.len() > 0 && d[0] != '/' && ends(d, "/") { let _ = d.try_pop() }
+            if d.len() > 0 && !ends(d, "/") { d.push('/') }
+            j.out.push_bytes(joined("temporary folder: ", d, "\n"))
+            return
+        }
+    }
+    check_box(a.text("bbox"))?
+    if !j.links.set_marker(a.text("linkmark")) { j.log.warn_of("invalid argument '", a.text("linkmark"), "' supplied for option --linkmark\n") }
+    let files = a.files.clone()
+    if a.given("stdin") || a.dash {
+        if !files.is_empty() { fail oops("option - or --stdin can't be used together with a filename") }
+        files.push([])
+    }
+    if files.is_empty() { fail oops("no input file given") }
+    j.cwd = bytes_of(host.current_dir())
+    j.target.files = files.len().to_i64()
+    let i: u64 = 0
+    while i < (if a.given("eps") { files.len() } else { 1 }) { j.target.file = i.to_i64() + 1; j.convert_file(files[i], a)?; i += 1 }
+}
+
+/// Whether the text says how large the pictures are.
+fn check_box(d: [u8]) fails { Fault } {
+    for w in ["none", "min", "preview", "papersize", "dvi"] { if same(d, w) { return } }
+    if d.len > 0 && letter(d[0].to_i32()) { let _ = paper(d) catch { _ => { fail Fault { kind: .Other, text: joined("invalid bounding box format '", d, "'") } } }; return }
+    let b = Box {}
+    b.set(lengths(d)?)?
+}
+
+fn Job.set_cache(mut j: Job, a: Args) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, host.Darwin } {
+    let d = a.text("cache")
+    if a.given("cache") && !d.is_empty() {
+        if !same(d, "none") { if host.may_read(bytes_text(d)) { j.style.cache = d } else { j.log.warn_of("cache directory '", d, "' does not exist (caching disabled)\n") } }
+        return true
+    }
+    let p = trimmed(std.sys.Env.var("XDG_CACHE_HOME") ?? "").to_vec()
+    if p.is_empty() { p = bytes_of("~/.cache") }
+    p.push_str("/dvisvgm")
+    if starts(p, "~/") { if std.sys.Env.var("HOME") is .Some(h) { p = joined(h, p[1..], []) } else { p = p[2..].to_vec() } }
+    if !host.may_read(bytes_text(p)) { std.sys.Fs.make_dir_all(bytes_text(p)) catch { _ => {} } }
+    j.style.cache = p
+    if !a.given("cache") { return true }
+    j.out.push_bytes(joined("cache directory: ", j.style.cache, "\n"))
+    j.list_cache()
+    false
+}
+
+/// The commands that move, turn and scale the page.
+fn transformation(a: Args) -> Vec<u8> {
+    let t: Vec<u8> = []
+    if a.given("rotate") { t.push('R'); t.push_bytes(a.text("rotate")); t.push_str(",w/2,h/2") }
+    if a.given("translate") { t.push('T'); t.push_bytes(a.text("translate")) }
+    if a.given("scale") { t.push('S'); t.push_bytes(a.text("scale")) }
+    if a.given("transform") { t.push_bytes(a.text("transform")) }
+    t
+}
+
+fn options_hash(a: Args) -> Vec<u8> {
+    let t = transformation(a)
+    for name in ["bbox", "clipjoin", "colornames", "comments", "currentcolor", "exact-bbox", "font-format", "fontmap", "grad-overlap", "grad-segments", "grad-simplify", "linkmark", "mag", "no-fonts", "no-merge", "no-specials", "no-styles", "optimize", "precision", "relative", "zoom"] {
+        t.push(if a.given(name) { 1 } else { 0 })
+        t.push_bytes(a.text(name))
+    }
+    digest("xxh64", t)
+}
+
+const FORMATS: str = "none     | no processing of bitmap images\njpeg     | color JPEG format\njpeggray | grayscale JPEG format\npng      | grayscale or 24-bit color PNG format\npnggray  | grayscale PNG format\npngmono  | black-and-white PNG format\npngmonod | dithered black-and-white PNG format\npng16    | 4-bit color PNG format\npng256   | 8-bit color PNG format\npng16m   | 24-bit color PNG format\n"
+
+fn Job.set_style(mut j: Job, a: Args) needs { std.sys.Env } fails { Fault } {
+    if a.given("color") { j.log.colored = true; if std.sys.Env.var("DVISVGM_COLORS") is .Some(c) { j.log.read_colors(c) } }
+    if a.given("progress") { j.progress = .Some(a.number("progress")) }
+    j.style.names = a.given("colornames")
+    j.current_on = a.given("currentcolor")
+    if j.current_on {
+        let c = a.text("currentcolor")
+        if web_color(c) is .Some(v) { j.current = v } else { fail Fault { kind: .Other, text: joined("invalid color string '", c, "'") } }
+    }
+    j.style.css = !a.given("no-styles")
+    j.style.fonts = !a.given("no-fonts")
+    let f = a.text("font-format")
+    let i = std.bytes.find_byte(f, 0, f.len(), ',')
+    let name = lower(f[..i])
+    if same(name, "svg") { j.style.format = .Svg } else if same(name, "ttf") { j.style.format = .Ttf } else if same(name, "woff") { j.style.format = .Woff } else if same(name, "woff2") { j.style.format = .Woff2 }
+    else { fail Fault { kind: .Other, text: joined("unknown font format '", f, "' (supported formats: svg, ttf, woff, woff2)") } }
+    if i < f.len() { j.style.hint = same(f[i + 1..], "autohint") || same(f[i + 1..], "ah") }
+    j.style.shared = a.number("no-fonts") < 1.0
+    j.style.zoom = a.number("zoom")
+    j.style.relative = a.given("relative")
+    j.style.merge = !a.given("no-merge")
+    j.style.comments = a.given("comments")
+    j.style.trace = if !a.given("trace-all") { 0 } else if a.number("trace-all") != 0.0 { 'a' } else { 'm' }
+    j.log.level = a.number("verbosity").to_u32().to_i32()
+    j.style.exact = a.given("exact-bbox")
+    j.style.keep = a.given("keep")
+    j.style.mag = std.f64.max(1.0, a.number("mag"))
+    j.style.places = std.f64.max(0.0, std.f64.min(6.0, a.number("precision"))).to_u64()
+    j.style.embed = a.given("embed-bitmaps")
+    let b = lower(a.text("bitmap-format"))
+    let known = !(found(FORMATS, joined("\n", b[..std.bytes.find_byte(b, 0, b.len(), ':')], " ")) is .None) || starts(b, "none:") || same(b, "none")
+    if b.is_empty() || !letter(b[0].to_i32()) || !known { fail Fault { kind: .Other, text: joined(joined("unknown image format '", b, "'\nknown formats:\n"), FORMATS, []) } }
+    if a.given("optimize") {
+        let m = a.text("optimize")
+        let wrong: Vec<Vec<u8>> = []
+        if !m.is_empty() && !same(m, "none") && !same(m, "all") && !starts(m, "all,") {
+            for w in split(m, ',') {
+                let n = if w.len() > 0 && (w[0] == '-' || w[0] == '+') { w[1..].to_vec() } else { w.clone() }
+                if !n.is_empty() && !is_module(n) { wrong.push(n) }
+            }
+        }
+        if !wrong.is_empty() {
+            let t = bytes_of(if wrong.len() > 1 { "invalid optimizer modules: " } else { "invalid optimizer module: " })
+            let k: u64 = 0
+            while k < wrong.len() { t.push_bytes(wrong[k]); if k + 1 < wrong.len() { t.push_str(", ") }; k += 1 }
+            t.push(' ')
+            fail Fault { kind: .Other, text: t }
+        }
+        j.style.modules = .Some(m)
+    }
+}
+
+fn Job.convert_file(mut j: Job, asked: [u8], a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, host.Darwin, brotlify.Libm, std.tasks.Tasks } fails { Fault } {
+    let name = asked.to_vec()
+    let short: u64 = match std.bytes.rfind_byte(name, '/') { .Some(i) => i + 1, .None => 0 }
+    if !name.is_empty() && std.bytes.rfind_byte(name[short..], '.') is .None { name.push_str(if a.given("eps") { ".eps" } else if a.given("pdf") { ".pdf" } else { ".dvi" }) }
+    let data: Vec<u8> = []
+    if name.is_empty() {
+        j.log.say(.Plain, "reading from <stdin>\n")
+        let all = std.sys.Stdio.read_all_bytes(1 << 34) catch { _ => std.bytes.Bytes.from_vec([]) }
+        data = all.into_vec()
+    } else { data = read_file(name) ?? { if folder(name) { [] } else { fail Fault { kind: .Other, text: joined("can't open file '", name, "' for reading") } } } }
+    let start = std.sys.Clock.now()
+    j.set_style(a)?
+    j.target.base = if name.is_empty() { bytes_of("stdin") } else { name.clone() }
+    j.target.stdout = a.given("stdout")
+    j.target.pattern = a.text("output")
+    j.target.zip = if a.given("zip") { a.number("zip").to_i32() } else { 0 }
+    if a.given("eps") { fail oops("Ghostscript is required to process EPS files") }
+    if a.given("pdf") { fail (if starts(data, "%PDF-") { Fault { kind: .Other, text: joined("can't retrieve number of pages from file ", name, []) } } else { oops("invalid PDF file") }) }
+    j.read_default_maps(a.text("fontmap"))?
+    j.dvi = read_dvi(move data)?
+    let last = j.dvi.last_page()
+    let way: Vec<u8> = []
+    if a.given("page-hashes") {
+        let list = false
+        for p in split(a.text("page-hashes"), ',') {
+            let w = trimmed(p)
+            if same(w, "list") { list = true } else if same(w, "replace") { j.replace = true }
+            else if way.is_empty() && w.len > 0 {
+                if !same(w, "md5") && !same(w, "xxh32") && !same(w, "xxh64") && !same(w, "xxh128") { fail Fault { kind: .Other, text: joined("invalid hash parameter '", w, "' (supported algorithms: md5, xxh32, xxh64, xxh128)") } }
+                way = w.to_vec()
+            }
+        }
+        if way.is_empty() { way = bytes_of("xxh64") }
+        j.option_hash = options_hash(a)
+        if list { j.list_hashes(way, a.text("page"))?; return }
+    }
+    if a.given("no-specials") {
+        // Upstream takes names of single kinds, but gets them wrong and leaves none out.
+        let t = a.text("no-specials")
+        if t.is_empty() || same(t, "*") { j.specials.ignore_all = true }
+    }
+    j.style.transform = transformation(a)
+    j.style.bbox = a.text("bbox")
+    j.style.message = a.text("message")
+    let pages = page_list(a.text("page"), last.to_i64())? ?? { fail oops("invalid page range format") }
+    let many: i64 = 0
+    for p in pages { if p { many += 1 } }
+    if many == 0 && last > 0 { fail oops("selected page is not available") }
+    j.log.say(.Page, "pre-processing DVI file (format version ${j.dvi.version})\n")
+    j.new_picture()
+    j.look_ahead()?
+    j.prepared()?
+    j.run_fonts()?
+    if last == 0 { fail Fault { kind: .Dvi, text: bytes_of("file contains only 0 page") } }
+    let n: u32 = 1
+    while n <= last { if pages[n.to_u64()] { j.convert_page(n, way)? }; n += 1 }
+    j.log.step_in(0)
+    let t = bytes_of("\n")
+    put_whole(mut t, many)
+    t.push_str(" of ")
+    put_count(mut t, last.to_u64())
+    t.push_str(" page")
+    j.log.say(.Page, t)
+    if last > 1 { j.log.say(.Page, "s") }
+    t = bytes_of(" converted in ")
+    put_general(mut t, (std.sys.Clock.now() - start).to_f64() / 1000000000.0)
+    t.push_str(" seconds\n")
+    j.log.say(.Page, t)
+}
+
+fn folder(path: [u8]) -> bool needs { std.sys.Fs } { let st = std.sys.Fs.stat(bytes_text(path)) catch { _ => return false }; st.kind is .Dir }
+
+/// Reads the font maps that everyone gets and those that were asked for.
+fn Job.read_default_maps(mut j: Job, asked: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    if asked.len == 0 || asked[0] == '+' || asked[0] == '-' || asked[0] == '=' {
+        let some = false
+        for m in ["dvisvgm.map", "ps2pk.map", "pdftex.map", "dvipdfm.map", "psfonts.map"] { if !some { some = j.read_maps(m, false)? } }
+        if !some { j.log.warn("none of the default map files could be found\n") }
+    }
+    if asked.len > 0 { let _ = j.read_maps(asked, true)? }
+}
+
+fn Job.list_hashes(mut j: Job, way: [u8], text: [u8]) fails { Fault } {
+    let last = j.dvi.last_page()
+    let pages = page_list(text, last.to_i64())? ?? { fail oops("invalid page range format") }
+    let one = digits_of(last.to_i64())
+    let two = digest(way, "").len()
+    let left = one + 2 + (two - 3) / 2
+    let right = one + 2 + two + 2 - left - 3 + (two - 7) / 2
+    for _i in 0..left { j.out.push(' ') }
+    j.out.push_str("DVI")
+    for _i in 0..right { j.out.push(' ') }
+    j.out.push_str("DVI+opt\n")
+    let n: u32 = 1
+    while n <= last {
+        if pages[n.to_u64()] {
+            let t = whole_text(n.to_i64())
+            for _i in t.len()..one { j.out.push(' ') }
+            j.out.push_bytes(t)
+            let d = j.dvi.page_bytes(n).to_vec()
+            j.out.push_str(": ")
+            j.out.push_bytes(digest(way, d))
+            d.push_bytes(j.option_hash)
+            j.out.push_str(", ")
+            j.out.push_bytes(digest(way, d))
+            j.out.push('\n')
+        }
+        n += 1
+    }
+    j.out.push_bytes(joined("hash algorithm: ", way, ", options hash: "))
+    j.out.push_bytes(digest("xxh32", j.option_hash))
+    j.out.push('\n')
+}
+
+fn Job.convert_page(mut j: Job, n: u32, way: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, host.Darwin, brotlify.Libm, std.tasks.Tasks } fails { Fault } {
+    let h = Hashes { options: digest("xxh32", j.option_hash) }
+    if way.len > 0 && !j.target.stdout && (j.target.pattern.is_empty() || !(found(j.target.pattern, "%h") is .None)) {
+        let d = j.dvi.page_bytes(n).to_vec()
+        h.page = digest(way, d)
+        d.push_bytes(j.option_hash)
+        h.both = digest(way, d)
+    }
+    let path = j.picture_path(n.to_i64(), h)?
+    let shown = if path.is_empty() { bytes_of("/") } else { short_path(j.cwd, path) }
+    if !h.page.is_empty() && !j.replace && host.may_read(bytes_text(path)) {
+        j.log.say(.Page, "skipping page ${n}")
+        j.log.step_in(1)
+        j.log.say(.Written, joined("\nfile ", shown, " exists\n"))
+        j.log.step_in(0)
+        return
+    }
+    j.run_page(n)?
+    j.optimize()?
+    j.embed_fonts()?
+    let ok = j.write_picture(path)
+    if !ok { j.log.warn_of("failed to write output to ", shown, "\n") } else {
+
+        j.log.say(.Written, joined("\noutput written to ", shown, "\n"))
+        if !j.style.message.is_empty() { let t = j.expand(j.style.message.clone())?; t.push('\n'); j.log.tell(true, t) }
+    }
+    j.new_picture()
+    j.fonts.forget()
+    j.bounds = Box {}
+    j.ground = Color { kind: .Clear }
+}
+
+fn Job.write_picture(mut j: Job, path: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let t: Vec<u8> = Vec.with_capacity(j.doc.text.len() + 1024)
+    t.push_str("<?xml version='1.0' encoding='UTF-8'?>\n")
+    let swaps = j.swaps()
+    for n in j.notes { j.doc.write(n, mut t, swaps); t.push('\n') }
+    j.doc.write(j.root, mut t, swaps)
+    if j.target.zip > 0 { t = zipped(t, j.target.zip) }
+    if path.len == 0 { if j.out.is_empty() { j.out = move t } else { j.out.push_bytes(t) }; return true }
+    save(path, t)
+}
+
+/// Writes a file as other programs would find it, in its old place if it's there already.
+fn save(path: [u8], d: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(path), .Truncate, 0o666) catch { _ => return false }
+    let ok = true
+    std.sys.Fs.write_all(fd, d) catch { _ => { ok = false } }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// The files that attributes ask to have put in their place.
+fn Job.swaps(j: Job) -> Vec<Swap> needs { std.sys.Fs } {
+    let r: Vec<Swap> = []
+    let a: u32 = 1
+    while a.to_u64() < j.doc.attrs.len() {
+        let x = j.doc.attrs[a.to_u64()]
+        if x.at + 1 < j.doc.text.len().to_u32() && x.name > 0 && j.doc.text[(x.at + 1).to_u64()] == '@' {
+            let f = j.doc.file_of(a)
+            if f.2 is .Some(i) { let p = j.doc.attr_value(a)[i + 7..].to_vec(); r.push(Swap { path: p.clone(), bytes: read_file(p), keep: f.1 }) }
+        }
+        a += 1
+    }
+    r
+}
+
+/// `d` as gzip packs it.
+fn zipped(d: [u8], level: i32) -> Vec<u8> {
+    let r: Vec<u8> = [31, 139, 8, 0, 0, 0, 0, 0, if level >= 9 { 2 } else if level == 1 { 4 } else { 0 }, 19]
+    let z = flate.deflate(d, std.num.min(level, 9).to_u64())
+    r.push_bytes(z[2..z.len() - 4])
+    let c = std.hash.crc32(d)
+    for k in 0u32..4u32 { r.push((c >> (8 * k) & 255).to_u8()) }
+    for k in 0u32..4u32 { r.push((d.len >> (8 * k) & 255).to_u8()) }
+    r
+}
+
+/// Starts a page whose first number is `first`.
+fn Job.start_page(mut j: Job, first: i32) needs { std.sys.Clock } {
+    let n = j.dvi.page
+    j.log.step_in(0)
+    j.log.say(.Page, "processing page ${n}")
+    if first != n.to_i32() { j.log.say(.Plain, " [${first}]") }
+    j.log.step_in(1)
+    let c = j.doc.add_node(.Comment, " This file was generated by dvisvgm 3.6 ")
+    j.notes.push(c)
+    j.log.say(.Plain, "\n")
+    j.page_start = std.sys.Clock.now()
+    j.pages_done += 1
+    j.new_page(j.pages_done)
+    j.bounds = Box {}
+    j.boxes.clear()
+    j.begin_specials(n)
+}
+
+/// What the user wants done to the whole page.
+fn Job.page_matrix(j: Job) -> Matrix fails { Fault } {
+    if j.style.transform.is_empty() { return SAME }
+    let k = Known {}
+    let b = j.bounds
+    k.set("ux", b.left * BP)
+    k.set("uy", b.top * BP)
+    k.set("w", b.width() * BP)
+    k.set("h", b.height() * BP)
+    for u in ["pt", "bp", "in", "cm", "mm", "pc", "dd", "cc", "sp"] { let p = per_point(u); k.set(u, if p == 1.0 { 1.0 } else { 1.0 / p }) }
+    read_matrix(j.style.transform, k)?
+}
+
+fn Job.end_page(mut j: Job) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, host.Darwin, brotlify.Libm, std.tasks.Tasks } fails { Fault } {
+    j.end_specials(j.dvi.page) catch { f => { if f.kind != .Special { fail f }; let t = joined("error in special: ", f.text, "\n"); j.log.error(t) } }
+    let m = j.page_matrix()?
+    if !m.is_none() { let t = m.text(j.style.places); j.doc.add(j.page, "transform", t) }
+    if j.ground.kind != .Clear {
+        let r = j.rect(j.bounds.left, j.bounds.top, j.bounds.width(), j.bounds.height(), true)
+        let c = j.ground
+        j.paint(r, c)
+        j.before_page(r)
+    }
+    j.finish_progress()
+    let how = j.style.bbox.clone()
+    let b = j.bounds
+    if same(how, "min") || same(how, "preview") || same(how, "papersize") { b.fixed = false; b.transform(j.page_matrix()?) }
+    else if same(how, "dvi") {
+        // The size that the file gives gets lost there.
+        if !b.fixed {
+            let dx = std.f64.abs((0.0 - b.width()) / 2.0)
+            let dy = std.f64.abs((0.0 - b.height()) / 2.0)
+            b.left -= dx
+            b.top -= dy
+            b.right += dx
+            b.bottom += dy
+        }
+    }
+    else if !same(how, "none") {
+        let s = Scan.of(how)
+        s.skip_space()
+        if letter(s.peek()) { let (w, h) = paper(how)?; b = box_of(-72.0, -72.0, w * PT_BP - 72.0, h * PT_BP - 72.0) }
+        else {
+            let l = lengths(how) catch { _ => [] }
+            if l.len() == 1 || l.len() == 2 { b.transform(j.page_matrix()?) }
+            b.set(l) catch { _ => {} }
+        }
+    }
+    if b.width() == 0.0 { j.log.warn_on("\npage is empty\n") }
+    if same(how, "none") { return }
+    if j.style.zoom >= 0.0 {
+        for side in [("width", b.width()), ("height", b.height())] {
+            j.doc.open(j.root, side.0)
+            put_xml(mut j.doc.text, side.1 * j.style.zoom, j.style.places)
+            j.doc.text.push_str("pt")
+            j.doc.close()
+        }
+    }
+    let v = b.view_text(j.style.places)
+    j.doc.add(j.root, "viewBox", v)
+    j.log.say(.Plain, "\n")
+    let t = bytes_of("graphic size: ")
+    put_xml(mut t, b.width() * BP, j.style.places)
+    t.push_str("pt x ")
+    put_xml(mut t, b.height() * BP, j.style.places)
+    t.push_str("pt (")
+    put_xml(mut t, b.width(), j.style.places)
+    t.push_str("bp x ")
+    put_xml(mut t, b.height(), j.style.places)
+    t.push_str("bp)")
+    j.log.say(.Size, t)
+    j.log.say(.Plain, "\n")
+}
+
+/// Shows that a page is done, if progress is to be shown.
+fn Job.finish_progress(mut j: Job) needs { std.sys.Clock } {
+    let delay = j.progress ?? return
+    if (std.sys.Clock.now() - j.page_start).to_f64() / 1000000000.0 <= delay { return }
+    j.log.say(.Progress, "[===================================================] 100%\r")
+    if j.log.level & 1 != 0 { j.log.tint(.Error); j.log.clear_line() }
+}
+
+/// Puts the fonts, or the outlines of characters, that the page uses into the picture.
+fn Job.embed_fonts(mut j: Job) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, host.Darwin, brotlify.Libm, std.tasks.Tasks } fails { Fault } {
+    j.trail = Trail { named: true }
+    let done: Vec<u64> = []
+    let webs: Vec<WebFont> = []
+    let f: u64 = 0
+    while f < j.fonts.list.len() {
+        let k = j.fonts.list[f].core
+        let first = j.fonts.cores[k].font == f
+        let some = if first { j.fonts.cores[k].used.any } else { j.fonts.list[f].used.any }
+        if some {
+            let kind = j.fonts.list[f].kind
+            if j.style.trace != 0 && kind == .Metafont && !done.contains(k) { done.push(k); j.trace_font(k, j.style.trace == 'a') }
+            let has = j.fonts.list[f].drawn() && !(j.path_of(f) is .None)
+            if !has { j.log.warn_of("can't embed font '", j.fonts.name_of(f), "'\n") } else {
+                let list = if first { j.fonts.cores[k].used.list() } else { j.fonts.list[f].used.list() }
+                if !j.style.fonts { j.define_outlines(f, first, list) } else if j.style.format == .Svg { j.define_font(f, list) } else { j.define_web_font(f, list, mut webs)? }
+            }
+        }
+        f += 1
+    }
+    j.add_web_fonts(webs)
+    j.log.say(.Plain, bytes_of("\n"))
+    if !j.style.css || !j.style.fonts { return }
+    let t: Vec<u8> = []
+    f = 0
+    while f < j.fonts.list.len() {
+        if j.fonts.list[f].touched && j.fonts.list[f].kind != .Virtual {
+            t.push_str("text.f")
+            put_count(mut t, f)
+            t.push_str(" {font-family:")
+            t.push_bytes(j.fonts.name_of(f))
+            t.push_str(";font-size:")
+            put_xml(mut t, j.fonts.list[f].size, j.style.places)
+            t.push_str("px")
+            let c = j.fonts.list[f].color
+            if !c.is(BLACK) { t.push_str(";fill:"); t.push_bytes(j.color_text(c)) }
+            t.push('}')
+            if j.style.comments { let i = j.font_note(f); if !i.is_empty() { t.push_str(" /* "); t.push_bytes(i); t.push_str(" */") } }
+            t.push('\n')
+        }
+        f += 1
+    }
+    if !t.is_empty() { let s = j.sheet(); j.doc.extend(s, t) }
+}
+
+/// What to say about a font of XeTeX's.
+fn Job.font_note(mut j: Job, f: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    if j.fonts.list[f].kind != .Native || !j.open(f) { return [] }
+    let t: Vec<u8> = []
+    let k = j.fonts.list[f].core
+    if j.fonts.cores[k].face is .Some(n) { t.push_bytes(j.fonts.faces[n].family); t.push(' '); t.push_bytes(j.fonts.faces[n].style); t.push_str("; ") }
+    if j.fonts.cores[k].path is .Some(p) { t.push_bytes(p[(match std.bytes.rfind_byte(p, '/') { .Some(i) => i + 1, .None => 0u64 })..]) }
+    let x = j.fonts.list[f]
+    if x.bold != 0.0 { t.push_str(", bold:"); put_xml(mut t, x.bold, j.style.places); t.push_str("pt") }
+    if x.extend != 1.0 { t.push_str(", extent:"); put_xml(mut t, x.extend, j.style.places) }
+    if x.slant != 0.0 { t.push_str(", slant:"); put_xml(mut t, x.slant, j.style.places) }
+    t
+}
+
+fn Job.define_font(mut j: Job, f: u64, list: Vec<u32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let k = j.fonts.list[f].core
+    if j.style.comments { let t = j.font_note(f); if !t.is_empty() { let c = j.doc.add_node(.Comment, joined(" font: ", t, " ")); j.to_defs(c) } }
+    let name = j.fonts.name_of(f)
+    let n = j.doc.element("font")
+    j.doc.add(n, "id", name)
+    let opened = j.fonts.list[f].kind != .Metafont && j.open(f)
+    let mean: i64 = 0
+    if opened { if j.fonts.cores[k].face is .Some(n) { mean = j.fonts.faces[n].average } }
+    j.doc.add_real(n, "horiz-adv-x", mean.to_f64())
+    let e = j.doc.element("font-face")
+    j.doc.add(e, "font-family", name)
+    j.doc.add_real(e, "units-per-em", j.em(f).to_f64())
+    if !j.font_vertical(f) {
+        j.doc.add_real(e, "ascent", j.reach(f, true).to_f64())
+        j.doc.add_real(e, "descent", j.reach(f, false).to_f64())
+    }
+    j.doc.append(n, e)
+    let extend = if j.fonts.list[f].kind == .Native { j.fonts.list[f].extend } else { j.fonts.cores[k].extend }
+    for c in list {
+        if !j.outline(f, c, false) { continue }
+        let g = j.doc.element("glyph")
+        j.doc.open(g, "unicode")
+        put_char(mut j.doc.text, j.info(f, c).letter)
+        j.doc.close()
+        j.doc.add_real(g, "horiz-adv-x", j.advance(f, c, false) * extend)
+        j.doc.add_real(g, "vert-adv-y", j.advance(f, c, true))
+        let t = j.glyph_name(f, c)
+        if !t.is_empty() { j.doc.add(g, "glyph-name", t) }
+        j.doc.open(g, "d")
+        j.fonts.shape.write(mut j.doc.text, Pen { relative: j.style.relative, places: j.style.places })
+        j.doc.close()
+        j.doc.append(n, g)
+    }
+    j.to_defs(n)
+}
+
+/// Makes the outlines that characters refer to.
+fn Job.define_outlines(mut j: Job, f: u64, first: bool, list: Vec<u32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let from = j.fonts.cores[j.fonts.list[f].core].font
+    if !list.is_empty() { j.need_defs() }
+    for c in list {
+        let id = bytes_of("g")
+        put_count(mut id, f)
+        id.push('-')
+        put_whole(mut id, c.to_i32().to_i64())
+        if j.style.shared && !first {
+            let n = j.doc.element("use")
+            j.doc.add(n, "id", id)
+            j.doc.open(n, "xlink:href")
+            j.doc.text.push_str("#g")
+            put_count(mut j.doc.text, from)
+            j.doc.text.push('-')
+            put_whole(mut j.doc.text, c.to_i32().to_i64())
+            j.doc.close()
+            let s = j.fonts.list[f].size / j.fonts.list[from].size
+            if s != 1.0 { j.doc.open(n, "transform"); j.doc.text.push_str("scale("); put_xml(mut j.doc.text, s, j.style.places); j.doc.text.push(')'); j.doc.close() }
+            j.to_defs(n)
+            continue
+        }
+        if !j.outline(f, c, false) || !j.style.shared { continue }
+        let n = j.doc.element("path")
+        j.doc.add(n, "id", id)
+        let s = j.fonts.list[f].size / j.em(f).to_f64()
+        j.doc.open(n, "d")
+        j.fonts.shape.write(mut j.doc.text, Pen { relative: j.style.relative, sx: s, sy: -s, places: j.style.places })
+        j.doc.close()
+        j.to_defs(n)
+    }
+}
+
+/// Makes a font of the characters in `list` for the style sheet.
+fn Job.define_web_font(mut j: Job, f: u64, list: Vec<u32>, mut webs: Vec<WebFont>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } fails { Fault } {
+    let k = j.fonts.list[f].core
+    let w = webfont.Font { name: j.fonts.name_of(f), units: j.em(f), ascent: j.reach(f, true).to_f64(), descent: j.reach(f, false).to_f64(), vertical: j.font_vertical(f) }
+    w.extend = if j.fonts.list[f].kind == .Native { j.fonts.list[f].extend } else { j.fonts.cores[k].extend }
+    if j.fonts.list[f].kind != .Metafont && j.open(f) { if j.fonts.cores[k].face is .Some(n) { w.family = j.fonts.faces[n].family.clone() } }
+    w.wide = j.advance(f, 0, false)
+    w.tall = j.advance(f, 0, true)
+    let letters = Ranges {}
+    for c in list { let v = j.info(f, c).letter; letters.set(v, v, c) }
+    for r in letters.list {
+        w.runs.push((r.from, r.to))
+        let i = r.from
+        while i <= r.to {
+            let c = r.value + (i - r.from)
+            let g = webfont.Glyph { letter: i, code: c, wide: j.advance(f, c, false), tall: j.advance(f, c, true) }
+            if j.outline(f, c, false) { g.ops = j.fonts.shape.ops.clone(); g.points = [ (p.x, p.y) for p in j.fonts.shape.points] }
+            w.glyphs.push(g)
+            i += 1
+        }
+    }
+    let d = webfont.ttf(w)
+    if !j.shop.is_empty() && !host.may_read(bytes_text(j.shop)) {
+        let t = joined("failed writing ", short_name(j.style.format), " file ")
+        t.push_bytes(joined(j.shop, w.name, "-tmp."))
+        t.push_bytes(short_name(j.style.format))
+        fail Fault { kind: .Other, text: t }
+    }
+    if j.style.hint && !j.hint_missed { j.hint_missed = true; j.log.warn(bytes_of("autohint functionality disabled (ttfautohint not found)")) }
+    let place = if j.style.keep { joined(j.workshop(), w.name, "-tmp.") } else { [] }
+    if j.style.keep { let _ = save(joined(place, "ttf", []), d) }
+    webs.push(WebFont { name: move w.name, data: move d, place: move place })
+}
+
+/// A TrueType font that waits to be packed and put into the style sheet.
+struct WebFont { name: Vec<u8>, data: Vec<u8>, place: Vec<u8> }
+
+/// Packs the fonts, several at once if there is much to do, and adds them to the style sheet.
+fn Job.add_web_fonts(mut j: Job, webs: Vec<WebFont>) needs { std.sys.Fs, std.tasks.Tasks, brotlify.Libm } {
+    if webs.is_empty() { return }
+    let f = j.style.format
+    let short = bytes_text(short_name(f))
+    let size: u64 = 0
+    for w in webs { size += w.data.len() }
+    let packed: Vec<Vec<u8>> = []
+    if f == .Woff2 {
+        if j.words is .None { j.words = .Some(brotlify.Words.new()) }
+        if j.words is .Some(words) {
+            packed = if webs.len() > 1 && size > 4096 { std.tasks.par_map_dynamic(webs, 1, |w: WebFont| -> Vec<u8> { webfont.woff2(w.data, words) }) } else { [webfont.woff2(w.data, words) for w in webs] }
+        }
+    } else { packed = [if f == .Woff { webfont.woff(w.data) } else { w.data.clone() } for w in webs] }
+    let t: Vec<u8> = []
+    for i in 0..webs.len() {
+        if j.style.keep && f != .Ttf { let _ = save(joined(webs[i].place, short, []), packed[i].clone()) }
+        t.push_str("@font-face{font-family:")
+        t.push_bytes(webs[i].name)
+        t.push_str(";src:url(data:application/x-font-")
+        t.push_str(short)
+        t.push_str(";base64,")
+        put_64(mut t, packed[i])
+        t.push_str(") format('")
+        t.push_str(if f == .Ttf { "truetype" } else { short })
+        t.push_str("');}\n")
+    }
+    let s = j.sheet()
+    j.doc.extend(s, t)
+}
+
+fn short_name(f: Format) -> Vec<u8> { bytes_of(match f { .Woff => "woff", .Woff2 => "woff2", _ => "ttf" }) }
+
+const DIGITS_64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn put_64(mut out: Vec<u8>, d: [u8]) {
+    let digits = std.bytes.of_str(DIGITS_64)
+    let i: u64 = 0
+    while i < d.len {
+        let n = d[i].to_u64() << 16
+        if i + 1 < d.len { n = n | d[i + 1].to_u64() << 8 }
+        if i + 2 < d.len { n = n | d[i + 2].to_u64() }
+        out.push(digits[n >> 18])
+        out.push(digits[n >> 12 & 63])
+        out.push(if i + 1 < d.len { digits[n >> 6 & 63] } else { '=' })
+        out.push(if i + 2 < d.len { digits[n & 63] } else { '=' })
+        i += 3
+    }
+}
+
+

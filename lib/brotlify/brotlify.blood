@@ -1,0 +1,282 @@
+/// Packs bytes as Brotli at quality 11 in its mode for fonts, bit for bit like the encoder of version 1.2.0.
+namespace brotlify
+
+/// The logarithm of the C library: the choices of the encoder hang on its last bit.
+pub shareable extern service Libm {
+    fn log2(x: f64) -> f64 = "log2"
+}
+
+/// How many bytes are searched for matches at a time.
+const PART: u64 = 262144
+
+/// How many bytes, letters or commands are written with one set of codes.
+const MOST: u64 = 8388608
+
+struct Packer {
+    logs: Vec<f64>,
+    trees: Trees,
+    out: Bits = Bits {},
+    /// Where the bytes start that aren't written yet.
+    from: u64 = 0,
+    list: Vec<Command> = [],
+    /// Letters after the last command.
+    left: u64 = 0,
+    last: [i64; 4] = [4, 11, 15, 16]
+}
+
+/// `words` takes a while to make and serves for any number of calls.
+pub fn pack(d: [u8], words: Words) -> Vec<u8> needs { Libm } {
+    if d.len == 0 { return [6] }
+    let logs = Vec.with_capacity(2 * d.len + 8192)
+    logs.push(0.0)
+    // The encoder looks small ones up in a table of single precision.
+    for i in 1..2 * d.len + 8192 { let x = Libm.log2(i.to_f64()); logs.push(if i < 256 { x.to_f32().to_f64() } else { x }) }
+    let p = Packer { logs, trees: Trees.new(d.len) }
+    // The window has 22 bits.
+    p.out.put(4, 11)
+    let old = p.last
+    let at: u64 = 0
+    while at < d.len {
+        let end = std.num.min(at + PART, d.len)
+        p.search(words, d[0..end], at)
+        at = end
+        let next = std.num.min(PART, d.len - at)
+        let letters: u64 = 0
+        for c in p.list { letters += c.letters.to_u64() }
+        if at < d.len && at - p.from + PART <= MOST && letters < MOST / 8 && p.list.len() < MOST / 8 { continue }
+        if p.left > 0 {
+            p.list.push(Command { letters: p.left.to_u32(), said: 4, code: command_code(letters_code(p.left), 2, false).to_u16(), far: 16 })
+            p.left = 0
+        }
+        if !p.write(d[0..at], at == d.len) { p.last = old }
+        old = p.last
+        p.from = at
+        p.list.clear()
+    }
+    p.out.out
+}
+
+/// Finds the commands for the bytes from `from` on.
+fn Packer.search(mut p: Packer, words: Words, d: [u8], from: u64) {
+    let to = d.len
+    let n = to - from
+    if n >= 3 && from >= DEEP {
+        // The last places before had too few bytes after them to go into the trees.
+        let none: Vec<Match> = []
+        for i in from - DEEP + 1..std.num.min(from, from - DEEP + 1 + n) {
+            p.trees.add(d, i, DEEP, WINDOW - 1 - std.num.max(15, from - i), false, 0, mut none)
+        }
+    }
+    let start = from
+    if p.list.len() > 0 && p.left == 0 {
+        let k = p.list.len() - 1
+        let c = p.list[k]
+        let far = p.last[0].to_u64()
+        let code = Distances {}.read(c.far, c.extra)
+        if (code < 16 || code - 15 == far) && far <= std.num.min(from - c.copy.to_u64(), NEAR) {
+            while start < to && d[start] == d[start - far] { start += 1; c.copy += 1; c.said += 1 }
+            c.code = command_code(letters_code(c.letters.to_u64()), copy_code(c.said.to_u64()), (c.far & 0x3FF) == 0).to_u16()
+            p.list[k] = c
+        }
+    }
+    let g = Distances {}
+    let m = p.trees.all_matches(words, d, start, g)
+    let last = p.last
+    let first = cheapest(d, start, Costs.guessed(d, start, g, p.logs), m, last)
+    let guess: Vec<Command> = []
+    let aside = last
+    first.commands(p.left, g, mut aside, mut guess)
+    let way = cheapest(d, start, Costs.seen(d, start, guess, p.left, g, p.logs), m, last)
+    p.left = way.commands(p.left, g, mut p.last, mut p.list)
+}
+
+/// Writes the bytes that wait; false if they were better left as they are.
+fn Packer.write(mut p: Packer, d: [u8], end: bool) -> bool {
+    let n = d.len - p.from
+    let letters: u64 = 0
+    for c in p.list { letters += c.letters.to_u64() }
+    if n <= 2 || p.list.len() < n / 256 + 2 && letters.to_f64() > 0.99 * n.to_f64() && p.noisy(d) { p.write_plain(d, end); return false }
+    let (size, held, count) = (p.out.out.len(), p.out.held, p.out.count)
+    p.write_coded(d, end)
+    if n + 4 < p.out.out.len() - size {
+        p.out.out.truncate(size)
+        p.out.held = held
+        p.out.count = count
+        p.write_plain(d, end)
+        return false
+    }
+    true
+}
+
+/// Whether a sample of the bytes looks like chance.
+fn Packer.noisy(p: Packer, d: [u8]) -> bool {
+    let uses: [u32; 256] = [0; 256]
+    let n = d.len - p.from
+    for i in 0..(n + 12) / 13 { uses[d[p.from + 13 * i].to_u64()] += 1 }
+    entropy(uses[0..], p.logs) > n.to_f64() * 7.92 * (1.0 / 13.0)
+}
+
+/// The number of bytes up to `to`.
+fn Packer.put_size(mut p: Packer, to: u64) {
+    let n = to - p.from - 1
+    let bits = if n == 0 { 1 } else { 64 - n.leading_zeros() }
+    let digits = if bits < 16 { 4 } else { (bits + 3) / 4 }
+    p.out.put(2, digits - 4)
+    p.out.put(4 * digits, n)
+}
+
+fn Packer.write_plain(mut p: Packer, d: [u8], end: bool) {
+    p.out.put(1, 0)
+    p.put_size(d.len)
+    p.out.put(1, 1)
+    p.out.align()
+    p.out.out.push_bytes(d[p.from..])
+    if end { p.out.put(2, 3); p.out.align() }
+}
+
+fn Packer.write_coded(mut p: Packer, d: [u8], end: bool) {
+    p.out.put(1, if end { 1 } else { 0 })
+    if end { p.out.put(1, 0) }
+    p.put_size(d.len)
+    if !end { p.out.put(1, 0) }
+    let text = mostly_text(d[p.from..])
+    let g = best_distances(p.list, p.logs)
+    let usual = Distances {}
+    if g != usual {
+        for i in 0..p.list.len() {
+            let c = p.list[i]
+            if c.copy == 0 || c.code < 128 { continue }
+            let (far, extra) = g.write(Distances {}.read(c.far, c.extra))
+            p.list[i].far = far
+            p.list[i].extra = extra
+        }
+    }
+    let letters: Vec<u16> = []
+    let commands: Vec<u16> = []
+    let fars: Vec<u16> = []
+    let at = p.from
+    for c in p.list {
+        for b in d[at..at + c.letters.to_u64()] { letters.push(b.to_u16()) }
+        at += (c.letters + c.copy).to_u64()
+        commands.push(c.code)
+        if c.copy != 0 && c.code >= 128 { fars.push(c.far & 0x3FF) }
+    }
+    let letter_blocks = split(letters, 256, Taste { each: 544, most: 100, sample: 70, price: 28.1 }, p.logs)
+    let command_blocks = split(commands, 704, Taste { each: 530, most: 50, sample: 40, price: 13.5 }, p.logs)
+    let far_blocks = split(fars, 544, Taste { each: 544, most: 50, sample: 40, price: 14.6 }, p.logs)
+    // Counts for each context.
+    let by_letter = Counts.new(64 * letter_blocks.kinds, 256)
+    let by_command = Counts.new(command_blocks.kinds, 704)
+    let by_far = Counts.new(4 * far_blocks.kinds, 544)
+    let before = Before.new(text)
+    {
+        let (a, b, c) = (Walk.new(letter_blocks), Walk.new(command_blocks), Walk.new(far_blocks))
+        let at = p.from
+        for x in p.list {
+            by_command.one(b.next(command_blocks), x.code.to_u64())
+            for i in at..at + x.letters.to_u64() { by_letter.one(64 * a.next(letter_blocks) + before.of(d, i), d[i].to_u64()) }
+            at += (x.letters + x.copy).to_u64()
+            if x.copy != 0 && x.code >= 128 { by_far.one(4 * c.next(far_blocks) + x.near(), (x.far & 0x3FF).to_u64()) }
+        }
+    }
+    let (letter_codes, letter_map) = by_letter.cluster(p.logs)
+    let (far_codes, far_map) = by_far.cluster(p.logs)
+    letter_codes.even(256)
+    by_command.even(704)
+    far_codes.even(g.symbols())
+    let kinds = letter_blocks.kinds
+    let a = Pen.new(move letter_blocks, 256, mut p.out)
+    let b = Pen.new(move command_blocks, 704, mut p.out)
+    let c = Pen.new(move far_blocks, g.symbols(), mut p.out)
+    p.out.put(2, g.low.to_u64())
+    p.out.put(4, (g.own >> g.low).to_u64())
+    for _i in 0..kinds { p.out.put(2, if text { 2 } else { 3 }) }
+    p.out.put_contexts(letter_map, letter_codes.sum.len())
+    p.out.put_contexts(far_map, far_codes.sum.len())
+    a.take_codes(mut p.out, letter_codes, 256)
+    b.take_codes(mut p.out, by_command, 704)
+    c.take_codes(mut p.out, far_codes, g.symbols())
+    let at = p.from
+    for x in p.list {
+        b.step(mut p.out)
+        b.put(mut p.out, b.kind, x.code.to_u64())
+        let i = letters_code(x.letters.to_u64())
+        let k = copy_code(x.said.to_u64())
+        p.out.put(LETTERS_BITS[i].to_u64(), (x.letters - LETTERS_FROM[i].to_u32()).to_u64())
+        p.out.put(COPY_BITS[k].to_u64(), (x.said - COPY_FROM[k].to_u32()).to_u64())
+        for i in at..at + x.letters.to_u64() {
+            a.step(mut p.out)
+            a.put(mut p.out, letter_map[64 * a.kind + before.of(d, i)].to_u64(), d[i].to_u64())
+        }
+        at += (x.letters + x.copy).to_u64()
+        if x.copy != 0 && x.code >= 128 {
+            c.step(mut p.out)
+            c.put(mut p.out, far_map[4 * c.kind + x.near()].to_u64(), (x.far & 0x3FF).to_u64())
+            p.out.put((x.far >> 10).to_u64(), x.extra.to_u64())
+        }
+    }
+    if end { p.out.align() }
+}
+
+fn Counts.even(mut c: Counts, n: u64) { for i in 0..c.sum.len() { even_out(mut c.uses[i * c.size..i * c.size + n]) } }
+
+/// What the two bytes before a letter tell about it: one of 64 contexts.
+struct Before { last: Vec<u8>, older: Vec<u8> }
+
+fn Before.new(text: bool) -> Before {
+    if text { return Before { last: TEXT_BEFORE[0..256].to_vec(), older: TEXT_BEFORE[256..512].to_vec() } }
+    let r = Before { last: [], older: [] }
+    for c in 0..256u32 {
+        let k: u8 = if c == 0 { 0 } else if c < 16 { 1 } else if c < 64 { 2 } else if c < 128 { 3 } else if c < 192 { 4 } else if c < 240 { 5 } else if c < 255 { 6 } else { 7 }
+        r.last.push(k << 3)
+        r.older.push(k)
+    }
+    r
+}
+
+@inline(always)
+fn Before.of(b: Before, d: [u8], i: u64) -> u64 {
+    let x = if i > 0 { d[i - 1].to_u64() } else { 0 }
+    let y = if i > 1 { d[i - 2].to_u64() } else { 0 }
+    (b.last[x] | b.older[y]).to_u64()
+}
+
+/// The way to write distances that takes the fewest bits.
+fn best_distances(list: Vec<Command>, logs: Vec<f64>) -> Distances {
+    let old = Distances {}
+    let best = old
+    let least: f64 = 1e99
+    let own: u32 = 0
+    let tried = false
+    for low in 0..4u32 {
+        while own < 16 {
+            let g = Distances { own: own << low, low }
+            if g == old { tried = true }
+            let bits = distance_bits(list, g, logs)
+            if bits < 0.0 || bits > least { break }
+            least = bits
+            best = g
+            own += 1
+        }
+        if own > 0 { own -= 1 }
+        own /= 2
+    }
+    if !tried && distance_bits(list, old, logs) < least { best = old }
+    best
+}
+
+/// The bits all distances take, or a negative number if one is too far.
+fn distance_bits(list: Vec<Command>, g: Distances, logs: Vec<f64>) -> f64 {
+    let c = Counts.new(1, 544)
+    let extra: f64 = 0.0
+    let old = Distances {}
+    for x in list {
+        if x.copy == 0 || x.code < 128 { continue }
+        let code = old.read(x.far, x.extra)
+        if g != old && code > g.most().to_u64() { return -1.0 }
+        let (far, _bits) = g.write(code)
+        c.one(0, (far & 0x3FF).to_u64())
+        extra += (far >> 10).to_f64()
+    }
+    c.bits(0, logs) + extra
+}
