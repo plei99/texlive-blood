@@ -1,0 +1,1450 @@
+/// Graphite segment, arena-allocated slots, finite-state machine, and stack VM.
+namespace graphite
+
+const NONE: u32 = 0xFFFFFFFF
+const MAX_SEG_GROWTH_FACTOR: u64 = 64
+const MAX_SLOT_MAP: u64 = 64
+const STACK_MAX: u64 = 1024
+
+const SLOT_DELETED: u8 = 1
+const SLOT_INSERTED: u8 = 2
+const SLOT_COPIED: u8 = 4
+const SLOT_POSITIONED: u8 = 8
+
+const SEG_INITCOLLISIONS: u8 = 1
+const SEG_HASCOLLISIONS: u8 = 2
+
+const COLL_FIX: u16 = 1
+const COLL_IGNORE: u16 = 2
+const COLL_START: u16 = 4
+const COLL_END: u16 = 8
+const COLL_KERN: u16 = 16
+const COLL_ISCOL: u16 = 32
+const COLL_KNOWN: u16 = 64
+const COLL_ISSPACE: u16 = 128
+const COLL_TEMPLOCK: u16 = 256
+
+const SEQ_ORDER_LEFTDOWN: u16 = 1
+const SEQ_ORDER_RIGHTUP: u16 = 2
+const SEQ_ORDER_NOABOVE: u16 = 4
+const SEQ_ORDER_NOBELOW: u16 = 8
+const SEQ_ORDER_NOLEFT: u16 = 16
+const SEQ_ORDER_NORIGHT: u16 = 32
+
+/// Input character metadata.
+@derive(Copy) struct CharInfo {
+    char_code: u32 = 0
+    before: i32 = -1
+    after: i32 = -1
+    base: u32 = 0
+    feature_id: u8 = 0
+    break_weight: i16 = 0
+    flags: u8 = 0
+}
+
+/// Per-slot collision attributes and resolved shifts/offsets.
+@derive(Copy) struct SlotCollision {
+    limit: Rect = Rect {}
+    shift: Pos = Pos {}
+    offset: Pos = Pos {}
+    excl_offset: Pos = Pos {}
+    margin: u16 = 0
+    margin_wt: u16 = 0
+    flags: u16 = 0
+    excl_glyph: u16 = 0
+    seq_class: u16 = 0
+    seq_prox_class: u16 = 0
+    seq_order: u16 = 0
+    seq_above_xoff: i16 = 0
+    seq_above_wt: u16 = 0
+    seq_below_xlim: i16 = 0
+    seq_below_wt: u16 = 0
+    seq_valign_ht: u16 = 0
+    seq_valign_wt: u16 = 0
+}
+
+@inline fn SlotCollision.ignore(c: SlotCollision) -> bool { c.flags & (COLL_IGNORE | COLL_ISSPACE) != 0 }
+
+fn SlotCollision.from_glyph(gc: GlyphCache, a_col: u8, gid: u16) -> SlotCollision {
+    let base = a_col.to_u16()
+    SlotCollision {
+        flags: gc.attr(gid, base)
+        limit: rect_new(
+            gc.attr(gid, base + 1).to_i16().to_f32(),
+            gc.attr(gid, base + 2).to_i16().to_f32(),
+            gc.attr(gid, base + 3).to_i16().to_f32(),
+            gc.attr(gid, base + 4).to_i16().to_f32()
+        )
+        margin: gc.attr(gid, base + 5)
+        margin_wt: gc.attr(gid, base + 6)
+        seq_class: gc.attr(gid, base + 7)
+        seq_prox_class: gc.attr(gid, base + 8)
+        seq_order: gc.attr(gid, base + 9)
+        seq_above_xoff: gc.attr(gid, base + 10).to_i16()
+        seq_above_wt: gc.attr(gid, base + 11)
+        seq_below_xlim: gc.attr(gid, base + 12).to_i16()
+        seq_below_wt: gc.attr(gid, base + 13)
+        seq_valign_ht: gc.attr(gid, base + 14)
+        seq_valign_wt: gc.attr(gid, base + 15)
+    }
+}
+
+/// One glyph slot stored in `Segment.slots`.
+@derive(Copy) struct Slot {
+    next: u32 = NONE
+    prev: u32 = NONE
+    gid: u16 = 0
+    real_gid: u16 = 0
+    original: u32 = 0
+    before: i32 = 0
+    after: i32 = 0
+    index: u32 = 0
+    parent: u32 = NONE
+    child: u32 = NONE
+    sibling: u32 = NONE
+    position: Pos = Pos {}
+    shift: Pos = Pos {}
+    advance: Pos = Pos {}
+    attach: Pos = Pos {}
+    with: Pos = Pos {}
+    just: f32 = 0.0
+    flags: u8 = 0
+    att_level: u8 = 0
+    bidi_cls: i8 = -1
+    bidi_level: u8 = 0
+    just_idx: u32 = NONE
+}
+
+@inline fn Slot.glyph(s: Slot) -> u16 { if s.real_gid != 0 { s.real_gid } else { s.gid } }
+@inline fn Slot.is_base(s: Slot) -> bool { s.parent == NONE }
+@inline fn Slot.is_deleted(s: Slot) -> bool { s.flags & SLOT_DELETED != 0 }
+@inline fn Slot.is_copied(s: Slot) -> bool { s.flags & SLOT_COPIED != 0 }
+@inline fn Slot.is_insert_before(s: Slot) -> bool { s.flags & SLOT_INSERTED == 0 }
+
+/// Working state of a Graphite shaping run.
+struct Segment {
+    advance: Pos = Pos {}
+    slots: Vec<Slot> = []
+    /// Flat user attributes: `slot_id * num_user + subindex`.
+    user_attrs: Vec<i16> = []
+    /// Flat justification arrays: `just_idx * just_stride + level * 5 + sub`.
+    justifies: Vec<i16> = []
+    free_head: u32 = NONE
+    chars: Vec<CharInfo> = []
+    collisions: Vec<SlotCollision> = []
+    feats: Vec<Vec<u32>> = []
+    first: u32 = NONE
+    last: u32 = NONE
+    num_glyphs: i64 = 0
+    num_user: u64 = 0
+    num_just: u64 = 0
+    default_original: u32 = 0
+    dir: i8 = 0
+    flags: u8 = 0
+    pass_bits: u8 = 0
+    has_collisions: bool = false
+}
+
+fn Segment.new(num_chars: u64, silf: Silf, dir: i8) -> Segment {
+    let seg = Segment {
+        num_glyphs: num_chars.to_i64()
+        num_user: silf.a_user.to_u64()
+        num_just: silf.justs.len()
+        dir
+        flags: if silf.flags & 0x20 != 0 { SEG_HASCOLLISIONS } else { 0 }
+        pass_bits: if silf.a_pass_bits != 0 { 0xFF } else { 0 }
+    }
+    seg.chars = Vec.filled(num_chars, CharInfo {})
+    seg.slots.reserve(num_chars + 16)
+    if seg.num_user > 0 { seg.user_attrs.reserve((num_chars + 16) * seg.num_user) }
+    seg
+}
+
+@inline fn Segment.currdir(seg: Segment) -> bool { (seg.dir >> 6 ^ seg.dir) & 1 != 0 }
+@inline fn Segment.slot_count(seg: Segment) -> u64 { if seg.num_glyphs > 0 { seg.num_glyphs.to_u64() } else { 0 } }
+@inline fn Segment.has_collision_info(seg: Segment) -> bool { seg.flags & SEG_HASCOLLISIONS != 0 && seg.has_collisions }
+
+fn Segment.new_slot(mut seg: Segment) -> u32 {
+    if seg.free_head != NONE {
+        let id = seg.free_head
+        seg.free_head = seg.slots[id.to_u64()].next
+        seg.slots[id.to_u64()] = Slot {}
+        let base = id.to_u64() * seg.num_user
+        for k in 0..seg.num_user { seg.user_attrs[base + k] = 0 }
+        return id
+    }
+    if seg.num_glyphs > (seg.chars.len() * MAX_SEG_GROWTH_FACTOR).to_i64() { return NONE }
+    let id = seg.slots.len().to_u32()
+    seg.slots.push(Slot {})
+    for _ in 0..seg.num_user { seg.user_attrs.push(0) }
+    id
+}
+
+fn Segment.free_slot(mut seg: Segment, id: u32) {
+    if id == NONE { return }
+    let s = seg.slots[id.to_u64()]
+    if seg.last == id { seg.last = s.prev }
+    if seg.first == id { seg.first = s.next }
+    if s.parent != NONE { let _ = seg.remove_child(s.parent, id) }
+    while seg.slots[id.to_u64()].child != NONE {
+        let ch = seg.slots[id.to_u64()].child
+        if seg.slots[ch.to_u64()].parent == id {
+            seg.slots[ch.to_u64()].parent = NONE
+            let _ = seg.remove_child(id, ch)
+        } else {
+            seg.slots[id.to_u64()].child = NONE
+        }
+    }
+    seg.slots[id.to_u64()] = Slot { next: seg.free_head }
+    let base = id.to_u64() * seg.num_user
+    for k in 0..seg.num_user { seg.user_attrs[base + k] = 0 }
+    seg.free_head = id
+}
+
+fn Segment.set_glyph(mut seg: Segment, gc: GlyphCache, silf: Silf, id: u32, gid: u16) {
+    let i = id.to_u64()
+    seg.slots[i].gid = gid
+    seg.slots[i].bidi_cls = -1
+    if gid.to_u32() >= gc.num_glyphs() {
+        seg.slots[i].real_gid = 0
+        seg.slots[i].advance = Pos {}
+        return
+    }
+    let real_gid = gc.attr(gid, silf.a_pseudo.to_u16())
+    if real_gid.to_u32() > gc.num_glyphs() { real_gid = 0 }
+    seg.slots[i].real_gid = real_gid
+    let adv_gid = if real_gid != 0 && real_gid.to_u32() < gc.num_glyphs() { real_gid } else { gid }
+    seg.slots[i].advance = Pos { x: gc.advance_x(adv_gid), y: 0.0 }
+    if silf.a_pass_bits != 0 {
+        let bits = gc.attr(gid, silf.a_pass_bits.to_u16()).to_u8()
+        seg.pass_bits &= bits
+    }
+}
+
+fn Segment.append_slot(mut seg: Segment, gc: GlyphCache, silf: Silf, id: u64, cid: u32, gid: u16, fid: u8, coff: u32) {
+    let sid = seg.new_slot()
+    if sid == NONE { return }
+    seg.chars[id] = CharInfo {
+        char_code: cid
+        before: -1
+        after: -1
+        base: coff
+        feature_id: fid
+        break_weight: if gid.to_u32() < gc.num_glyphs() { gc.attr(gid, silf.a_break.to_u16()).to_i16() } else { 0 }
+    }
+    seg.set_glyph(gc, silf, sid, gid)
+    let si = sid.to_u64()
+    seg.slots[si].original = id.to_u32()
+    seg.slots[si].before = id.to_i32()
+    seg.slots[si].after = id.to_i32()
+    seg.slots[si].prev = seg.last
+    if seg.last != NONE { seg.slots[seg.last.to_u64()].next = sid }
+    seg.last = sid
+    if seg.first == NONE { seg.first = sid }
+}
+
+fn Segment.add_child(mut seg: Segment, parent: u32, child: u32) -> bool {
+    if parent == child { return false }
+    let first = seg.slots[parent.to_u64()].child
+    if first == child { return true }
+    if first == NONE {
+        seg.slots[parent.to_u64()].child = child
+        return true
+    }
+    seg.add_sibling(first, child)
+}
+
+fn Segment.add_sibling(mut seg: Segment, node: u32, sib: u32) -> bool {
+    let cur = node
+    let guard: u64 = 0
+    while cur != NONE && guard < 1000 {
+        if cur == sib { return false }
+        let nxt = seg.slots[cur.to_u64()].sibling
+        if nxt == NONE || sib == NONE {
+            seg.slots[cur.to_u64()].sibling = sib
+            return true
+        }
+        cur = nxt
+        guard += 1
+    }
+    false
+}
+
+fn Segment.remove_child(mut seg: Segment, parent: u32, child: u32) -> bool {
+    if parent == child || child == NONE { return false }
+    let first = seg.slots[parent.to_u64()].child
+    if first == NONE { return false }
+    if first == child {
+        let ns = seg.slots[child.to_u64()].sibling
+        seg.slots[child.to_u64()].sibling = NONE
+        seg.slots[parent.to_u64()].child = ns
+        return true
+    }
+    let p = first
+    while p != NONE {
+        let s = seg.slots[p.to_u64()].sibling
+        if s == child {
+            seg.slots[p.to_u64()].sibling = seg.slots[s.to_u64()].sibling
+            seg.slots[child.to_u64()].sibling = NONE
+            return true
+        }
+        p = s
+    }
+    false
+}
+
+fn Segment.find_root(seg: Segment, id: u32) -> u32 {
+    let cur = id
+    let guard: u64 = 0
+    while cur != NONE && seg.slots[cur.to_u64()].parent != NONE && guard < 100 {
+        cur = seg.slots[cur.to_u64()].parent
+        guard += 1
+    }
+    cur
+}
+
+fn Segment.is_child_of(seg: Segment, id: u32, base: u32) -> bool {
+    let p = seg.slots[id.to_u64()].parent
+    let guard: u64 = 0
+    while p != NONE && guard < 100 {
+        if p == base { return true }
+        p = seg.slots[p.to_u64()].parent
+        guard += 1
+    }
+    false
+}
+
+fn Segment.next_in_cluster(seg: Segment, id: u32) -> u32 {
+    let s = seg.slots[id.to_u64()]
+    if s.child != NONE { return s.child }
+    if s.sibling != NONE { return s.sibling }
+    let cur = id
+    let guard: u64 = 0
+    while guard < 100 {
+        let base = seg.slots[cur.to_u64()].parent
+        if base == NONE { return NONE }
+        if seg.slots[base.to_u64()].sibling != NONE { return seg.slots[base.to_u64()].sibling }
+        cur = base
+        guard += 1
+    }
+    NONE
+}
+
+fn Segment.get_bidi_class(mut seg: Segment, gc: GlyphCache, silf: Silf, id: u32) -> i8 {
+    let cur = seg.slots[id.to_u64()].bidi_cls
+    if cur != -1 { return cur }
+    let cls = gc.attr(seg.slots[id.to_u64()].gid, silf.a_bidi.to_u16()).to_i8()
+    seg.slots[id.to_u64()].bidi_cls = cls
+    cls
+}
+
+/// Reverses slots while keeping diacritics (`bidi_class == 16`) immediately after their bases.
+fn Segment.reverse_slots(mut seg: Segment, gc: GlyphCache, silf: Silf) {
+    seg.dir = seg.dir ^ 64
+    if seg.first == seg.last { return }
+    let curr = seg.first
+    while curr != NONE && seg.get_bidi_class(gc, silf, curr) == 16 {
+        curr = seg.slots[curr.to_u64()].next
+    }
+    if curr == NONE { return }
+    let tfirst = seg.slots[curr.to_u64()].prev
+    let tlast = curr
+    let out = NONE
+    while curr != NONE {
+        if seg.get_bidi_class(gc, silf, curr) == 16 {
+            let d = seg.slots[curr.to_u64()].next
+            while d != NONE && seg.get_bidi_class(gc, silf, d) == 16 {
+                d = seg.slots[d.to_u64()].next
+            }
+            d = if d != NONE { seg.slots[d.to_u64()].prev } else { seg.last }
+            let p = seg.slots[out.to_u64()].next
+            if p != NONE { seg.slots[p.to_u64()].prev = d } else { tlast = d }
+            let t = seg.slots[d.to_u64()].next
+            seg.slots[d.to_u64()].next = p
+            seg.slots[curr.to_u64()].prev = out
+            seg.slots[out.to_u64()].next = curr
+            curr = t
+        } else {
+            if out != NONE { seg.slots[out.to_u64()].prev = curr }
+            let t = seg.slots[curr.to_u64()].next
+            seg.slots[curr.to_u64()].next = out
+            out = curr
+            curr = t
+        }
+    }
+    seg.slots[out.to_u64()].prev = tfirst
+    if tfirst != NONE { seg.slots[tfirst.to_u64()].next = out } else { seg.first = out }
+    seg.last = tlast
+}
+
+fn Segment.do_mirror(mut seg: Segment, gc: GlyphCache, silf: Silf, a_mirror: u8) {
+    let s = seg.first
+    while s != NONE {
+        let gid = seg.slots[s.to_u64()].gid
+        let g = gc.attr(gid, a_mirror.to_u16())
+        if g != 0 && (seg.dir & 4 == 0 || gc.attr(gid, a_mirror.to_u16() + 1) == 0) {
+            seg.set_glyph(gc, silf, s, g)
+        }
+        s = seg.slots[s.to_u64()].next
+    }
+}
+
+fn Segment.associate_chars(mut seg: Segment) {
+    let n = seg.chars.len()
+    for i in 0..n { seg.chars[i].before = -1; seg.chars[i].after = -1 }
+    let idx: i32 = 0
+    let s = seg.first
+    while s != NONE {
+        seg.slots[s.to_u64()].index = idx.to_u32()
+        let b = seg.slots[s.to_u64()].before
+        let a = seg.slots[s.to_u64()].after
+        if b >= 0 {
+            let j = b
+            while j <= a && j.to_u64() < n {
+                let ci = seg.chars[j.to_u64()]
+                if ci.before == -1 || idx < ci.before { ci.before = idx }
+                if ci.after < idx { ci.after = idx }
+                seg.chars[j.to_u64()] = ci
+                j += 1
+            }
+        }
+        idx += 1
+        s = seg.slots[s.to_u64()].next
+    }
+    s = seg.first
+    while s != NONE {
+        let si = seg.slots[s.to_u64()].index.to_i32()
+        let a = seg.slots[s.to_u64()].after + 1
+        while a >= 0 && a.to_u64() < n && seg.chars[a.to_u64()].after < 0 {
+            seg.chars[a.to_u64()].after = si
+            a += 1
+        }
+        seg.slots[s.to_u64()].after = a - 1
+
+        let b = seg.slots[s.to_u64()].before - 1
+        while b >= 0 && b.to_u64() < n && seg.chars[b.to_u64()].before < 0 {
+            seg.chars[b.to_u64()].before = si
+            b -= 1
+        }
+        seg.slots[s.to_u64()].before = b + 1
+        s = seg.slots[s.to_u64()].next
+    }
+}
+
+fn Segment.init_collisions(mut seg: Segment, gc: GlyphCache, silf: Silf) -> bool {
+    let n = seg.slot_count()
+    seg.collisions = Vec.filled(n, SlotCollision {})
+    let p = seg.first
+    while p != NONE {
+        let idx = seg.slots[p.to_u64()].index.to_u64()
+        if idx >= n { return false }
+        seg.collisions[idx] = SlotCollision.from_glyph(gc, silf.a_collision, seg.slots[p.to_u64()].gid)
+        p = seg.slots[p.to_u64()].next
+    }
+    seg.has_collisions = true
+    true
+}
+
+fn Segment.flood_shift(mut seg: Segment, id: u32, adj: Pos, depth: u32) {
+    if id == NONE || depth > 100 { return }
+    seg.slots[id.to_u64()].position = pos_add(seg.slots[id.to_u64()].position, adj)
+    let ch = seg.slots[id.to_u64()].child
+    let sib = seg.slots[id.to_u64()].sibling
+    if ch != NONE { seg.flood_shift(ch, adj, depth + 1) }
+    if sib != NONE { seg.flood_shift(sib, adj, depth + 1) }
+}
+
+fn Segment.finalise_slot(mut seg: Segment, gc: GlyphCache, id: u32, base: Pos, mut bbox: Rect, attr_level: u8, mut cluster_min: f32, rtl: bool, is_final: bool, depth: u32) -> Pos {
+    if id == NONE || depth > 100 { return Pos {} }
+    let s = seg.slots[id.to_u64()]
+    if attr_level != 0 && s.att_level > attr_level { return Pos {} }
+    let shift = Pos { x: s.shift.x * (if rtl { -1.0f32 } else { 1.0f32 }) + s.just, y: s.shift.y }
+    let t_advance = s.advance.x + s.just
+    if is_final && seg.has_collisions && s.index.to_u64() < seg.collisions.len() {
+        let coll = seg.collisions[s.index.to_u64()]
+        if coll.flags & COLL_KERN == 0 || rtl { shift = pos_add(shift, coll.offset) }
+    }
+    let pos = pos_add(base, shift)
+    let res = Pos {}
+    if s.parent == NONE {
+        res = pos_add(base, Pos { x: t_advance, y: s.advance.y })
+        cluster_min = pos.x
+    } else {
+        pos = pos_add(pos, pos_sub(s.attach, s.with))
+        let t_adv = if s.advance.x >= 0.5f32 { pos.x + t_advance - shift.x } else { 0.0f32 }
+        res = Pos { x: t_adv, y: 0.0 }
+        if (s.advance.x >= 0.5f32 || pos.x < 0.0f32) && pos.x < cluster_min { cluster_min = pos.x }
+    }
+    seg.slots[id.to_u64()].position = pos
+
+    let g = s.glyph()
+    if g.to_u32() < gc.num_glyphs() {
+        let our_bbox = rect_add(gc.bbox(g), pos)
+        bbox = rect_widen(bbox, our_bbox)
+    }
+
+    let ch = seg.slots[id.to_u64()].child
+    if ch != NONE && ch != id && seg.slots[ch.to_u64()].parent == id {
+        let tres = seg.finalise_slot(gc, ch, pos, mut bbox, attr_level, mut cluster_min, rtl, is_final, depth + 1)
+        if (s.parent == NONE || s.advance.x >= 0.5f32) && tres.x > res.x { res = tres }
+    }
+    let sib = seg.slots[id.to_u64()].sibling
+    if s.parent != NONE && sib != NONE && sib != id && seg.slots[sib.to_u64()].parent == s.parent {
+        let tres = seg.finalise_slot(gc, sib, base, mut bbox, attr_level, mut cluster_min, rtl, is_final, depth + 1)
+        if tres.x > res.x { res = tres }
+    }
+    if s.parent == NONE && cluster_min < base.x {
+        let adj = Pos { x: seg.slots[id.to_u64()].position.x - cluster_min, y: 0.0 }
+        res = pos_add(res, adj)
+        seg.slots[id.to_u64()].position = pos_add(seg.slots[id.to_u64()].position, adj)
+        let ch2 = seg.slots[id.to_u64()].child
+        if ch2 != NONE { seg.flood_shift(ch2, adj, 0) }
+    }
+    res
+}
+
+fn Segment.position_slots(mut seg: Segment, gc: GlyphCache, silf: Silf, start_in: u32, end_in: u32, is_rtl: bool, is_final: bool) -> Pos {
+    let currpos = Pos {}
+    let bbox = Rect {}
+    let reorder = seg.currdir() != is_rtl
+    let (i_start, i_end) = (start_in, end_in)
+    if reorder {
+        seg.reverse_slots(gc, silf)
+        let tmp = i_start
+        i_start = i_end
+        i_end = tmp
+    }
+    if i_start == NONE { i_start = seg.first }
+    if i_end == NONE { i_end = seg.last }
+    if i_start == NONE || i_end == NONE {
+        if reorder { seg.reverse_slots(gc, silf) }
+        return currpos
+    }
+    if is_rtl {
+        let stop = seg.slots[i_start.to_u64()].prev
+        let s = i_end
+        while s != NONE && s != stop {
+            if seg.slots[s.to_u64()].is_base() {
+                let cmin = currpos.x
+                currpos = seg.finalise_slot(gc, s, currpos, mut bbox, 0, mut cmin, is_rtl, is_final, 0)
+            }
+            s = seg.slots[s.to_u64()].prev
+        }
+    } else {
+        let stop = seg.slots[i_end.to_u64()].next
+        let s = i_start
+        while s != NONE && s != stop {
+            if seg.slots[s.to_u64()].is_base() {
+                let cmin = currpos.x
+                currpos = seg.finalise_slot(gc, s, currpos, mut bbox, 0, mut cmin, is_rtl, is_final, 0)
+            }
+            s = seg.slots[s.to_u64()].next
+        }
+    }
+    if reorder { seg.reverse_slots(gc, silf) }
+    currpos
+}
+
+fn Segment.cluster_metric(mut seg: Segment, gc: GlyphCache, id: u32, metric: u8, attr_level: u8, rtl: bool) -> i32 {
+    let g = seg.slots[id.to_u64()].glyph()
+    if g.to_u32() >= gc.num_glyphs() { return 0 }
+    let bbox = gc.bbox(g)
+    let cmin: f32 = 0.0
+    let res = seg.finalise_slot(gc, id, Pos {}, mut bbox, attr_level, mut cmin, rtl, false, 0)
+    match metric {
+        GMET_LSB => bbox.bl.x.to_i32()
+        GMET_RSB => (res.x - bbox.tr.x).to_i32()
+        GMET_BB_TOP => bbox.tr.y.to_i32()
+        GMET_BB_BOTTOM => bbox.bl.y.to_i32()
+        GMET_BB_LEFT => bbox.bl.x.to_i32()
+        GMET_BB_RIGHT => bbox.tr.x.to_i32()
+        GMET_BB_WIDTH => (bbox.tr.x - bbox.bl.x).to_i32()
+        GMET_BB_HEIGHT => (bbox.tr.y - bbox.bl.y).to_i32()
+        GMET_ADV_WIDTH => res.x.to_i32()
+        GMET_ADV_HEIGHT => res.y.to_i32()
+        _ => 0
+    }
+}
+
+fn Segment.get_glyph_metric(mut seg: Segment, gc: GlyphCache, id: u32, metric: u8, attr_level: u8, rtl: bool) -> i32 {
+    if attr_level > 0 {
+        let root = seg.find_root(id)
+        seg.cluster_metric(gc, root, metric, attr_level, rtl)
+    } else {
+        gc.metric(seg.slots[id.to_u64()].gid, metric)
+    }
+}
+
+fn Segment.get_justify(seg: Segment, gc: GlyphCache, silf: Silf, id: u32, level: u8, sub: u8) -> i32 {
+    let lvl = level.to_u64()
+    if lvl > 0 && lvl >= silf.justs.len() { return 0 }
+    let jidx = seg.slots[id.to_u64()].just_idx
+    if jidx != NONE {
+        let stride = std.num.max(silf.justs.len(), 1) * 5
+        return seg.justifies[jidx.to_u64() * stride + lvl * 5 + sub.to_u64()].to_i32()
+    }
+    if lvl >= silf.justs.len() { return 0 }
+    let ji = silf.justs[lvl]
+    let gid = seg.slots[id.to_u64()].gid
+    match sub {
+        0 => gc.attr(gid, ji.stretch.to_u16()).to_i16().to_i32()
+        1 => gc.attr(gid, ji.shrink.to_u16()).to_i16().to_i32()
+        2 => gc.attr(gid, ji.step.to_u16()).to_i16().to_i32()
+        3 => gc.attr(gid, ji.weight.to_u16()).to_i16().to_i32()
+        _ => 0
+    }
+}
+
+fn Segment.set_justify(mut seg: Segment, gc: GlyphCache, silf: Silf, id: u32, level: u8, sub: u8, val: i16) {
+    let lvl = level.to_u64()
+    if lvl > 0 && lvl >= silf.justs.len() { return }
+    let stride = std.num.max(silf.justs.len(), 1) * 5
+    if seg.slots[id.to_u64()].just_idx == NONE {
+        let jidx = (seg.justifies.len() / stride).to_u32()
+        let base = seg.justifies.len()
+        for _ in 0..stride { seg.justifies.push(0) }
+        let gid = seg.slots[id.to_u64()].gid
+        for l in 0..silf.justs.len() {
+            let ji = silf.justs[l]
+            seg.justifies[base + l * 5] = gc.attr(gid, ji.stretch.to_u16()).to_i16()
+            seg.justifies[base + l * 5 + 1] = gc.attr(gid, ji.shrink.to_u16()).to_i16()
+            seg.justifies[base + l * 5 + 2] = gc.attr(gid, ji.step.to_u16()).to_i16()
+            seg.justifies[base + l * 5 + 3] = gc.attr(gid, ji.weight.to_u16()).to_i16()
+        }
+        seg.slots[id.to_u64()].just_idx = jidx
+    }
+    let jidx = seg.slots[id.to_u64()].just_idx.to_u64()
+    seg.justifies[jidx * stride + lvl * 5 + sub.to_u64()] = val
+}
+
+fn Segment.get_attr(seg: Segment, gc: GlyphCache, silf: Silf, id: u32, ind: u8, subindex: u8) -> i32 {
+    if ind >= SLAT_J_STRETCH && ind < SLAT_J_STRETCH + 20 && ind != SLAT_J_WIDTH {
+        let k = ind - SLAT_J_STRETCH
+        return seg.get_justify(gc, silf, id, k / 5, k % 5)
+    }
+    let s = seg.slots[id.to_u64()]
+    let has_c = seg.has_collisions && s.index.to_u64() < seg.collisions.len()
+    let c = if has_c { seg.collisions[s.index.to_u64()] } else { SlotCollision {} }
+    match ind {
+        SLAT_ADV_X => s.advance.x.to_i32()
+        SLAT_ADV_Y => s.advance.y.to_i32()
+        SLAT_ATT_TO => if s.parent != NONE { 1 } else { 0 }
+        SLAT_ATT_X => s.attach.x.to_i32()
+        SLAT_ATT_Y => s.attach.y.to_i32()
+        SLAT_ATT_WITH_X => s.with.x.to_i32()
+        SLAT_ATT_WITH_Y => s.with.y.to_i32()
+        SLAT_ATT_LEVEL => s.att_level.to_i32()
+        SLAT_BREAK => if s.original.to_u64() < seg.chars.len() { seg.chars[s.original.to_u64()].break_weight.to_i32() } else { 0 }
+        SLAT_DIR => (seg.dir & 1).to_i32()
+        SLAT_INSERT => if s.is_insert_before() { 1 } else { 0 }
+        SLAT_POS_X => s.position.x.to_i32()
+        SLAT_POS_Y => s.position.y.to_i32()
+        SLAT_SHIFT_X => s.shift.x.to_i32()
+        SLAT_SHIFT_Y => s.shift.y.to_i32()
+        SLAT_MEASURE_SOL | SLAT_MEASURE_EOL => -1
+        SLAT_J_WIDTH => s.just.to_i32()
+        SLAT_USER_DEFN_V1 => if seg.num_user > 0 { seg.user_attrs[id.to_u64() * seg.num_user].to_i32() } else { 0 }
+        SLAT_USER_DEFN => if subindex.to_u64() < seg.num_user { seg.user_attrs[id.to_u64() * seg.num_user + subindex.to_u64()].to_i32() } else { 0 }
+        SLAT_SEG_SPLIT => if s.original.to_u64() < seg.chars.len() { (seg.chars[s.original.to_u64()].flags & 3).to_i32() } else { 0 }
+        SLAT_BIDI_LEVEL => s.bidi_level.to_i32()
+        SLAT_COL_FLAGS => if has_c { c.flags.to_i32() } else { 0 }
+        SLAT_COL_LIMIT_BLX => if has_c { c.limit.bl.x.to_i32() } else { 0 }
+        SLAT_COL_LIMIT_BLY => if has_c { c.limit.bl.y.to_i32() } else { 0 }
+        SLAT_COL_LIMIT_TRX => if has_c { c.limit.tr.x.to_i32() } else { 0 }
+        SLAT_COL_LIMIT_TRY => if has_c { c.limit.tr.y.to_i32() } else { 0 }
+        SLAT_COL_SHIFT_X => if has_c { c.offset.x.to_i32() } else { 0 }
+        SLAT_COL_SHIFT_Y => if has_c { c.offset.y.to_i32() } else { 0 }
+        SLAT_COL_MARGIN => if has_c { c.margin.to_i32() } else { 0 }
+        SLAT_COL_MARGIN_WT => if has_c { c.margin_wt.to_i32() } else { 0 }
+        SLAT_COL_EXCL_GLYPH => if has_c { c.excl_glyph.to_i32() } else { 0 }
+        SLAT_COL_EXCL_OFF_X => if has_c { c.excl_offset.x.to_i32() } else { 0 }
+        SLAT_COL_EXCL_OFF_Y => if has_c { c.excl_offset.y.to_i32() } else { 0 }
+        SLAT_SEQ_CLASS => if has_c { c.seq_class.to_i32() } else { 0 }
+        SLAT_SEQ_PROX_CLASS => if has_c { c.seq_prox_class.to_i32() } else { 0 }
+        SLAT_SEQ_ORDER => if has_c { c.seq_order.to_i32() } else { 0 }
+        SLAT_SEQ_ABOVE_XOFF => if has_c { c.seq_above_xoff.to_i32() } else { 0 }
+        SLAT_SEQ_ABOVE_WT => if has_c { c.seq_above_wt.to_i32() } else { 0 }
+        SLAT_SEQ_BELOW_XLIM => if has_c { c.seq_below_xlim.to_i32() } else { 0 }
+        SLAT_SEQ_BELOW_WT => if has_c { c.seq_below_wt.to_i32() } else { 0 }
+        SLAT_SEQ_VALIGN_HT => if has_c { c.seq_valign_ht.to_i32() } else { 0 }
+        SLAT_SEQ_VALIGN_WT => if has_c { c.seq_valign_wt.to_i32() } else { 0 }
+        _ => 0
+    }
+}
+
+fn Segment.set_attr(mut seg: Segment, gc: GlyphCache, silf: Silf, id: u32, ind_in: u8, sub_in: u8, value: i16, smap: SlotMap) {
+    let (ind, sub) = (ind_in, sub_in)
+    if ind == SLAT_USER_DEFN_V1 {
+        if seg.num_user == 0 { return }
+        ind = SLAT_USER_DEFN
+        sub = 0
+    } else if ind >= SLAT_J_STRETCH && ind < SLAT_J_STRETCH + 20 && ind != SLAT_J_WIDTH {
+        let k = ind - SLAT_J_STRETCH
+        seg.set_justify(gc, silf, id, k / 5, k % 5, value)
+        return
+    }
+    let si = id.to_u64()
+    match ind {
+        SLAT_ADV_X => seg.slots[si].advance.x = value.to_f32()
+        SLAT_ADV_Y => seg.slots[si].advance.y = value.to_f32()
+        SLAT_ATT_TO => {
+            let idx = value.to_u16().to_u64()
+            if idx < smap.size {
+                let other = smap.slots[1 + idx]
+                if other != NONE && other != id && other != seg.slots[si].parent && !seg.slots[other.to_u64()].is_copied() {
+                    if seg.slots[si].parent != NONE {
+                        let old_p = seg.slots[si].parent
+                        let _ = seg.remove_child(old_p, id)
+                        seg.slots[si].parent = NONE
+                    }
+                    let count: u32 = 0
+                    let found_self = false
+                    let p = other
+                    while p != NONE && count < 105 {
+                        count += 1
+                        if p == id { found_self = true }
+                        p = seg.slots[p.to_u64()].parent
+                    }
+                    p = seg.slots[si].child
+                    while p != NONE && count < 105 { count += 1; p = seg.slots[p.to_u64()].child }
+                    p = seg.slots[si].sibling
+                    while p != NONE && count < 105 { count += 1; p = seg.slots[p.to_u64()].sibling }
+                    if count < 100 && !found_self && seg.add_child(other, id) {
+                        seg.slots[si].parent = other
+                        if (smap.dir != 0) != (idx > sub.to_u64()) {
+                            seg.slots[si].with = Pos { x: seg.slots[si].advance.x, y: 0.0 }
+                        } else {
+                            seg.slots[si].attach = Pos { x: seg.slots[other.to_u64()].advance.x, y: 0.0 }
+                        }
+                    }
+                }
+            }
+        }
+        SLAT_ATT_X => seg.slots[si].attach.x = value.to_f32()
+        SLAT_ATT_Y => seg.slots[si].attach.y = value.to_f32()
+        SLAT_ATT_WITH_X => seg.slots[si].with.x = value.to_f32()
+        SLAT_ATT_WITH_Y => seg.slots[si].with.y = value.to_f32()
+        SLAT_ATT_LEVEL => seg.slots[si].att_level = value.to_u8()
+        SLAT_BREAK => {
+            let orig = seg.slots[si].original.to_u64()
+            if orig < seg.chars.len() { seg.chars[orig].break_weight = value }
+        }
+        SLAT_INSERT => {
+            if value == 0 { seg.slots[si].flags |= SLOT_INSERTED } else { seg.slots[si].flags &= ~SLOT_INSERTED }
+        }
+        SLAT_SHIFT_X => seg.slots[si].shift.x = value.to_f32()
+        SLAT_SHIFT_Y => seg.slots[si].shift.y = value.to_f32()
+        SLAT_J_WIDTH => seg.slots[si].just = value.to_f32()
+        SLAT_SEG_SPLIT => {
+            let orig = seg.slots[si].original.to_u64()
+            if orig < seg.chars.len() { seg.chars[orig].flags |= value.to_u8() & 3 }
+        }
+        SLAT_USER_DEFN => {
+            if sub.to_u64() < seg.num_user { seg.user_attrs[si * seg.num_user + sub.to_u64()] = value }
+        }
+        _ if ind >= SLAT_COL_FLAGS && ind <= SLAT_SEQ_VALIGN_WT => {
+            let cidx = seg.slots[si].index.to_u64()
+            if !seg.has_collisions || cidx >= seg.collisions.len() { return }
+            let c = seg.collisions[cidx]
+            match ind {
+                SLAT_COL_FLAGS => { c.flags = value.to_u16(); seg.collisions[cidx] = c; return }
+                SLAT_COL_LIMIT_BLX => c.limit.bl.x = value.to_f32()
+                SLAT_COL_LIMIT_BLY => c.limit.bl.y = value.to_f32()
+                SLAT_COL_LIMIT_TRX => c.limit.tr.x = value.to_f32()
+                SLAT_COL_LIMIT_TRY => c.limit.tr.y = value.to_f32()
+                SLAT_COL_MARGIN => c.margin = value.to_u16()
+                SLAT_COL_MARGIN_WT => c.margin_wt = value.to_u16()
+                SLAT_COL_EXCL_GLYPH => c.excl_glyph = value.to_u16()
+                SLAT_COL_EXCL_OFF_X => c.excl_offset.x = value.to_f32()
+                SLAT_COL_EXCL_OFF_Y => c.excl_offset.y = value.to_f32()
+                SLAT_SEQ_CLASS => c.seq_class = value.to_u16()
+                SLAT_SEQ_PROX_CLASS => c.seq_prox_class = value.to_u16()
+                SLAT_SEQ_ORDER => c.seq_order = value.to_u16()
+                SLAT_SEQ_ABOVE_XOFF => c.seq_above_xoff = value
+                SLAT_SEQ_ABOVE_WT => c.seq_above_wt = value.to_u16()
+                SLAT_SEQ_BELOW_XLIM => c.seq_below_xlim = value
+                SLAT_SEQ_BELOW_WT => c.seq_below_wt = value.to_u16()
+                SLAT_SEQ_VALIGN_HT => c.seq_valign_ht = value.to_u16()
+                SLAT_SEQ_VALIGN_WT => c.seq_valign_wt = value.to_u16()
+                _ => return
+            }
+            c.flags &= ~COLL_KNOWN
+            seg.collisions[cidx] = c
+        }
+        _ => {}
+    }
+}
+
+/// Sliding window of slot indices matched by the pass FSM (`slots[0]` = slot before window).
+struct SlotMap {
+    slots: [u32; 66] = [NONE; 66]
+    size: u64 = 0
+    context: u64 = 0
+    highwater: u32 = NONE
+    highpassed: bool = false
+    max_size: i64 = 0
+    dir: u8 = 0
+}
+
+fn SlotMap.reset(mut sm: SlotMap, seg: Segment, slot: u32, ctxt: u64) {
+    sm.size = 0
+    sm.context = ctxt
+    sm.slots[0] = if slot != NONE { seg.slots[slot.to_u64()].prev } else { NONE }
+}
+
+fn SlotMap.push(mut sm: SlotMap, slot: u32) {
+    sm.size += 1
+    sm.slots[sm.size] = slot
+}
+
+fn SlotMap.collect_garbage(sm: SlotMap, mut seg: Segment, mut a_slot: u32) {
+    if sm.size == 0 { return }
+    for i in 1..sm.size {
+        let id = sm.slots[i]
+        if id != NONE && (seg.slots[id.to_u64()].is_deleted() || seg.slots[id.to_u64()].is_copied()) {
+            if id == a_slot {
+                let s = seg.slots[id.to_u64()]
+                a_slot = if s.prev != NONE { s.prev } else { s.next }
+            }
+            seg.free_slot(id)
+        }
+    }
+}
+
+/// Accumulated rule matches for the current FSM scan (sorted & deduplicated).
+struct FsmRules {
+    buf: Vec<u16> = []
+    scratch: Vec<u16> = []
+}
+
+fn FsmRules.accumulate(mut r: FsmRules, pass: Pass, st: FsmState) {
+    if st.len == 0 { return }
+    r.scratch.clear()
+    let (li, ri) = (0u64, st.start.to_u64())
+    let (le, re) = (r.buf.len(), st.start.to_u64() + st.len.to_u64())
+    while li < le && ri < re && r.scratch.len() < MAX_FSM_RULES {
+        let lv = r.buf[li]
+        let rv = pass.rule_map[ri]
+        if lv == rv {
+            r.scratch.push(lv); li += 1; ri += 1
+        } else if rule_before(pass.rules, lv, rv) {
+            r.scratch.push(lv); li += 1
+        } else {
+            r.scratch.push(rv); ri += 1
+        }
+    }
+    while li < le && r.scratch.len() < MAX_FSM_RULES { r.scratch.push(r.buf[li]); li += 1 }
+    while ri < re && r.scratch.len() < MAX_FSM_RULES { r.scratch.push(pass.rule_map[ri]); ri += 1 }
+    let tmp = std.mem.take(mut r.buf)
+    r.buf = std.mem.replace(mut r.scratch, move tmp)
+}
+
+@derive(Copy, Eq) enum VmStatus { Finished, Failed }
+
+struct Machine {
+    stack: Vec<i32>
+    status: VmStatus = .Finished
+}
+
+fn Machine.new() -> Machine { Machine { stack: Vec.filled(STACK_MAX, 0i32) } }
+
+@overflow(wrap) fn Machine.run(mut vm: Machine, code: Code, mut seg: Segment, gc: GlyphCache, sill: SillMap, silf: Silf, mut smap: SlotMap, mut map_pos: i32) -> i32 {
+    if smap.size <= code.max_ref.to_u64() + smap.context
+        || smap.slots[1 + code.max_ref.to_u64() + smap.context] == NONE
+    {
+        vm.status = .Failed
+        return 1
+    }
+    let sp: u64 = 0
+    let pc: u64 = 0
+    let is_id = smap.slots[map_pos.to_u64()]
+    let map_base = (1 + smap.context).to_i32()
+    let positioned = false
+    let dir_rtl = smap.dir & 1 != 0
+
+    let n_inst = code.instrs.len()
+    while pc < n_inst {
+        let inst = code.instrs[pc]
+        pc += 1
+        match inst {
+            .Nop => {}
+            .PushInt(v) => {
+                if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                vm.stack[sp] = v; sp += 1
+            }
+            .Add => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = vm.stack[sp - 1] + vm.stack[sp] }
+            .Sub => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = vm.stack[sp - 1] - vm.stack[sp] }
+            .Mul => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = vm.stack[sp - 1] * vm.stack[sp] }
+            .Div => {
+                if sp < 2 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let b = vm.stack[sp]
+                let a = vm.stack[sp - 1]
+                if b == 0 || a == -2147483648 && b == -1 { is_id = seg.last; vm.status = .Failed; return 1 }
+                vm.stack[sp - 1] = a / b
+            }
+            .Min => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; if vm.stack[sp] < vm.stack[sp - 1] { vm.stack[sp - 1] = vm.stack[sp] } }
+            .Max => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; if vm.stack[sp] > vm.stack[sp - 1] { vm.stack[sp - 1] = vm.stack[sp] } }
+            .Neg => { if sp < 1 { vm.status = .Failed; return 0 }; vm.stack[sp - 1] = 0 - vm.stack[sp - 1] }
+            .Trunc8 => { if sp < 1 { vm.status = .Failed; return 0 }; vm.stack[sp - 1] = vm.stack[sp - 1] & 0xFF }
+            .Trunc16 => { if sp < 1 { vm.status = .Failed; return 0 }; vm.stack[sp - 1] = vm.stack[sp - 1] & 0xFFFF }
+            .Cond => {
+                if sp < 3 { vm.status = .Failed; return 0 }
+                let f = vm.stack[sp - 1]; let t = vm.stack[sp - 2]; let c = vm.stack[sp - 3]
+                sp -= 2
+                vm.stack[sp - 1] = if c != 0 { t } else { f }
+            }
+            .And => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] != 0 && vm.stack[sp] != 0 { 1 } else { 0 } }
+            .Or => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] != 0 || vm.stack[sp] != 0 { 1 } else { 0 } }
+            .Not => { if sp < 1 { vm.status = .Failed; return 0 }; vm.stack[sp - 1] = if vm.stack[sp - 1] == 0 { 1 } else { 0 } }
+            .Equal => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] == vm.stack[sp] { 1 } else { 0 } }
+            .NotEq => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] != vm.stack[sp] { 1 } else { 0 } }
+            .Less => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] < vm.stack[sp] { 1 } else { 0 } }
+            .Gtr => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] > vm.stack[sp] { 1 } else { 0 } }
+            .LessEq => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] <= vm.stack[sp] { 1 } else { 0 } }
+            .GtrEq => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = if vm.stack[sp - 1] >= vm.stack[sp] { 1 } else { 0 } }
+            .BitOr => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = vm.stack[sp - 1] | vm.stack[sp] }
+            .BitAnd => { if sp < 2 { vm.status = .Failed; return 0 }; sp -= 1; vm.stack[sp - 1] = vm.stack[sp - 1] & vm.stack[sp] }
+            .BitNot => { if sp < 1 { vm.status = .Failed; return 0 }; vm.stack[sp - 1] = ~vm.stack[sp - 1] }
+            .BitSet(mask, val) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                vm.stack[sp - 1] = (vm.stack[sp - 1].to_u32() & ~mask.to_u32() | val.to_u32()).to_i32()
+            }
+            .Next => {
+                if map_pos - 1 >= smap.size.to_i32() { is_id = seg.last; vm.status = .Failed; return 1 }
+                if is_id != NONE {
+                    if is_id == smap.highwater { smap.highpassed = true }
+                    is_id = seg.slots[is_id.to_u64()].next
+                }
+                map_pos += 1
+            }
+            .PutGlyph(cls) => {
+                if is_id != NONE { seg.set_glyph(gc, silf, is_id, silf.get_class_glyph(cls, 0)) }
+            }
+            .PutSubs(sr, ic, oc) => {
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 && is_id != NONE {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        let ci = silf.find_class_index(ic, seg.slots[sl.to_u64()].gid)
+                        seg.set_glyph(gc, silf, is_id, silf.get_class_glyph(oc, ci))
+                    }
+                }
+            }
+            .PutCopy(sr) => {
+                if is_id != NONE && !seg.slots[is_id.to_u64()].is_deleted() {
+                    let idx = map_pos + sr.to_i32()
+                    let ref_id = if idx >= 0 && idx < 66 { smap.slots[idx.to_u64()] } else { NONE }
+                    if ref_id != NONE && ref_id != is_id {
+                        let cur = seg.slots[is_id.to_u64()]
+                        if cur.parent != NONE || cur.child != NONE { is_id = seg.last; vm.status = .Failed; return 1 }
+                        let prev = cur.prev
+                        let next = cur.next
+                        let copied = seg.slots[ref_id.to_u64()]
+                        copied.child = NONE
+                        copied.sibling = NONE
+                        copied.prev = prev
+                        copied.next = next
+                        seg.slots[is_id.to_u64()] = copied
+                        let dst_b = is_id.to_u64() * seg.num_user
+                        let src_b = ref_id.to_u64() * seg.num_user
+                        for k in 0..seg.num_user { seg.user_attrs[dst_b + k] = seg.user_attrs[src_b + k] }
+                        if copied.parent != NONE { let _ = seg.add_child(copied.parent, is_id) }
+                    }
+                    seg.slots[is_id.to_u64()].flags &= ~(SLOT_COPIED | SLOT_DELETED)
+                }
+            }
+            .Insert => {
+                smap.max_size -= 1
+                if smap.max_size <= 0 { is_id = seg.last; vm.status = .Failed; return 1 }
+                let ns = seg.new_slot()
+                if ns == NONE { is_id = seg.last; vm.status = .Failed; return 1 }
+                let iss = is_id
+                while iss != NONE && seg.slots[iss.to_u64()].is_deleted() { iss = seg.slots[iss.to_u64()].next }
+                if iss == NONE {
+                    if seg.last != NONE {
+                        seg.slots[seg.last.to_u64()].next = ns
+                        seg.slots[ns.to_u64()].prev = seg.last
+                        seg.slots[ns.to_u64()].before = seg.slots[seg.last.to_u64()].before
+                        seg.last = ns
+                    } else {
+                        seg.first = ns
+                        seg.last = ns
+                    }
+                } else if seg.slots[iss.to_u64()].prev != NONE {
+                    let ip = seg.slots[iss.to_u64()].prev
+                    seg.slots[ip.to_u64()].next = ns
+                    seg.slots[ns.to_u64()].prev = ip
+                    seg.slots[ns.to_u64()].before = seg.slots[ip.to_u64()].after
+                } else {
+                    seg.slots[ns.to_u64()].prev = NONE
+                    seg.slots[ns.to_u64()].before = seg.slots[iss.to_u64()].before
+                    seg.first = ns
+                }
+                seg.slots[ns.to_u64()].next = iss
+                if iss != NONE {
+                    seg.slots[iss.to_u64()].prev = ns
+                    seg.slots[ns.to_u64()].original = seg.slots[iss.to_u64()].original
+                    seg.slots[ns.to_u64()].after = seg.slots[iss.to_u64()].before
+                } else if seg.slots[ns.to_u64()].prev != NONE {
+                    let np = seg.slots[ns.to_u64()].prev
+                    seg.slots[ns.to_u64()].original = seg.slots[np.to_u64()].original
+                    seg.slots[ns.to_u64()].after = seg.slots[np.to_u64()].after
+                } else {
+                    seg.slots[ns.to_u64()].original = seg.default_original
+                }
+                if is_id == smap.highwater { smap.highpassed = false }
+                is_id = ns
+                seg.num_glyphs += 1
+                if map_pos != 0 { map_pos -= 1 }
+            }
+            .Delete => {
+                if is_id == NONE || seg.slots[is_id.to_u64()].is_deleted() { is_id = seg.last; vm.status = .Failed; return 1 }
+                seg.slots[is_id.to_u64()].flags |= SLOT_DELETED
+                let prev = seg.slots[is_id.to_u64()].prev
+                let next = seg.slots[is_id.to_u64()].next
+                if prev != NONE { seg.slots[prev.to_u64()].next = next } else { seg.first = next }
+                if next != NONE { seg.slots[next.to_u64()].prev = prev } else { seg.last = prev }
+                if is_id == smap.highwater { smap.highwater = next; smap.highpassed = false }
+                if prev != NONE { is_id = prev }
+                seg.num_glyphs -= 1
+            }
+            .Assoc(start, num) => {
+                let (mn, mx) = (-1i32, -1i32)
+                for k in 0..num.to_u64() {
+                    let sr = code.assoc_args[start.to_u64() + k].to_i32()
+                    let idx = map_pos + sr
+                    if idx >= 0 && idx < 66 {
+                        let ts = smap.slots[idx.to_u64()]
+                        if ts != NONE {
+                            let tb = seg.slots[ts.to_u64()].before
+                            let ta = seg.slots[ts.to_u64()].after
+                            if mn == -1 || tb < mn { mn = tb }
+                            if ta > mx { mx = ta }
+                        }
+                    }
+                }
+                if mn > -1 && is_id != NONE {
+                    seg.slots[is_id.to_u64()].before = mn
+                    seg.slots[is_id.to_u64()].after = mx
+                }
+            }
+            .CntxtItem(is_arg, skip) => {
+                if map_base + is_arg.to_i32() != map_pos {
+                    pc += skip.to_u64()
+                    if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                    vm.stack[sp] = 1; sp += 1
+                }
+            }
+            .AttrSet(slat) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                if is_id != NONE { seg.set_attr(gc, silf, is_id, slat, 0, vm.stack[sp].to_i16(), smap) }
+            }
+            .AttrAdd(slat) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let val = vm.stack[sp]
+                if (slat == SLAT_POS_X || slat == SLAT_POS_Y) && !positioned {
+                    let _ = seg.position_slots(gc, silf, smap.slots[1], smap.slots[smap.size], seg.currdir(), true)
+                    positioned = true
+                }
+                if is_id != NONE {
+                    let cur = seg.get_attr(gc, silf, is_id, slat, 0)
+                    seg.set_attr(gc, silf, is_id, slat, 0, (cur + val).to_i16(), smap)
+                }
+            }
+            .AttrSub(slat) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let val = vm.stack[sp]
+                if (slat == SLAT_POS_X || slat == SLAT_POS_Y) && !positioned {
+                    let _ = seg.position_slots(gc, silf, smap.slots[1], smap.slots[smap.size], seg.currdir(), true)
+                    positioned = true
+                }
+                if is_id != NONE {
+                    let cur = seg.get_attr(gc, silf, is_id, slat, 0)
+                    seg.set_attr(gc, silf, is_id, slat, 0, (cur - val).to_i16(), smap)
+                }
+            }
+            .AttrSetSlot(slat) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let off = if slat == SLAT_ATT_TO { map_pos - 1 } else { 0 }
+                let val = vm.stack[sp] + off
+                if is_id != NONE { seg.set_attr(gc, silf, is_id, slat, off.to_u8(), val.to_i16(), smap) }
+            }
+            .IAttrSetSlot(slat, sub) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let off = if slat == SLAT_ATT_TO { map_pos - 1 } else { 0 }
+                let val = vm.stack[sp] + off
+                if is_id != NONE { seg.set_attr(gc, silf, is_id, slat, sub, val.to_i16(), smap) }
+            }
+            .IAttrSet(slat, sub) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                if is_id != NONE { seg.set_attr(gc, silf, is_id, slat, sub, vm.stack[sp].to_i16(), smap) }
+            }
+            .IAttrAdd(slat, sub) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let val = vm.stack[sp]
+                if (slat == SLAT_POS_X || slat == SLAT_POS_Y) && !positioned {
+                    let _ = seg.position_slots(gc, silf, smap.slots[1], smap.slots[smap.size], seg.currdir(), true)
+                    positioned = true
+                }
+                if is_id != NONE {
+                    let cur = seg.get_attr(gc, silf, is_id, slat, sub)
+                    seg.set_attr(gc, silf, is_id, slat, sub, (cur + val).to_i16(), smap)
+                }
+            }
+            .IAttrSub(slat, sub) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let val = vm.stack[sp]
+                if (slat == SLAT_POS_X || slat == SLAT_POS_Y) && !positioned {
+                    let _ = seg.position_slots(gc, silf, smap.slots[1], smap.slots[smap.size], seg.currdir(), true)
+                    positioned = true
+                }
+                if is_id != NONE {
+                    let cur = seg.get_attr(gc, silf, is_id, slat, sub)
+                    seg.set_attr(gc, silf, is_id, slat, sub, (cur - val).to_i16(), smap)
+                }
+            }
+            .PushSlotAttr(slat, sr) => {
+                if (slat == SLAT_POS_X || slat == SLAT_POS_Y) && !positioned {
+                    let _ = seg.position_slots(gc, silf, smap.slots[1], smap.slots[smap.size], seg.currdir(), true)
+                    positioned = true
+                }
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                        vm.stack[sp] = seg.get_attr(gc, silf, sl, slat, 0); sp += 1
+                    }
+                }
+            }
+            .PushISlotAttr(slat, sr, sub) => {
+                if (slat == SLAT_POS_X || slat == SLAT_POS_Y) && !positioned {
+                    let _ = seg.position_slots(gc, silf, smap.slots[1], smap.slots[smap.size], seg.currdir(), true)
+                    positioned = true
+                }
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                        vm.stack[sp] = seg.get_attr(gc, silf, sl, slat, sub); sp += 1
+                    }
+                }
+            }
+            .PushGlyphAttr(ga, sr) => {
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                        vm.stack[sp] = gc.attr(seg.slots[sl.to_u64()].gid, ga).to_i16().to_i32(); sp += 1
+                    }
+                }
+            }
+            .PushAttToGlyphAttr(ga, sr) => {
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        let att = seg.slots[sl.to_u64()].parent
+                        if att != NONE { sl = att }
+                        if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                        vm.stack[sp] = gc.attr(seg.slots[sl.to_u64()].gid, ga).to_i16().to_i32(); sp += 1
+                    }
+                }
+            }
+            .PushGlyphMetric(gm, sr, lvl) => {
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                        vm.stack[sp] = seg.get_glyph_metric(gc, sl, gm, lvl, dir_rtl); sp += 1
+                    }
+                }
+            }
+            .PushAttToGlyphMetric(gm, sr, lvl) => {
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        let att = seg.slots[sl.to_u64()].parent
+                        if att != NONE { sl = att }
+                        if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                        vm.stack[sp] = seg.get_glyph_metric(gc, sl, gm, lvl, dir_rtl); sp += 1
+                    }
+                }
+            }
+            .PushFeat(fi, sr) => {
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        let orig = seg.slots[sl.to_u64()].original.to_u64()
+                        let fid = if orig < seg.chars.len() { seg.chars[orig].feature_id.to_u64() } else { 0 }
+                        let v = if fid < seg.feats.len() && fi.to_u64() < seg.feats[fid].len() { seg.feats[fid][fi.to_u64()].to_i32() } else { 0 }
+                        if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                        vm.stack[sp] = v; sp += 1
+                    }
+                }
+            }
+            .SetFeat(fi, sr) => {
+                if sp < 1 { vm.status = .Failed; return 0 }
+                sp -= 1
+                let val = vm.stack[sp].to_u32()
+                let idx = map_pos + sr.to_i32()
+                if idx >= 0 && idx < 66 {
+                    let sl = smap.slots[idx.to_u64()]
+                    if sl != NONE {
+                        let orig = seg.slots[sl.to_u64()].original.to_u64()
+                        let fid = if orig < seg.chars.len() { seg.chars[orig].feature_id.to_u64() } else { 0 }
+                        if fid < seg.feats.len() && fi.to_u64() < sill.feats.len() {
+                            let mx = sill.feats[fi.to_u64()].max_val
+                            seg.feats[fid][fi.to_u64()] = if val > mx { mx } else { val }
+                        }
+                    }
+                }
+            }
+            .PushProcState => {
+                if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                vm.stack[sp] = 1; sp += 1
+            }
+            .PushVersion => {
+                if sp >= STACK_MAX { vm.status = .Failed; return 0 }
+                vm.stack[sp] = 0x00030000; sp += 1
+            }
+            .TempCopy => {
+                if is_id == NONE { is_id = seg.last; vm.status = .Failed; return 1 }
+                let ns = seg.new_slot()
+                if ns == NONE { is_id = seg.last; vm.status = .Failed; return 1 }
+                let cp = seg.slots[is_id.to_u64()]
+                cp.flags |= SLOT_COPIED
+                seg.slots[ns.to_u64()] = cp
+                let dst_b = ns.to_u64() * seg.num_user
+                let src_b = is_id.to_u64() * seg.num_user
+                for k in 0..seg.num_user { seg.user_attrs[dst_b + k] = seg.user_attrs[src_b + k] }
+                smap.slots[map_pos.to_u64()] = ns
+            }
+            .PopRet => {
+                if sp != 1 { vm.status = .Failed; return 0 }
+                let ret = vm.stack[0]
+                smap.slots[map_pos.to_u64()] = is_id
+                return ret
+            }
+            .RetZero => {
+                if sp != 0 { vm.status = .Failed; return 0 }
+                smap.slots[map_pos.to_u64()] = is_id
+                return 0
+            }
+            .RetTrue => {
+                if sp != 0 { vm.status = .Failed; return 0 }
+                smap.slots[map_pos.to_u64()] = is_id
+                return 1
+            }
+        }
+    }
+    if sp != 0 { vm.status = .Failed }
+    smap.slots[map_pos.to_u64()] = is_id
+    0
+}
+
+fn Pass.test_pass_constraint(pass: Pass, mut vm: Machine, mut seg: Segment, gc: GlyphCache, sill: SillMap, silf: Silf, mut smap: SlotMap) -> bool {
+    if pass.pass_constraint.is_empty() { return true }
+    smap.reset(seg, seg.first, 0)
+    smap.push(seg.first)
+    let pos: i32 = 1
+    let ret = vm.run(pass.pass_constraint, mut seg, gc, sill, silf, mut smap, mut pos)
+    ret != 0 && vm.status == .Finished
+}
+
+fn Pass.run_fsm(pass: Pass, seg: Segment, mut smap: SlotMap, mut rules: FsmRules, slot_in: u32) -> bool {
+    rules.buf.clear()
+    let slot = slot_in
+    let ctxt: u64 = 0
+    while ctxt < pass.max_pre_ctxt.to_u64() && seg.slots[slot.to_u64()].prev != NONE {
+        ctxt += 1
+        slot = seg.slots[slot.to_u64()].prev
+    }
+    smap.reset(seg, slot, ctxt)
+    if smap.context < pass.min_pre_ctxt.to_u64() { return false }
+    let state = pass.start_states[pass.max_pre_ctxt.to_u64() - smap.context]
+    let free_slots = MAX_SLOT_MAP
+    loop {
+        smap.push(slot)
+        let gid = seg.slots[slot.to_u64()].gid.to_u64()
+        if gid >= pass.cols.len() || pass.cols[gid] == 0xFFFF { return free_slots != 0 }
+        free_slots -= 1
+        if free_slots == 0 || state >= pass.num_transition { return free_slots != 0 }
+        state = pass.transitions[state.to_u64() * pass.num_columns.to_u64() + pass.cols[gid].to_u64()]
+        if state >= pass.success_start {
+            rules.accumulate(pass, pass.states[state.to_u64()])
+        }
+        slot = seg.slots[slot.to_u64()].next
+        if state == 0 || slot == NONE { break }
+    }
+    smap.push(slot)
+    true
+}
+
+fn Pass.test_constraint(pass: Pass, r: Rule, mut vm: Machine, mut seg: Segment, gc: GlyphCache, sill: SillMap, silf: Silf, mut smap: SlotMap) -> bool {
+    let curr = smap.context
+    if curr < r.pre_context.to_u64() || r.sort.to_u64() + curr - r.pre_context.to_u64() > smap.size { return false }
+    let start_pos = (1 + curr - r.pre_context.to_u64()).to_i32()
+    if smap.slots[(start_pos + r.sort.to_i32() - 1).to_u64()] == NONE { return false }
+    if r.constraint.is_empty() { return true }
+    for n in 0..r.sort.to_u64() {
+        let pos = start_pos + n.to_i32()
+        if smap.slots[pos.to_u64()] == NONE { continue }
+        let ret = vm.run(r.constraint, mut seg, gc, sill, silf, mut smap, mut pos)
+        if ret == 0 || vm.status != .Finished { return false }
+    }
+    true
+}
+
+fn Pass.adjust_slot(delta_in: i32, mut slot_out: u32, seg: Segment, mut smap: SlotMap) {
+    let delta = delta_in
+    if slot_out == NONE {
+        if smap.highpassed || slot_out == smap.highwater {
+            slot_out = seg.last
+            delta += 1
+            if smap.highwater == NONE || smap.highwater == slot_out { smap.highpassed = false }
+        } else {
+            slot_out = seg.first
+            delta -= 1
+        }
+    }
+    if delta < 0 {
+        while delta < 0 && slot_out != NONE {
+            delta += 1
+            slot_out = seg.slots[slot_out.to_u64()].prev
+            if smap.highpassed && smap.highwater == slot_out { smap.highpassed = false }
+        }
+    } else if delta > 0 {
+        while delta > 0 && slot_out != NONE {
+            delta -= 1
+            if slot_out == smap.highwater { smap.highpassed = true }
+            slot_out = seg.slots[slot_out.to_u64()].next
+        }
+    }
+}
+
+fn Pass.find_and_do_rule(pass: Pass, mut slot: u32, mut vm: Machine, mut seg: Segment, gc: GlyphCache, sill: SillMap, silf: Silf, mut smap: SlotMap, mut rules: FsmRules) {
+    if pass.run_fsm(seg, mut smap, mut rules, slot) {
+        let found: Option<u64> = .None
+        for i in 0..rules.buf.len() {
+            let ri = rules.buf[i].to_u64()
+            if pass.test_constraint(pass.rules[ri], mut vm, mut seg, gc, sill, silf, mut smap) {
+                found = .Some(ri)
+                break
+            }
+            if vm.status != .Finished { return }
+        }
+        if found is .Some(ri) {
+            let act: view Code = pass.rules[ri].action
+            let adv: i32 = 0
+            if !act.is_empty() {
+                let pos = (1 + smap.context).to_i32()
+                smap.highpassed = false
+                adv = vm.run(act, mut seg, gc, sill, silf, mut smap, mut pos)
+                if vm.status != .Finished {
+                    slot = NONE
+                    smap.highwater = NONE
+                    return
+                }
+                slot = smap.slots[pos.to_u64()]
+            }
+            if act.deletes { smap.collect_garbage(mut seg, mut slot) }
+            Pass.adjust_slot(adv, mut slot, seg, mut smap)
+            return
+        }
+    }
+    slot = seg.slots[slot.to_u64()].next
+}
+
+fn Pass.run(pass: Pass, mut vm: Machine, mut seg: Segment, gc: GlyphCache, sill: SillMap, silf: Silf, mut smap: SlotMap, mut rules: FsmRules, reverse: bool) -> bool {
+    let s = seg.first
+    if s == NONE || !pass.test_pass_constraint(mut vm, mut seg, gc, sill, silf, mut smap) { return true }
+    if reverse {
+        seg.reverse_slots(gc, silf)
+        s = seg.first
+    }
+    if pass.rules.len() > 0 {
+        smap.highwater = seg.slots[s.to_u64()].next
+        smap.highpassed = false
+        let lc = pass.max_loop.to_i32()
+        while s != NONE {
+            pass.find_and_do_rule(mut s, mut vm, mut seg, gc, sill, silf, mut smap, mut rules)
+            if vm.status != .Finished { return false }
+            if s != NONE {
+                let hit = s == smap.highwater || smap.highpassed
+                if !hit { lc -= 1 }
+                if hit || lc == 0 {
+                    if !hit && lc == 0 { s = smap.highwater }
+                    lc = pass.max_loop.to_i32()
+                    if s != NONE {
+                        smap.highwater = seg.slots[s.to_u64()].next
+                        smap.highpassed = false
+                    }
+                }
+            }
+        }
+    }
+    let collisions = pass.num_coll_runs > 0 || pass.kern_colls > 0
+    if !collisions || !seg.has_collision_info() { return true }
+    if pass.num_coll_runs > 0 {
+        if seg.flags & SEG_INITCOLLISIONS == 0 {
+            let _ = seg.position_slots(gc, silf, NONE, NONE, smap.dir & 1 != 0, true)
+        }
+        if !pass.collision_shift(mut seg, gc, silf, smap.dir) { return false }
+    }
+    if pass.kern_colls > 0 {
+        if !pass.collision_kern(mut seg, gc, smap.dir) { return false }
+    }
+    pass.collision_finish(mut seg)
+}
+
+fn Silf.run_passes(silf: Silf, mut seg: Segment, gc: GlyphCache, sill: SillMap, first_pass: u64, last_pass_in: u64, do_bidi: bool) -> bool {
+    let max_size = seg.slot_count() * MAX_SEG_GROWTH_FACTOR
+    let smap = SlotMap { dir: silf.dir, max_size: max_size.to_i64() }
+    let rules = FsmRules {}
+    let vm = Machine.new()
+    let lbidi = silf.b_pass.to_u64()
+    let last_pass = last_pass_in
+    if last_pass == 0 {
+        if first_pass == 0 && lbidi == 0xFF { return true }
+        last_pass = silf.passes.len()
+    }
+    if (first_pass < lbidi || do_bidi && first_pass == lbidi) && (last_pass >= lbidi || do_bidi && last_pass + 1 == lbidi) {
+        last_pass += 1
+    } else {
+        lbidi = 0xFF
+    }
+    let i = first_pass
+    while i < last_pass {
+        if i == lbidi {
+            if seg.currdir() != (silf.dir & 1 != 0) { seg.reverse_slots(gc, silf) }
+            if silf.a_mirror != 0 && (seg.dir & 3) == 3 { seg.do_mirror(gc, silf, silf.a_mirror) }
+            lbidi = last_pass
+            last_pass -= 1
+            continue
+        }
+        let pass: view Pass = silf.passes[i]
+        let pass_rtl = (silf.dir & 1 != 0) != pass.reverse_dir
+        let reverse = lbidi == 0xFF && seg.currdir() != pass_rtl
+        if i >= 8 || seg.pass_bits.to_u32() & (1u32 << i.to_u32()) == 0 || pass.num_coll_runs > 0 || pass.kern_colls > 0 {
+            if !pass.run(mut vm, mut seg, gc, sill, silf, mut smap, mut rules, reverse) { return false }
+        }
+        if vm.status != .Finished || seg.slot_count() > max_size { return false }
+        i += 1
+    }
+    true
+}

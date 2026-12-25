@@ -1,0 +1,322 @@
+/// Public Graphite face API: loading, feature/setting queries, and HarfBuzz-compatible shaping.
+namespace graphite
+
+/// A loaded Graphite font face, independent of TeX engine types.
+pub struct Face {
+    glyphs: GlyphCache
+    sill: SillMap
+    silfs: Vec<Silf>
+    names: NameTable
+    pub upem: u16
+    pub num_glyphs: u32
+}
+
+/// Loads and validates a Graphite face from raw SFNT tables.
+pub fn Face.load(tables: RawTables) -> Face fails { Error } {
+    if tables.silf.len() < 4 { fail .MissingTable }
+    let glyphs = GlyphCache.load(tables)?
+    let sill = SillMap.load(tables.feat, tables.sill)?
+    let silfs = read_silf_table(tables.silf, glyphs, sill.feats.len().to_u16())?
+    let names = NameTable.load(tables.name)
+    let upem = glyphs.upem
+    let num_glyphs = glyphs.num_glyphs()
+    Face { glyphs: move glyphs, sill: move sill, silfs: move silfs, names: move names, upem, num_glyphs }
+}
+
+/// Number of visible (non-hidden) Graphite features.
+pub fn Face.feature_count(f: Face) -> u32 { f.sill.visible.len().to_u32() }
+
+/// Feature ID of the `index`-th visible feature, or 0 if out of range.
+pub fn Face.feature_id(f: Face, index: u32) -> u32 {
+    let i = index.to_u64()
+    if i < f.sill.visible.len() { f.sill.feats[f.sill.visible[i].to_u64()].id } else { 0 }
+}
+
+/// Number of defined settings for feature `id`, or 0 if unknown.
+pub fn Face.setting_count(f: Face, id: u32) -> u32 {
+    if f.sill.find_index(id) is .Some(i) { f.sill.feats[i].settings.len().to_u32() } else { 0 }
+}
+
+/// Setting value of the `index`-th setting of feature `id`, or 0 if out of range.
+pub fn Face.setting_value(f: Face, id: u32, index: u32) -> i32 {
+    if f.sill.find_index(id) is .Some(i) {
+        let s: view Vec<FeatureSetting> = f.sill.feats[i].settings
+        if index.to_u64() < s.len() { return s[index.to_u64()].value.to_i32() }
+    }
+    0
+}
+
+/// Default setting value of feature `id` for `lang_tag` (0 for default language).
+pub fn Face.default_setting(f: Face, id: u32, lang_tag: u32) -> u32 {
+    if f.sill.find_index(id) is .Some(i) {
+        let vals = f.sill.values_for_lang(lang_tag)
+        if i < vals.len() { return vals[i] }
+    }
+    0
+}
+
+/// UTF-8 UI label for feature `id` (lang `0x409` default), or `.None`.
+pub fn Face.feature_label(f: Face, id: u32, lang_id: u16 = 0x409) -> Option<str> {
+    let i = f.sill.find_index(id) ?? { return .None }
+    f.names.get_utf8(f.sill.feats[i].name_id, lang_id)
+}
+
+/// UTF-8 UI label for setting value `setting` of feature `id`, or `.None`.
+pub fn Face.setting_label(f: Face, id: u32, setting: i32, lang_id: u16 = 0x409) -> Option<str> {
+    let i = f.sill.find_index(id) ?? { return .None }
+    for st in f.sill.feats[i].settings {
+        if st.value.to_i32() == setting { return f.names.get_utf8(st.label_id, lang_id) }
+    }
+    .None
+}
+
+/// Finds a visible feature whose UI label starts with `name` (matching XeTeX `strncmp` semantics).
+pub fn Face.find_feature_named(f: Face, name: [u8]) -> Option<u32> {
+    for vi in f.sill.visible {
+        let feat: view FeatureRef = f.sill.feats[vi.to_u64()]
+        if f.names.get_utf8(feat.name_id, 0x409) is .Some(lbl) {
+            let lb: [u8] = lbl
+            if name.len <= lb.len && std.bytes.eq(lb[..name.len], name) { return .Some(feat.id) }
+        }
+    }
+    .None
+}
+
+/// Finds a setting of feature `id` whose UI label starts with `name` (matching XeTeX `strncmp` semantics).
+pub fn Face.find_setting_named(f: Face, id: u32, name: [u8]) -> Option<i32> {
+    let i = f.sill.find_index(id) ?? { return .None }
+    for st in f.sill.feats[i].settings {
+        if f.names.get_utf8(st.label_id, 0x409) is .Some(lbl) {
+            let lb: [u8] = lbl
+            if name.len <= lb.len && std.bytes.eq(lb[..name.len], name) { return .Some(st.value.to_i32()) }
+        }
+    }
+    .None
+}
+
+/// Runs Graphite passes on a segment and returns it (exposing slot break weights and positions).
+fn Face.run_segment(f: Face, chars: [u32], gids: [u32], rtl: bool, lang_tag: u32, features: [FeatureSpec]) -> Option<Segment> {
+    if f.silfs.len() == 0 { return .None }
+    let silf: view Silf = f.silfs[0]
+    let vals = f.sill.values_for_lang(lang_tag)
+    for spec in features { f.sill.apply(mut vals, spec.tag, spec.value) }
+    let seg_dir: i8 = 2 | (if rtl { 1 } else { 0 })
+    let seg = Segment.new(chars.len, silf, seg_dir)
+    seg.feats.push(move vals)
+    for i in 0..chars.len {
+        let gid = if i < gids.len && gids[i] != 0 { gids[i].to_u16() } else { silf.find_pseudo(chars[i]) }
+        seg.append_slot(f.glyphs, silf, i, chars[i], gid, 0, i.to_u32())
+    }
+    if (seg.dir & 3) == 3 && silf.b_pass == 0xFF {
+        seg.do_mirror(f.glyphs, silf, silf.a_mirror)
+    }
+    if !silf.run_passes(mut seg, f.glyphs, f.sill, 0, silf.p_pass.to_u64(), true) { return .None }
+    seg.associate_chars()
+    if silf.flags & 0x20 != 0 {
+        if !seg.init_collisions(f.glyphs, silf) { return .None }
+    }
+    if !silf.run_passes(mut seg, f.glyphs, f.sill, silf.p_pass.to_u64(), silf.passes.len(), false) { return .None }
+    if seg.first != NONE && seg.last != NONE {
+        seg.advance = seg.position_slots(f.glyphs, silf, seg.first, seg.last, silf.dir & 1 != 0, true)
+        if seg.currdir() != (seg.dir & 1 != 0) { seg.reverse_slots(f.glyphs, silf) }
+    }
+    .Some(move seg)
+}
+
+@derive(Copy) struct Cluster {
+    base_char: u32 = 0
+    num_chars: u32 = 0
+    base_glyph: u32 = 0
+    num_glyphs: u32 = 0
+    cluster: u32 = 0
+    advance: i32 = 0
+}
+
+fn reverse_clusters(mut glyphs: Vec<ShapedGlyph>) {
+    let n = glyphs.len()
+    if n <= 1 { return }
+    // Reverse whole array, then reverse each contiguous same-cluster group (matches hb_buffer_reverse_clusters).
+    let (a, b) = (0u64, n - 1)
+    while a < b {
+        let tmp = glyphs[a]; glyphs[a] = glyphs[b]; glyphs[b] = tmp
+        a += 1; b -= 1
+    }
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n && glyphs[j].cluster == glyphs[i].cluster { j += 1 }
+        if j - i > 1 {
+            let (l, r) = (i, j - 1)
+            while l < r {
+                let tmp = glyphs[l]; glyphs[l] = glyphs[r]; glyphs[r] = tmp
+                l += 1; r -= 1
+            }
+        }
+        i = j
+    }
+}
+
+/// Shapes Unicode `chars` (with caller-mapped `gids`, 0 if unmapped) using HarfBuzz's `hb-graphite2` algorithm.
+/// Returns `false` if Graphite shaping fails (caller should fall back to OpenType).
+pub fn Face.shape(
+    f: Face,
+    chars: [u32],
+    gids: [u32],
+    rtl_in: bool,
+    script_rtl: Option<bool>,
+    vertical: bool,
+    lang_tag: u32,
+    features: [FeatureSpec],
+    x_scale: f32,
+    y_scale: f32,
+    mut out: Vec<ShapedGlyph>
+) -> bool {
+    out.clear()
+    if chars.len == 0 { return true }
+    let rtl = rtl_in
+    let run_chars: Vec<u32> = chars.to_vec()
+    let run_gids: Vec<u32> = gids.to_vec()
+    let run_clusters: Vec<u32> = [i.to_u32() for i in 0..chars.len]
+    // Match hb-graphite2.cc: reverse input if horizontal direction opposes script's natural direction.
+    if !vertical {
+        if script_rtl is .Some(srtl) {
+            if rtl != srtl {
+                let (a, b) = (0u64, run_chars.len() - 1)
+                while a < b {
+                    let tc = run_chars[a]; run_chars[a] = run_chars[b]; run_chars[b] = tc
+                    let tg = run_gids[a]; run_gids[a] = run_gids[b]; run_gids[b] = tg
+                    let tk = run_clusters[a]; run_clusters[a] = run_clusters[b]; run_clusters[b] = tk
+                    a += 1; b -= 1
+                }
+                rtl = !rtl
+            }
+        }
+    }
+
+    let .Some(seg) = f.run_segment(run_chars, run_gids, rtl, lang_tag, features) else { return false }
+    let glyph_count = seg.slot_count()
+    if glyph_count == 0 { return true }
+
+    let clusters = Vec.filled(run_chars.len(), Cluster {})
+    let slot_gids: Vec<u32> = []
+    let slot_ids: Vec<u32> = []
+    slot_gids.reserve(glyph_count)
+    slot_ids.reserve(glyph_count)
+
+    let xs = x_scale
+    let ys = y_scale * y_scale / x_scale
+    clusters[0].cluster = run_clusters[0]
+    let curradv: u32 = 0
+    if rtl {
+        let first_x = seg.slots[seg.first.to_u64()].position.x * xs
+        curradv = first_x.to_i32().to_u32()
+        clusters[0].advance = (seg.advance.x * xs - curradv.to_f32()).to_i32()
+    } else {
+        clusters[0].advance = 0
+    }
+
+    let (ci, ic) = (0u64, 0u32)
+    let is_id = seg.first
+    while is_id != NONE {
+        let s = seg.slots[is_id.to_u64()]
+        let before = if s.before < 0 { 0u32 } else { s.before.to_u32() }
+        let after = if s.after < 0 { 0u32 } else { s.after.to_u32() }
+        slot_gids.push(s.glyph().to_u32())
+        slot_ids.push(is_id)
+        while clusters[ci].base_char > before && ci > 0 {
+            clusters[ci - 1].num_chars += clusters[ci].num_chars
+            clusters[ci - 1].num_glyphs += clusters[ci].num_glyphs
+            clusters[ci - 1].advance = clusters[ci - 1].advance.wrapping_add(clusters[ci].advance)
+            ci -= 1
+        }
+        if s.is_insert_before() && clusters[ci].num_chars > 0 && before >= clusters[ci].base_char + clusters[ci].num_chars {
+            let bc = clusters[ci].base_char + clusters[ci].num_chars
+            if bc.to_u64() < run_clusters.len() && ci + 1 < clusters.len() {
+                let c = Cluster {
+                    base_char: bc
+                    cluster: run_clusters[bc.to_u64()]
+                    num_chars: before - bc
+                    base_glyph: ic
+                    num_glyphs: 0
+                    advance: 0
+                }
+                if rtl {
+                    c.advance = (curradv.to_f32() - s.position.x * xs).to_i32()
+                    curradv = curradv.wrapping_sub(c.advance.to_u32())
+                } else {
+                    let ox = s.position.x * xs
+                    clusters[ci].advance = (clusters[ci].advance.to_f32() + (ox - curradv.to_f32())).to_i32()
+                    curradv = ox.to_i32().to_u32()
+                }
+                ci += 1
+                clusters[ci] = c
+            }
+        }
+        clusters[ci].num_glyphs += 1
+        if clusters[ci].base_char + clusters[ci].num_chars < after + 1 {
+            clusters[ci].num_chars = after + 1 - clusters[ci].base_char
+        }
+        ic += 1
+        is_id = s.next
+    }
+
+    if rtl {
+        clusters[ci].advance = clusters[ci].advance.wrapping_add(curradv.to_i32())
+    } else {
+        clusters[ci].advance = (clusters[ci].advance.to_f32() + (seg.advance.x * xs - curradv.to_f32())).to_i32()
+    }
+    let n_clusters = ci + 1
+
+    let actual_glyphs = slot_gids.len()
+    out = Vec.filled(actual_glyphs, ShapedGlyph {})
+    let glyph_adv = Vec.filled(actual_glyphs, 0i32)
+    for i in 0..n_clusters {
+        let c = clusters[i]
+        for j in 0..c.num_glyphs.to_u64() {
+            let gi = c.base_glyph.to_u64() + j
+            if gi < actual_glyphs {
+                out[gi].gid = slot_gids[gi]
+                out[gi].cluster = c.cluster
+                glyph_adv[gi] = c.advance
+            }
+        }
+    }
+
+    // Positioning (matches hb-graphite2.cc lines 403-443).
+    let currclus: u32 = 0xFFFFFFFF
+    let (curradvx, curradvy) = (0i32, 0i32)
+    if !rtl {
+        for k in 0..actual_glyphs {
+            let s = seg.slots[slot_ids[k].to_u64()]
+            out[k].x_offset = (s.position.x * xs - curradvx.to_f32()).to_i32()
+            out[k].y_offset = (s.position.y * ys - curradvy.to_f32()).to_i32()
+            if out[k].cluster != currclus {
+                out[k].x_advance = glyph_adv[k]
+                curradvx = curradvx.wrapping_add(out[k].x_advance)
+                currclus = out[k].cluster
+            } else {
+                out[k].x_advance = 0
+            }
+            out[k].y_advance = (s.advance.y * ys).to_i32()
+            curradvy = curradvy.wrapping_add(out[k].y_advance)
+        }
+    } else {
+        curradvx = (seg.advance.x * xs).to_i32()
+        for k in 0..actual_glyphs {
+            let s = seg.slots[slot_ids[k].to_u64()]
+            if out[k].cluster != currclus {
+                out[k].x_advance = glyph_adv[k]
+                curradvx = curradvx.wrapping_sub(out[k].x_advance)
+                currclus = out[k].cluster
+            } else {
+                out[k].x_advance = 0
+            }
+            out[k].y_advance = (s.advance.y * ys).to_i32()
+            curradvy = curradvy.wrapping_sub(out[k].y_advance)
+            out[k].x_offset = (s.position.x * xs - glyph_adv[k].to_f32() - curradvx.to_f32() + out[k].x_advance.to_f32()).to_i32()
+            out[k].y_offset = (s.position.y * ys - curradvy.to_f32()).to_i32()
+        }
+        reverse_clusters(mut out)
+    }
+    true
+}

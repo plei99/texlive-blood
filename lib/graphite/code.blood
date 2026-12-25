@@ -1,0 +1,439 @@
+/// Graphite stack-machine bytecode: decoded instructions, validator, and TEMP_COPY pass.
+namespace graphite
+
+/// A validated, decoded Graphite VM instruction.
+@derive(Copy) enum Instr {
+    Nop
+    PushInt(i32)
+    Add, Sub, Mul, Div, Min, Max, Neg, Trunc8, Trunc16
+    Cond, And, Or, Not, Equal, NotEq, Less, Gtr, LessEq, GtrEq
+    Next
+    PutGlyph(u16)
+    PutSubs(i8, u16, u16)
+    PutCopy(i8)
+    Insert, Delete
+    Assoc(u16, u8)
+    CntxtItem(i8, u16)
+    AttrSet(u8), AttrAdd(u8), AttrSub(u8), AttrSetSlot(u8)
+    IAttrSetSlot(u8, u8)
+    PushSlotAttr(u8, i8)
+    PushGlyphAttr(u16, i8)
+    PushGlyphMetric(u8, i8, u8)
+    PushFeat(u8, i8)
+    PushAttToGlyphAttr(u16, i8)
+    PushAttToGlyphMetric(u8, i8, u8)
+    PushISlotAttr(u8, i8, u8)
+    PopRet, RetZero, RetTrue
+    IAttrSet(u8, u8), IAttrAdd(u8, u8), IAttrSub(u8, u8)
+    PushProcState, PushVersion
+    BitOr, BitAnd, BitNot
+    BitSet(u16, u16)
+    SetFeat(u8, i8)
+    TempCopy
+}
+
+/// A compiled rule constraint, pass constraint, or rule action program.
+struct Code {
+    instrs: Vec<Instr> = []
+    /// Flat storage for `Assoc` slot-offset arguments.
+    assoc_args: Vec<i8> = []
+    constraint: bool = false
+    modify: bool = false
+    deletes: bool = false
+    max_ref: u8 = 0
+}
+
+@inline fn Code.is_empty(c: Code) -> bool { c.instrs.len() == 0 }
+
+fn is_return(i: Instr) -> bool {
+    match i { .PopRet | .RetZero | .RetTrue => true, _ => false }
+}
+
+@derive(Copy) struct CtxtSlot { code_ref: u16 = 0, changed: bool = false, referenced: bool = false }
+
+struct DecodeLimits {
+    pre_context: u8
+    rule_length: u16
+    classes: u16
+    glyf_attrs: u16
+    features: u16
+    num_user: u8
+}
+
+struct Decoder {
+    code: Code
+    limits: DecodeLimits
+    passtype: PassType
+    out_index: i32
+    out_length: i32
+    stack_depth: i32 = 0
+    in_ctxt_item: bool = false
+    slotref: i32 = 0
+    max_ref: u8 = 0
+    contexts: Vec<CtxtSlot>
+}
+
+fn attr_sub_limit(slat: u8, num_user: u8) -> u16 {
+    if slat == SLAT_COMP_REF { 255 }
+    else if slat == SLAT_USER_DEFN { num_user.to_u16() }
+    else if slat <= SLAT_J_WIDTH { 1 }
+    else { 0 }
+}
+
+fn Decoder.valid_upto(limit: u16, x: u16) fails { Error } {
+    if limit == 0 || x >= limit { fail .BadCode }
+}
+
+fn Decoder.test_ref(d: Decoder, idx: i8) fails { Error } {
+    let i = idx.to_i32()
+    if d.code.constraint && !d.in_ctxt_item {
+        if i > 0 || -i > d.limits.pre_context.to_i32() { fail .BadCode }
+    } else {
+        let pos = d.slotref + d.limits.pre_context.to_i32() + i
+        if d.limits.rule_length == 0 || pos >= d.limits.rule_length.to_i32() || pos < 0 { fail .BadCode }
+    }
+}
+
+fn Decoder.test_context(d: Decoder) fails { Error } {
+    if d.out_index >= d.out_length || d.out_index < 0 || d.slotref >= 255 { fail .BadCode }
+}
+
+fn Decoder.set_ref(mut d: Decoder, idx: i32) {
+    let k = idx + d.slotref
+    if k < 0 || k >= 256 { return }
+    d.contexts[k.to_u64()].referenced = true
+    if k.to_u8() > d.max_ref { d.max_ref = k.to_u8() }
+}
+
+fn Decoder.set_noref(mut d: Decoder, idx: i32) {
+    let k = idx + d.slotref
+    if k < 0 || k >= 256 { return }
+    if k.to_u8() > d.max_ref { d.max_ref = k.to_u8() }
+}
+
+fn Decoder.set_changed(mut d: Decoder, idx: i32) {
+    let k = idx + d.slotref
+    if k < 0 || k >= 256 { return }
+    d.contexts[k.to_u64()].changed = true
+    if k.to_u8() > d.max_ref { d.max_ref = k.to_u8() }
+}
+
+/// Decodes and validates a Graphite bytecode slice into a `Code` program.
+fn Code.decode(is_constraint: bool, bc: [u8], pre_context: u8, rule_length: u16, classes: u16, glyf_attrs: u16, features: u16, num_user: u8, pt: PassType) -> Code fails { Error } {
+    if bc.len == 0 { return Code { constraint: is_constraint } }
+    let d = Decoder {
+        code: Code { constraint: is_constraint }
+        limits: DecodeLimits { pre_context, rule_length, classes, glyf_attrs, features, num_user }
+        passtype: pt
+        out_index: if is_constraint { 0 } else { pre_context.to_i32() }
+        out_length: if is_constraint { 1 } else { rule_length.to_i32() }
+        contexts: Vec.filled(256, CtxtSlot {})
+    }
+    d.load_slice(bc)?
+    if d.code.instrs.len() == 0 { return Code { constraint: is_constraint } }
+    if !is_return(d.code.instrs[d.code.instrs.len() - 1]) { fail .BadCode }
+    if is_constraint && d.code.modify { fail .BadCode }
+    // Insert TEMP_COPY instructions for slots that are both modified and referenced later.
+    if !is_constraint {
+        let inserted: u64 = 0
+        let limit = if d.slotref > 0 { std.num.min(d.slotref.to_u64(), 256) } else { 0 }
+        for i in 0..limit {
+            let c = d.contexts[i]
+            if c.referenced && c.changed {
+                let pos = c.code_ref.to_u64() + inserted
+                if pos <= d.code.instrs.len() {
+                    d.code.instrs.insert(pos, .TempCopy) catch { _ => fail .BadCode }
+                    inserted += 1
+                    d.code.deletes = true
+                }
+            }
+        }
+    }
+    d.code.max_ref = d.max_ref
+    d.code.instrs.push(.RetZero)
+    d.code
+}
+
+/// Returns `(param_bytes, allowed_in_action, allowed_in_constraint)`; 0xFF means varargs (ASSOC).
+fn opcode_info(opc: u8) -> (u8, bool, bool) {
+    match opc {
+        0 => (0, true, true)
+        1 | 2 => (1, true, true)
+        3 | 4 => (2, true, true)
+        5 => (4, true, true)
+        6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 => (0, true, true)
+        25 | 27 => (0, true, false)
+        28 => (1, true, false)
+        29 => (3, true, false)
+        30 => (1, true, false)
+        31 | 32 => (0, true, false)
+        33 => (0xFF, true, false)
+        34 => (2, false, true)
+        35 | 36 | 37 | 38 => (1, true, false)
+        39 => (2, true, false)
+        40 | 41 | 43 | 44 => (2, true, true)
+        42 | 45 | 46 => (3, true, true)
+        48 | 49 | 50 => (0, true, true)
+        51 | 52 | 53 => (2, true, false)
+        54 => (1, true, true)
+        55 => (0, true, true)
+        56 => (5, true, false)
+        59 => (2, true, false)
+        60 | 61 => (3, true, true)
+        62 | 63 | 64 => (0, true, true)
+        65 => (4, true, true)
+        66 => (2, true, false)
+        _ => (0, false, false)
+    }
+}
+
+fn Decoder.load_slice(mut d: Decoder, bc: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < bc.len {
+        let opc = bc[at]
+        at += 1
+        let (psz_raw, ok_act, ok_con) = opcode_info(opc)
+        if (if d.code.constraint { !ok_con } else { !ok_act }) { fail .BadCode }
+        let psz: u64 = if psz_raw == 0xFF {
+            if at >= bc.len { fail .BadCode }
+            bc[at].to_u64() + 1
+        } else { psz_raw.to_u64() }
+        if psz > bc.len - at { fail .BadCode }
+        let p = bc[at..at + psz]
+        at += psz
+
+        let inst: Instr = match opc {
+            0 => .Nop
+            1 => { d.stack_depth += 1; .PushInt(p[0].to_i8().to_i32()) }
+            2 => { d.stack_depth += 1; .PushInt(p[0].to_u32().to_i32()) }
+            3 => { d.stack_depth += 1; .PushInt(i16_at(p, 0).to_i32()) }
+            4 => { d.stack_depth += 1; .PushInt(u16_at(p, 0).to_u32().to_i32()) }
+            5 => { d.stack_depth += 1; .PushInt(i32_at(p, 0)) }
+            6 | 7 | 8 | 9 | 10 | 11 | 16 | 17 | 19 | 20 | 21 | 22 | 23 | 24 | 62 | 63 => {
+                d.stack_depth -= 1
+                if d.stack_depth <= 0 { fail .BadCode }
+                match opc {
+                    6 => .Add, 7 => .Sub, 8 => .Mul, 9 => .Div, 10 => .Min, 11 => .Max
+                    16 => .And, 17 => .Or, 19 => .Equal, 20 => .NotEq
+                    21 => .Less, 22 => .Gtr, 23 => .LessEq, 24 => .GtrEq
+                    62 => .BitOr, _ => .BitAnd
+                }
+            }
+            12 | 13 | 14 | 18 | 64 => {
+                if d.stack_depth <= 0 { fail .BadCode }
+                match opc { 12 => .Neg, 13 => .Trunc8, 14 => .Trunc16, 18 => .Not, _ => .BitNot }
+            }
+            15 => {
+                d.stack_depth -= 2
+                if d.stack_depth <= 0 { fail .BadCode }
+                .Cond
+            }
+            25 | 27 => {
+                d.out_index += 1
+                if d.out_index < -1 || d.out_index > d.out_length || d.slotref > d.limits.rule_length.to_i32() { fail .BadCode }
+                d.slotref += 1
+                if d.slotref >= 0 && d.slotref < 256 {
+                    d.contexts[d.slotref.to_u64()] = CtxtSlot { code_ref: (d.code.instrs.len() + 1).to_u16() }
+                }
+                .Next
+            }
+            28 => {
+                let cls = p[0].to_u16()
+                Decoder.valid_upto(d.limits.classes, cls)?
+                d.test_context()?
+                d.code.modify = true
+                d.set_changed(0)
+                .PutGlyph(cls)
+            }
+            29 => {
+                let sr = p[0].to_i8()
+                let ic = p[1].to_u16()
+                let oc = p[2].to_u16()
+                d.test_ref(sr)?
+                Decoder.valid_upto(d.limits.classes, ic)?
+                Decoder.valid_upto(d.limits.classes, oc)?
+                d.test_context()?
+                d.code.modify = true
+                d.set_changed(0)
+                d.set_ref(sr.to_i32())
+                .PutSubs(sr, ic, oc)
+            }
+            30 => {
+                let sr = p[0].to_i8()
+                d.test_ref(sr)?
+                d.test_context()?
+                if sr != 0 { d.set_changed(0); d.code.modify = true }
+                d.set_ref(sr.to_i32())
+                .PutCopy(sr)
+            }
+            31 => {
+                if d.passtype == .Positioning || d.passtype == .Justification { fail .BadCode }
+                d.out_length += 1
+                if d.out_index < 0 { d.out_index += 1 }
+                if d.out_index < -1 || d.out_index >= d.out_length { fail .BadCode }
+                if d.slotref >= 0 { d.slotref -= 1 }
+                d.code.modify = true
+                .Insert
+            }
+            32 => {
+                if d.passtype == .Positioning || d.passtype == .Justification { fail .BadCode }
+                if d.out_index < d.limits.pre_context.to_i32() { fail .BadCode }
+                d.out_index -= 1
+                d.out_length -= 1
+                if d.out_index < -1 || d.out_index > d.out_length { fail .BadCode }
+                d.code.deletes = true
+                .Delete
+            }
+            33 => {
+                let num = p[0]
+                if num == 0 { fail .BadCode }
+                let start = d.code.assoc_args.len().to_u16()
+                for j in 1..num.to_u64() + 1 {
+                    let sr = p[j].to_i8()
+                    d.test_ref(sr)?
+                    d.code.assoc_args.push(sr)
+                }
+                d.test_context()?
+                d.set_changed(0)
+                .Assoc(start, num)
+            }
+            34 => {
+                let is_arg = p[0].to_i8()
+                let byte_skip = p[1].to_u64()
+                let cpos = d.limits.pre_context.to_i32() + is_arg.to_i32()
+                if cpos < 0 { fail .BadCode }
+                Decoder.valid_upto(d.limits.rule_length, cpos.to_u16())?
+                if byte_skip >= bc.len - at || d.in_ctxt_item { fail .BadCode }
+                let idx = d.code.instrs.len()
+                d.code.instrs.push(.CntxtItem(is_arg, 0))
+                d.in_ctxt_item = true
+                d.out_index = cpos
+                d.slotref = is_arg.to_i32()
+                d.out_length = d.limits.rule_length.to_i32()
+                let body_start = d.code.instrs.len()
+                d.load_slice(bc[at..at + byte_skip])?
+                at += byte_skip
+                let instr_skip = (d.code.instrs.len() - body_start).to_u16()
+                d.code.instrs[idx] = .CntxtItem(is_arg, instr_skip)
+                d.out_length = 1
+                d.out_index = 0
+                d.slotref = 0
+                d.in_ctxt_item = false
+                continue
+            }
+            35 | 36 | 37 | 38 => {
+                d.stack_depth -= 1
+                if d.stack_depth < 0 { fail .BadCode }
+                let slat = p[0]
+                Decoder.valid_upto(SLAT_MAX.to_u16(), slat.to_u16())?
+                if slat == SLAT_USER_DEFN { fail .BadCode }
+                d.test_context()?
+                d.set_noref(0)
+                match opc { 35 => .AttrSet(slat), 36 => .AttrAdd(slat), 37 => .AttrSub(slat), _ => .AttrSetSlot(slat) }
+            }
+            39 | 51 | 52 | 53 => {
+                d.stack_depth -= 1
+                if d.stack_depth < 0 { fail .BadCode }
+                let (slat, sub) = (p[0], p[1])
+                Decoder.valid_upto(SLAT_MAX.to_u16(), slat.to_u16())?
+                Decoder.valid_upto(attr_sub_limit(slat, d.limits.num_user), sub.to_u16())?
+                d.test_context()?
+                d.set_noref(0)
+                match opc { 39 => .IAttrSetSlot(slat, sub), 51 => .IAttrSet(slat, sub), 52 => .IAttrAdd(slat, sub), _ => .IAttrSub(slat, sub) }
+            }
+            40 => {
+                d.stack_depth += 1
+                let (slat, sr) = (p[0], p[1].to_i8())
+                Decoder.valid_upto(SLAT_MAX.to_u16(), slat.to_u16())?
+                d.test_ref(sr)?
+                if slat == SLAT_USER_DEFN { fail .BadCode }
+                d.set_ref(sr.to_i32())
+                .PushSlotAttr(slat, sr)
+            }
+            41 | 44 => {
+                d.stack_depth += 1
+                let (ga, sr) = (p[0].to_u16(), p[1].to_i8())
+                Decoder.valid_upto(d.limits.glyf_attrs, ga)?
+                d.test_ref(sr)?
+                d.set_ref(sr.to_i32())
+                if opc == 41 { .PushGlyphAttr(ga, sr) } else { .PushAttToGlyphAttr(ga, sr) }
+            }
+            42 | 45 => {
+                d.stack_depth += 1
+                let (gm, sr, lvl) = (p[0], p[1].to_i8(), p[2])
+                Decoder.valid_upto(GMET_DESCENT.to_u16(), gm.to_u16())?
+                d.test_ref(sr)?
+                d.set_ref(sr.to_i32())
+                if opc == 42 { .PushGlyphMetric(gm, sr, lvl) } else { .PushAttToGlyphMetric(gm, sr, lvl) }
+            }
+            43 => {
+                d.stack_depth += 1
+                let (fi, sr) = (p[0], p[1].to_i8())
+                Decoder.valid_upto(d.limits.features, fi.to_u16())?
+                d.test_ref(sr)?
+                d.set_ref(sr.to_i32())
+                .PushFeat(fi, sr)
+            }
+            46 => {
+                d.stack_depth += 1
+                let (slat, sr, sub) = (p[0], p[1].to_i8(), p[2])
+                Decoder.valid_upto(SLAT_MAX.to_u16(), slat.to_u16())?
+                d.test_ref(sr)?
+                Decoder.valid_upto(attr_sub_limit(slat, d.limits.num_user), sub.to_u16())?
+                d.set_ref(sr.to_i32())
+                .PushISlotAttr(slat, sr, sub)
+            }
+            48 => {
+                d.stack_depth -= 1
+                if d.stack_depth < 0 { fail .BadCode }
+                .PopRet
+            }
+            49 => .RetZero
+            50 => .RetTrue
+            54 => { d.stack_depth += 1; .PushProcState }
+            55 => { d.stack_depth += 1; .PushVersion }
+            56 => {
+                let sr = p[0].to_i8()
+                let ic = u16_at(p, 1)
+                let oc = u16_at(p, 3)
+                d.test_ref(sr)?
+                Decoder.valid_upto(d.limits.classes, ic)?
+                Decoder.valid_upto(d.limits.classes, oc)?
+                d.test_context()?
+                d.code.modify = true
+                d.set_changed(0)
+                d.set_ref(sr.to_i32())
+                .PutSubs(sr, ic, oc)
+            }
+            59 => {
+                let oc = u16_at(p, 0)
+                Decoder.valid_upto(d.limits.classes, oc)?
+                d.test_context()?
+                d.code.modify = true
+                d.set_changed(0)
+                .PutGlyph(oc)
+            }
+            60 | 61 => {
+                d.stack_depth += 1
+                let (ga, sr) = (u16_at(p, 0), p[2].to_i8())
+                Decoder.valid_upto(d.limits.glyf_attrs, ga)?
+                d.test_ref(sr)?
+                d.set_ref(sr.to_i32())
+                if opc == 60 { .PushGlyphAttr(ga, sr) } else { .PushAttToGlyphAttr(ga, sr) }
+            }
+            65 => {
+                if d.stack_depth <= 0 { fail .BadCode }
+                .BitSet(u16_at(p, 0), u16_at(p, 2))
+            }
+            66 => {
+                let (fi, sr) = (p[0], p[1].to_i8())
+                Decoder.valid_upto(d.limits.features, fi.to_u16())?
+                d.test_ref(sr)?
+                d.set_ref(sr.to_i32())
+                .SetFeat(fi, sr)
+            }
+            _ => fail .BadCode
+        }
+        d.code.instrs.push(inst)
+    }
+}
