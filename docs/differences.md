@@ -43,7 +43,17 @@ these groups.
 | `xsqueeze`, `squeeze` | Never end if the last line is a comment without a line end. |
 | `histretch` | One case reads uninitialised memory. |
 | `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end. |
-| `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. |
+| `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. After a `\pdfsetmatrix` without `\pdfsave`, the place of a destination depends on sizes that were never set; ours is the current point under the matrix. |
+
+## Damaged files
+
+`tools/parity/mutate_tex.py` and `mutate.py` damage documents, fonts, maps and pictures and compare what the programs make of them. What is
+left are messages about the inside of a file that is damaged beyond use:
+
+- `pdftex`: the text and the place in a complaint of xpdf when a compressed stream of an included PDF file is damaged, as its reader goes on with
+  bytes of an earlier read. A virtual font whose packets are cut off prints part of the packet in place of the font's name.
+- `luatex`: writes the unused rest of its buffer after the damaged stream of an included PDF file.
+- XeTeX and `xdvipdfmx`: which damage in the outlines of an OpenType font is noticed first.
 
 ## Japanese TeXs (`ptex`, `eptex`, `uptex`, `euptex`, `platex`, `uplatex`)
 
@@ -80,7 +90,7 @@ These differ:
 | An accented letter set from a font of size 0 | Never ends. |
 | `\XeTeXisdefaultselector` of a Graphite font without a language | Crashes. |
 | Some damaged Graphite fonts | Crashes. |
-| Damaged PDF pictures | Are read by another library, so some files are refused by one and not by the other. |
+| Damaged fonts | FreeType and HarfBuzz look at other tables than ours do, so some fonts are refused by one and not by the other, or show other glyphs. |
 
 ## Aleph (`aleph`, `lamed`)
 

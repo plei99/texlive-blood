@@ -50,6 +50,8 @@ def all_cases(random_docs=24):
         files = dict(images, **{n + '.tex': docs[n] for n in ('para', 'story') if n in docs})
         if kind == 'plain':
             files['x.map'] = 'ecrm1000 ecrm1000 <drawn.pgc\n'
+            # what is left of files that end too early
+            files.update({'cut.tfm': read(ROOT, 'texlive-release/texmf-dist/fonts/tfm/public/cm/cmr10.tfm'), 'cut.600pk': read(WEB2C, 'tests/cmr10.pk')[:1500], 'cut.png': images['p.png'][:200]})
         start = ['-fmt=' + fmt, '-interaction=nonstopmode']
         for name, text in docs.items():
             yield kind + '-' + name, dict(files, **{name + '.tex': text}), start + [name + '.tex'], ENV

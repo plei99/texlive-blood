@@ -62,12 +62,14 @@ def cases():
     """Name, files, arguments, more of the environment, what is typed."""
     images = {'a.jpg': read(WEB2C, 'tests/1-4.jpg'), 'a.png': read(WEB2C, 'luatexdir/luasocket/test/luasocket.png'), 'a.pdf': read(WEB2C, 'pdftexdir/tests/test-13.pdf'),
               'pair.dfont': make_dfont(['/System/Library/Fonts/Supplemental/Georgia.ttf', '/System/Library/Fonts/Supplemental/Georgia Bold.ttf'])}
+    # what is left of files that end too early
+    broken = {'cut.png': images['a.png'][:200], 'cut.pdf': images['a.pdf'][:-300], 'cut.otf': read(ROOT, 'texlive-release/texmf-dist/fonts/opentype/public/lm/lmroman10-regular.otf')[:40000]}
     images.update({'j.jpg': images['a.jpg'], 'p.png': images['a.png'], 'x.pdf': images['a.pdf']})
     plain, latex, other = documents('xetex-plain.txt'), documents('xetex-latex.txt'), documents('pdftex-latex.txt')
     for start, docs, fmt in (('plain', plain, 'xetex'), ('latex', latex, 'xelatex'), ('latex-pdftex', other, 'xelatex')):
         files = dict(images, **{n + '.tex': docs[n] for n in ('para', 'story', 'text') if n in docs})
         for name, text in docs.items():
-            yield '%s-%s' % (start, name), dict(files, **{name + '.tex': text}), ['-fmt=' + fmt, '-interaction=nonstopmode', '-no-pdf', name + '.tex'], {}, b''
+            yield '%s-%s' % (start, name), dict(files, **{name + '.tex': text}, **(broken if name == 'wrong' else {})), ['-fmt=' + fmt, '-interaction=nonstopmode', '-no-pdf', name + '.tex'], {}, b''
         if start == 'latex-pdftex':
             continue
         for name in ('words', 'fonts', 'pictures', 'formulas', 'cjk', 'dfont', 'symbols', 'type1') if start == 'plain' else ('fonts', 'math', 'hyper'):

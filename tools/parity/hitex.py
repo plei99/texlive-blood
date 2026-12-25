@@ -252,7 +252,7 @@ def main():
     ap.add_argument('--new', default=os.path.join(ROOT, 'texlive-release/bin/new'))
     ap.add_argument('--random', type=int, default=100, help='how many random documents')
     o = ap.parse_args()
-    todo = [c for c in cases(o.random) if o.k in c['name']]
+    todo = [c for c in cases(o.random) if o.k in c['name'] and not c.get('alone')]
     bad = 0
     with tempfile.TemporaryDirectory() as top, ThreadPoolExecutor(6) as pool:
         dirs = [os.path.join(top, x) for x in ('ref', 'new')]

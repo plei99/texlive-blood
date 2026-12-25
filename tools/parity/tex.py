@@ -392,6 +392,11 @@ def full_cases():
     for name, files, args, env in tex_ini_cases():
         out.append({'name': name, 'prog': 'tex', 'files': files, 'args': args, 'env': env})
 
+    # A font that isn't there: the program that would make it is asked for
+    for prog in ('tex', 'pdftex'):
+        out.append({'name': prog + '-missing-font', 'prog': prog, 'alone': True, 'files': {'x.tex': INI_PRE + r'\font\a=zzr10 \font\b=pPlr8t\end' + '\n'},
+                    'args': ['-ini', '-interaction=nonstopmode', 'x.tex']})
+
     # Interactive error recovery in errorstopmode (tex & pdftex)
     err_interactive = INI_PRE + r"""
 \errhelp{Custom error help line.}
@@ -926,6 +931,10 @@ def run_case_one(bin_dir, fmt_dir, work_dir, case):
     e.update(FIXED_ENV)
     e.update(case.get('env', {}))
     e['PATH'] = bin_dir + ':/usr/bin:/bin'
+    if case.get('alone'):  # without the other programs of TeX Live
+        os.mkdir(os.path.join(work_dir, 'alone'))
+        os.symlink(os.path.join(bin_dir, case['prog']), os.path.join(work_dir, 'alone', case['prog']))
+        e['PATH'] = './alone:/usr/bin:/bin'
     if case.get('fmt'):
         e['TEXFORMATS'] = fmt_dir + ':'
     steps = case.get('two_step')
@@ -948,7 +957,7 @@ def run_case_one(bin_dir, fmt_dir, work_dir, case):
         for n in names:
             p = os.path.join(base, n)
             rel = os.path.relpath(p, work_dir)
-            if rel.endswith('.fmt'):
+            if rel.endswith('.fmt') or os.path.islink(p):
                 continue
             with open(p, 'rb') as f:
                 data = f.read()
