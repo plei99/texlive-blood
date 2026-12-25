@@ -1,0 +1,310 @@
+/// Compiled TECkit mappings, which turn one text into another by rules. XeTeX applies them to what it sets.
+///
+/// A mapping is a list of passes, and each reads all of the text that the one before it wrote.
+namespace tecmap
+
+const BYTES: u32 = 0x42
+const NFC: u32 = 0x4E464320
+const NFD: u32 = 0x4E464420
+/// What rules see before the start of the text and after its end.
+const OUTSIDE: u32 = 0xFFFFFFFF
+
+@inline fn u16_at(d: [u8], at: u64) -> u32 { if at + 2 <= d.len { d[at].to_u32() << 8 | d[at + 1].to_u32() } else { 0 } }
+@inline fn u32_at(d: [u8], at: u64) -> u32 { u16_at(d, at) << 16 | u16_at(d, at + 2) }
+@inline fn u8_at(d: [u8], at: u64) -> u32 { if at < d.len { d[at].to_u32() } else { 0 } }
+
+enum Stage { Compose, Decompose, Rules { pass: Pass } }
+
+/// Where the parts of a table of rules are.
+@derive(Copy) struct Pass {
+    planes: u64 = 0, plane_count: u64 = 1, pages: u64 = 0, lookups: u64 = 0, classes: u64 = 0, new_classes: u64 = 0, lists: u64 = 0, rules: u64 = 0
+    /// Whether the text before and after is Unicode, and whether it can have characters beyond the first plane.
+    from_unicode: bool = false, to_unicode: bool = false, wide: bool = false
+    /// Whether some bytes start pairs.
+    pairs: bool = false
+    /// The most that one step can write, and what is written for a character that the table doesn't know.
+    room: u64 = 0, unknown: u32 = 0
+}
+
+pub struct Converter { data: Vec<u8>, stages: Vec<Stage> = [] }
+
+/// Takes over a compiled mapping: from Unicode to Unicode, or backwards from Unicode to `bytes`. `.None` if it isn't
+/// of that kind.
+pub fn Converter.load(move file: Vec<u8>, bytes: bool) -> Option<Converter> {
+    let data = move file
+    if u32_at(data, 0) == 0x7A516D70 { data = flate.inflate(data[8..]).data }
+    if u32_at(data, 0) != 0x714D6170 || u32_at(data, 4) >> 16 > 3 { return .None }
+    let left = u32_at(data, 12)
+    let right = u32_at(data, 16)
+    let (source, target) = if bytes { (right, left) } else { (left, right) }
+    if source & 0x10000 == 0 || target & 0x10000 == 0 != bytes { return .None }
+    let c = Converter { data }
+    if source & 2 != 0 { c.stages.push(.Decompose) } else if source & 1 != 0 { c.stages.push(.Compose) }
+    let first = 32 + 4 * u32_at(c.data, 20).to_u64()
+    let count = u32_at(c.data, 24).to_u64()
+    if bytes { first += 4 * count; count = u32_at(c.data, 28).to_u64() }
+    for i in 0..count {
+        let at = u32_at(c.data, first + 4 * i).to_u64()
+        let kind = u32_at(c.data, at)
+        if kind == NFC { c.stages.push(.Compose); continue }
+        if kind == NFD { c.stages.push(.Decompose); continue }
+        if kind & 0x00FFFF00 != 0x002D3E00 { return .None }
+        c.stages.push(.Rules { pass: Pass.load(c.data, at) })
+    }
+    .Some(move c)
+}
+
+fn Pass.load(d: [u8], at: u64) -> Pass {
+    let place = places(d, at)
+    let p = Pass { pages: place[0], lookups: place[1], classes: place[2], new_classes: place[3], lists: place[4], rules: place[5] }
+    p.from_unicode = u8_at(d, at) != BYTES
+    p.to_unicode = u8_at(d, at + 3) != BYTES
+    p.wide = u32_at(d, at + 12) & 1 != 0
+    p.pairs = p.pages != at
+    p.room = (u8_at(d, at + 43).to_u64() + 7) & ~3u64
+    p.unknown = u32_at(d, at + 44)
+    if p.from_unicode && p.wide {
+        p.planes = p.pages
+        p.pages += 20
+        p.plane_count = u8_at(d, p.planes + 17).to_u64()
+    }
+    p
+}
+
+fn places(d: [u8], at: u64) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    for i in 0..6 { out[i] = at + u32_at(d, at + 16 + 4 * i).to_u64() }
+    out
+}
+
+/// Writes the mapped text to `out`.
+pub fn Converter.convert(c: Converter, text: [u32], mut out: Vec<u32>) {
+    let from: Vec<u32> = text.to_vec()
+    for s in c.stages {
+        out.clear()
+        match s {
+            .Compose => ucd.normalize(from, .Nfc, mut out)
+            .Decompose => ucd.normalize(from, .Nfd, mut out)
+            .Rules { pass } => pass.run(c.data, from, mut out)
+        }
+        std.mem.swap(mut from, mut out)
+    }
+    std.mem.swap(mut from, mut out)
+}
+
+/// The part of the text that an element of a rule matched, and the place of its character in a class.
+@derive(Copy) struct Found { class: u32 = 0, repeats: u32 = 0, from: i64 = 0, to: i64 = 0 }
+
+/// Tries one rule at one place.
+struct Matcher {
+    pass: Pass
+    /// Where the elements of the pattern start, and how many there are.
+    pattern: u64 = 0, len: u64 = 0
+    /// How many of these make up the text to replace; the others are what must follow. `NONE` when looking backwards.
+    own: u64 = 0
+    step: i64 = 1
+    found: Vec<Found> = []
+    at: u64 = 0
+    matched: i64 = 0
+}
+
+const NONE: u64 = 0xFFFFFFFF
+
+@inline fn char_at(text: [u32], at: u64, by: i64) -> u32 {
+    let i = at.to_i64() + by
+    if i < 0 || i >= text.len.to_i64() { OUTSIDE } else { text[i.to_u64()] }
+}
+
+/// The place of `c` in a sorted class.
+fn Pass.class_index(p: Pass, d: [u8], class: u64, c: u32) -> Option<u32> {
+    let at = p.classes + u32_at(d, p.classes + 4 * class).to_u64()
+    let (lo, hi) = (0u64, u32_at(d, at).to_u64())
+    let n = hi
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.member(d, at + 4, mid, p.from_unicode) < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n && p.member(d, at + 4, lo, p.from_unicode) == c { .Some(lo.to_u32()) } else { .None }
+}
+
+fn Pass.member(p: Pass, d: [u8], at: u64, i: u64, unicode: bool) -> u32 {
+    if !unicode { u8_at(d, at + i) } else if p.wide { u32_at(d, at + 4 * i) } else { u16_at(d, at + 2 * i) }
+}
+
+fn Pass.new_member(p: Pass, d: [u8], class: u64, i: u32) -> u32 {
+    let at = p.new_classes + u32_at(d, p.new_classes + 4 * class).to_u64()
+    if i < u32_at(d, at) { p.member(d, at + 4, i.to_u64(), p.to_unicode) } else { 0 }
+}
+
+/// Whether the element of kind `kind` at `e` fits character `c`.
+fn Matcher.fits(mut m: Matcher, d: [u8], e: u64, kind: u32, c: u32, i: u64, first: bool) -> bool {
+    let yes = match kind {
+        0 => u32_at(d, e) & 0x1FFFFF == c
+        1 => match m.pass.class_index(d, u16_at(d, e + 2).to_u64(), c) {
+            .Some(k) => { if first && i < m.found.len() { m.found[i].class = k }; true }
+            .None => false
+        }
+        5 => c != OUTSIDE
+        6 => c == OUTSIDE
+        _ => false
+    }
+    yes != (u8_at(d, e + 1) & 0x80 != 0)
+}
+
+/// Matches the pattern from element `i` on, of which `repeats` were seen, with the text from `by` on.
+fn Matcher.run(mut m: Matcher, d: [u8], text: [u32], i: u64, repeats: u32, by: i64) -> bool {
+    let (i, repeats, by) = (i, repeats, by)
+    loop {
+        if repeats == 0 {
+            if i == m.own { m.matched = by }
+            if i < m.found.len() { m.found[i].from = by }
+        }
+        if i >= m.len { return true }
+        let e = m.pattern + 4 * i
+        let (least, most) = (u8_at(d, e) >> 4, u8_at(d, e) & 15)
+        let flags = u8_at(d, e + 1)
+        let kind = if flags & 0x40 != 0 { flags & 0x3F } else { 0 }
+        if kind == 2 { return m.run_group(d, text, i, repeats, by) }
+        if kind == 3 || kind == 4 {
+            let start = i - u8_at(d, e + 3).to_u64()
+            let n = if start < m.found.len() { m.found[start].repeats } else { 0 }
+            return m.run(d, text, start, n + 1, by) || m.miss(i, by)
+        }
+        while repeats < least {
+            if !m.fits(d, e, kind, char_at(text, m.at, by), i, repeats == 0) { return m.miss(i, by) }
+            repeats += 1
+            by += m.step
+        }
+        if i < m.found.len() { m.found[i].to = by }
+        if least != most {
+            if repeats < most && m.fits(d, e, kind, char_at(text, m.at, by), i, repeats == 0) {
+                if m.run(d, text, i, repeats + 1, by + m.step) { return true }
+            }
+            return m.run(d, text, i + 1, 0, by) || m.miss(i, by)
+        }
+        i += 1
+        repeats = 0
+    }
+}
+
+fn Matcher.miss(mut m: Matcher, i: u64, by: i64) -> bool {
+    if i < m.found.len() { m.found[i].to = by }
+    false
+}
+
+fn Matcher.run_group(mut m: Matcher, d: [u8], text: [u32], i: u64, repeats: u32, by: i64) -> bool {
+    let e = m.pattern + 4 * i
+    if i < m.found.len() { m.found[i].repeats = repeats }
+    if repeats < u8_at(d, e) & 15 {
+        let k = i
+        loop {
+            if m.run(d, text, k + 1, 0, by) { return true }
+            k += u8_at(d, m.pattern + 4 * k + 2).to_u64()
+            if u8_at(d, m.pattern + 4 * k + 1) & 0x3F != 4 { break }
+        }
+    }
+    if repeats < u8_at(d, e) >> 4 { return m.miss(i, by) }
+    let after = i + u8_at(d, e + 3).to_u64()
+    if !m.run(d, text, after, 0, by) { return m.miss(i, by) }
+    if i < m.found.len() {
+        m.found[i].to = by
+        for k in i + 1..std.num.min(after, m.found.len()) {
+            m.found[k].from = std.num.min(m.found[k].from, by)
+            m.found[k].to = std.num.min(m.found[k].to, by)
+        }
+    }
+    true
+}
+
+/// Which entry of the lookups is for `c`.
+fn Pass.entry(p: Pass, d: [u8], c: u32) -> u64 {
+    if p.lookups == p.pages { return 0 }
+    let plane = (c >> 16).to_u64()
+    let map = if p.wide {
+        if plane >= 17 || u8_at(d, p.planes + plane) == 0xFF { return 0 }
+        p.pages + 256 * u8_at(d, p.planes + plane).to_u64()
+    } else { if plane != 0 { return 0 }; p.pages }
+    let page = u8_at(d, map + (c >> 8 & 255).to_u64())
+    if page == 0xFF { return 0 }
+    u16_at(d, p.pages + 256 * p.plane_count + 512 * page.to_u64() + 2 * (c & 255).to_u64()).to_u64()
+}
+
+fn Pass.run(p: Pass, d: [u8], text: [u32], mut out: Vec<u32>) {
+    let m = Matcher { pass: p }
+    let at = 0u64
+    while at < text.len {
+        let c = text[at]
+        let used = 1u64
+        let entry = if p.from_unicode { p.entry(d, c) } else {
+            let page = if p.pairs { u8_at(d, p.pages + c.to_u64()).to_u64() } else { 0 }
+            let k = c.to_u64()
+            if page != 0 && at + 1 < text.len {
+                let pair = page * 256 + text[at + 1].to_u64()
+                if u8_at(d, p.lookups + 4 * pair) != 0xFE { k = pair; used = 2 }
+            }
+            k
+        }
+        let look = p.lookups + 4 * entry
+        let kind = u8_at(d, look)
+        let start = out.len()
+        if kind == 0xFF || kind & 0xC0 == 0x80 {
+            let count = u8_at(d, look + 1) + (if kind == 0xFF { 0 } else { 256 * (kind & 0x3F) })
+            m.at = at
+            used = m.try_rules(d, text, p.lists + 4 * u16_at(d, look + 2).to_u64(), count, mut out)
+        } else if kind == 0xFD { out.push(p.stand_in(c)) } else if p.to_unicode {
+            let u = u32_at(d, look)
+            if u <= 0x10FFFF { out.push(u) }
+        } else { for i in 1..kind.to_u64() + 1 { out.push(u8_at(d, look + i)) } }
+        if out.len() > start + p.room { out.truncate(start + p.room) }
+        at += used
+    }
+}
+
+/// What is written for a character without a rule.
+fn Pass.stand_in(p: Pass, c: u32) -> u32 { if p.from_unicode == p.to_unicode { c } else { p.unknown } }
+
+/// Applies the first of `count` rules that fits, and those before it that only insert something. Gives how many characters
+/// it used up.
+fn Matcher.try_rules(mut m: Matcher, d: [u8], text: [u32], list: u64, count: u32, mut out: Vec<u32>) -> u64 {
+    let p = m.pass
+    let insert = true
+    for k in 0..count.to_u64() {
+        let rule = p.rules + u32_at(d, list + 4 * k).to_u64()
+        let (own, after, before, new) = (u8_at(d, rule).to_u64(), u8_at(d, rule + 1).to_u64(), u8_at(d, rule + 2).to_u64(), u8_at(d, rule + 3).to_u64())
+        if own == 0 && !insert { continue }
+        m.own = own
+        m.len = own + after
+        m.pattern = rule + 4
+        m.step = 1
+        m.found.clear()
+        for _ in 0..own { m.found.push(Found {}) }
+        if !m.run(d, text, 0, 0, 0) || m.matched == 0 && !insert { continue }
+        let used = m.matched
+        let e = rule + 4 + 4 * (own + after)
+        if before > 0 {
+            let found = std.mem.replace(mut m.found, [])
+            m.pattern = e
+            m.len = before
+            m.own = NONE
+            m.step = -1
+            let fits = m.run(d, text, 0, 0, -1)
+            m.found = move found
+            if !fits { continue }
+        }
+        for i in 0..new {
+            let r = e + 4 * (before + i)
+            let which = u8_at(d, r + 1).to_u64()
+            match u8_at(d, r) {
+                0 => out.push(u32_at(d, r))
+                1 => if m.found[which].from < m.found[which].to { out.push(p.new_member(d, u16_at(d, r + 2).to_u64(), m.found[which].class)) }
+                7 => { let f = m.found[which]; for j in f.from..f.to { out.push(char_at(text, m.at, j)) } }
+                15 => out.push(p.stand_in(text[m.at]))
+                _ => {}
+            }
+        }
+        if used > 0 { return used.to_u64() }
+        insert = false
+    }
+    out.push(p.stand_in(text[m.at]))
+    1
+}

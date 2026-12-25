@@ -1,0 +1,312 @@
+/// Reading lines and names in XeTeX: files come in many encodings, the buffer holds UTF-8.
+namespace engine
+
+// The encodings of files, by XeTeX's numbers.
+const IN_AUTO: u64 = 0
+const IN_UTF8: u64 = 1
+const IN_UTF16BE: u64 = 2
+const IN_UTF16LE: u64 = 3
+const IN_BYTES: u64 = 4
+const IN_ICU: u64 = 5
+
+/// How the bytes of a file are read, with ICU's converter if it takes one.
+@derive(Copy) struct Coding { mode: u64 = IN_UTF8, converter: u64 = 0 }
+
+/// The encoding for a file with this text that is opened now, and where its first line starts.
+fn Tex.coding_for(mut t: Tex, text: [u8]) -> (Coding, u64) needs { Io } {
+    let mode = t.equiv(DEFAULTINPUTMODE)
+    if mode != IN_AUTO { return (t.coding_of(mode, t.equiv(DEFAULTINPUTENCODING)), 0) }
+    if text.len < 2 { return (Coding {}, 0) }
+    let (a, b) = (text[0], text[1])
+    if a == 0xFE && b == 0xFF { return (Coding { mode: IN_UTF16BE }, 2) }
+    if a == 0xFF && b == 0xFE { return (Coding { mode: IN_UTF16LE }, 2) }
+    if a == 0 && b != 0 { return (Coding { mode: IN_UTF16BE }, 0) }
+    if b == 0 && a != 0 { return (Coding { mode: IN_UTF16LE }, 0) }
+    (Coding {}, if a == 0xEF && b == 0xBB && text.len > 2 && text[2] == 0xBF { 3 } else { 0 })
+}
+
+/// The encoding `mode`, which for ICU's has the string `name`.
+fn Tex.coding_of(mut t: Tex, mode: u64, name: u64) -> Coding needs { Io } {
+    if mode != IN_ICU { return Coding { mode } }
+    match mac.open_encoding(t.text(name)) {
+        .Ok(converter) => return Coding { mode, converter }
+        .Err(e) => {
+            t.begin_diagnostic()
+            t.say_nl("Error ")
+            t.num32(e)
+            t.say(" creating Unicode converter for `")
+            t.uni_string(name)
+            t.say("'; reading as raw bytes")
+            t.end_diagnostic(true)
+        }
+    }
+    Coding { mode: IN_BYTES }
+}
+
+@overflow(wrap) fn is_ascii(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 8 <= s.len { if std.bytes.load_u64_le(s, i) & 0x8080808080808080 != 0 { return false }; i += 8 }
+    while i < s.len { if s[i] >= 0x80 { return false }; i += 1 }
+    true
+}
+
+/// Reads the next line of `text` into `buffer[first..last]` without blanks at its end. False if there is none.
+fn Tex.uni_line(mut t: Tex, text: [u8], mut at: u64, coding: Coding) -> bool needs { Io } {
+    t.last = t.first
+    if at >= text.len { return false }
+    if coding.mode == IN_UTF16BE || coding.mode == IN_UTF16LE {
+        let out: Vec<u8> = []
+        at = utf16_line(text, at, coding.mode == IN_UTF16BE, mut out)
+        t.take_line(out)
+        return true
+    }
+    let end = std.bytes.find_byte(text, at, text.len, '\n')
+    let cr = std.bytes.find_byte(text, at, end, '\r')
+    let line = text[at..cr]
+    at = if cr + 1 < end { cr + 1 } else { end + 1 }
+    if coding.mode != IN_ICU && is_ascii(line) { t.take_line(line); return true }
+    if coding.mode == IN_BYTES {
+        let out: Vec<u8> = Vec.with_capacity(2 * line.len)
+        for c in line { push_char(mut out, c.to_u64()) }
+        t.take_line(out)
+    } else if coding.mode == IN_ICU {
+        match mac.decode(coding.converter, line) {
+            .Ok(out) => t.take_line(out)
+            .Err(e) => {
+                t.begin_diagnostic()
+                t.say_nl("Unicode conversion failed (ICU error code = ")
+                t.num32(e)
+                t.say(") discarding any remaining text")
+                t.end_diagnostic(true)
+                return false
+            }
+        }
+    } else {
+        if std.bytes.is_valid_utf8(line) { t.take_line(line) } else { let out = t.repaired(line); t.take_line(out) }
+    }
+    true
+}
+
+/// Makes `line`, which is in UTF-8, the current one.
+fn Tex.take_line(mut t: Tex, line: [u8]) needs { Io } {
+    let form = t.par(INPUTNORMALIZATION)
+    if (form == 1 || form == 2) && !is_ascii(line) {
+        let chars: Vec<u32> = []
+        let i: u64 = 0
+        while i < line.len { let (c, n) = decode_char(line, i, line.len); chars.push(c.to_u32()); i += n }
+        let out: Vec<u32> = []
+        ucd.normalize(chars, if form == 1 { .Nfc } else { .Nfd }, mut out)
+        let bytes: Vec<u8> = Vec.with_capacity(line.len + 8)
+        for c in out { push_char(mut bytes, c.to_u64()) }
+        t.put_line(bytes)
+    } else { t.put_line(line) }
+}
+
+fn Tex.put_line(mut t: Tex, line: [u8]) needs { Io } {
+    if t.first + line.len >= t.buf_size {
+        t.flush_terminal()
+        std.sys.Stdio.eprintln("! Unable to read an entire line---bufsize=${t.buf_size}.\nPlease increase buf_size in texmf.cnf.")
+        std.sys.Process.exit(1)
+    }
+    t.last = t.first + line.len
+    t.buffer.copy_from_slice(t.first, line, 0, line.len)
+    t.buffer[t.last] = ' '
+    t.note_buffer(t.last)
+    while t.last > t.first && (t.buffer[t.last - 1] == ' ' || t.buffer[t.last - 1] == '\r' || t.buffer[t.last - 1] == '\n') { t.last -= 1 }
+}
+
+/// Notes that the buffer is in use up to `end`, counted in characters.
+@inline fn Tex.note_buffer(mut t: Tex, end: u64) {
+    if end > t.max_buf_stack { let n = char_count(t.buffer[1..end]) + 1; if n > t.max_buf_stack { t.max_buf_stack = n } }
+}
+
+/// `line` with U+FFFD for what is no UTF-8, each time with a warning. As in XeTeX a byte from 0x80 to 0xBF
+/// where a character should start is that character.
+@overflow(wrap) fn Tex.repaired(mut t: Tex, line: [u8]) -> Vec<u8> needs { Io } {
+    let out: Vec<u8> = Vec.with_capacity(2 * line.len)
+    let high: u64 = 0
+    let i: u64 = 0
+    while i < line.len {
+        let a = line[i].to_u64()
+        i += 1
+        let more: u64 = if a < 0xC0 { 0 } else if a < 0xE0 { 1 } else if a < 0xF0 { 2 } else if a < 0xF8 { 3 } else { 9 }
+        let c = if more == 0 { a } else { a & 0x3F >> more }
+        let good = more < 9
+        if good { for _ in 0..more {
+            if i == line.len || line[i] & 0xC0 != 0x80 { good = false; break }
+            c = c << 6 | (line[i] & 63).to_u64()
+            i += 1
+        } }
+        if !good || c > MAX_CHAR {
+            t.begin_diagnostic()
+            t.say_nl("Invalid UTF-8 byte or sequence")
+            if t.input.name == 0 { t.say(" in terminal input") } else { t.say(" at line "); t.num32(t.line) }
+            t.say(" replaced by U+FFFD.")
+            t.end_diagnostic(false)
+            c = 0xFFFD
+        }
+        // halves of characters come together only when they are read
+        if high != 0 && c >> 10 == 0x37 { out.truncate(out.len() - 3); c = 0x10000 + (high - 0xD800 << 10) + c - 0xDC00 }
+        high = if c >> 10 == 0x36 { c } else { 0 }
+        push_char(mut out, c)
+    }
+    out
+}
+
+/// Puts the line at `from` of a text in UTF-16 in `out`; gives where the next one starts.
+@overflow(wrap) fn utf16_line(text: [u8], from: u64, big: bool, mut out: Vec<u8>) -> u64 {
+    let i = from
+    while i < text.len {
+        let c = utf16_unit(text, i, big)
+        i += 2
+        if c == '\n' { return i }
+        if c == '\r' { return if i < text.len && utf16_unit(text, i, big) == '\n' { i + 2 } else { i } }
+        if c >> 10 == 0x36 {
+            let low = if i < text.len { utf16_unit(text, i, big) } else { 0 }
+            if low >> 10 == 0x37 { c = 0x10000 + (c - 0xD800 << 10) + low - 0xDC00; i += 2 } else { c = 0xFFFD }
+        } else if c >> 10 == 0x37 { c = 0xFFFD }
+        push_char(mut out, c)
+    }
+    i
+}
+
+@inline fn utf16_unit(text: [u8], i: u64, big: bool) -> u64 {
+    let a = text[i].to_u64()
+    let b = if i + 1 < text.len { text[i + 1].to_u64() } else { 0 }
+    if big { a << 8 | b } else { b << 8 | a }
+}
+
+/// What `^^x`, `^^^^abcd` and the like stand for, when `at` is the place after the first mark `c`, and where
+/// the line goes on; that is 0 if this is only a mark.
+fn Tex.uni_code(t: Tex, c: u64, at: u64) -> (u64, u64) {
+    let end = t.input.limit + 1
+    if at >= end || decode_char(t.buffer, at, end).0 != c { return (0, 0) }
+    let chars: [u64; 12] = [0; 12]
+    let after: [u64; 12] = [0; 12]
+    let n: u64 = 0
+    let k = at
+    while n < 12 && k < end { let (x, l) = decode_char(t.buffer, k, end); k += l; chars[n] = x; after[n] = k; n += 1 }
+    if n < 2 { return (0, 0) }
+    let marks: u64 = 2
+    while marks < 6 && 2 * marks <= n + 1 && chars[marks - 1] == c { marks += 1 }
+    let code: u64 = 0
+    for d in marks - 1..2 * marks - 1 {
+        if d >= n || chars[d] >= 128 || !is_hex(chars[d].to_u8()) {
+            return if chars[1] < 128 { (chars[1] ^ 64, after[1]) } else { (0, 0) }
+        }
+        code = 16 * code + hex_value(chars[d].to_u8())
+    }
+    if code > MAX_CHAR { return (0, 0) }
+    (code, after[2 * marks - 2])
+}
+
+/// Takes the next token of the current line; false if the input level changed instead.
+@overflow(wrap) fn Tex.next_char_in_line(mut t: Tex) -> bool needs { Io } {
+    loop {
+        if t.input.loc > t.input.limit { return t.next_input_line() }
+        let (c, n) = decode_char(t.buffer, t.input.loc, t.input.limit + 1)
+        t.input.loc += n
+        loop {
+            t.cur_chr = c
+            t.cur_cmd = t.uni_cat(c)
+            match t.cur_cmd {
+                LETTER | OTHER_CHAR => { t.input.state = MID_LINE; return true }
+                SPACER => {
+                    if t.input.state != MID_LINE { break }
+                    t.input.state = SKIP_BLANKS
+                    t.cur_chr = ' '
+                    return true
+                }
+                0 => {
+                    if t.input.loc > t.input.limit { t.cur_cs = NULL_CS } else { t.scan_uni_name() }
+                    t.look_up()
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                CAR_RET => {
+                    let state = t.input.state
+                    t.input.loc = t.input.limit + 1
+                    if state == MID_LINE { t.cur_cmd = SPACER; t.cur_chr = ' '; return true }
+                    if state == SKIP_BLANKS { break }
+                    t.cur_cs = t.par_loc
+                    t.look_up()
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                COMMENT => { t.input.loc = t.input.limit + 1; break }
+                IGNORE => break
+                LEFT_BRACE => { t.input.state = MID_LINE; t.align_state += 1; return true }
+                RIGHT_BRACE => { t.input.state = MID_LINE; t.align_state -= 1; return true }
+                ACTIVE_CHAR => {
+                    t.cur_cs = t.char_cs(c, true)
+                    t.look_up()
+                    t.input.state = MID_LINE
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                SUP_MARK => {
+                    let (code, next) = t.uni_code(c, t.input.loc)
+                    if next == 0 { t.input.state = MID_LINE; return true }
+                    t.input.loc = next
+                    c = code
+                    continue
+                }
+                INVALID_CHAR => {
+                    t.deletions_allowed = false
+                    t.complain("Text line contains an invalid character", ["A funny symbol that I can't read has just been input.", "Continue, and I'll forget that it ever happened."])
+                    t.deletions_allowed = true
+                    return false
+                }
+                _ => { t.input.state = MID_LINE; return true }
+            }
+        }
+    }
+}
+
+/// Reads the name after an escape character and leaves its place in `cur_cs`.
+@overflow(wrap) fn Tex.scan_uni_name(mut t: Tex) needs { Io } {
+    let from = t.input.loc
+    loop {
+        let (c, n) = decode_char(t.buffer, from, t.input.limit + 1)
+        let cat = t.uni_cat(c)
+        let k = from + n
+        let one = k
+        t.input.state = if cat == LETTER || cat == SPACER { SKIP_BLANKS } else { MID_LINE }
+        if cat == LETTER {
+            while k <= t.input.limit {
+                let (c2, n2) = decode_char(t.buffer, k, t.input.limit + 1)
+                c = c2
+                n = n2
+                cat = t.uni_cat(c)
+                k += n
+                if cat != LETTER { break }
+            }
+        }
+        if cat == SUP_MARK {
+            let (code, next) = t.uni_code(c, k)
+            if next != 0 { t.replace_in_line(k - n, next, code); continue }
+        }
+        if cat != LETTER && k > one { k -= n }
+        t.input.loc = k
+        if k > one { t.cur_cs = t.id_lookup(from, k - from); return }
+        t.cur_cs = t.one_char_name(from, k - from)
+        return
+    }
+}
+
+/// The control sequence whose name is the one character in the `n` bytes at `at` of the buffer.
+fn Tex.one_char_name(mut t: Tex, at: u64, n: u64) -> u64 needs { Io } {
+    let (c, _) = decode_char(t.buffer, at, at + n)
+    if c > 0xFFFF { t.id_lookup(at, n) } else { t.char_cs(c, false) }
+}
+
+/// Puts character `c` for what is from `from` to `next` in the current line.
+fn Tex.replace_in_line(mut t: Tex, from: u64, next: u64, c: u64) {
+    let bytes: [u8; 4] = [0; 4]
+    let n = encode_char_into(mut bytes, c)
+    for i in 0..n { t.buffer[from + i] = bytes[i] }
+    let d = next - from - n
+    t.input.limit -= d
+    t.first -= d
+    for k in from + n..t.input.limit + 1 { t.buffer[k] = t.buffer[k + d] }
+}
