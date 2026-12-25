@@ -20,7 +20,7 @@ local function make_set(t)
 end
 local segment_set = make_set {
     "-", "_", ".", "!", "~", "*", "'", "(",
-    ")", ":", "@", "&", "=", "+", "$$", ",",
+    ")", ":", "@", "&", "=", "+", "$", ",",
 }
 local function protect_segment(s)
     return string.gsub(s, "([^A-Za-z0-9_])", function (c)
@@ -35,12 +35,12 @@ function _M.unescape(s)
 end
 local function absolute_path(base_path, relative_path)
     if string.sub(relative_path, 1, 1) == "/" then return relative_path end
-    local path = string.gsub(base_path, "[^/]*$$", "")
+    local path = string.gsub(base_path, "[^/]*$", "")
     path = path .. relative_path
     path = string.gsub(path, "([^/]*%./)", function (s)
         if s ~= "./" then return s else return "" end
     end)
-    path = string.gsub(path, "/%.$$", "/")
+    path = string.gsub(path, "/%.$", "/")
     local reduced
     while reduced ~= path do
         reduced = path
@@ -48,7 +48,7 @@ local function absolute_path(base_path, relative_path)
             if s ~= "../../" then return "" else return s end
         end)
     end
-    path = string.gsub(reduced, "([^/]*/%.%.)$$", function (s)
+    path = string.gsub(reduced, "([^/]*/%.%.)$", function (s)
         if s ~= "../.." then return "" else return s end
     end)
     return path
@@ -57,7 +57,7 @@ function _M.parse(url, default)
     local parsed = {}
     for i,v in base.pairs(default or parsed) do parsed[i] = v end
     if not url or url == "" then return nil, "invalid url" end
-    url = string.gsub(url, "#(.*)$$", function(f)
+    url = string.gsub(url, "#(.*)$", function(f)
         parsed.fragment = f
         return ""
     end)
@@ -80,14 +80,14 @@ function _M.parse(url, default)
     if not authority then return parsed end
     authority = string.gsub(authority,"^([^@]*)@",
         function(u) parsed.userinfo = u; return "" end)
-    authority = string.gsub(authority, ":([^:%]]*)$$",
+    authority = string.gsub(authority, ":([^:%]]*)$",
         function(p) parsed.port = p; return "" end)
     if authority ~= "" then 
-        parsed.host = string.match(authority, "^%[(.+)%]$$") or authority 
+        parsed.host = string.match(authority, "^%[(.+)%]$") or authority 
     end
     local userinfo = parsed.userinfo
     if not userinfo then return parsed end
-    userinfo = string.gsub(userinfo, ":([^:]*)$$",
+    userinfo = string.gsub(userinfo, ":([^:]*)$",
         function(p) parsed.password = p; return "" end)
     parsed.user = userinfo
     return parsed
