@@ -5,6 +5,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FONTS = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'texlive-release/texmf-dist/fonts/')
 START = r'\outputmode1 \scrollmode \directlua{tex.enableprimitives("",tex.extraprimitives())}'
 
+# draws glyphs instead of the file: the programs of compact and TrueType fonts, or their widths
+PROVIDER = r'''
+callback.register("glyph_stream_provider", function(f, g, kind, old)
+  texio.write_nl("log", "glyph " .. f .. " " .. g .. " " .. kind .. " " .. tostring(old))
+  if kind == 1 then return g % 3 == 0 and "\139\14" or "\239\139\21\239\6\" .. 140 + g % 100 .. "\7\14" end
+  if kind == 2 then return g % 3 == 0 and "" or "\0\1\0\0\0\0\0\100\0\100\0\2\0\0\1\1\1\0\0\100\0\0\0\0\0\100" end
+  return g * 7 % 1000, g % 50 - 20
+end)
+'''
+
 
 def files():
     found = [os.path.join(b, n) for b, _, names in os.walk(FONTS) for n in names if n.lower().endswith(('.otf', '.ttf', '.ttc'))]
@@ -74,5 +84,9 @@ def cases():
             face = r.randrange(len(found))
             fonts = [font(r, path, *found[face], face, len(found) > 1) for _ in range(r.choice((1, 1, 2)))]
             settings = [r.choice(('compresslevel0', 'compresslevel1', 'objcompresslevel0', 'omitcidset1', 'majorversion2'))] if r.random() < .5 else []
+            drawn = r.random() < .15
+            if drawn:
+                fonts[0][0]['streamprovider'] = 1 if fonts[0][0]['format'] == 'opentype' else r.choice((2, 3))
             tex, code = document(fonts, settings)
+            code = (PROVIDER if drawn else '') + code
             yield 'wide-%d-%d-%s' % (i, k, os.path.basename(path).rsplit('.', 1)[0].replace(' ', '_')), {'x.tex': tex, 'x.lua': code}, [['-interaction=nonstopmode', 'x.tex']], b''

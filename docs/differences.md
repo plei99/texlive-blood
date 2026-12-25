@@ -125,6 +125,7 @@ Files that hold the same but are made in another way: formats have a layout of t
 | `pdf.setfontattributes` with a font that does not exist | Spoils its memory. |
 | Map lines above 1,024 bytes, CFF characters with more than 48 operands or 65,536 bytes | Cuts them off or refuses them. |
 | A fatal error in the middle of a PDF file | Leaves half of the file. |
+| `pdf.settypeonewidemode(1)`: glyph numbers beyond the font, parts of accented glyphs | Reads memory that is not its own, and stops or crashes. Ours keeps the parts and leaves out what is not there. |
 | `-recorder` without a job | Calls the list `luatexPID.fls`; ours is `luatex.fls`. |
 | `luaharfbuzz`: shaping a buffer twice, adding codepoints after text | Ends with an assertion. |
 | `mplib`: endless recursion ("input stack overflow") | Ends the whole program; ours ends the instance, with status 3. |
@@ -149,6 +150,7 @@ Files that hold the same but are made in another way: formats have a layout of t
   to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 4 to 27 times as long.
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
   has no prompt.
+- `luatex`: Type 1 fonts with wide characters may not be multiple-master, CID-keyed or Type 3 fonts, and `/Metrics` in them is ignored; the release's tree has none of these.
 - `luatex`, `luahbtex`: `luaharfbuzzsubset.subset` raises an error, and `luaharfbuzz` reads no `dfont` files. `mplib` was not tested with the package `luamplib`,
   which the release's tree does not have.
 - Text shaping (`lib/shape`): the boxes of glyphs with colour gradients (`COLR` version 1) that have no clip box.
