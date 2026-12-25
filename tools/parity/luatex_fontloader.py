@@ -186,7 +186,7 @@ def run(bin_dir, mode, path, files):
                 f.write(data.encode() if isinstance(data, str) else data)
         script = ['errors.lua'] if mode == 'errors' else ['tell.lua', mode]
         args = [os.path.join(SCRIPTS, script[0])] + script[1:] + [path or next(iter(files))] + (['x.fea'] if mode == 'features' else [])
-        r = subprocess.run(LIMITED + ['timeout', '150', os.path.join(bin_dir, 'luatex'), '--luaonly'] + args, cwd=d, env=dict(os.environ, **luatex.ENV), stdin=subprocess.DEVNULL, capture_output=True)
+        r = subprocess.run(LIMITED + ['timeout', '150'] + luatex.command(bin_dir, 'luatex') + ['--luaonly'] + args, cwd=d, env=dict(os.environ, **luatex.ENV), stdin=subprocess.DEVNULL, capture_output=True)
         # the last number of the font's own xuid is random, and a font without times has that of now
         out = re.sub(rb'"\[1021 \d+ \d+ \d+\]"', b'XUID', r.stdout)
         out = re.sub(rb'(creation|modification)time = (\d+)', lambda m: m[0] if int(m[2]) < start else m[1] + b'time = NOW', out)
@@ -227,9 +227,11 @@ def main():
     ap.add_argument('--damaged', type=int, default=60)
     ap.add_argument('--random', type=int, default=100)
     ap.add_argument('--seed', type=int, default=1)
+    luatex.engine_option(ap)
     o = ap.parse_args()
+    luatex.use_engine(o.engine)
     start = int(time.time()) - 5
-    mine, release = os.path.join(luatex.ROOT, 'texlive-release/bin', o.bin), fonts.BINS[0]
+    mine, release = os.path.join(luatex.BIN, o.bin), luatex.RELEASE
     todo = [c for c in cases(o) if o.k in c[0]]
     count = collections.Counter()
     with ThreadPoolExecutor(o.j) as pool:
