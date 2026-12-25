@@ -29,6 +29,7 @@ these groups.
 | `ttf2pk` | The release's arm64 binary leaves glyphs blank (`%` and `&` of Gentium at 100 dpi). The same source built locally draws them, and so does ours. |
 | `ttf2pk` | Prints glyph numbers from uninitialised memory for fonts without glyph names. |
 | `ttf2tfm` | Reads past a table of 257 entries, and may list glyphs above 256 or not. |
+| `ttfdump` | For a simple glyph with `numberOfContours == 0`, `ttfPrintSimpleGlyph` indexes `endPtsOfContours[-1]` out of bounds. |
 | `detex -n` | Crashes on an empty `\includeonly{}`. |
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |
 | `dvispc -d` | Keeps the stacks of `color` and `pdf:bcolor` in one buffer, where they overwrite each other. |

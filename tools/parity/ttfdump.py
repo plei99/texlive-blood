@@ -33,6 +33,9 @@ def cases():
 
     # Full dumps and individual tables
     yield ('fonetika_full', {'f.ttf': fonetika}, ['f.ttf'], {})
+    yield ('fonetika_eager_eof', {'f.ttf': fonetika[:3000]}, ['-t', 'head', 'f.ttf'], {})
+    yield ('bad_otf_nonascii_tag', {'bad.otf': bad_otf[:12] + b'\xddqx ' + bad_otf[16:]}, ['-t', 'OS/2', 'bad.otf'], {})
+    yield ('ttc_glyf_late_eof', {'test.ttc': test_ttc[:12000]}, ['-c', '0', 'test.ttc'], {})
     yield ('fonetika_no_glyf', {'f.ttf': fonetika}, ['-g', 'x', 'f.ttf'], {})
     yield ('ttc_full_0', {'test.ttc': test_ttc}, ['-c', '0', 'test.ttc'], {})
     yield ('ttc_oob', {'test.ttc': test_ttc}, ['-c', '5', 'test.ttc'], {})

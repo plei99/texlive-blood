@@ -61,3 +61,5 @@ def cases():
 
     # Broken/truncated TTF
     yield ('truncated', {'bad.ttf': b'\x00\x01\x00\x00\x00\x01'}, ['bad.ttf'], {})
+    yield ('truncated_table_seek', {'postV3.ttf': postv3[:500]}, ['postV3.ttf'], {})
+    yield ('enc_raw_bytes', {'postV3.ttf': postv3, 't.enc': b'\r/TestEnc [\t\x8a\nbad\n'}, ['-e', 't.enc', 'postV3.ttf'], {})
