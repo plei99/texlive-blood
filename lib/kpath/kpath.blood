@@ -41,8 +41,16 @@ pub struct Kpse {
     pub last_font: str = ""
     /// Hides what the scripts that make missing files print.
     pub hide_making: bool = false
-    pub makers: Vec<(Format, bool)>
+    pub makers: Vec<(Format, bool, u32)>
     missing: Option<str> = .None
+    /// Bitmask of `DEBUG_*` tracing flags (`KPATHSEA_DEBUG` / `--kpathsea-debug`).
+    pub debug: u32 = 0
+    /// Whether `fopen`/`fclose` and `hash_lookup` traces run (true for compat API, false for `kpsewhich`).
+    pub compat_trace: bool = true
+    followup: bool = false
+    log_checked: bool = false
+    fopen_seq: u64 = 0
+    link_cache: Map<str, i64> = Map.new()
 }
 
 const CNF_PLACES: str = "{$$SELFAUTOLOC,$$SELFAUTOLOC/share/texmf-local/web2c,$$SELFAUTOLOC/share/texmf-dist/web2c,$$SELFAUTOLOC/share/texmf/web2c,$$SELFAUTOLOC/texmf-local/web2c,$$SELFAUTOLOC/texmf-dist/web2c,$$SELFAUTOLOC/texmf/web2c,$$SELFAUTODIR,$$SELFAUTODIR/share/texmf-local/web2c,$$SELFAUTODIR/share/texmf-dist/web2c,$$SELFAUTODIR/share/texmf/web2c,$$SELFAUTODIR/texmf-local/web2c,$$SELFAUTODIR/texmf-dist/web2c,$$SELFAUTODIR/texmf/web2c,$$SELFAUTOGRANDPARENT/texmf-local/web2c,$$SELFAUTOPARENT,$$SELFAUTOPARENT/share/texmf-local/web2c,$$SELFAUTOPARENT/share/texmf-dist/web2c,$$SELFAUTOPARENT/share/texmf/web2c,$$SELFAUTOPARENT/texmf-local/web2c,$$SELFAUTOPARENT/texmf-dist/web2c,$$SELFAUTOPARENT/texmf/web2c}"
@@ -79,9 +87,11 @@ pub fn Kpse.new(argv0: str, program: str) -> Kpse needs { std.sys.Fs, std.sys.En
         dir = move up
     }
     set.insert("progname", program.clone())
+    let dbg: u32 = 0
+    if std.sys.Env.var("KPATHSEA_DEBUG") is .Some(s) { dbg = number_in(s).to_u32() }
     Kpse {
         program: program.clone(), invoked: argv0.clone(), set, cnf: Map.new(), indexes: [], aliases: [],
-        paths: [], listed: Map.new(), dirs: [], expanding: [], makers: []
+        paths: [], listed: Map.new(), dirs: [], expanding: [], makers: [], debug: dbg
     }
 }
 
@@ -121,7 +131,7 @@ pub fn Kpse.cnf_value(mut k: Kpse, name: str) -> Option<str> needs { std.sys.Fs,
     if k.config is .Unread {
         k.config = .Reading
         let path = k.path_of(.Cnf)
-        let files = unique(k.search(path, ["texmf.cnf"], true, true))
+        let files = unique(k.search_one(path, "texmf.cnf", true, true))
         for f in files { k.read_cnf(f) }
         k.cnf_files = files.clone()
         if files.is_empty() && !((std.sys.Env.var("KPATHSEA_WARNING") ?? "") == "0") {
@@ -130,12 +140,17 @@ pub fn Kpse.cnf_value(mut k: Kpse, name: str) -> Option<str> needs { std.sys.Fs,
         k.config = .Read
         k.read_databases()
     }
-    if k.cnf.get_cloned("$name.${k.program}") is .Some(v) { return .Some(v) }
-    k.cnf.get_cloned(name)
+    let key_prog = "$name.${k.program}"
+    let v_prog = k.cnf.get_cloned(key_prog)
+    if k.debug & DEBUG_HASH != 0 { k.trace_hash_one(key_prog, v_prog.clone()) }
+    if v_prog is .Some(v) { return .Some(v) }
+    let v_gen = k.cnf.get_cloned(name)
+    if k.debug & DEBUG_HASH != 0 { k.trace_hash_one(name, v_gen.clone()) }
+    v_gen
 }
 
 fn Kpse.read_cnf(mut k: Kpse, path: str) needs { std.sys.Fs, std.sys.Stdio } {
-    let text = std.sys.Fs.read(path) catch { _ => return }
+    let .Some(text) = k.read_traced(path, "r") else { return }
     let d: [u8] = text
     let at: u64 = 0
     let number: u64 = 0
@@ -211,25 +226,49 @@ pub fn Kpse.cnf_line(mut k: Kpse, line: [u8]) -> str {
     ""
 }
 
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let sb = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    match (sa.file_id(), sb.file_id()) {
+        (.Some(ia), .Some(ib)) => ia == ib
+        _ => false
+    }
+}
+
 fn Kpse.read_databases(mut k: Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let path = k.path_of(.Db)
-    for file in unique(k.search(path, ["ls-R"], true, true)) {
-        let text = std.sys.Fs.read(file) catch { _ => continue }
+    let raw_files = k.search(path, ["ls-r", "ls-R"], true, true)
+    let db_files: Vec<str> = []
+    for i in 0..raw_files.len() {
+        let p1 = raw_files[i]
+        if i + 1 < raw_files.len() && ascii_lower(p1) == ascii_lower(raw_files[i + 1]) && same_file(p1, raw_files[i + 1]) {
+            if k.debug & DEBUG_HASH != 0 { kdebug("db:init(): skipping db same_file_p $p1, will add ${raw_files[i + 1]}.\n") }
+            continue
+        }
+        if k.debug & DEBUG_HASH != 0 { kdebug("db:init(): using db file $p1.\n") }
+        db_files.push(p1.clone())
+    }
+    for file in db_files {
+        let .Some(text) = k.read_traced(file, "r") else { continue }
         let x = Index.build(file[..file.len() - 4].clone(), move text)
         if x.entries.is_empty() {
             warn("kpathsea: $file: No usable entries in ls-R")
             warn("kpathsea: See the manual for how to generate ls-R")
         } else {
+            let dbg_hash = k.debug & DEBUG_HASH != 0
             k.indexes.push(move x)
+            if dbg_hash { k.trace_db_loaded(file, k.indexes[k.indexes.len() - 1]) }
         }
     }
-    for file in unique(k.search(path, ["aliases"], true, true)) {
-        let text = std.sys.Fs.read(file) catch { _ => continue }
+    for file in unique(k.search_one(path, "aliases", true, true)) {
+        let .Some(text) = k.read_traced(file, "r") else { continue }
+        let count: u64 = 0
         for line in std.text.from_utf8_lossy(text).lines() {
             if line.starts_with("%") || line.starts_with("#") { continue }
             let words = words(line)
-            if words.len() > 1 { k.aliases.push((words[1].clone(), words[0].clone())) }
+            if words.len() > 1 { k.aliases.push((words[1].clone(), words[0].clone())); count += 1 }
         }
+        if k.debug & DEBUG_HASH != 0 { k.trace_aliases_loaded(file, count) }
     }
 }
 
@@ -237,8 +276,12 @@ fn Kpse.read_databases(mut k: Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Std
 pub fn Kpse.value(mut k: Kpse, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let v = k.env_for(name, true)
     if v is .None { v = k.cnf_value(name) }
-    let .Some(raw) = v else { return .None }
-    .Some(k.expand(raw))
+    let r: Option<str> = match v {
+        .Some(raw) => .Some(k.expand(raw))
+        .None => .None
+    }
+    if k.debug & DEBUG_VARS != 0 { k.trace_var(name, r.clone()) }
+    r
 }
 
 /// Whether the switch `name` is on: set to anything not starting with `f` or `0`.
@@ -434,10 +477,13 @@ pub fn Kpse.path_info(mut k: Kpse, kind: Format) -> Path needs { std.sys.Fs, std
         path = ".:$$TEXMF/${k.program}//"
         vars = "${upper(k.program)}INPUTS"
     }
+    let default_path = path.clone()
     let raw = path.clone()
     let from = "compile-time paths.h"
     let from_env: Option<str> = .None
     let from_cnf: Option<str> = .None
+    let client_path: Option<str> = .None
+    let override_path: Option<str> = .None
     let env_name = ""
     for v in vars.split(" ") {
         for name in ["$v.${k.program}", "${v}_${k.program}", v.clone()] {
@@ -447,16 +493,17 @@ pub fn Kpse.path_info(mut k: Kpse, kind: Format) -> Path needs { std.sys.Fs, std
         if from_env is .Some(_) && from_cnf is .Some(_) { break }
     }
     if from_cnf is .Some(p) { path = with_default(p, path); raw = p.clone(); from = "texmf.cnf" }
-    for p in k.own_paths { if p.0 == kind { path = with_default(p.1, path); raw = p.1.clone(); from = "program config file" } }
+    for p in k.own_paths { if p.0 == kind { client_path = .Some(p.1.clone()); path = with_default(p.1, path); raw = p.1.clone(); from = "program config file" } }
     if from_env is .Some(p) { raw = p.replace(";", ":"); path = with_default(raw, path); from = "$env_name environment variable" }
     let own = if k.driver.is_empty() { "" } else if kind is .Pk | .Gf | .AnyGlyph | .Tfm { "${k.driver}FONTS" } else if kind is .TexPsHeader { "${k.driver}HEADERS" } else { "" }
     if !own.is_empty() {
-        if std.sys.Env.var(own) is .Some(p) { path = with_default(p, path); raw = p.clone(); from = "application override variable" }
+        if std.sys.Env.var(own) is .Some(p) { override_path = .Some(p.clone()); path = with_default(p, path); raw = p.clone(); from = "application override variable" }
     }
     let full = k.expand_braces(path)
     if kind is .Db { full = std.text.join([(if e.starts_with("!!") { e[2..].clone() } else { e.clone() }) for e in elements(full)], ":") }
     let info = Path { kind, full, raw, from }
     k.paths.push(info.clone())
+    if k.debug & DEBUG_PATHS != 0 { k.trace_path(kind, info, override_path, client_path, from_cnf, default_path, vars) }
     info
 }
 
@@ -491,24 +538,36 @@ struct Listing { changed: std.time.Timestamp, names: Map<str, Vec<str>> }
 fn Kpse.casefold(mut k: Kpse, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let dir = parent(path)
     let want = if std.bytes.rfind_byte(path, '/') is .Some(i) { ascii_lower(path[i + 1..]) } else { ascii_lower(path) }
-    let changed = (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) catch { _ => return .None }).modified
-    let known = if k.listings.get_view(dir) is .Some(l) { l.changed == changed } else { false }
-    if !known {
-        let names: Map<str, Vec<str>> = Map.new()
-        for e in host.entries(dir) ?? return .None {
-            let low = ascii_lower(e.name)
-            let same = names.get_cloned(low) ?? []
-            same.push(e.name.clone())
-            names.insert(move low, move same)
+    let hit: Option<str> = .None
+    let changed_opt: Option<std.time.Timestamp> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.modified) } catch { _ => .None }
+    if changed_opt is .Some(changed) {
+        let known = if k.listings.get_view(dir) is .Some(l) { l.changed == changed } else { false }
+        if !known {
+            if host.entries(dir) is .Some(ents) {
+                let names: Map<str, Vec<str>> = Map.new()
+                for e in ents {
+                    let low = ascii_lower(e.name)
+                    let same = names.get_cloned(low) ?? []
+                    same.push(e.name.clone())
+                    names.insert(move low, move same)
+                }
+                k.listings.insert(dir.clone(), Listing { changed, names: move names })
+            }
         }
-        k.listings.insert(dir.clone(), Listing { changed, names: move names })
+        if k.listings.get_view(dir) is .Some(l) {
+            if l.names.get_view(want) is .Some(list) {
+                for i in 0..list.len() {
+                    let at = "$dir/${list[i]}"
+                    if readable(at) { hit = .Some(move at); break }
+                }
+            }
+        }
     }
-    let same = k.listings.get_view(dir)?.names.get_view(want)?
-    for i in 0..same.len() {
-        let at = "$dir/${same[i]}"
-        if readable(at) { return .Some(move at) }
+    if k.debug & DEBUG_SEARCH != 0 {
+        let base = if std.bytes.rfind_byte(path, '/') is .Some(i) { path[i + 1..].clone() } else { path.clone() }
+        kdebug("   casefold_readable_file($base) in $dir => ${hit ?? "(nil)"}\n")
     }
-    .None
+    hit
 }
 
 fn is_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -521,6 +580,16 @@ fn normal(move elt: str) -> str {
     let i: u64 = 0
     while i < elt.len() && elt.byte(i) == '/' { i += 1 }
     if i > 1 { elt[i - 1..].clone() } else { move elt }
+}
+
+fn Kpse.normal_traced(k: Kpse, move elt: str) -> str needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while i < elt.len() && elt.byte(i) == '/' { i += 1 }
+    if i > 1 {
+        if k.debug & DEBUG_STAT != 0 { kdebug("kpse_normalize_path ($elt) => 0\n") }
+        return elt[i - 1..].clone()
+    }
+    move elt
 }
 
 /// Adds the directories `elt[start..]` names on disk below `elt[..start]`, following `//`.
@@ -568,74 +637,201 @@ fn unique(found: Vec<str>) -> Vec<str> {
     kept
 }
 
-/// Files called any of `names` along `path`: all of them, or the first. `insist` looks on disk
-/// even where a database already says no.
-fn Kpse.search(mut k: Kpse, path: str, names: Vec<str>, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
-    let found: Vec<str> = []
-    let relative: Vec<str> = []
-    for n in names {
-        if !absolute(n, true) { relative.push(n.clone()); continue }
-        let hit = if readable(n) { Option.Some(n.clone()) } else if k.flag("texmf_casefold_search") { k.casefold(n) } else { Option<str>.None }
-        if hit is .Some(f) { found.push(f.clone()); if !all { return found } }
+/// Ensures `k.dirs` has the directory list for `elt` and returns its index.
+fn Kpse.element_dirs(mut k: Kpse, elt: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let at = k.listed.get(elt) ?? k.dirs.len()
+    if at < k.dirs.len() { return at }
+    let dirs: Vec<str> = []
+    if k.debug & (DEBUG_STAT | DEBUG_EXPAND | DEBUG_HASH) != 0 {
+        k.walk_traced(elt, 0, mut dirs)
+        if k.debug & DEBUG_EXPAND != 0 { k.trace_element_dirs(elt, dirs) }
+    } else {
+        walk(elt, 0, mut dirs)
     }
-    if relative.is_empty() { return found }
-    for whole in elements(path) {
-        let disk = !whole.starts_with("!!")
-        let elt = normal(if disk { whole.clone() } else { whole[2..].clone() })
-        let listed = false
-        let before = found.len()
-        for x in k.indexes {
-            if !elt.starts_with(x.root) { continue }
-            listed = true
+    k.listed.insert(elt.clone(), at)
+    k.dirs.push(Dirs { all: move dirs })
+    at
+}
+
+/// Single-name search along `path` (matches upstream `search()`).
+fn Kpse.search_one(mut k: Kpse, path: str, orig_name: str, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let name = k.expand(orig_name)
+    let dbg_s = k.debug & DEBUG_SEARCH != 0
+    if dbg_s { kdebug("start search(xname=$name, must_exist=${b2i(insist)}, find_all=${b2i(all)}, path=$path).\n") }
+    let found: Vec<str> = []
+    if absolute(name, true) {
+        let hit: Option<str> = if readable(name) { .Some(name.clone()) } else { .None }
+        if dbg_s { kdebug(" absolute_search($name) => ${hit ?? "(nil)"}\n") }
+        if hit is .None && k.flag("texmf_casefold_search") {
+            hit = k.casefold(name)
+            if dbg_s { kdebug("  casefold search($name) => ${hit ?? "(nil)"}\n") }
         }
-        if listed {
-            for n in relative { k.look_up(n, elt, all, mut found); if !all && found.len() > before { return found } }
-        }
-        if disk && !elt.is_empty() && (!listed || (insist && found.len() == before)) {
-            let at = k.listed.get(elt) ?? k.dirs.len()
-            if at == k.dirs.len() {
-                let dirs: Vec<str> = []
-                walk(elt, 0, mut dirs)
-                k.listed.insert(elt.clone(), at)
-                k.dirs.push(Dirs { all: move dirs })
+        if hit is .Some(f) { found.push(move f) }
+    } else {
+        if dbg_s { kdebug(" path_search(file=$name, must_exist=${b2i(all)}, find_all=${b2i(insist)}, path=$path)\n") }
+        for whole in elements(path) {
+            let disk = !whole.starts_with("!!")
+            let elt = k.normal_traced(if disk { whole.clone() } else { whole[2..].clone() })
+            let listed = false
+            let before = found.len()
+            if k.followup {
+                for x in k.indexes { if elt.starts_with(x.root) { listed = true } }
+                if listed { k.look_up(name, elt, all, mut found); if !all && found.len() > before { break } }
             }
-            for i in 0..k.dirs[at].all.len() {
-                let hit = false
-                for n in relative {
-                    let name = "${k.dirs[at].all[i]}$n"
-                    if readable(name) { hit = true; found.push(move name); if !all { break } }
-                }
-                if hit { k.dirs[at].advance(i); if !all { return found } }
-            }
-            if found.len() == before && k.flag("texmf_casefold_search") {
-                for i in 0..k.dirs[at].all.len() {
-                    let hit = false
-                    for n in relative {
-                        let .Some(name) = k.casefold("${k.dirs[at].all[i]}$n") else { continue }
-                        hit = true
-                        found.push(move name)
-                        if !all { break }
+            if disk && !elt.is_empty() && (!listed || (insist && found.len() == before)) {
+                let at = k.element_dirs(elt)
+                if !k.dirs[at].all.is_empty() {
+                    if dbg_s { kdebug("  dir_list_search(file=$name, find_all=${b2i(all)}, casefold=no)\n") }
+                    for i in 0..k.dirs[at].all.len() {
+                        let cand = "${k.dirs[at].all[i]}$name"
+                        if readable(cand) { found.push(move cand); k.dirs[at].advance(i); if !all { break } }
                     }
-                    if hit { k.dirs[at].advance(i); if !all { return found } }
+                    if !all && found.len() > before { break }
+                    if found.len() == before && k.flag("texmf_casefold_search") {
+                        if dbg_s { kdebug("  dir_list_search(file=$name, find_all=${b2i(all)}, casefold=yes)\n") }
+                        for i in 0..k.dirs[at].all.len() {
+                            let .Some(cand) = k.casefold("${k.dirs[at].all[i]}$name") else { continue }
+                            found.push(move cand)
+                            k.dirs[at].advance(i)
+                            if !all { break }
+                        }
+                        if !all && found.len() > before { break }
+                    }
                 }
             }
+        }
+    }
+    if !k.followup {
+        k.followup = true
+    } else {
+        if dbg_s {
+            kdebug("returning from search($orig_name) =>")
+            for f in found { err_raw(" $f") }
+            err_raw("\n")
+        }
+        if !k.log_checked && k.debug & DEBUG_VARS != 0 {
+            k.log_checked = true
+            let _ = k.value("TEXMFLOG")
         }
     }
     found
 }
 
+/// Files called any of `names` along `path`: all of them, or the first. `insist` looks on disk
+/// even where a database already says no.
+fn Kpse.search(mut k: Kpse, path: str, names: Vec<str>, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+    let dbg_s = k.debug & DEBUG_SEARCH != 0
+    if dbg_s { kdebug("start generic search(files=${space_list(names)}, must_exist=${b2i(insist)}, find_all=${b2i(all)}, path=$path)\n") }
+    let found: Vec<str> = []
+    let relative: Vec<str> = []
+    let done = false
+    for n in names {
+        if !absolute(n, true) { relative.push(n.clone()); continue }
+        let hit: Option<str> = if readable(n) { .Some(n.clone()) } else { .None }
+        if dbg_s { kdebug(" absolute_search($n) => ${hit ?? "(nil)"}\n") }
+        if hit is .None && k.flag("texmf_casefold_search") {
+            hit = k.casefold(n)
+            if dbg_s { kdebug("  casefold search($n) => ${hit ?? "(nil)"}\n") }
+        }
+        if hit is .Some(f) { found.push(f.clone()); if !all { done = true; break } }
+    }
+    if !done && relative.is_empty() {
+        if dbg_s {
+            kdebug(" generic search: all absolute, candidates are:")
+            for f in found { err_raw(" $f") }
+            err_raw(".\n")
+        }
+        done = true
+    }
+    if !done {
+        for whole in elements(path) {
+            let disk = !whole.starts_with("!!")
+            let elt = k.normal_traced(if disk { whole.clone() } else { whole[2..].clone() })
+            let listed = false
+            let before = found.len()
+            if k.followup {
+                for x in k.indexes { if elt.starts_with(x.root) { listed = true } }
+                if listed {
+                    for n in relative { k.look_up(n, elt, all, mut found); if !all && found.len() > before { break } }
+                    if !all && found.len() > before { break }
+                }
+            }
+            if disk && !elt.is_empty() && (!listed || (insist && found.len() == before)) {
+                let at = k.element_dirs(elt)
+                if !k.dirs[at].all.is_empty() {
+                    if dbg_s { kdebug("  dir_list_search_list(files=${space_list(names)}, find_all=${b2i(all)}, casefold=no)\n") }
+                    for i in 0..k.dirs[at].all.len() {
+                        let hit = false
+                        for n in relative {
+                            let name = "${k.dirs[at].all[i]}$n"
+                            if readable(name) { hit = true; found.push(move name); if !all { break } }
+                        }
+                        if hit { k.dirs[at].advance(i); if !all { break } }
+                    }
+                    if !all && found.len() > before { break }
+                    if found.len() == before && k.flag("texmf_casefold_search") {
+                        if dbg_s { kdebug("  dir_list_search_list(files=${space_list(names)}, find_all=${b2i(all)}, casefold=yes)\n") }
+                        for i in 0..k.dirs[at].all.len() {
+                            let hit = false
+                            for n in relative {
+                                let .Some(name) = k.casefold("${k.dirs[at].all[i]}$n") else { continue }
+                                hit = true
+                                found.push(move name)
+                                if !all { break }
+                            }
+                            if hit { k.dirs[at].advance(i); if !all { break } }
+                        }
+                        if !all && found.len() > before { break }
+                    }
+                }
+            }
+        }
+    }
+    let out = unique(found)
+    if !k.followup {
+        k.followup = true
+    } else {
+        if dbg_s {
+            kdebug("returning from generic search(${space_list(names)}) =>")
+            for f in out { err_raw(" $f") }
+            err_raw("\n")
+        }
+        if !k.log_checked && k.debug & DEBUG_VARS != 0 {
+            k.log_checked = true
+            let _ = k.value("TEXMFLOG")
+        }
+    }
+    out
+}
+
 /// Database hits for `name` under `elt` that exist on disk.
 fn Kpse.look_up(k: Kpse, name: str, elt: str, all: bool, mut found: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let base = name
-    let under = elt.clone()
+    let under_elt = elt.clone()
     if std.bytes.rfind_byte(name, '/') is .Some(i) {
-        if i > 0 { base = name[i + 1..]; under = "$elt/${name[..i]}" }
+        if i > 0 { base = name[i + 1..]; under_elt = "$elt/${name[..i]}" }
     }
     let tries: Vec<str> = [base.clone()]
-    for a in k.aliases { if a.0 == base { tries.push(a.1.clone()) } }
+    let alias_vals: Vec<str> = []
+    for a in k.aliases { if a.0 == base { tries.push(a.1.clone()); alias_vals.push(a.1.clone()) } }
+    if k.debug & (DEBUG_SEARCH | DEBUG_HASH) != 0 {
+        if !k.aliases.is_empty() { k.trace_hash_many(base, alias_vals) }
+        for t in tries {
+            let dirs: Vec<str> = []
+            for x in k.indexes { x.all_dirs(t, mut dirs) }
+            k.trace_hash_many(t, dirs)
+            for d in dirs {
+                let path = "$d$t"
+                let matched = under(path, under_elt)
+                if k.debug & DEBUG_SEARCH != 0 { kdebug("db:match($path,$under_elt) = ${b2i(matched)}\n") }
+                if matched && readable(path) { found.push(move path); if !all { return } }
+            }
+        }
+        return
+    }
     for t in tries {
         let hits: Vec<str> = []
-        for x in k.indexes { x.find(t, under, mut hits) }
+        for x in k.indexes { x.find(t, under_elt, mut hits) }
         for h in hits {
             if readable(h) { found.push(h.clone()); if !all { return } }
         }
@@ -644,27 +840,30 @@ fn Kpse.look_up(k: Kpse, name: str, elt: str, all: bool, mut found: Vec<str>) ne
 
 /// Files called `name` along `path`: all of them, or the first.
 pub fn Kpse.search_path(mut k: Kpse, path: str, name: str, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
-    let full = k.expand(name)
-    k.search(path, [full], insist, all)
+    k.search_one(path, name, insist, all)
 }
 
 /// The directories on disk that `path` names, without the marks that limit a search.
 pub fn Kpse.expand_path(mut k: Kpse, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let all: Vec<str> = []
     for e in elements(k.expand_braces(path)) {
-        let elt = normal(if e.starts_with("!!") { e[2..].clone() } else { e.clone() })
-        let dirs: Vec<str> = []
-        if !elt.is_empty() { walk(elt, 0, mut dirs) }
-        for d in dirs { all.push(if d.len() > 1 { d[..d.len() - 1].clone() } else { d.clone() }) }
+        let elt = k.normal_traced(if e.starts_with("!!") { e[2..].clone() } else { e.clone() })
+        if elt.is_empty() { continue }
+        let at = k.element_dirs(elt)
+        for d in k.dirs[at].all { all.push(if d.len() > 1 { d[..d.len() - 1].clone() } else { d.clone() }) }
     }
     std.text.join(all, ":")
 }
 
 /// Every file of `kind` that `name` may mean, or only the first.
 pub fn Kpse.find_all(mut k: Kpse, name: str, kind: Format, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
-    let path = k.path_of(kind)
-    let base = k.expand(name)
+    let info = k.path_info(kind)
+    let path = info.full
     let about = kind.kind()
+    if k.debug & DEBUG_SEARCH != 0 {
+        kdebug("kpse_find_file: searching for $name of type ${about.title} (from ${info.from})\n")
+    }
+    let base = k.expand(name)
     let suffixes = [s.clone() for s in about.suffixes.split(" ") if !s.is_empty()]
     let low = ascii_lower(base)
     let has_own = false
@@ -679,7 +878,12 @@ pub fn Kpse.find_all(mut k: Kpse, name: str, kind: Format, insist: bool, all: bo
         if has_any && !k.flag("try_std_extension_first") { names = [base.clone()]; for s in suffixes { if !has_own { names.push("$base$s") } } } else { names.push(base.clone()) }
     }
     let r = k.search(path, names, false, all)
-    if r.is_empty() && insist { r = k.search(path, names, true, all) }
+    if r.is_empty() && insist {
+        let disk_names: Vec<str> = []
+        if !has_own && about.suffix_only { for s in suffixes { disk_names.push("$base$s") } }
+        if has_own || !about.suffix_only { disk_names.push(base.clone()) }
+        r = k.search(path, disk_names, true, all)
+    }
     if r.is_empty() && insist { if k.make(kind, base) is .Some(f) { r.push(f.clone()) } }
     unique(r)
 }

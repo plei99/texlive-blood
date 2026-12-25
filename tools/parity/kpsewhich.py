@@ -90,7 +90,19 @@ hyphen.tex UniCNS-UTF16-H lmroman10-regular.otf
 -- -foo
 plain.mf manmac.mp mpost.mp
 -format=tex /etc/sudoers
+-debug=1 -expand-path='$TEXMFDIST/tex/plain//'
+-debug=2 plain.tex
+-debug=4 plain.tex
+-debug=16 -expand-path='$TEXMFDIST/tex/plain//'
+-debug=32 plain.tex
+-debug=32 /etc/hosts
+-debug=32 -all article.cls
+-debug=64 -var-value=TEXMFMAIN
 """
+
+import re
+def mask(data):
+    return re.sub(rb'kdebug:ls-R hash table:[^\n]*\n', b'kdebug:ls-R hash table:STATS\n', data)
 
 
 def tree(r, depth=3):
