@@ -209,12 +209,12 @@ struct OmMaker {
     cur_extra_kind: u64 = 0
     cur_extra_tab: u64 = 0
 
-    // Characters: sparse map via hash table -> index in char_pool
     char_pool: Vec<OmCharEntry>
-    /// Open-addressing hash map from char code `c` -> `pool_idx + 1` (0 = empty)
-    char_map_k: Vec<u32>
-    char_map_v: Vec<u32>
-    char_map_used: u64 = 0
+    /// Pages of 256 codes: 1 + the place in `char_pool`, or 0. `char_pages` has 1 + the number of a page, or 0.
+    char_cells: Vec<u32>
+    char_pages: Vec<u32>
+    /// Runs of codes without a character, in order. The first of each run is in a page too.
+    gaps: Vec<OmGap>
     cur_char: i64 = -1
 
     // Extensibles
@@ -269,8 +269,9 @@ pub fn omfonts_make(move text: Vec<u8>, opts: OmMakeOpts) -> OmMakeResult {
         params: [],
         max_extra: Vec.filled(96, 0u32),
         char_pool: [],
-        char_map_k: Vec.filled(1024, 0u32),
-        char_map_v: Vec.filled(1024, 0u32),
+        char_cells: [],
+        char_pages: [],
+        gaps: [],
         extens: [],
         lig_kern: [],
         kerns: [],
@@ -328,48 +329,35 @@ fn hex_lower(v: u64) -> str {
     std.text.from_utf8_lossy(b)
 }
 
-// ---------- Character store (sparse hash map) ----------
+// ---------- Character store ----------
 
-fn OmMaker.char_map_grow(mut m: OmMaker) {
-    let new_sz = m.char_map_k.len() * 2
-    let mask = new_sz - 1
-    let nk = Vec.filled(new_sz, 0u32)
-    let nv = Vec.filled(new_sz, 0u32)
-    for i in 0..m.char_map_k.len() {
-        let v = m.char_map_v[i]
-        if v != 0 {
-            let k = m.char_map_k[i]
-            let h = ((k.to_u64() ^ (k.to_u64() >> 11) ^ (k.to_u64() << 5)) & mask)
-            while nv[h] != 0 { h = (h + 1) & mask }
-            nk[h] = k
-            nv[h] = v
-        }
+@inline fn OmMaker.find_char(m: OmMaker, c: u32) -> i64 {
+    let page = (c >> 8).to_u64()
+    if page < m.char_pages.len() && m.char_pages[page] != 0 {
+        let v = m.char_cells[((m.char_pages[page].to_u64() - 1) << 8) + (c & 255).to_u64()]
+        if v != 0 { return v.to_i64() - 1 }
     }
-    m.char_map_k = move nk
-    m.char_map_v = move nv
+    if m.gaps.is_empty() { -1 } else { m.find_gap(c) }
 }
 
-fn OmMaker.find_char(m: OmMaker, c: u32) -> i64 {
-    let mask = m.char_map_k.len() - 1
-    let h = ((c.to_u64() ^ (c.to_u64() >> 11) ^ (c.to_u64() << 5)) & mask)
-    while m.char_map_v[h] != 0 {
-        if m.char_map_k[h] == c { return (m.char_map_v[h] - 1).to_i64() }
-        h = (h + 1) & mask
+/// The entry that stands for the codes of the run with `c`, or -1.
+@inline(never) fn OmMaker.find_gap(m: OmMaker, c: u32) -> i64 {
+    let (low, high) = (0u64, m.gaps.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if m.gaps[mid].last < c { low = mid + 1 } else { high = mid }
     }
-    -1
+    if low < m.gaps.len() && m.gaps[low].first <= c { m.gaps[low].entry.to_i64() } else { -1 }
 }
 
 fn OmMaker.put_char_slot(mut m: OmMaker, c: u32, pool_idx: u32) {
-    if m.char_map_used * 2 >= m.char_map_k.len() { m.char_map_grow() }
-    let mask = m.char_map_k.len() - 1
-    let h = ((c.to_u64() ^ (c.to_u64() >> 11) ^ (c.to_u64() << 5)) & mask)
-    while m.char_map_v[h] != 0 {
-        if m.char_map_k[h] == c { m.char_map_v[h] = pool_idx + 1; return }
-        h = (h + 1) & mask
+    let page = (c >> 8).to_u64()
+    while page >= m.char_pages.len() { m.char_pages.push(0) }
+    if m.char_pages[page] == 0 {
+        for _ in 0u64..256 { m.char_cells.push(0) }
+        m.char_pages[page] = (m.char_cells.len() >> 8).to_u32()
     }
-    m.char_map_k[h] = c
-    m.char_map_v[h] = pool_idx + 1
-    m.char_map_used += 1
+    m.char_cells[((m.char_pages[page].to_u64() - 1) << 8) + (c & 255).to_u64()] = pool_idx + 1
 }
 
 fn OmMaker.init_character(mut m: OmMaker, c: u32) {
@@ -1451,13 +1439,17 @@ fn OmMaker.parse_map_entry(mut m: OmMaker) -> bool {
 
 // ---------- Check & correct + dimension shortening + binary emitters ----------
 
+@derive(Copy) struct OmGap { first: u32, last: u32, entry: u32 }
+
+/// The codes with their places in `char_pool`, in order.
 fn om_sorted_chars(m: OmMaker) -> Vec<(u32, u32)> {
     let list: Vec<(u32, u32)> = []
-    for i in 0..m.char_map_k.len() {
-        let v = m.char_map_v[i]
-        if v != 0 { list.push((m.char_map_k[i], v - 1)) }
+    for page in 0..m.char_pages.len() {
+        if m.char_pages[page] == 0 { continue }
+        let from = (m.char_pages[page].to_u64() - 1) << 8
+        let cells = m.char_cells[from..from + 256]
+        for i in 0u64..256 { if cells[i] != 0 { list.push((((page << 8) + i).to_u32(), cells[i] - 1)) } }
     }
-    list.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) })
     list
 }
 
@@ -1698,6 +1690,8 @@ fn OmMaker.compute_ofm_char_info(mut m: OmMaker) {
         if m.ec > 0xFF_FFFF { m.fatal("Char (${hex_lower(m.ec.to_u64())}) too big for OFM level-1 (max ffffff); use level-2"); return }
         // Collapse consecutive identical or missing entries into runs of max length 0xFFFF+1
         m.num_char_info = 0
+        m.gaps.clear()
+        let k: u64 = 0
         let c = m.bc.to_u64()
         let ec64 = m.ec.to_u64()
         while c <= ec64 {
@@ -1729,11 +1723,14 @@ fn OmMaker.compute_ofm_char_info(mut m: OmMaker) {
                 m.char_pool.push(OmCharEntry { c: c.to_u32(), defined: true, ovf_pkt: [] })
                 m.put_char_slot(c.to_u32(), dpi)
                 while c < ec64 && c - saved_c < 0xFFFF {
-                    let npi = m.find_char((c + 1).to_u32())
-                    if npi >= 0 && m.char_pool[npi.to_u64()].idx[0] != 0 { break }
-                    m.put_char_slot((c + 1).to_u32(), dpi)
-                    c += 1
+                    while k < sorted.len() && sorted[k].0.to_u64() <= c { k += 1 }
+                    let next = if k < sorted.len() { sorted[k].0.to_u64() } else { ec64 + 1 }
+                    if next > c + 1 { c = std.num.min(std.num.min(next - 1, ec64), saved_c + 0xFFFF); continue }
+                    if m.char_pool[sorted[k].1.to_u64()].idx[0] != 0 { break }
+                    m.put_char_slot(next.to_u32(), dpi)
+                    c = next
                 }
+                m.gaps.push(OmGap { first: saved_c.to_u32(), last: c.to_u32(), entry: dpi })
                 m.char_pool[dpi.to_u64()].copies = (c - saved_c).to_u32()
             }
             m.num_char_info += 1
@@ -1747,25 +1744,21 @@ fn OmMaker.compute_ofm_char_info(mut m: OmMaker) {
         let c1: u32 = m.ec
         let c2: u32 = m.bc
         let c3: u32 = m.ec
-        let c = m.bc.to_u64()
-        let ec64 = m.ec.to_u64()
-        while c <= ec64 {
-            let pi = m.find_char(c.to_u32())
-            if pi >= 0 {
-                let p = pi.to_u64()
+        for item in sorted {
+            if item.0 >= m.bc && item.0 <= m.ec {
+                let p = m.find_char(item.0).to_u64()
                 if m.char_pool[p].idx[0] != 0 {
                     let wd = m.char_pool[p].final_wd
                     if m.design_units != OM_UNITY {
                         wd = om_zround((wd.to_f64() / m.design_units.to_f64()) * 1048576.0f64)
                     }
-                    let wdu = wd.to_i32().to_u32().wrapping_add(((c + 4).to_u32()).wrapping_mul(0x40_0000u32))
+                    let wdu = wd.to_i32().to_u32().wrapping_add(item.0.wrapping_add(4).wrapping_mul(0x40_0000u32))
                     c0 = c0.wrapping_add(c0).wrapping_add(wdu) % 255
                     c1 = c1.wrapping_add(c1).wrapping_add(wdu) % 253
                     c2 = c2.wrapping_add(c2).wrapping_add(wdu) % 251
                     c3 = c3.wrapping_add(c3).wrapping_add(wdu) % 247
                 }
             }
-            c += 1
         }
         m.check_sum = (c0 << 24) | (c1 << 16) | (c2 << 8) | c3
     }
