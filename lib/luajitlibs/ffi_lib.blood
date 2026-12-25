@@ -1,0 +1,447 @@
+/// The library `ffi`: its functions, and what values, types and libraries of C do in Lua.
+namespace luajitlibs
+
+/// In the order in which they are put into the table, which `pairs` shows.
+const FFI_FUNCTIONS: str = "cdef new cast typeof typeinfo istype sizeof alignof offsetof errno string copy fill abi metatype gc load"
+const F_CDEF: u32 = 0
+const F_NEW: u32 = 1
+const F_CAST: u32 = 2
+const F_TYPEOF: u32 = 3
+const F_TYPEINFO: u32 = 4
+const F_ISTYPE: u32 = 5
+const F_SIZEOF: u32 = 6
+const F_ALIGNOF: u32 = 7
+const F_OFFSETOF: u32 = 8
+const F_ERRNO: u32 = 9
+const F_STRING: u32 = 10
+const F_COPY: u32 = 11
+const F_FILL: u32 = 12
+const F_ABI: u32 = 13
+const F_METATYPE: u32 = 14
+const F_GC: u32 = 15
+const F_LOAD: u32 = 16
+
+// what isn't in the table
+const N_LIBRARY_GET: u32 = 8240
+const N_LIBRARY_SET: u32 = 8241
+const N_LIBRARY_GC: u32 = 8242
+const N_CALLBACK_FREE: u32 = 8243
+const N_CALLBACK_SET: u32 = 8244
+const N_TO_NUMBER: u32 = 8245
+
+const NO_VALUE: str = "value expected"
+const WRONG_TYPE: str = "invalid C type"
+const UNKNOWN_SIZE: str = "size of C type is unknown or too large"
+
+fn open_ffi(mut l: lua.State, mut jl: JitLibs) {
+    l.add_functions(l.cdata_meta, N_FFI_CALL, FFI_EVENTS)
+    l.value_number = N_TO_NUMBER
+    jl.ffi.library_meta = l.registry_table("ffi.library")
+    l.add_functions(jl.ffi.library_meta, N_LIBRARY_GET, "__index __newindex __gc")
+    jl.ffi.callback_meta = l.registry_table("ffi.callback")
+    l.add_functions(jl.ffi.callback_meta, N_CALLBACK_FREE, "free set")
+    l.set_name(jl.ffi.callback_meta, "__index", .Table(jl.ffi.callback_meta))
+    let t = l.new_table(0, 20)
+    l.add_functions(t, N_FFI, FFI_FUNCTIONS)
+    l.set_name(t, "C", jl.ffi.library_value(mut l, EVERYWHERE))
+    l.set_str_field(t, "os", JIT_OS)
+    l.set_str_field(t, "arch", JIT_ARCH)
+    l.set_loaded("ffi", .Table(t))
+}
+
+/// To be called before anything else that has to do with types.
+fn FfiState.begin(mut f: FfiState) {
+    if f.types.is_empty() { f.start() }
+    f.end = ANYWHERE
+}
+
+fn FfiState.check_room(mut f: FfiState, mut l: lua.State) -> () fails { lua.Raise } {
+    if f.full {
+        f.full = false
+        f.types[0] = CType { info: FIRST_TYPES[0].0 }
+        l.complain("table overflow")?
+    }
+}
+
+// ---- Arguments ----
+
+/// Reads a type, or the declarations of `ffi.cdef`. Values for `$` are the arguments after the first one, if there may be any.
+fn FfiState.read(mut f: FfiState, mut l: lua.State, c: lua.Call, mode: u32, open: bool) -> u32 fails { lua.Raise } {
+    let params: Vec<Param> = []
+    if open {
+        for i in 2..c.count + 1 {
+            let v = l.arg(c, i)
+            params.push(match v {
+                .Float(x) => .Number(x.to_i32())
+                .Str(_) => .Name(str.from_utf8_lossy(l.text(v)))
+                _ if l.is_cdata(v) => .Type(named_type_in(l, v))
+                _ => .Bad
+            })
+        }
+    }
+    let p = CParser { src: l.text(l.arg(c, 1)).to_vec(), params: move params, mode }
+    f.parse(mut p) catch { BadC { .. } => {
+        if p.bad_param != 0 { l.want_type(c, p.bad_param, "type parameter")? }
+        l.complain(p.message)?
+        0
+    } }
+}
+
+/// The type that the first argument is, names, or has.
+fn FfiState.type_argument(mut f: FfiState, mut l: lua.State, c: lua.Call, open: bool = false) -> u32 fails { lua.Raise } {
+    let v = l.arg(c, 1)
+    if v is .Str(_) { return f.read(mut l, c, M_ABSTRACT | M_KNOWN_ONLY, open)? }
+    if !l.is_cdata(v) { l.want_type(c, 1, "C type")? }
+    if open && c.count > 1 { l.bad_argument(1, "wrong number of type parameters")? }
+    named_type_in(l, v)
+}
+
+/// Argument `i` as a scalar of type `d`.
+fn JitLibs.scalar_argument(mut jl: JitLibs, mut l: lua.State, c: lua.Call, i: u64, d: u32) -> u64 needs { Own } fails { lua.Raise } {
+    if i > c.count { l.bad_argument(i, NO_VALUE)? }
+    jl.scalar_of(mut l, d, l.arg(c, i), i.to_u32() * TO_ARGUMENT)?
+}
+
+fn JitLibs.int_argument(mut jl: JitLibs, mut l: lua.State, c: lua.Call, i: u64) -> i32 needs { Own } fails { lua.Raise } { jl.scalar_argument(mut l, c, i, CT_I32)?.to_u32().to_i32() }
+
+fn need_value(mut l: lua.State, c: lua.Call, i: u64) -> () fails { lua.Raise } { if i > c.count { l.bad_argument(i, NO_VALUE)? } }
+
+/// Bytes at the address that argument 1 stands for.
+fn JitLibs.string_at(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> Vec<u8> needs { Own } fails { lua.Raise } {
+    need_value(mut l, c, 1)?
+    if !(l.arg(c, 2) is .Nil) {
+        let n = jl.int_argument(mut l, c, 2)?
+        let at = jl.scalar_argument(mut l, c, 1, CT_CVOID_PTR)?
+        return bytes_at(at, n.to_i64().to_u64())
+    }
+    let at = jl.scalar_argument(mut l, c, 1, CT_CCHAR_PTR)?
+    bytes_at(at, Libc.length(at))
+}
+
+// ---- Functions ----
+
+fn ffi_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 needs { Own } fails { lua.Raise } {
+    jl.ffi.begin()
+    let n = if id >= N_FFI_META { inner_function(mut l, mut jl, id, c)? } else { public_function(mut l, mut jl, id - N_FFI, c)? }
+    jl.ffi.check_room(mut l)?
+    n
+}
+
+fn inner_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 needs { Own } fails { lua.Raise } {
+    match id {
+        N_LIBRARY_GET => jl.ffi.library_get(mut l, c)?
+        N_LIBRARY_SET => jl.library_set(mut l, c)?
+        N_LIBRARY_GC => {
+            if l.user_data(l.arg(c, 1), KIND_CLIB) is .Some(handle) && handle != EVERYWHERE && handle != 0 {
+                let _ = Libc.dlclose(handle)
+                l.set_user_data(l.arg(c, 1), 0)
+            }
+            0
+        }
+        N_CALLBACK_FREE | N_CALLBACK_SET => { jl.ffi.change_callback(mut l, c, id == N_CALLBACK_SET)?; 0 }
+        _ => {
+            let s = jl.ffi.source(l, l.arg(c, 1))
+            let t = jl.ffi.get(s.id)
+            let x: lua.Value = .Nil
+            if (t.sort() == T_NUM || t.is_complex()) && jl.ffi.scalar(CT_F64, s, 0) is .Some(n) { x = .Float(std.f64.from_bits(n)) }
+            l.give(c, x)
+        }
+    }
+}
+
+fn public_function(mut l: lua.State, mut jl: JitLibs, which: u32, c: lua.Call) -> u64 needs { Own } fails { lua.Raise } {
+    match which {
+        F_CDEF => {
+            let _ = l.check_text(c, 1)?
+            let _ = jl.ffi.read(mut l, c, M_MANY | M_DIRECT, true)?
+            0
+        }
+        F_NEW => jl.new_object(mut l, c)?
+        F_CAST => {
+            let id = jl.ffi.type_argument(mut l, c)?
+            need_value(mut l, c, 2)?
+            let d = jl.ffi.raw(id)
+            let t = jl.ffi.get(d)
+            if !(t.sort() is T_NUM | T_PTR | T_ENUM) { l.bad_argument(1, WRONG_TYPE)? }
+            let v = l.arg(c, 2)
+            if type_in(l, v) == id { return l.give(c, v) }
+            let (made, at) = jl.ffi.make(mut l, id, t.size.to_u64(), t.info)
+            jl.put(mut l, d, at, v, TO_CAST)?
+            l.give(c, made)
+        }
+        F_TYPEOF => { let id = jl.ffi.type_argument(mut l, c, true)?; l.give(c, type_value(mut l, id)) }
+        F_TYPEINFO => {
+            let id = jl.int_argument(mut l, c, 1)?
+            if id <= 0 || id.to_u64() >= jl.ffi.types.len() { return 0 }
+            let t = jl.ffi.get(id.to_u32())
+            let r = l.new_table(0, 4)
+            l.set_name(r, "info", .Float(t.info.to_i32().to_f64()))
+            if t.size != NO_SIZE { l.set_name(r, "size", .Float(t.size.to_i32().to_f64())) }
+            if t.sib != 0 { l.set_name(r, "sib", .Float(t.sib.to_f64())) }
+            if t.name != 0 { l.set_name(r, "name", l.text_value(jl.ffi.names[t.name.to_u64()])) }
+            l.give(c, .Table(r))
+        }
+        F_ISTYPE => {
+            let id = jl.ffi.type_argument(mut l, c)?
+            need_value(mut l, c, 2)?
+            let v = l.arg(c, 2)
+            l.give(c, .of_bool(l.is_cdata(v) && jl.ffi.alike(id, named_type_in(l, v))))
+        }
+        F_SIZEOF => {
+            let id = jl.ffi.type_argument(mut l, c)?
+            let v = l.arg(c, 1)
+            let t = jl.ffi.get(jl.ffi.raw_target(id))
+            let size = jl.ffi.size_of(jl.ffi.raw_target(id))
+            if t.is_open() {
+                if l.cdata_kind(v) == lua.CD_FFI && jl.ffi.get(jl.ffi.raw(type_in(l, v))).is_open() { size = (l.words(v)[0] >> 32).to_u32() }
+                else { let n = jl.int_argument(mut l, c, 2)?; size = jl.ffi.open_size(jl.ffi.raw_target(id), n.to_u32()) }
+            }
+            l.give(c, if size == NO_SIZE { .Nil } else { .Float(size.to_i32().to_f64()) })
+        }
+        F_ALIGNOF => {
+            let id = jl.ffi.type_argument(mut l, c)?
+            // a reference is as what it refers to
+            if jl.ffi.get(id).is_ref() { id = jl.ffi.get(id).child() }
+            l.give(c, .Float((1u32 << (jl.ffi.info_of(id).0 >> 16 & 15)).to_f64()))
+        }
+        F_OFFSETOF => {
+            let id = jl.ffi.raw_target(jl.ffi.type_argument(mut l, c)?)
+            let name = l.check_text(c, 2)?
+            if jl.ffi.get(id).sort() != T_STRUCT || jl.ffi.get(id).size == NO_SIZE { return 0 }
+            let (i, at, _) = jl.ffi.find_field(id, str.from_utf8_lossy(l.text(name)))
+            let t = jl.ffi.get(i)
+            if i == 0 { return 0 }
+            l.give_at(c, 0, .Float(at.to_f64()))
+            if t.sort() != T_BITFIELD { return 1 }
+            l.give_at(c, 1, .Float((t.info & 127).to_f64()))
+            l.give_at(c, 2, .Float((t.info >> 8 & 127).to_f64()))
+            3
+        }
+        F_ERRNO => {
+            let old = jl.ffi.errno
+            if c.count > 0 { jl.ffi.errno = jl.int_argument(mut l, c, 1)? }
+            l.give(c, .Float(old.to_f64()))
+        }
+        F_STRING => { let b = jl.string_at(mut l, c)?; l.give(c, l.made_text(move b)) }
+        F_COPY => {
+            let to = jl.scalar_argument(mut l, c, 1, CT_VOID_PTR)?
+            let from = jl.scalar_argument(mut l, c, 2, CT_CVOID_PTR)?
+            let n = if c.count == 2 && l.arg(c, 2) is .Str(_) { l.text(l.arg(c, 2)).len + 1 } else { jl.int_argument(mut l, c, 3)?.to_u32().to_u64() }
+            let _ = Libc.shift(to, from, n)
+            0
+        }
+        F_FILL => {
+            let to = jl.scalar_argument(mut l, c, 1, CT_VOID_PTR)?
+            let n = jl.int_argument(mut l, c, 2)?
+            let byte = if l.arg(c, 3) is .Nil { 0 } else { jl.int_argument(mut l, c, 3)? }
+            let _ = Libc.fill(to, byte, n.to_u32().to_u64())
+            0
+        }
+        F_ABI => {
+            let s = l.check_text(c, 1)?
+            l.give(c, .of_bool(str.from_utf8_lossy(l.text(s)) is "64bit" | "fpu" | "hardfp" | "le" | "gc64"))
+        }
+        F_METATYPE => {
+            let id = jl.ffi.type_argument(mut l, c)?
+            let .Table(m) = l.arg(c, 2) else { l.want_type(c, 2, "table")?; return 0 }
+            let raw = jl.ffi.raw(id)
+            let t = jl.ffi.get(raw)
+            if t.sort() != T_STRUCT && !t.is_complex() && !t.is_vector() { l.bad_argument(1, WRONG_TYPE)? }
+            if jl.ffi.metas.lookup(raw) is .Some(_) { l.complain("cannot change a protected metatable")? }
+            jl.ffi.metas.insert(raw, m)
+            let _ = l.hold(.Table(m))
+            l.give(c, type_value(mut l, id))
+        }
+        F_GC => {
+            let v = l.arg(c, 1)
+            if !l.is_cdata(v) { l.want_type(c, 1, "cdata")? }
+            need_value(mut l, c, 2)?
+            let t = jl.ffi.get(jl.ffi.raw(type_in(l, v)))
+            if !(t.sort() is T_PTR | T_STRUCT) && !t.is_plain_array() { l.bad_argument(1, WRONG_TYPE)? }
+            l.finalize_cdata(v, l.arg(c, 2))
+            l.give(c, v)
+        }
+        _ => {
+            let name = l.check_text(c, 1)?
+            let handle = load_library(mut l, str.from_utf8_lossy(l.text(name)), !(l.arg(c, 2) is .Nil | .False))?
+            l.give(c, jl.ffi.library_value(mut l, handle))
+        }
+    }
+}
+
+/// `ffi.new`, and a call of a type.
+fn JitLibs.new_object(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> u64 needs { Own } fails { lua.Raise } {
+    let id = jl.ffi.type_argument(mut l, c)?
+    let raw = jl.ffi.raw(id)
+    let (info, size) = jl.ffi.info_of(id)
+    let first: u64 = 2
+    if info & F_VLA != 0 {
+        first = 3
+        let n = jl.int_argument(mut l, c, 2)?
+        size = jl.ffi.open_size(raw, n.to_u32())
+    }
+    if size == NO_SIZE { l.bad_argument(1, UNKNOWN_SIZE)? }
+    let (v, at) = jl.ffi.make(mut l, id, size.to_u64(), info)
+    jl.fill_new(mut l, c, raw, at, size.to_u64(), first)?
+    if jl.ffi.get(raw).sort() == T_STRUCT && jl.ffi.metas.lookup(id) is .Some(m) {
+        let f = l.get_name(m, "__gc")
+        if !(f is .Nil) { l.finalize_cdata(v, f) }
+    }
+    l.give(c, v)
+}
+
+/// What `ffi.istype` says of two types.
+fn FfiState.alike(f: FfiState, a: u32, b: u32) -> bool {
+    let (a, b) = (f.raw_target(a), f.raw_target(b))
+    if a == b { return true }
+    let (t, u) = (f.get(a), f.get(b))
+    if t.sort() == u.sort() && t.size == u.size {
+        if t.points() { return f.compatible(a, b, TO_ANY) }
+        return (t.sort() is T_NUM | T_VOID) && (t.info ^ u.info) & ~(F_QUAL | F_LONG) == 0
+    }
+    t.sort() == T_STRUCT && u.sort() == T_PTR && f.raw_child(b) == a
+}
+
+// ---- Metamethods ----
+
+fn ffi_calling(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> CallAction needs { Own } fails { lua.Raise } {
+    jl.ffi.begin()
+    let event = id - N_FFI_CALL
+    if event is V_INDEX | V_NEWINDEX | V_CALL | V_TOSTRING | V_PAIRS | V_IPAIRS | V_GC {
+        let least: u64 = if event == V_INDEX { 2 } else if event == V_NEWINDEX { 3 } else { 1 }
+        if c.count < least || !l.is_cdata(l.arg(c, 1)) { l.want_type(c, 1, "cdata")? }
+    }
+    let v = l.arg(c, 1)
+    let act = match event {
+        V_INDEX => {
+            let w = jl.ffi.find(mut l, v, l.arg(c, 2))?
+            if w.good { .Done(l.give(c, jl.ffi.get_at(mut l, w.i, w.at)?)) } else { jl.ffi.get_other(mut l, c, w.i)? }
+        }
+        V_NEWINDEX => {
+            let w = jl.ffi.find(mut l, v, l.arg(c, 2))?
+            if w.good { jl.set_at(mut l, w, l.arg(c, 3))?; .Done(0) } else {
+                if w.q & F_CONST != 0 { l.complain("attempt to write to constant location")? }
+                jl.ffi.set_other(mut l, c, w.i)?
+            }
+        }
+        V_CALL => jl.call_object(mut l, c, v)?
+        V_TOSTRING => jl.ffi.show_object(mut l, c, v)
+        V_PAIRS | V_IPAIRS => {
+            let i = jl.ffi.behind(type_in(l, v))
+            let m = jl.ffi.meta_field(mut l, i, event_name(event))
+            if m is .Nil { l.complain("'${jl.ffi.shown(i)}' has no '${event_name(event)}' metamethod")? }
+            every_argument(l, c, m, -1)
+        }
+        V_GC => {
+            let m = l.user_value(v)
+            l.set_user_value(v, .Nil)
+            if m is .Nil { .Done(0) } else { .Invoke { func: m, args: [v], want: 0 } }
+        }
+        _ => jl.ffi.operator(mut l, c, event)?
+    }
+    jl.ffi.check_room(mut l)?
+    act
+}
+
+fn every_argument(l: lua.State, c: lua.Call, func: lua.Value, want: i32) -> CallAction {
+    let args: Vec<lua.Value> = []
+    for i in 1..c.count + 1 { args.push(l.arg(c, i)) }
+    .Invoke { func, args, want }
+}
+
+fn is_function(v: lua.Value) -> bool { v is .Func(_) | .Native(_) }
+
+/// An index that C knows nothing of: the metatable of the type may.
+fn FfiState.get_other(mut f: FfiState, mut l: lua.State, c: lua.Call, id: u32) -> CallAction fails { lua.Raise } {
+    let o = f.meta_field(mut l, id, "__index")
+    if is_function(o) { return every_argument(l, c, o, 1) }
+    while o is .Table(t) {
+        let v = l.raw_get(t, l.arg(c, 2))
+        if !(v is .Nil) { return .Done(l.give(c, v)) }
+        let m = if l.metatable(o) is .Some(m) { l.get_name(m, "__index") } else { lua.Value.Nil }
+        if is_function(m) { return .Invoke { func: m, args: [o, l.arg(c, 2)], want: 1 } }
+        o = m
+    }
+    if !(o is .Nil) { return .GetIndex { tab: o, key: l.arg(c, 2) } }
+    f.no_index(mut l, l.arg(c, 2), id)?
+    .Done(0)
+}
+
+fn FfiState.set_other(mut f: FfiState, mut l: lua.State, c: lua.Call, id: u32) -> CallAction fails { lua.Raise } {
+    let o = f.meta_field(mut l, id, "__newindex")
+    if is_function(o) { return every_argument(l, c, o, 0) }
+    let (key, v) = (l.arg(c, 2), l.arg(c, 3))
+    while o is .Table(t) {
+        let m = if l.metatable(o) is .Some(m) { l.get_name(m, "__newindex") } else { lua.Value.Nil }
+        if m is .Nil || !(l.raw_get(t, key) is .Nil) {
+            if key is .Nil { l.complain("table index is nil")? }
+            l.raw_set(t, key, v)
+            return .Done(0)
+        }
+        if is_function(m) { return .Invoke { func: m, args: [o, key, v], want: 0 } }
+        o = m
+    }
+    f.no_index(mut l, key, id)?
+    .Done(0)
+}
+
+fn FfiState.no_index(f: FfiState, mut l: lua.State, key: lua.Value, id: u32) -> () fails { lua.Raise } {
+    let who = f.shown(id)
+    if key is .Str(_) { l.complain("'$who' has no member named '${str.from_utf8_lossy(l.text(key))}'")? }
+    l.complain("'$who' cannot be indexed with '${if l.is_cdata(key) { f.shown(type_in(l, key)) } else { lua.type_name(key).clone() }}'")?
+}
+
+fn JitLibs.call_object(mut jl: JitLibs, mut l: lua.State, c: lua.Call, v: lua.Value) -> CallAction needs { Own } fails { lua.Raise } {
+    let id = type_in(l, v)
+    let made = id == CT_TYPE
+    if made { id = named_type_in(l, v) } else {
+        let i = jl.ffi.raw(id)
+        if jl.ffi.get(i).sort() == T_PTR { i = jl.ffi.raw_child(i) }
+        if jl.ffi.get(i).sort() == T_FUNC { return jl.call_c(mut l, c, i, load(place_of(l, v), 8))? }
+    }
+    let i = jl.ffi.behind(id)
+    let m = jl.ffi.meta_field(mut l, i, if made { "__new" } else { "__call" })
+    if !(m is .Nil) { return every_argument(l, c, m, -1) }
+    if !made { l.complain("'${jl.ffi.shown(i)}' is not callable")? }
+    .Done(jl.new_object(mut l, c)?)
+}
+
+/// An address as C prints it here.
+fn pointer_text(p: u64) -> str {
+    if p == 0 { return "NULL" }
+    let high = (p >> 32).to_u32()
+    let digits: u64 = if high == 0 { 8 } else { 10 + (high_bit(high) >> 3).to_u64() * 2 }
+    let out: Vec<u8> = ['0', 'x']
+    let i = digits
+    while i > 0 { i -= 1; let d = (p >> (i * 4) & 15).to_u8(); out.push(if d < 10 { '0' + d } else { 'a' - 10 + d }) }
+    str.from_utf8_lossy(out)
+}
+
+fn FfiState.show_object(mut f: FfiState, mut l: lua.State, c: lua.Call, v: lua.Value) -> CallAction needs { Libc } {
+    let id = type_in(l, v)
+    if id == CT_TYPE { return .Done(l.give_text(c, "ctype<${f.shown(named_type_in(l, v))}>")) }
+    let at = place_of(l, v)
+    let i = f.raw(id)
+    if f.get(i).is_ref() { at = load(at, 8); i = f.raw_child(i) }
+    let t = f.get(i)
+    if t.is_complex() || t.size == 8 && t.is_whole(false) {
+        let part = f.get(t.child())
+        let n = load(at, std.num.min(t.size.to_u64(), 8))
+        let same = if t.is_complex() {
+            let half = (t.size / 2).to_u64()
+            l.new_complex(part.real(load(at, half)), part.real(load(at + half, half)))
+        } else if t.info & F_UNSIGNED != 0 { l.new_u64(n) } else { l.new_i64(n.to_i64()) }
+        let b: Vec<u8> = []
+        if same is .User(u) { l.push_cdata_text(mut b, u) }
+        return .Done(l.give_text(c, b))
+    }
+    if t.sort() == T_ENUM { return .Done(l.give_text(c, "cdata<${f.shown(id)}>: ${load(at, 4).to_u32().to_i32()}")) }
+    if t.sort() == T_FUNC { at = load(at, 8) } else {
+        if t.sort() == T_PTR { at = load(at, t.size.to_u64()); i = f.raw_child(i); t = f.get(i) }
+        if t.sort() == T_STRUCT || t.is_vector() {
+            let m = f.meta_field(mut l, i, "__tostring")
+            if !(m is .Nil) { return every_argument(l, c, m, -1) }
+        }
+    }
+    .Done(l.give_text(c, "cdata<${f.shown(id)}>: ${pointer_text(at)}"))
+}

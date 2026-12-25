@@ -1,955 +1,569 @@
-/// FFI cdata/ctype runtime: allocation, field/index access, conversions, metatype, and `ffi.*` API.
+/// Values of C: objects with memory of their own, and what is read from and written to memory by its type.
+///
+/// The memory of an object is that of its `words`, which never moves. Before the value there is one word that tells what it is:
+/// the type, how many words come before the value, and its size in bytes. Whole numbers of 64 bits and complex numbers are
+/// different: Lua itself knows them, by `data`.
 namespace luajitlibs
 
-const FFI_FUNCS: str = "cdef typeof cast sizeof alignof offsetof istype metatype gc copy fill string errno abi load typeinfo"
+/// Not a kind of userdata: that of strings which C has got, on the list of things that are gone.
+const KIND_LENT: u32 = 156
 
-fn open_ffi(mut l: lua.State, mut jl: JitLibs) {
-    // Metatable for FFI cdata (`CD_FFI`)
-    let cd_mt = l.new_table(0, 20)
-    l.set_str_field(cd_mt, "__metatable", "ffi")
-    l.set_name(cd_mt, "__index", .Native(N_FFI_CALL + 0))
-    l.set_name(cd_mt, "__newindex", .Native(N_FFI_CALL + 1))
-    l.set_name(cd_mt, "__call", .Native(N_FFI_CALL + 2))
-    l.set_name(cd_mt, "__add", .Native(N_FFI_CALL + 3))
-    l.set_name(cd_mt, "__sub", .Native(N_FFI_CALL + 4))
-    l.set_name(cd_mt, "__mul", .Native(N_FFI_CALL + 5))
-    l.set_name(cd_mt, "__div", .Native(N_FFI_CALL + 6))
-    l.set_name(cd_mt, "__mod", .Native(N_FFI_CALL + 7))
-    l.set_name(cd_mt, "__pow", .Native(N_FFI_CALL + 8))
-    l.set_name(cd_mt, "__unm", .Native(N_FFI_CALL + 9))
-    l.set_name(cd_mt, "__len", .Native(N_FFI_CALL + 10))
-    l.set_name(cd_mt, "__concat", .Native(N_FFI_CALL + 11))
-    l.set_name(cd_mt, "__eq", .Native(N_FFI_CALL + 12))
-    l.set_name(cd_mt, "__lt", .Native(N_FFI_CALL + 13))
-    l.set_name(cd_mt, "__le", .Native(N_FFI_CALL + 14))
-    l.set_name(cd_mt, "__tostring", .Native(N_FFI_CALL + 15))
-    l.set_name(cd_mt, "__pairs", .Native(N_FFI_CALL + 16))
-    l.set_name(cd_mt, "__ipairs", .Native(N_FFI_CALL + 17))
-    l.set_name(cd_mt, "__gc", .Native(N_FFI_CALL + 18))
-    jl.ffi.cdata_mt = cd_mt
-    let _ = l.hold(.Table(cd_mt))
+// How a value is converted.
+const TO_CAST: u32 = 1
+/// Qualifiers don't matter, or have to be the same.
+const TO_ANY: u32 = 2
+const TO_SAME: u32 = 4
+/// The source is a Lua value.
+const TO_LUA: u32 = 8
+/// From here on, the number of an argument. A function given as an argument is C's only for the call.
+const TO_ARGUMENT: u32 = 256
 
-    // Metatable for FFI ctype (`CD_CTYPE`)
-    let ct_mt = l.new_table(0, 6)
-    l.set_str_field(ct_mt, "__metatable", "ffi")
-    l.set_name(ct_mt, "__call", .Native(N_FFI_CALL + 19))
-    l.set_name(ct_mt, "__tostring", .Native(N_FFI_META + 0))
-    l.set_name(ct_mt, "__eq", .Native(N_FFI_META + 1))
-    jl.ffi.ctype_mt = ct_mt
-    let _ = l.hold(.Table(ct_mt))
+/// A value that is converted: scalars are in `bits`, others at `at`. `id` is never an enumeration or an attribute.
+@derive(Copy)
+struct Source { id: u32, bits: u64 = 0, at: u64 = 0 }
 
-    // Metatable for `ffi.C` / clib
-    let cl_mt = l.new_table(0, 4)
-    l.set_name(cl_mt, "__index", .Native(N_FFI_META + 2))
-    l.set_name(cl_mt, "__newindex", .Native(N_FFI_META + 4))
-    l.set_name(cl_mt, "__tostring", .Native(N_FFI_META + 3))
-    jl.ffi.clib_mt = cl_mt
-    let _ = l.hold(.Table(cl_mt))
+// ---- Memory ----
 
-    // Build `ffi` module table
-    let t = l.new_table(0, 24)
-    l.add_functions(t, N_FFI, FFI_FUNCS)
-    l.set_name(t, "new", .Native(N_FFI_CALL + 20))
-    l.set_str_field(t, "os", JIT_OS)
-    l.set_str_field(t, "arch", JIT_ARCH)
-    let clib = l.new_user(KIND_CLIB, 0, cl_mt)
-    l.set_name(t, "C", clib)
-    l.set_loaded("ffi", .Table(t))
+fn load(at: u64, n: u64) -> u64 needs { Libc } {
+    let x = 0u64
+    let _ = Libc.read(mut x, at, n)
+    x
+}
+fn store(at: u64, n: u64, x: u64) needs { Libc } { let word = x; let _ = Libc.write(at, mut word, n) }
+
+/// The lower bytes of a number, with zeros or its sign above them.
+fn extended(n: u64, size: u32, unsigned: bool) -> u64 {
+    if size > 7 { return n }
+    let free = (64 - size * 8).to_u64()
+    if unsigned { n << free >> free } else { ((n << free).to_i64() >> free.to_i64()).to_u64() }
 }
 
-// ---- Pointer encoding & managed buffer read/write ----
+fn CType.extend(t: CType, n: u64) -> u64 { extended(n, t.size, t.info & (F_UNSIGNED | F_BOOL) != 0 || t.sort() != T_NUM) }
 
-const NO_BUF: u32 = 0xFFFFFFFF
-
-fn encode_ptr(buf: u32, offset: u64) -> u64 {
-    if buf == NO_BUF { return offset }
-    ((buf.to_u64() + 1) << 32) | (offset & 0xFFFFFFFF)
+fn ended(b: [u8]) -> Vec<u8> {
+    let v = b.to_vec()
+    v.push(0)
+    v
 }
 
-fn decode_ptr(raw: u64) -> (u32, u64) {
-    let hi = raw >> 32
-    if hi == 0 { (NO_BUF, raw) } else { ((hi - 1).to_u32(), raw & 0xFFFFFFFF) }
+/// Where the text at an address ends.
+fn bytes_at(at: u64, n: u64) -> Vec<u8> needs { Libc } {
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    if n > 0 { let _ = Libc.read_bytes(mut out, at, n) }
+    out
 }
 
-fn FfiState.alloc_buf(mut ffi: FfiState, size: u64) -> u32 {
-    let id = ffi.bufs.len().to_u32()
-    ffi.bufs.push(CDataBuf { bytes: Vec.zeroed_u8(size) })
-    id
+/// Something that C's libraries always have.
+fn common(name: str) -> u64 needs { Libc } { Libc.symbol(EVERYWHERE, ended(std.bytes.of_str(name))) }
+
+/// A copy of a string for C, with a zero after it, which is there as long as the string is.
+fn FfiState.lend(mut f: FfiState, mut l: lua.State, v: lua.Value) -> u64 needs { Libc } {
+    let .Str(id) = v else { return 0 }
+    if f.lent.lookup(id) is .Some(at) { return at }
+    let text = l.text(v)
+    let at = Libc.calloc(text.len + 1, 1)
+    if text.len > 0 { let _ = Libc.write_bytes(at, text, text.len) }
+    f.lent.insert(id, at)
+    l.watch_text(id, KIND_LENT)
+    at
 }
 
-fn FfiState.make_cdata(mut ffi: FfiState, mut l: lua.State, obj: CDataObj) -> lua.Value {
-    let idx = ffi.objs.len()
-    ffi.objs.push(obj)
-    let u = l.new_user(lua.KIND_CDATA, lua.CD_FFI, ffi.cdata_mt)
-    l.set_words(u, [idx])
-    u
+/// What C gets for userdata of other kinds: a stream for a file, the bytes of a buffer, and what `tostring` shows for the rest.
+fn JitLibs.address_of(mut jl: JitLibs, mut l: lua.State, v: lua.Value) -> u64 needs { Libc, lua.C } {
+    if v is .Light(p) { return p }
+    if l.user_data(v, KIND_BUFFER) is .Some(i) { return Libc.address_of_bytes(jl.buffers[i].data, 0, 0) + jl.buffers[i].pos }
+    let n = l.file_descriptor(v) ?? return lua.address_of(v)
+    if n < 3 { return load(common(match n { 0 => "__stdinp", 1 => "__stdoutp", _ => "__stderrp" }), 8) }
+    let streams = l.registry_table("ffi.streams")
+    if l.raw_get(streams, v) is .Light(p) { return p }
+    let p: u64 = 0
+    for how in ["r+", "w", "r"] { if p == 0 { p = Libc.stream(n, ended(std.bytes.of_str(how))) } }
+    l.raw_set(streams, v, .Light(p))
+    p
 }
 
-fn FfiState.make_ctype(mut ffi: FfiState, mut l: lua.State, tid: u32) -> lua.Value {
-    let u = l.new_user(lua.KIND_CDATA, lua.CD_CTYPE, ffi.ctype_mt)
-    l.set_words(u, [tid.to_u64()])
-    u
-}
+// ---- Objects ----
 
-fn FfiState.obj_of(ffi: FfiState, l: lua.State, v: lua.Value) -> Option<CDataObj> {
-    if l.cdata_kind(v) == lua.CD_FFI {
-        let idx = l.words(v)[0]
-        if idx < ffi.objs.len() { return .Some(ffi.objs[idx]) }
+/// A new object of `size` bytes with zeros, and where they are.
+fn FfiState.make(f: FfiState, mut l: lua.State, id: u32, size: u64, info: u32) -> (lua.Value, u64) needs { Libc } {
+    if id == CT_I64 || id == CT_U64 || id == CT_CF64 {
+        let v = if id == CT_I64 { l.new_i64(0) } else if id == CT_U64 { l.new_u64(0) } else { l.new_complex(0.0, 0.0) }
+        return (v, Libc.address(l.words(v), 0, 0))
     }
-    .None
+    let align = 1u64 << (info >> 16 & 15).to_u64()
+    let more = if align > 8 { align / 8 - 1 } else { 0 }
+    let words: Vec<u64> = Vec.filled(1 + more + std.num.max((size + 7) / 8, 1), 0)
+    let at = Libc.address(words, 0, 0) + 8
+    let skipped = if more > 0 { ((at + align - 1) & ~(align - 1)) - at } else { 0 }
+    words[0] = id.to_u64() | skipped / 8 << 16 | size << 32
+    (l.new_cdata(lua.CD_FFI, move words), at + skipped)
 }
 
-fn FfiState.read_u8(ffi: FfiState, buf: u32, off: u64) -> u8 {
-    if buf == NO_BUF || buf.to_u64() >= ffi.bufs.len() { return 0 }
-    let b = ffi.bufs[buf.to_u64()].bytes
-    if off < b.len() { b[off] } else { 0 }
+/// One of eight bytes, such as a pointer.
+fn FfiState.make_word(f: FfiState, mut l: lua.State, id: u32, n: u64) -> lua.Value {
+    if id == CT_I64 { return l.new_i64(n.to_i64()) }
+    if id == CT_U64 { return l.new_u64(n) }
+    l.new_cdata(lua.CD_FFI, [id.to_u64() | 8 << 32, n])
 }
 
-fn FfiState.write_u8(mut ffi: FfiState, buf: u32, off: u64, v: u8) {
-    if buf == NO_BUF || buf.to_u64() >= ffi.bufs.len() { return }
-    if off < ffi.bufs[buf.to_u64()].bytes.len() { ffi.bufs[buf.to_u64()].bytes[off] = v }
-}
+/// A type as a value.
+fn type_value(mut l: lua.State, id: u32) -> lua.Value { l.new_cdata(lua.CD_CTYPE, [id.to_u64()]) }
 
-fn FfiState.read_le(ffi: FfiState, buf: u32, off: u64, n: u64) -> u64 {
-    let r: u64 = 0
-    for i in 0..n { r = r | ffi.read_u8(buf, off + i).to_u64() << (i * 8) }
-    r
-}
-
-fn FfiState.write_le(mut ffi: FfiState, buf: u32, off: u64, n: u64, v: u64) {
-    for i in 0..n { ffi.write_u8(buf, off + i, (v >> (i * 8) & 255).to_u8()) }
-}
-
-/// Reads a C value of type `tid` at `(buf, off)` into a Lua value.
-@overflow(wrap)
-fn FfiState.load_val(mut ffi: FfiState, mut l: lua.State, tid: u32, buf: u32, off: u64) -> lua.Value {
-    let ct = ffi.types[tid.to_u64()]
-    match ct.kind {
-        .Void => .Nil
-        .Bool => lua.Value.of_bool(ffi.read_u8(buf, off) != 0)
-        .I8 => .Float(ffi.read_u8(buf, off).to_i8().to_f64())
-        .U8 => .Float(ffi.read_u8(buf, off).to_f64())
-        .I16 => .Float(ffi.read_le(buf, off, 2).to_u16().to_i16().to_f64())
-        .U16 => .Float(ffi.read_le(buf, off, 2).to_f64())
-        .I32 => .Float(ffi.read_le(buf, off, 4).to_u32().to_i32().to_f64())
-        .Enum => {
-            let raw = ffi.read_le(buf, off, 4).to_u32()
-            if ct.elem == CT_U32 { .Float(raw.to_f64()) } else { .Float(raw.to_i32().to_f64()) }
-        }
-        .U32 => .Float(ffi.read_le(buf, off, 4).to_f64())
-        .I64 => l.new_i64(ffi.read_le(buf, off, 8).to_i64())
-        .U64 => l.new_u64(ffi.read_le(buf, off, 8))
-        .F32 => .Float(std.f32.from_bits(ffi.read_le(buf, off, 4).to_u32()).to_f64())
-        .F64 => .Float(std.f64.from_bits(ffi.read_le(buf, off, 8)))
-        .ComplexF32 => {
-            let re = std.f32.from_bits(ffi.read_le(buf, off, 4).to_u32()).to_f64()
-            let im = std.f32.from_bits(ffi.read_le(buf, off + 4, 4).to_u32()).to_f64()
-            l.new_complex(re, im)
-        }
-        .ComplexF64 => {
-            let re = std.f64.from_bits(ffi.read_le(buf, off, 8))
-            let im = std.f64.from_bits(ffi.read_le(buf, off + 8, 8))
-            l.new_complex(re, im)
-        }
-        .Ptr => {
-            let raw = ffi.read_le(buf, off, 8)
-            let (pbuf, poff) = decode_ptr(raw)
-            ffi.make_cdata(mut l, CDataObj { tid, buf: pbuf, offset: poff, byte_size: 8 })
-        }
-        .Array | .Vla | .Struct | .Union => {
-            // Return an lvalue reference view into the parent buffer.
-            ffi.make_cdata(mut l, CDataObj { tid, buf, offset: off, byte_size: ct.size })
-        }
-        _ => .Nil
+/// The type an object has, 0 for other values; for a type as a value that is `CT_TYPE`.
+fn type_in(l: lua.State, v: lua.Value) -> u32 {
+    match l.cdata_kind(v) {
+        0 => 0
+        lua.CD_I64 => CT_I64
+        lua.CD_U64 => CT_U64
+        lua.CD_COMPLEX => CT_CF64
+        lua.CD_CTYPE => CT_TYPE
+        _ => (l.words(v)[0] & 0xFFFF).to_u32()
     }
 }
 
-/// Converts a Lua value to `u64` bits for integer C types.
-@overflow(wrap)
-fn lua_to_u64(l: lua.State, ffi: FfiState, v: lua.Value) -> u64 {
-    match v {
-        .Nil | .False => 0
-        .True => 1
-        .Int(n) => n.to_u64()
-        .Float(f) => if f >= 0.0 && f < 18446744073709551616.0 { f.to_u64() } else if f >= -9223372036854775808.0 && f < 0.0 { f.to_i64().to_u64() } else { 0 }
-        .User(_) if l.is_cdata(v) => {
-            let k = l.cdata_kind(v)
-            if k == lua.CD_I64 || k == lua.CD_U64 { return l.words(v)[0] }
-            if ffi.obj_of(l, v) is .Some(obj) {
-                let ct = ffi.types[obj.tid.to_u64()]
-                if ct.kind == .Ptr { return encode_ptr(obj.buf, obj.offset) }
-                if ct.kind.is_int() {
-                    let raw = ffi.read_le(obj.buf, obj.offset, ct.size)
-                    let is_u = ct.kind.is_unsigned() || (ct.kind == .Enum && ct.elem == CT_U32)
-                    if is_u { return raw }
-                    let s: i64 = match ct.size {
-                        1 => raw.to_u8().to_i8().to_i64()
-                        2 => raw.to_u16().to_i16().to_i64()
-                        4 => raw.to_u32().to_i32().to_i64()
-                        _ => raw.to_i64()
-                    }
-                    return s.to_u64()
-                }
-                if ct.kind == .F64 { return std.f64.from_bits(ffi.read_le(obj.buf, obj.offset, 8)).to_i64().to_u64() }
-                if ct.kind == .F32 { return std.f32.from_bits(ffi.read_le(obj.buf, obj.offset, 4).to_u32()).to_f64().to_i64().to_u64() }
-            }
-            0
-        }
-        _ => 0
-    }
+/// Where its value is.
+fn place_of(l: lua.State, v: lua.Value) -> u64 needs { Libc } {
+    let w = l.words(v)
+    Libc.address(w, 0, 0) + if l.cdata_kind(v) == lua.CD_FFI { 8 + (w[0] >> 16 & 0xFFFF) * 8 } else { 0 }
 }
 
-fn lua_to_f64(l: lua.State, ffi: FfiState, v: lua.Value) -> f64 {
-    match v {
-        .Float(f) => f
-        .Int(n) => n.to_f64()
-        .User(_) if l.is_cdata(v) => {
-            let k = l.cdata_kind(v)
-            if k == lua.CD_I64 { return l.words(v)[0].to_i64().to_f64() }
-            if k == lua.CD_U64 { return l.words(v)[0].to_f64() }
-            if k == lua.CD_COMPLEX { return std.f64.from_bits(l.words(v)[0]) }
-            if ffi.obj_of(l, v) is .Some(obj) {
-                let ct = ffi.types[obj.tid.to_u64()]
-                if ct.kind == .F64 { return std.f64.from_bits(ffi.read_le(obj.buf, obj.offset, 8)) }
-                if ct.kind == .F32 { return std.f32.from_bits(ffi.read_le(obj.buf, obj.offset, 4).to_u32()).to_f64() }
-                if ct.kind.is_int() {
-                    let raw = ffi.read_le(obj.buf, obj.offset, ct.size)
-                    return if ct.kind.is_unsigned() { raw.to_f64() } else { raw.to_i64().to_f64() }
-                }
-            }
-            0.0
-        }
-        _ => 0.0
-    }
+/// The type a type as a value stands for, or the type of another object.
+fn named_type_in(l: lua.State, v: lua.Value) -> u32 {
+    let id = type_in(l, v)
+    if id == CT_TYPE { l.words(v)[0].to_u32() } else { id }
 }
 
-/// Stores a Lua value into `(buf, off)` of type `tid`.
-@overflow(wrap)
-fn FfiState.store_val(mut ffi: FfiState, mut l: lua.State, tid: u32, buf: u32, off: u64, byte_size: u64, v: lua.Value) -> () fails { lua.Raise } {
-    let ct = ffi.types[tid.to_u64()]
-    match ct.kind {
-        .Bool => {
-            let bval: u8 = match v { .False | .Nil => 0, .Float(fv) => if fv == 0.0 { 0 } else { 1 }, _ => 1 }
-            ffi.write_u8(buf, off, bval)
+// ---- From C to Lua ----
+
+/// The Lua value for what is at an address: a number, a truth value, or an object with a copy. Structures and arrays are
+/// referred to instead.
+fn FfiState.value_at(mut f: FfiState, mut l: lua.State, id: u32, at: u64) -> lua.Value needs { Libc } {
+    let i = f.raw(id)
+    let t = f.get(i)
+    if t.sort() == T_NUM {
+        if t.is_bool() { return .of_bool(load(at, t.size.to_u64()) != 0) }
+        if t.is_real() { return .Float(t.real(load(at, t.size.to_u64()))) }
+        if t.size <= 4 { return .Float(t.extend(load(at, t.size.to_u64())).to_i64().to_f64()) }
+    }
+    if t.is_plain_array() || t.sort() == T_STRUCT { return f.make_word(mut l, f.reference_to(id), at) }
+    let (v, to) = f.make(mut l, i, t.size.to_u64(), t.info)
+    let _ = Libc.shift(to, at, t.size.to_u64())
+    v
+}
+
+fn CType.real(t: CType, n: u64) -> f64 { if t.size == 4 { std.f32.from_bits(n.to_u32()).to_f64() } else { std.f64.from_bits(n) } }
+fn CType.real_bits(t: CType, x: f64) -> u64 { if t.size == 4 { x.to_f32().to_bits().to_u64() } else { x.to_bits() } }
+
+fn crossing(mut l: lua.State, t: CType) -> () fails { lua.Raise } {
+    if (t.info & 127) + (t.info >> 8 & 127) > 8 * (t.info >> 16 & 127) { l.complain("NYI: packed bit fields")? }
+}
+
+/// What a field or an item has: `i` is the number of the field, or of the pointer or array.
+fn FfiState.get_at(mut f: FfiState, mut l: lua.State, i: u32, at: u64) -> lua.Value needs { Libc } fails { lua.Raise } {
+    let t = f.get(i)
+    if t.sort() == T_CONSTVAL { return f.constant_value(t) }
+    if t.sort() == T_BITFIELD {
+        crossing(mut l, t)?
+        let n = load(at, (t.info >> 16 & 127).to_u64()) >> (t.info & 127).to_u64()
+        let free = (64 - (t.info >> 8 & 127)).to_u64()
+        n = n << free
+        if t.info & F_BOOL != 0 { return .of_bool(n != 0) }
+        return .Float(if t.info & F_UNSIGNED != 0 { (n >> free).to_f64() } else { (n.to_i64() >> free.to_i64()).to_f64() })
+    }
+    let id = t.child()
+    let from = at
+    if f.get(id).is_ref() {
+        from = load(at, 8)
+        id = f.get(id).child()
+    }
+    f.value_at(mut l, id, from)
+}
+
+fn FfiState.constant_value(f: FfiState, t: CType) -> lua.Value {
+    .Float(if f.get(t.child()).info & F_UNSIGNED != 0 { t.size.to_f64() } else { t.size.to_i32().to_f64() })
+}
+
+// ---- Conversions ----
+
+@inline(never)
+fn FfiState.cannot_convert(f: FfiState, mut l: lua.State, d: u32, from: str, how: u32) -> () fails { lua.Raise } {
+    let m = "cannot convert '$from' to '${f.shown(d)}'"
+    if how >= TO_ARGUMENT { l.bad_argument((how / TO_ARGUMENT).to_u64(), m)? }
+    l.complain(m)?
+}
+
+fn FfiState.too_many(f: FfiState, mut l: lua.State, d: u32) -> () fails { lua.Raise } { l.complain("too many initializers for '${f.shown(d)}'")? }
+
+/// Whether a pointer or an array of type `s` may become a pointer of type `d`.
+fn FfiState.compatible(f: FfiState, d: u32, s: u32, how: u32) -> bool {
+    if how & TO_CAST != 0 || d == s { return true }
+    let (a, b, how) = (d, s, how)
+    loop {
+        let (x, qx) = f.pointed(a)
+        let (y, qy) = if f.get(b).sort() == T_STRUCT { (b, 0u32) } else { f.pointed(b) }
+        let (t, u) = (f.get(x), f.get(y))
+        if how & TO_SAME != 0 { if qx != qy { return false } }
+        else if how & TO_ANY == 0 {
+            if qx & qy != qy { return false }
+            if t.sort() == T_VOID || u.sort() == T_VOID { return true }
         }
-        .I8 | .U8 => ffi.write_u8(buf, off, (lua_to_u64(l, ffi, v) & 255).to_u8())
-        .I16 | .U16 => ffi.write_le(buf, off, 2, lua_to_u64(l, ffi, v))
-        .I32 | .U32 | .Enum => {
-            if v is .Str(_) {
-                let name = std.text.from_utf8_lossy(l.text(v).to_vec())
-                if ffi.find_const(name) is .Some(ev) { ffi.write_le(buf, off, 4, ev.to_u64()); return }
-            }
-            ffi.write_le(buf, off, 4, lua_to_u64(l, ffi, v))
-        }
-        .I64 | .U64 => ffi.write_le(buf, off, 8, lua_to_u64(l, ffi, v))
-        .F32 => ffi.write_le(buf, off, 4, lua_to_f64(l, ffi, v).to_f32().to_bits().to_u64())
-        .F64 => ffi.write_le(buf, off, 8, lua_to_f64(l, ffi, v).to_bits())
-        .ComplexF32 => {
-            let re = lua_to_f64(l, ffi, v)
-            let im: f64 = if l.cdata_kind(v) == lua.CD_COMPLEX { std.f64.from_bits(l.words(v)[1]) } else { 0.0 }
-            ffi.write_le(buf, off, 4, re.to_f32().to_bits().to_u64())
-            ffi.write_le(buf, off + 4, 4, im.to_f32().to_bits().to_u64())
-        }
-        .ComplexF64 => {
-            let re = lua_to_f64(l, ffi, v)
-            let im: f64 = if l.cdata_kind(v) == lua.CD_COMPLEX { std.f64.from_bits(l.words(v)[1]) } else { 0.0 }
-            ffi.write_le(buf, off, 8, re.to_bits())
-            ffi.write_le(buf, off + 8, 8, im.to_bits())
-        }
-        .Ptr => {
-            if v is .Nil { ffi.write_le(buf, off, 8, 0); return }
-            if v is .Str(_) {
-                // Allocate a NUL-terminated copy in a managed buffer
-                let b = l.text(v)
-                let nb = ffi.alloc_buf(b.len + 1)
-                for i in 0..b.len { ffi.bufs[nb.to_u64()].bytes[i] = b[i] }
-                ffi.write_le(buf, off, 8, encode_ptr(nb, 0))
-                return
-            }
-            if ffi.obj_of(l, v) is .Some(src) {
-                ffi.write_le(buf, off, 8, encode_ptr(src.buf, src.offset))
-                return
-            }
-            ffi.write_le(buf, off, 8, lua_to_u64(l, ffi, v))
-        }
-        .Array | .Vla => {
-            let esz = ffi.types[ct.elem.to_u64()].size
-            let count = if ct.kind == .Array { ct.nelem } else if esz > 0 { byte_size / esz } else { 0 }
-            if v is .Str(_) && (ct.elem == CT_I8 || ct.elem == CT_U8) {
-                let b = l.text(v)
-                let lim = std.num.min(b.len, count)
-                for i in 0..lim { ffi.write_u8(buf, off + i, b[i]) }
-                if lim < count { ffi.write_u8(buf, off + lim, 0) }
-                return
-            }
-            if v is .Table(t) {
-                // LuaJIT array table init: check index 0 first, else 1-based!
-                let start: i64 = if !(l.raw_get(t, .Float(0.0)) is .Nil) { 0 } else { 1 }
-                for i in 0..count {
-                    let item = l.raw_get(t, .Float((start + i.to_i64()).to_f64()))
-                    if item is .Nil { break }
-                    ffi.store_val(mut l, ct.elem, buf, off + i * esz, esz, item)?
+        if t.sort() != u.sort() || t.size != u.size { return false }
+        if t.sort() == T_NUM { return (t.info ^ u.info) & (F_BOOL | F_REAL) == 0 }
+        if t.sort() == T_STRUCT { return x == y }
+        if !t.points() || x == y { return true }
+        a = x
+        b = y
+        how = how | TO_SAME
+    }
+    false
+}
+
+/// What a type points to, without attributes, and its qualifiers.
+fn FfiState.pointed(f: FfiState, id: u32) -> (u32, u32) {
+    let (i, q) = (f.get(id).child(), 0u32)
+    loop {
+        let t = f.get(i)
+        if t.sort() != T_ATTRIB && t.sort() != T_ENUM { return (i, q | t.info & F_QUAL) }
+        if t.is_attrib(A_QUAL) { q = q | t.size }
+        i = t.child()
+    }
+    (i, q)
+}
+
+/// A scalar made another one, if that is allowed. Conversions between floats and whole numbers are those of the processor.
+fn FfiState.scalar(f: FfiState, d: u32, s: Source, how: u32) -> Option<u64> needs { Libc } {
+    let (t, u) = (f.get(d), f.get(s.id))
+    if t.size > 8 || u.sort() == T_NUM && u.size > 8 { return .None }
+    let n = s.bits
+    if t.sort() == T_PTR {
+        if u.sort() == T_PTR { return if f.compatible(d, s.id, how) { .Some(n) } else { .None } }
+        if u.is_plain_array() || u.sort() == T_STRUCT { return if f.compatible(d, s.id, how) { .Some(s.at) } else { .None } }
+        if how & TO_CAST == 0 { return .None }
+        if u.is_whole(true) { return .Some(u.extend(n)) }
+        return if u.is_real() && how & TO_LUA != 0 { .Some(u.real(n).to_i64().to_u64()) } else { .None }
+    }
+    if u.is_complex() && !t.is_bool() {
+        let part = f.get(u.child())
+        return f.scalar(d, Source { id: u.child(), bits: load(s.at, part.size.to_u64()) }, how)
+    }
+    if u.sort() != T_NUM {
+        // only a cast makes an address a number
+        if how & TO_CAST == 0 || !t.is_whole(true) { return .None }
+        return if u.sort() == T_PTR { .Some(n) } else if u.is_plain_array() { .Some(s.at) } else { .None }
+    }
+    if t.is_bool() { return .Some(if (if u.is_real() { u.real(n) != 0.0 } else { n != 0 }) { 1 } else { 0 }) }
+    if t.is_real() {
+        if u.is_real() { return .Some(t.real_bits(u.real(n))) }
+        let x = u.extend(n)
+        return .Some(t.real_bits(if u.size == 8 && u.info & F_UNSIGNED != 0 { x.to_f64() } else { x.to_i64().to_f64() }))
+    }
+    if !u.is_real() { return .Some(u.extend(n)) }
+    let x = u.real(n)
+    if t.size == 8 { return .Some(if t.info & F_UNSIGNED != 0 { x.to_u64() } else { x.to_i64().to_u64() }) }
+    .Some(if t.size == 4 && t.info & F_UNSIGNED != 0 { x.to_u32().to_u64() } else { x.to_i32().to_u32().to_u64() })
+}
+
+/// Converts and writes a value of type `d`, which isn't an enumeration.
+fn FfiState.convert(mut f: FfiState, mut l: lua.State, d: u32, to: u64, s: Source, how: u32) -> () needs { Libc } fails { lua.Raise } {
+    let (t, u) = (f.get(d), f.get(s.id))
+    let size = t.size.to_u64()
+    let same = false
+    match t.sort() {
+        T_NUM | T_PTR => if f.scalar(d, s, how) is .Some(n) { store(to, size, n); return }
+        T_ARRAY => {
+            if t.is_plain_array() {
+                same = u.is_plain_array() && how & TO_CAST == 0 && t.info & F_VLA == 0 && t.size == u.size && t.size != NO_SIZE && f.compatible(d, s.id, how)
+            } else if t.info & u.info & F_VECTOR != 0 && u.sort() == T_ARRAY { same = t.size == u.size }
+            else if u.is_complex() && t.is_complex() {
+                same = t.size == u.size
+                if !same {
+                    let (a, b) = (size / 2, (u.size / 2).to_u64())
+                    for i in 0u64..2 { f.convert(mut l, t.child(), to + i * a, Source { id: u.child(), bits: load(s.at + i * b, b) }, how)? }
+                    return
                 }
+            } else if (u.sort() == T_NUM && !u.is_bool() || u.is_complex()) {
+                let part = f.get(t.child()).size.to_u64()
+                f.convert(mut l, t.child(), to, s, how)?
+                let i = part
+                while i < size { if t.is_complex() { store(to + i, part, 0) } else { let _ = Libc.shift(to + i, to, part) }; i += part }
                 return
-            }
-            if ffi.obj_of(l, v) is .Some(src) {
-                let n = std.num.min(byte_size, src.byte_size)
-                for i in 0..n { let x = ffi.read_u8(src.buf, src.offset + i); ffi.write_u8(buf, off + i, x) }
-                return
-            }
-            // Scalar broadcast init (e.g. `ffi.new("int[4]", 7)`)
-            for i in 0..count { ffi.store_val(mut l, ct.elem, buf, off + i * esz, esz, v)? }
-        }
-        .Struct | .Union => {
-            if ffi.obj_of(l, v) is .Some(src) {
-                let n = std.num.min(ct.size, src.byte_size)
-                for i in 0..n { let x = ffi.read_u8(src.buf, src.offset + i); ffi.write_u8(buf, off + i, x) }
-                return
-            }
-            if v is .Table(t) {
-                let fields = ffi.types[tid.to_u64()].fields.clone()
-                // Positional init (1-based) or named init
-                let first = l.raw_get(t, .Float(1.0))
-                if !(first is .Nil) {
-                    for i in 0..fields.len() {
-                        let fv = l.raw_get(t, .Float((i + 1).to_f64()))
-                        if fv is .Nil { break }
-                        ffi.store_field(mut l, fields[i], buf, off, fv)?
-                    }
-                } else {
-                    for fld in fields {
-                        if fld.name.is_empty() {
-                            let fk = ffi.types[fld.tid.to_u64()].kind
-                            if fk is .Struct | .Union { ffi.store_val(mut l, fld.tid, buf, off + fld.offset, ffi.types[fld.tid.to_u64()].size, v)? }
-                            continue
-                        }
-                        let fv = l.get_name(t, fld.name)
-                        if !(fv is .Nil) { ffi.store_field(mut l, fld, buf, off, fv)? }
-                    }
-                }
-                return
-            }
-            if !ffi.types[tid.to_u64()].fields.is_empty() {
-                let fld = ffi.types[tid.to_u64()].fields[0].clone()
-                ffi.store_field(mut l, fld, buf, off, v)?
             }
         }
+        T_STRUCT => same = d == s.id && how & TO_CAST == 0 && t.info & F_VLA == 0
         _ => {}
     }
+    if same { let _ = Libc.shift(to, s.at, size); return }
+    let from = if how & TO_LUA == 0 { f.shown(s.id) } else if u.sort() == T_NUM { "number" } else if u.sort() == T_ARRAY { "string" } else { "nil" }
+    f.cannot_convert(mut l, d, from, how)?
 }
 
-@overflow(wrap)
-fn FfiState.load_field(mut ffi: FfiState, mut l: lua.State, fld: CField, buf: u32, base_off: u64) -> lua.Value {
-    let foff = base_off + fld.offset
-    if fld.bit_size > 0 {
-        let ct = ffi.types[fld.tid.to_u64()]
-        let raw = ffi.read_le(buf, foff, ct.size)
-        let sh = fld.bit_offset.to_u64()
-        let mask: u64 = if fld.bit_size >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << fld.bit_size.to_u64()) - 1 }
-        let bits = (raw >> sh) & mask
-        if !ct.kind.is_unsigned() && fld.bit_size < 64 {
-            let sign_bit = 1u64 << (fld.bit_size.to_u64() - 1)
-            if bits & sign_bit != 0 { bits = bits | ~mask }
-            return .Float(bits.to_i64().to_f64())
+/// An object as a source; a reference stands for what it refers to.
+fn FfiState.source(mut f: FfiState, l: lua.State, v: lua.Value) -> Source needs { Libc } {
+    let id = type_in(l, v)
+    let at = place_of(l, v)
+    let t = f.get(id)
+    if t.is_ref() { at = load(at, 8); id = t.child() }
+    id = f.raw(id)
+    t = f.get(id)
+    if t.sort() == T_FUNC { return Source { id: f.pointer_to(id), bits: load(at, 8), at } }
+    if t.sort() == T_ENUM { id = t.child() }
+    Source { id, bits: if t.sort() is T_NUM | T_PTR | T_ENUM && t.size <= 8 { load(at, t.size.to_u64()) } else { 0 }, at }
+}
+
+/// A number is a whole one if the original has it so, which matters where it is below zero and is to have no sign.
+fn number_source(x: f64) -> Source { if lua.is_whole_32(x) { Source { id: CT_I32, bits: x.to_i32().to_u32().to_u64() } } else { Source { id: CT_F64, bits: x.to_bits() } } }
+
+/// Writes a Lua value to an address as type `d`, which has no attributes.
+fn JitLibs.put(mut jl: JitLibs, mut l: lua.State, d: u32, to: u64, v: lua.Value, how: u32) -> () needs { Own } fails { lua.Raise } {
+    let t = jl.ffi.get(d)
+    let s = Source { id: CT_VOID_PTR }
+    let how = how
+    match v {
+        .Int(_) | .Float(_) => { s = number_source(l.to_real(v) ?? 0.0); how = how | TO_LUA }
+        .User(_) if l.is_cdata(v) => s = jl.ffi.source(l, v)
+        .Str(_) => {
+            if t.sort() == T_ENUM {
+                let (i, _, _) = jl.ffi.find_field(d, str.from_utf8_lossy(l.text(v)))
+                let c = jl.ffi.get(i)
+                if i == 0 || c.sort() != T_CONSTVAL { jl.ffi.cannot_convert(mut l, d, "string", how)? }
+                s = Source { id: c.child(), bits: c.size.to_u64() }
+            } else if t.is_plain_array() {
+                let item = jl.ffi.get(jl.ffi.raw(t.child()))
+                if !item.is_whole(true) || item.size != 1 { jl.ffi.cannot_convert(mut l, d, "string", how)? }
+                let text = ended(l.text(v))
+                let room = std.num.min(if t.size == NO_SIZE || t.size == 0 { text.len() } else { t.size.to_u64() }, jl.ffi.end - to)
+                let _ = Libc.write_bytes(to, text, std.num.min(room, text.len()))
+                return
+            } else {
+                s = Source { id: CT_CCHAR_ARRAY, at: if t.sort() == T_PTR || how & TO_CAST != 0 { jl.ffi.lend(mut l, v) } else { 0 } }
+                how = how | TO_LUA
+            }
         }
-        return .Float(bits.to_f64())
+        .Table(items) => {
+            if t.sort() == T_ARRAY { return jl.put_items(mut l, d, to, items, how)? }
+            if t.sort() == T_STRUCT {
+                let _ = Libc.fill(to, 0, t.size.to_u64())
+                let next: i64 = 0
+                return jl.put_fields(mut l, d, to, items, mut next, how)?
+            }
+            jl.ffi.cannot_convert(mut l, d, "table", how)?
+        }
+        .True | .False => s = Source { id: CT_BOOL, bits: if v is .True { 1 } else { 0 } }
+        .Nil => how = how | TO_LUA
+        .Func(_) | .Native(_) => {
+            if jl.ffi.callback(mut l, d, v, how >= TO_ARGUMENT)? is .Some(at) { store(to, 8, at); return }
+            jl.ffi.cannot_convert(mut l, d, "function", how)?
+        }
+        .User(_) | .Light(_) => s.bits = jl.address_of(mut l, v)
+        _ => jl.ffi.cannot_convert(mut l, d, lua.type_name(v), how)?
     }
-    ffi.load_val(mut l, fld.tid, buf, foff)
+    jl.ffi.convert(mut l, if t.sort() == T_ENUM { t.child() } else { d }, to, s, how)?
 }
 
-@overflow(wrap)
-fn FfiState.store_field(mut ffi: FfiState, mut l: lua.State, fld: CField, buf: u32, base_off: u64, v: lua.Value) -> () fails { lua.Raise } {
-    let foff = base_off + fld.offset
-    if fld.bit_size > 0 {
-        let ct = ffi.types[fld.tid.to_u64()]
-        let cur = ffi.read_le(buf, foff, ct.size)
-        let sh = fld.bit_offset.to_u64()
-        let mask: u64 = if fld.bit_size >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << fld.bit_size.to_u64()) - 1 }
-        let val = lua_to_u64(l, ffi, v) & mask
-        let next = (cur & ~(mask << sh)) | (val << sh)
-        ffi.write_le(buf, foff, ct.size, next)
+/// Repeats the only item of an array up to its end, or fills the rest with zeros.
+fn fill_rest(to: u64, done: u64, size: u64, item: u64) needs { Libc } {
+    let i = done
+    if done == item && item > 0 { while i < size { let _ = Libc.shift(to + i, to, item); i += item } }
+    else if size > done { let _ = Libc.fill(to + done, 0, size - done) }
+}
+
+/// Fills an array from a table that starts at 0 or 1.
+fn JitLibs.put_items(mut jl: JitLibs, mut l: lua.State, d: u32, to: u64, items: u32, how: u32) -> () needs { Own } fails { lua.Raise } {
+    let t = jl.ffi.get(d)
+    let item = jl.ffi.raw(t.child())
+    let size = jl.ffi.get(item).size.to_u64()
+    let done: u64 = 0
+    let i: i64 = 0
+    loop {
+        let v = l.item(items, i)
+        i += 1
+        if v is .Nil { if i == 1 { continue }; break }
+        if t.size != NO_SIZE && done >= t.size.to_u64() || to + done + size > jl.ffi.end { jl.ffi.too_many(mut l, d)? }
+        jl.put(mut l, item, to + done, v, how)?
+        done += size
+    }
+    if t.size != NO_SIZE { fill_rest(to, done, t.size.to_u64(), size) }
+}
+
+/// Fills a structure from a table with items in the order of the fields, of which `next` is the next one, or if that is
+/// negative, with names.
+fn JitLibs.put_fields(mut jl: JitLibs, mut l: lua.State, d: u32, to: u64, items: u32, mut next: i64, how: u32) -> () needs { Own } fails { lua.Raise } {
+    let one = jl.ffi.get(d).info & F_UNION != 0
+    let i = jl.ffi.get(d).sib
+    while i != 0 {
+        let t = jl.ffi.get(i)
+        let at = to + t.size.to_u64()
+        if t.is_attrib(A_SUBTYPE) { jl.put_fields(mut l, jl.ffi.raw(t.child()), at, items, mut next, how)? }
+        else if (t.sort() is T_FIELD | T_BITFIELD) && t.name != 0 {
+            let v: lua.Value = .Nil
+            if next >= 0 {
+                let first = next == 0
+                v = l.item(items, next)
+                if first && v is .Nil { next = 1; v = l.item(items, 1) }
+                if !(v is .Nil) { next += 1 } else if first { next = -1 } else { return }
+            }
+            if next < 0 { v = l.get_name(items, jl.ffi.names[t.name.to_u64()]) }
+            if !(v is .Nil) {
+                jl.put_field(mut l, i, at, v, how)?
+                if one { return }
+            }
+        }
+        i = t.sib
+    }
+}
+
+fn JitLibs.put_field(mut jl: JitLibs, mut l: lua.State, i: u32, at: u64, v: lua.Value, how: u32) -> () needs { Own } fails { lua.Raise } {
+    let t = jl.ffi.get(i)
+    if t.sort() != T_BITFIELD { return jl.put(mut l, jl.ffi.raw(t.child()), at, v, how)? }
+    let n = jl.scalar_of(mut l, if t.info & F_BOOL != 0 { CT_BOOL } else if t.info & F_UNSIGNED != 0 { CT_U32 } else { CT_I32 }, v, 0)?
+    crossing(mut l, t)?
+    let size = (t.info >> 16 & 127).to_u64()
+    let mask = (1u64 << (t.info >> 8 & 127).to_u64()) - 1
+    let by = (t.info & 127).to_u64()
+    store(at, size, load(at, size) & ~(mask << by) | (n & mask) << by)
+}
+
+/// A Lua value as a scalar of type `d`.
+fn JitLibs.scalar_of(mut jl: JitLibs, mut l: lua.State, d: u32, v: lua.Value, how: u32) -> u64 needs { Own } fails { lua.Raise } {
+    if v is .Float(x) && d == CT_I32 { return x.to_i32().to_u32().to_u64() }
+    let room: [u64; 1] = [0]
+    jl.put(mut l, d, Libc.address(room, 0, 0), v, how)?
+    load(Libc.address(room, 0, 0), jl.ffi.get(d).size.to_u64())
+}
+
+/// Fills a new object of `size` bytes, all zeros so far, with `count` values, the first of which is argument `first`.
+fn JitLibs.fill_new(mut jl: JitLibs, mut l: lua.State, c: lua.Call, d: u32, to: u64, size: u64, first: u64) -> () needs { Own } fails { lua.Raise } {
+    if c.count < first { return }
+    let count = c.count + 1 - first
+    let t = jl.ffi.get(d)
+    let v = l.arg(c, first)
+    jl.ffi.end = to + size
+    if count == 1 {
+        // a value fills a structure or an array as its first item, unless it is one itself
+        let whole = !(t.is_plain_array() || t.sort() == T_STRUCT) || v is .Table(_) || v is .Str(_) && t.sort() != T_STRUCT || l.is_cdata(v) && jl.ffi.raw_target(type_in(l, v)) == d
+        if whole { return jl.put(mut l, d, to, v, 0)? }
+    }
+    if t.sort() == T_ARRAY {
+        let item = jl.ffi.raw(t.child())
+        let part = jl.ffi.get(item).size.to_u64()
+        if count * part > size { jl.ffi.too_many(mut l, d)? }
+        for i in 0..count { jl.put(mut l, item, to + i * part, l.arg(c, first + i), 0)? }
+        fill_rest(to, count * part, size, part)
         return
     }
-    let fsz = ffi.types[fld.tid.to_u64()].size
-    ffi.store_val(mut l, fld.tid, buf, foff, fsz, v)?
+    let done: u64 = 0
+    if t.sort() == T_STRUCT { jl.fill_fields(mut l, c, d, to, first, mut done)? }
+    if done < count { jl.ffi.too_many(mut l, d)? }
 }
 
-/// Finds a named field in a struct/union (recursing into anonymous nested structs/unions).
-fn FfiState.find_field(ffi: FfiState, tid: u32, name: str) -> Option<(CField, u64)> {
-    let ct = ffi.types[tid.to_u64()]
-    if !(ct.kind is .Struct | .Union) { return .None }
-    for fld in ct.fields {
-        if fld.name == name { return .Some((fld.clone(), 0)) }
-        if fld.name.is_empty() {
-            if ffi.find_field(fld.tid, name) is .Some((sub, extra)) {
-                return .Some((sub.clone(), fld.offset + extra))
-            }
+fn JitLibs.fill_fields(mut jl: JitLibs, mut l: lua.State, c: lua.Call, d: u32, to: u64, first: u64, mut done: u64) -> () needs { Own } fails { lua.Raise } {
+    let one = jl.ffi.get(d).info & F_UNION != 0
+    let i = jl.ffi.get(d).sib
+    while i != 0 {
+        let t = jl.ffi.get(i)
+        let at = to + t.size.to_u64()
+        if (t.sort() is T_FIELD | T_BITFIELD) && t.name != 0 {
+            if first + done > c.count { return }
+            done += 1
+            jl.put_field(mut l, i, at, l.arg(c, first + done - 1), 0)?
+            if one { return }
+        } else if t.is_attrib(A_SUBTYPE) {
+            jl.fill_fields(mut l, c, jl.ffi.raw(t.child()), at, first, mut done)?
+            if one { return }
         }
-    }
-    .None
-}
-
-/// Resolves a type argument (string, ctype, or cdata) to a `tid`.
-fn FfiState.resolve_type(mut ffi: FfiState, mut l: lua.State, c: lua.Call, arg_i: u64, param_start: u64) -> u32 fails { lua.Raise } {
-    let v = l.arg(c, arg_i)
-    if v is .Str(_) {
-        let src = l.text(v).to_vec()
-        let p = CParser { src: move src }
-        if param_start > 0 {
-            for k in param_start..c.count + 1 {
-                let pv = l.arg(c, k)
-                if pv is .Float(f) { p.param_ints.push(f.to_i64()); p.param_tids.push(CT_I32) }
-                else if pv is .Int(n) { p.param_ints.push(n); p.param_tids.push(CT_I32) }
-                else {
-                    let pt = ffi.type_of_val(l, pv) ?? CT_VOID
-                    p.param_tids.push(pt)
-                    p.param_ints.push(0)
-                }
-            }
-        }
-        let tid = p.parse_type_name(mut ffi)
-        if !p.err.is_empty() { l.complain(p.err)? }
-        return tid
-    }
-    if ffi.type_of_val(l, v) is .Some(tid) { return tid }
-    l.bad_argument(arg_i, "C type expected")?
-    0
-}
-
-fn FfiState.type_of_val(ffi: FfiState, l: lua.State, v: lua.Value) -> Option<u32> {
-    if !l.is_cdata(v) { return .None }
-    match l.cdata_kind(v) {
-        lua.CD_CTYPE => .Some(l.words(v)[0].to_u32())
-        lua.CD_I64 => .Some(CT_I64)
-        lua.CD_U64 => .Some(CT_U64)
-        lua.CD_COMPLEX => .Some(CT_CF64)
-        lua.CD_FFI => if ffi.obj_of(l, v) is .Some(obj) { .Some(obj.tid) } else { .None }
-        _ => .None
+        i = t.sib
     }
 }
 
-/// Looks up a user metatable attached via `ffi.metatype` on a struct/union (or pointer to one).
-fn FfiState.user_mt_of(ffi: FfiState, tid: u32) -> u32 {
-    let ct = ffi.types[tid.to_u64()]
-    if ct.metatable != 0xFFFFFFFF { return ct.metatable }
-    if ct.kind == .Ptr { return ffi.types[ct.elem.to_u64()].metatable }
-    0xFFFFFFFF
+// ---- Items and fields ----
+
+/// What a key finds in an object.
+@derive(Copy)
+struct Found {
+    /// The field, or the pointer or array with the item; if nothing was found, the type that has no such thing.
+    i: u32
+    at: u64 = 0
+    q: u32 = 0
+    good: bool = false
 }
 
-/// Allocates and initializes a new cdata object (`ffi.new` and `ct(...)`).
-fn ffi_construct(mut l: lua.State, mut jl: JitLibs, tid: u32, c: lua.Call, first_arg: u64) -> CallAction fails { lua.Raise } {
-    // Check for user `__new` metamethod on `ffi.metatype`
-    let umt = jl.ffi.user_mt_of(tid)
-    if umt != 0xFFFFFFFF {
-        let new_fn = l.get_name(umt, "__new")
-        if !(new_fn is .Nil) {
-            let ctv = jl.ffi.make_ctype(mut l, tid)
-            let args: Vec<lua.Value> = [ctv]
-            for i in first_arg..c.count + 1 { args.push(l.arg(c, i)) }
-            return .Invoke { func: new_fn, args, want: 1 }
+fn FfiState.find(mut f: FfiState, mut l: lua.State, v: lua.Value, key: lua.Value) -> Found needs { Libc } fails { lua.Raise } {
+    let id = type_in(l, v)
+    let at = place_of(l, v)
+    let q: u32 = 0
+    if f.get(id).is_ref() { at = load(at, 8); id = f.get(id).child() }
+    loop {
+        while f.get(id).sort() == T_ATTRIB {
+            if f.get(id).is_attrib(A_QUAL) { q = q | f.get(id).size }
+            id = f.get(id).child()
         }
-    }
-    let ct = jl.ffi.types[tid.to_u64()]
-    let init_at = first_arg
-    let byte_size = ct.size
-    if ct.kind == .Vla {
-        let nelem = if first_arg <= c.count { l.check_int(c, first_arg)? } else { 0 }
-        if nelem < 0 { l.bad_argument(first_arg, "size of C type is unknown or too large")? }
-        byte_size = nelem.to_u64() * jl.ffi.types[ct.elem.to_u64()].size
-        init_at = first_arg + 1
-    }
-    // Check for built-in scalar 64-bit / complex without custom metatype
-    if umt == 0xFFFFFFFF && ct.kind == .I64 {
-        let v: i64 = if init_at <= c.count { lua_to_u64(l, jl.ffi, l.arg(c, init_at)).to_i64() } else { 0 }
-        return .Done(l.give(c, l.new_i64(v)))
-    }
-    if umt == 0xFFFFFFFF && ct.kind == .U64 {
-        let v: u64 = if init_at <= c.count { lua_to_u64(l, jl.ffi, l.arg(c, init_at)) } else { 0 }
-        return .Done(l.give(c, l.new_u64(v)))
-    }
-    if umt == 0xFFFFFFFF && ct.kind == .ComplexF64 {
-        let re = if init_at <= c.count { lua_to_f64(l, jl.ffi, l.arg(c, init_at)) } else { 0.0 }
-        let im = if init_at + 1 <= c.count { lua_to_f64(l, jl.ffi, l.arg(c, init_at + 1)) } else if init_at <= c.count && l.cdata_kind(l.arg(c, init_at)) == lua.CD_COMPLEX { std.f64.from_bits(l.words(l.arg(c, init_at))[1]) } else { 0.0 }
-        return .Done(l.give(c, l.new_complex(re, im)))
-    }
-    if umt == 0xFFFFFFFF && ct.kind == .ComplexF32 {
-        let re = if init_at <= c.count { lua_to_f64(l, jl.ffi, l.arg(c, init_at)) } else { 0.0 }
-        let im = if init_at + 1 <= c.count { lua_to_f64(l, jl.ffi, l.arg(c, init_at + 1)) } else if init_at <= c.count && l.cdata_kind(l.arg(c, init_at)) == lua.CD_COMPLEX { std.f64.from_bits(l.words(l.arg(c, init_at))[1]) } else { 0.0 }
-        return .Done(l.give(c, l.new_complex(re.to_f32().to_f64(), im.to_f32().to_f64())))
-    }
-    let buf = jl.ffi.alloc_buf(byte_size)
-    if init_at <= c.count {
-        if c.count == init_at {
-            jl.ffi.store_val(mut l, tid, buf, 0, byte_size, l.arg(c, init_at))?
-        } else if ct.kind is .Struct | .Union {
-            let fields = jl.ffi.types[tid.to_u64()].fields.clone()
-            let fi: u64 = 0
-            for ai in init_at..c.count + 1 {
-                if fi >= fields.len() { break }
-                jl.ffi.store_field(mut l, fields[fi], buf, 0, l.arg(c, ai))?
-                fi += 1
+        let t = f.get(id)
+        let place: Option<i64> = .None
+        if key is .Float(x) { place = .Some(x.to_i64()) } else if l.is_cdata(key) && type_in(l, key) != CT_TYPE {
+            let k = f.get(f.raw(type_in(l, key)))
+            if k.sort() == T_ENUM { k = f.get(k.child()) }
+            if k.is_whole(true) && k.size <= 8 { place = .Some(k.extend(load(place_of(l, key), k.size.to_u64())).to_i64()) }
+        }
+        if place is .Some(index) {
+            let n = index
+            if t.points() {
+                let size = f.size_of(t.child())
+                if size == NO_SIZE { l.complain("size of C type is unknown or too large")? }
+                if t.sort() == T_PTR { at = load(at, t.size.to_u64()) }
+                else if !t.is_plain_array() { q = q | F_CONST; if t.is_complex() { n = n & 1 } }
+                return Found { i: id, at: at.wrapping_add(n.to_u64().wrapping_mul(size.to_u64())), q, good: true }
             }
-        } else if ct.kind is .Array | .Vla {
-            let esz = jl.ffi.types[ct.elem.to_u64()].size
-            let idx: u64 = 0
-            for ai in init_at..c.count + 1 {
-                if idx * esz >= byte_size { break }
-                jl.ffi.store_val(mut l, ct.elem, buf, idx * esz, esz, l.arg(c, ai))?
-                idx += 1
+        } else if key is .Str(_) {
+            let name = str.from_utf8_lossy(l.text(key))
+            if t.sort() == T_STRUCT {
+                let (i, offset, more) = f.find_field(id, name)
+                if i != 0 { return Found { i, at: at.wrapping_add(offset.to_u64()), q: q | more, good: true } }
+            } else if t.is_complex() {
+                q = q | F_CONST
+                if name == "re" { return Found { i: id, at, q, good: true } }
+                if name == "im" { return Found { i: id, at: at + (t.size / 2).to_u64(), q, good: true } }
+            } else if id == CT_TYPE && type_in(l, v) == CT_TYPE {
+                // the constants of a structure
+                id = f.raw(load(at, 4).to_u32())
+                if f.get(id).sort() == T_PTR { id = f.raw_child(id) }
+                if f.get(id).sort() == T_STRUCT {
+                    let (i, _, _) = f.find_field(id, name)
+                    if i != 0 && f.get(i).sort() == T_CONSTVAL { return Found { i, good: true } }
+                }
+                t = f.get(id)
             }
         }
+        if t.sort() != T_PTR || f.get(f.raw_child(id)).sort() != T_STRUCT { return Found { i: id, q } }
+        // a pointer to a structure stands for it
+        at = load(at, t.size.to_u64())
+        id = t.child()
     }
-    let res = jl.ffi.make_cdata(mut l, CDataObj { tid, buf, offset: 0, byte_size })
-    .Done(l.give(c, res))
+    Found { i: 0 }
 }
 
-/// Non-calling `ffi.*` and `ctype`/`clib` functions.
-fn ffi_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 needs { lua.C, Libc, std.sys.Stdio } fails { lua.Raise } {
-    if id >= N_FFI_CFUNC_DECL && id < N_FFI_PRELOAD { return ffi_clib_call_decl(mut l, mut jl, id - N_FFI_CFUNC_DECL, c)? }
-    if id >= N_FFI_CFUNC { return ffi_clib_call(mut l, mut jl, id - N_FFI_CFUNC, c)? }
-    if id >= N_FFI_META {
-        match id - N_FFI_META {
-            0 => {
-                // ctype __tostring
-                let tid = l.words(l.arg(c, 1))[0].to_u32()
-                return l.give_text(c, "ctype<${jl.ffi.type_desc(tid)}>")
-            }
-            1 => {
-                // ctype __eq
-                let a = l.arg(c, 1)
-                let b = l.arg(c, 2)
-                let eq = l.cdata_kind(a) == lua.CD_CTYPE && l.cdata_kind(b) == lua.CD_CTYPE && l.words(a)[0] == l.words(b)[0]
-                return l.give(c, lua.Value.of_bool(eq))
-            }
-            2 => {
-                // clib __index
-                return ffi_clib_index(mut l, mut jl, c)?
-            }
-            3 => {
-                // clib __tostring
-                return l.give_text(c, "library: default")
-            }
-            4 => {
-                // clib __newindex
-                return ffi_clib_newindex(mut l, mut jl, c)?
-            }
-            _ => return 0
+fn JitLibs.set_at(mut jl: JitLibs, mut l: lua.State, w: Found, v: lua.Value) -> () needs { Own } fails { lua.Raise } {
+    let t = jl.ffi.get(w.i)
+    let at = w.at
+    let q = w.q
+    if t.sort() != T_CONSTVAL {
+        if t.sort() == T_BITFIELD {
+            if (t.info | q) & F_CONST == 0 { return jl.put_field(mut l, w.i, at, v, 0)? }
+        } else {
+            let id = t.child()
+            if jl.ffi.get(id).is_ref() { at = load(at, 8); id = jl.ffi.get(id).child() }
+            let (to, more) = jl.ffi.stripped(id)
+            if (q | more) & F_CONST == 0 { return jl.put(mut l, to, at, v, 0)? }
         }
     }
-    match id - N_FFI {
-        0 => {
-            // ffi.cdef(def [, ...])
-            let s = l.check_text(c, 1)?
-            let p = CParser { src: l.text(s).to_vec() }
-            for k in 2..c.count + 1 {
-                let pv = l.arg(c, k)
-                if pv is .Float(f) { p.param_ints.push(f.to_i64()); p.param_tids.push(CT_I32) }
-                else {
-                    let pt = jl.ffi.type_of_val(l, pv) ?? CT_VOID
-                    p.param_tids.push(pt); p.param_ints.push(0)
-                }
-            }
-            p.parse_cdef(mut jl.ffi)
-            if !p.err.is_empty() { l.complain(p.err)? }
-            0
-        }
-        1 => {
-            // ffi.typeof(ct, ...)
-            let tid = jl.ffi.resolve_type(mut l, c, 1, 2)?
-            let u = jl.ffi.make_ctype(mut l, tid)
-            l.give(c, u)
-        }
-        2 => {
-            // ffi.cast(ct, init)
-            let tid = jl.ffi.resolve_type(mut l, c, 1, 0)?
-            let v = l.arg(c, 2)
-            let ct = jl.ffi.types[tid.to_u64()]
-            if ct.kind == .I64 { return l.give(c, l.new_i64(lua_to_u64(l, jl.ffi, v).to_i64())) }
-            if ct.kind == .U64 { return l.give(c, l.new_u64(lua_to_u64(l, jl.ffi, v))) }
-            if ct.kind == .Ptr {
-                if v is .Nil {
-                    return l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid, buf: NO_BUF, offset: 0, byte_size: 8 }))
-                }
-                if v is .Str(_) {
-                    let b = l.text(v)
-                    let nb = jl.ffi.alloc_buf(b.len + 1)
-                    for i in 0..b.len { jl.ffi.bufs[nb.to_u64()].bytes[i] = b[i] }
-                    return l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid, buf: nb, offset: 0, byte_size: 8 }))
-                }
-                if jl.ffi.obj_of(l, v) is .Some(src) {
-                    return l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid, buf: src.buf, offset: src.offset, byte_size: 8 }))
-                }
-                let raw = lua_to_u64(l, jl.ffi, v)
-                let (pbuf, poff) = decode_ptr(raw)
-                return l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid, buf: pbuf, offset: poff, byte_size: 8 }))
-            }
-            let buf = jl.ffi.alloc_buf(ct.size)
-            jl.ffi.store_val(mut l, tid, buf, 0, ct.size, v)?
-            let res = jl.ffi.make_cdata(mut l, CDataObj { tid, buf, offset: 0, byte_size: ct.size })
-            l.give(c, res)
-        }
-        3 => {
-            // ffi.sizeof(ct [, nelem])
-            let v = l.arg(c, 1)
-            if jl.ffi.obj_of(l, v) is .Some(obj) && c.count == 1 {
-                return l.give(c, .Float(obj.byte_size.to_f64()))
-            }
-            let tid = jl.ffi.resolve_type(mut l, c, 1, 0)?
-            let ct = jl.ffi.types[tid.to_u64()]
-            if ct.kind == .Vla {
-                if c.count < 2 { return l.give(c, .Nil) }
-                let n = l.check_int(c, 2)?
-                if n < 0 { return l.give(c, .Nil) }
-                return l.give(c, .Float((n.to_u64() * jl.ffi.types[ct.elem.to_u64()].size).to_f64()))
-            }
-            if !ct.complete || ct.kind == .Void { return l.give(c, .Nil) }
-            l.give(c, .Float(ct.size.to_f64()))
-        }
-        4 => {
-            // ffi.alignof(ct)
-            let tid = jl.ffi.resolve_type(mut l, c, 1, 0)?
-            l.give(c, .Float(jl.ffi.types[tid.to_u64()].align.to_f64()))
-        }
-        5 => {
-            // ffi.offsetof(ct, field)
-            let tid = jl.ffi.resolve_type(mut l, c, 1, 0)?
-            let name = std.text.from_utf8_lossy(l.text(l.check_text(c, 2)?).to_vec())
-            if jl.ffi.find_field(tid, name) is .Some((fld, extra)) {
-                let off = fld.offset + extra
-                if fld.bit_size > 0 {
-                    l.give_at(c, 0, .Float(off.to_f64()))
-                    l.give_at(c, 1, .Float(fld.bit_offset.to_f64()))
-                    l.give_at(c, 2, .Float(fld.bit_size.to_f64()))
-                    return 3
-                }
-                return l.give(c, .Float(off.to_f64()))
-            }
-            l.give(c, .Nil)
-        }
-        6 => {
-            // ffi.istype(ct, obj)
-            let tid = jl.ffi.resolve_type(mut l, c, 1, 0)?
-            let ot = jl.ffi.type_of_val(l, l.arg(c, 2))
-            let same = if ot is .Some(t2) { jl.ffi.is_same_type(tid, t2) } else { false }
-            l.give(c, lua.Value.of_bool(same))
-        }
-        7 => {
-            // ffi.metatype(ct, metatable)
-            let tid = jl.ffi.resolve_type(mut l, c, 1, 0)?
-            let mt = l.check_table(c, 2)?
-            if jl.ffi.types[tid.to_u64()].metatable != 0xFFFFFFFF { l.complain("cannot change a protected metatable")? }
-            jl.ffi.types[tid.to_u64()].metatable = mt
-            let _ = l.hold(.Table(mt))
-            let u = jl.ffi.make_ctype(mut l, tid)
-            l.give(c, u)
-        }
-        8 => {
-            // ffi.gc(cdata, finalizer)
-            let v = l.arg(c, 1)
-            if l.cdata_kind(v) == lua.CD_FFI {
-                let idx = l.words(v)[0]
-                let fin = l.arg(c, 2)
-                if fin is .Nil { jl.ffi.objs[idx].gc_anchor = 0xFFFFFFFF }
-                else { jl.ffi.objs[idx].gc_anchor = l.hold(fin).to_u32() }
-            }
-            l.give(c, v)
-        }
-        9 => {
-            // ffi.copy(dst, src [, len])
-            let dst = jl.ffi.obj_of(l, l.arg(c, 1)) ?? { l.bad_argument(1, "cdata expected")?; CDataObj { tid: 0 } }
-            let src_v = l.arg(c, 2)
-            if src_v is .Str(_) {
-                let b = l.text(src_v).to_vec()
-                if c.count >= 3 {
-                    let n = l.check_int(c, 3)?.to_u64()
-                    let lim = std.num.min(n, b.len())
-                    for i in 0..lim { jl.ffi.write_u8(dst.buf, dst.offset + i, b[i]) }
-                } else {
-                    for i in 0..b.len() { jl.ffi.write_u8(dst.buf, dst.offset + i, b[i]) }
-                    jl.ffi.write_u8(dst.buf, dst.offset + b.len(), 0)
-                }
-            } else if jl.ffi.obj_of(l, src_v) is .Some(src) {
-                let n = l.check_int(c, 3)?.to_u64()
-                let tmp: Vec<u8> = Vec.with_capacity<u8>(n)
-                for i in 0..n { tmp.push(jl.ffi.read_u8(src.buf, src.offset + i)) }
-                for i in 0..n { jl.ffi.write_u8(dst.buf, dst.offset + i, tmp[i]) }
-            }
-            0
-        }
-        10 => {
-            // ffi.fill(dst, len [, c])
-            let dst = jl.ffi.obj_of(l, l.arg(c, 1)) ?? { l.bad_argument(1, "cdata expected")?; CDataObj { tid: 0 } }
-            let len = l.check_int(c, 2)?.to_u64()
-            let ch = (l.opt_int(c, 3, 0)? & 255).to_u8()
-            for i in 0..len { jl.ffi.write_u8(dst.buf, dst.offset + i, ch) }
-            0
-        }
-        11 => {
-            // ffi.string(ptr [, len])
-            let v = l.arg(c, 1)
-            if v is .Str(_) {
-                let b = l.text(v).to_vec()
-                let len = if c.count >= 2 { std.num.min(l.check_int(c, 2)?.to_u64(), b.len()) } else { std.bytes.find_byte(b, 0, b.len(), 0) }
-                return l.give_text(c, b[0..len])
-            }
-            let obj = jl.ffi.obj_of(l, v) ?? { l.bad_argument(1, "cdata expected")?; CDataObj { tid: 0 } }
-            if obj.buf == NO_BUF { return l.give_text(c, "") }
-            let bytes = jl.ffi.bufs[obj.buf.to_u64()].bytes
-            if obj.offset >= bytes.len() { return l.give_text(c, "") }
-            let slice = bytes[obj.offset..bytes.len()]
-            let len = if c.count >= 2 { std.num.min(l.check_int(c, 2)?.to_u64(), slice.len) } else { std.bytes.find_byte(slice, 0, slice.len, 0) }
-            l.give_text(c, slice[0..len])
-        }
-        12 => {
-            // ffi.errno([newerr])
-            let old = jl.ffi.last_errno
-            if c.count >= 1 { jl.ffi.last_errno = l.check_int(c, 1)?.to_i32() }
-            l.give(c, .Float(old.to_f64()))
-        }
-        13 => {
-            // ffi.abi(param)
-            let s = std.text.from_utf8_lossy(l.text(l.check_text(c, 1)?).to_vec())
-            let ok = s == "64bit" || s == "le" || s == "fpu" || s == "hardfp" || s == "gc64"
-            l.give(c, lua.Value.of_bool(ok))
-        }
-        14 => {
-            // ffi.load(name [, global]) -> returns default clib handle
-            let _ = l.check_text(c, 1)?
-            let clib = l.new_user(KIND_CLIB, 0, jl.ffi.clib_mt)
-            l.give(c, clib)
-        }
-        15 => {
-            // ffi.typeinfo(id)
-            let id = l.check_int(c, 1)?
-            if id < 0 || id.to_u64() >= jl.ffi.types.len() { return l.give(c, .Nil) }
-            let ct = jl.ffi.types[id.to_u64()]
-            let t = l.new_table(0, 4)
-            l.set_name(t, "size", .Float(ct.size.to_f64()))
-            l.set_name(t, "info", .Float(0.0))
-            l.give(c, .Table(t))
-        }
-        _ => 0
-    }
+    l.complain("attempt to write to constant location")?
 }
 
-/// Looks up a user metamethod on `ffi.metatype` if present; returns `Some(CallAction)` if found.
-fn try_user_mm(mut l: lua.State, jl: JitLibs, tid: u32, mm: str, args: Vec<lua.Value>, want: i32) -> Option<CallAction> {
-    let umt = jl.ffi.user_mt_of(tid)
-    if umt == 0xFFFFFFFF { return .None }
-    let f = l.get_name(umt, mm)
-    if f is .Nil { return .None }
-    .Some(.Invoke { func: f, args: args.clone(), want })
-}
-
-/// Calling FFI functions: `ffi.new`, `ctype(...)`, and all `CD_FFI` metamethods.
-@overflow(wrap)
-fn ffi_calling(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> CallAction fails { lua.Raise } {
-    let which = id - N_FFI_CALL
-    if which == 20 {
-        // ffi.new(ct [, nelem] [, init...])
-        let tid = jl.ffi.resolve_type(mut l, c, 1, 0)?
-        return ffi_construct(mut l, mut jl, tid, c, 2)?
+/// A type without attributes, and its qualifiers.
+fn FfiState.stripped(f: FfiState, id: u32) -> (u32, u32) {
+    let (i, q) = (id, 0u32)
+    while f.get(i).sort() == T_ATTRIB {
+        if f.get(i).is_attrib(A_QUAL) { q = q | f.get(i).size }
+        i = f.get(i).child()
     }
-    if which == 19 {
-        // ctype __call: ct(...)
-        let tid = l.words(l.arg(c, 1))[0].to_u32()
-        return ffi_construct(mut l, mut jl, tid, c, 2)?
-    }
-    let a = l.arg(c, 1)
-    let b = l.arg(c, 2)
-    let obj_a = jl.ffi.obj_of(l, a)
-    let obj_b = jl.ffi.obj_of(l, b)
-
-    match which {
-        0 => {
-            // __index(obj, key)
-            let obj = obj_a ?? return .Done(l.give(c, .Nil))
-            let ct = jl.ffi.types[obj.tid.to_u64()]
-            // Pointer or array numeric indexing (accepts Lua number or integer cdata)
-            let is_idx = l.is_jit_num(b) || l.cdata_kind(b) == lua.CD_I64 || l.cdata_kind(b) == lua.CD_U64 || (if jl.ffi.obj_of(l, b) is .Some(ob) { jl.ffi.types[ob.tid.to_u64()].kind.is_int() } else { false })
-            if (ct.kind is .Ptr | .Array | .Vla) && is_idx {
-                let idx = lua_to_u64(l, jl.ffi, b).to_i64()
-                let elem = ct.elem
-                let esz = jl.ffi.types[elem.to_u64()].size
-                let off = (obj.offset.to_i64() + idx * esz.to_i64()).to_u64()
-                return .Done(l.give(c, jl.ffi.load_val(mut l, elem, obj.buf, off)))
-            }
-            // Struct/union field lookup (also auto-deref pointer to struct/union!)
-            if b is .Str(_) {
-                let name = std.text.from_utf8_lossy(l.text(b).to_vec())
-                let rec_tid = if ct.kind == .Ptr { ct.elem } else { obj.tid }
-                if jl.ffi.find_field(rec_tid, name) is .Some((fld, extra)) {
-                    return .Done(l.give(c, jl.ffi.load_field(mut l, fld, obj.buf, obj.offset + extra)))
-                }
-                let umt = jl.ffi.user_mt_of(obj.tid)
-                if umt != 0xFFFFFFFF {
-                    let idx_mm = l.get_name(umt, "__index")
-                    if idx_mm is .Table(mt_tab) { return .GetIndex { tab: .Table(mt_tab), key: b } }
-                    if !(idx_mm is .Nil) { return .Invoke { func: idx_mm, args: [a, b], want: 1 } }
-                }
-                l.complain("'${jl.ffi.type_desc(rec_tid)}' has no member named '$name'")?
-            }
-            let umt = jl.ffi.user_mt_of(obj.tid)
-            if umt != 0xFFFFFFFF {
-                let idx_mm = l.get_name(umt, "__index")
-                if idx_mm is .Table(mt_tab) { return .GetIndex { tab: .Table(mt_tab), key: b } }
-                if !(idx_mm is .Nil) { return .Invoke { func: idx_mm, args: [a, b], want: 1 } }
-            }
-            l.complain("cannot index '${jl.ffi.type_desc(obj.tid)}'")?
-            .Done(0)
-        }
-        1 => {
-            // __newindex(obj, key, val)
-            let obj = obj_a ?? return .Done(0)
-            let val = l.arg(c, 3)
-            let ct = jl.ffi.types[obj.tid.to_u64()]
-            let is_idx = l.is_jit_num(b) || l.cdata_kind(b) == lua.CD_I64 || l.cdata_kind(b) == lua.CD_U64 || (if jl.ffi.obj_of(l, b) is .Some(ob) { jl.ffi.types[ob.tid.to_u64()].kind.is_int() } else { false })
-            if (ct.kind is .Ptr | .Array | .Vla) && is_idx {
-                let idx = lua_to_u64(l, jl.ffi, b).to_i64()
-                let elem = ct.elem
-                let esz = jl.ffi.types[elem.to_u64()].size
-                let off = (obj.offset.to_i64() + idx * esz.to_i64()).to_u64()
-                jl.ffi.store_val(mut l, elem, obj.buf, off, esz, val)?
-                return .Done(0)
-            }
-            if b is .Str(_) {
-                let name = std.text.from_utf8_lossy(l.text(b).to_vec())
-                let rec_tid = if ct.kind == .Ptr { ct.elem } else { obj.tid }
-                if jl.ffi.find_field(rec_tid, name) is .Some((fld, extra)) {
-                    jl.ffi.store_field(mut l, fld, obj.buf, obj.offset + extra, val)?
-                    return .Done(0)
-                }
-            }
-            if try_user_mm(mut l, jl, obj.tid, "__newindex", [a, b, val], 0) is .Some(act) { return act }
-            l.complain("cannot set field on '${jl.ffi.type_desc(obj.tid)}'")?
-            .Done(0)
-        }
-        2 => {
-            // __call(obj, ...)
-            let obj = obj_a ?? return .Done(0)
-            let umt = jl.ffi.user_mt_of(obj.tid)
-            if umt != 0xFFFFFFFF {
-                let f = l.get_name(umt, "__call")
-                if !(f is .Nil) {
-                    let args: Vec<lua.Value> = []
-                    for i in 1..c.count + 1 { args.push(l.arg(c, i)) }
-                    return .Invoke { func: f, args, want: -1 }
-                }
-            }
-            l.complain("'${jl.ffi.type_desc(obj.tid)}' is not callable")?
-            .Done(0)
-        }
-        3 | 4 => {
-            // __add / __sub: pointer arithmetic, scalar arithmetic, or user metatype
-            let is_sub = which == 4
-            if obj_a is .Some(oa) {
-                let ak = jl.ffi.types[oa.tid.to_u64()].kind
-                let aelem = jl.ffi.types[oa.tid.to_u64()].elem
-                if ak is .Ptr | .Array | .Vla {
-                    let ptid = if ak == .Ptr { oa.tid } else { jl.ffi.ptr_of(aelem, false) }
-                    let esz = std.num.max(jl.ffi.types[aelem.to_u64()].size, 1)
-                    if is_sub && obj_b is .Some(ob) {
-                        let diff = (oa.offset.to_i64() - ob.offset.to_i64()) / esz.to_i64()
-                        return .Done(l.give(c, .Float(diff.to_f64())))
-                    }
-                    let delta = lua_to_u64(l, jl.ffi, b).to_i64()
-                    let noff = (oa.offset.to_i64() + (if is_sub { 0 - delta } else { delta }) * esz.to_i64()).to_u64()
-                    return .Done(l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: ptid, buf: oa.buf, offset: noff, byte_size: 8 })))
-                }
-            }
-            if !is_sub && obj_b is .Some(ob) {
-                let bk = jl.ffi.types[ob.tid.to_u64()].kind
-                let belem = jl.ffi.types[ob.tid.to_u64()].elem
-                if bk is .Ptr | .Array | .Vla {
-                    let ptid = if bk == .Ptr { ob.tid } else { jl.ffi.ptr_of(belem, false) }
-                    let esz = std.num.max(jl.ffi.types[belem.to_u64()].size, 1)
-                    let delta = lua_to_u64(l, jl.ffi, a).to_i64()
-                    let noff = (ob.offset.to_i64() + delta * esz.to_i64()).to_u64()
-                    return .Done(l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: ptid, buf: ob.buf, offset: noff, byte_size: 8 })))
-                }
-            }
-            let mm = if is_sub { "__sub" } else { "__add" }
-            if obj_a is .Some(oa) { if try_user_mm(mut l, jl, oa.tid, mm, [a, b], 1) is .Some(act) { return act } }
-            if obj_b is .Some(ob) { if try_user_mm(mut l, jl, ob.tid, mm, [a, b], 1) is .Some(act) { return act } }
-            l.complain("attempt to perform arithmetic on cdata")?
-            .Done(0)
-        }
-        5 | 6 | 7 | 8 | 9 | 10 | 11 => {
-            let mm = match which { 5 => "__mul", 6 => "__div", 7 => "__mod", 8 => "__pow", 9 => "__unm", 10 => "__len", _ => "__concat" }
-            let args: Vec<lua.Value> = if which == 9 || which == 10 { [a] } else { [a, b] }
-            if obj_a is .Some(oa) { if try_user_mm(mut l, jl, oa.tid, mm, args, 1) is .Some(act) { return act } }
-            if obj_b is .Some(ob) { if try_user_mm(mut l, jl, ob.tid, mm, [a, b], 1) is .Some(act) { return act } }
-            l.complain("attempt to perform operation '$mm' on cdata")?
-            .Done(0)
-        }
-        12 => {
-            // __eq
-            if obj_a is .Some(oa) {
-                let ct = jl.ffi.types[oa.tid.to_u64()]
-                if ct.kind == .Ptr {
-                    if b is .Nil { return .Done(l.give(c, lua.Value.of_bool(oa.buf == NO_BUF && oa.offset == 0))) }
-                    if obj_b is .Some(ob) { return .Done(l.give(c, lua.Value.of_bool(oa.buf == ob.buf && oa.offset == ob.offset))) }
-                    return .Done(l.give(c, .False))
-                }
-                if try_user_mm(mut l, jl, oa.tid, "__eq", [a, b], 1) is .Some(act) { return act }
-                if obj_b is .Some(ob) { return .Done(l.give(c, lua.Value.of_bool(oa.buf == ob.buf && oa.offset == ob.offset))) }
-            }
-            if obj_b is .Some(ob) {
-                let ct = jl.ffi.types[ob.tid.to_u64()]
-                if ct.kind == .Ptr && a is .Nil { return .Done(l.give(c, lua.Value.of_bool(ob.buf == NO_BUF && ob.offset == 0))) }
-                if try_user_mm(mut l, jl, ob.tid, "__eq", [a, b], 1) is .Some(act) { return act }
-            }
-            .Done(l.give(c, .False))
-        }
-        13 | 14 => {
-            // __lt / __le
-            let le = which == 14
-            if obj_a is .Some(oa) && obj_b is .Some(ob) {
-                let ka = jl.ffi.types[oa.tid.to_u64()].kind
-                let kb = jl.ffi.types[ob.tid.to_u64()].kind
-                if (ka is .Ptr | .Array | .Vla) && (kb is .Ptr | .Array | .Vla) {
-                    let pa = encode_ptr(oa.buf, oa.offset)
-                    let pb = encode_ptr(ob.buf, ob.offset)
-                    return .Done(l.give(c, lua.Value.of_bool(if le { pa <= pb } else { pa < pb })))
-                }
-            }
-            let mm = if le { "__le" } else { "__lt" }
-            if obj_a is .Some(oa) { if try_user_mm(mut l, jl, oa.tid, mm, [a, b], 1) is .Some(act) { return act } }
-            if obj_b is .Some(ob) { if try_user_mm(mut l, jl, ob.tid, mm, [a, b], 1) is .Some(act) { return act } }
-            l.complain("attempt to compare cdata")?
-            .Done(0)
-        }
-        15 => {
-            // __tostring
-            let obj = obj_a ?? return .Done(l.give_text(c, "cdata"))
-            if try_user_mm(mut l, jl, obj.tid, "__tostring", [a], 1) is .Some(act) { return act }
-            let desc = jl.ffi.type_desc(obj.tid)
-            let raw = encode_ptr(obj.buf, obj.offset)
-            if raw == 0 && jl.ffi.types[obj.tid.to_u64()].kind == .Ptr {
-                return .Done(l.give_text(c, "cdata<$desc>: NULL"))
-            }
-            let out: Vec<u8> = []
-            out.push_str("cdata<$desc>: ")
-            lua.push_address(mut out, .Light(if raw == 0 { 0x10000 + obj.tid.to_u64() } else { raw }))
-            .Done(l.give_text(c, out))
-        }
-        16 | 17 => {
-            // __pairs / __ipairs
-            let obj = obj_a ?? return .Done(0)
-            let mm = if which == 16 { "__pairs" } else { "__ipairs" }
-            if try_user_mm(mut l, jl, obj.tid, mm, [a], 3) is .Some(act) { return act }
-            l.complain("bad argument #1 to '${if which == 16 { "pairs" } else { "ipairs" }}' (table expected, got cdata)")?
-            .Done(0)
-        }
-        18 => {
-            // __gc
-            let obj = obj_a ?? return .Done(0)
-            let first: lua.Value = if obj.gc_anchor != 0xFFFFFFFF { l.held(obj.gc_anchor.to_u64()) } else { .Nil }
-            let umt = jl.ffi.user_mt_of(obj.tid)
-            let second: lua.Value = if umt != 0xFFFFFFFF { l.get_name(umt, "__gc") } else { .Nil }
-            if first is .Nil && second is .Nil { return .Done(0) }
-            .GcBoth { first, second, obj: a }
-        }
-        _ => .Done(0)
-    }
+    (i, q | f.get(i).info & F_QUAL)
 }

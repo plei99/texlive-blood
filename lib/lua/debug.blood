@@ -22,28 +22,38 @@ fn State.proto_of(l: State, f: Frame) -> u64 { l.closures[f.closure.to_u64()].pr
 
 /// The line a frame is at; -1 if there is none to tell.
 fn State.line_of(l: State, f: Frame) -> i64 {
-    if f.kind != .Lua { return -1 }
+    if f.kind != .Lua { -1 } else { l.line_at(f, l.origin_of(f)) }
+}
+
+/// The line of an instruction of a frame's function.
+fn State.line_at(l: State, f: Frame, at: u64) -> i64 {
     let p = l.proto_of(f)
-    let at = l.origin_of(f)
     if at < l.protos[p].lines.len() { l.protos[p].lines[at].to_i64() } else { -1 }
 }
 
 /// How many functions are active in the running thread, a native one without a frame included.
 fn State.levels(l: State) -> u64 {
     let n = l.frames.len() + if l.unframed { 1 } else { 0 }
-    if l.is_jit() { for f in l.frames { if l.has_left(f) { n -= 1 } } }
+    if l.is_jit() { for i in 1..l.frames.len() + 1 { if l.has_left(i) { n -= 1 } } }
     n
 }
 
-/// Whether a frame is that of a function that ended with a call of a native one. LuaJIT forgets such functions.
-fn State.has_left(l: State, f: Frame) -> bool { f.kind == .Lua && l.code[f.pc.to_u64() - 1] & 255 == M_TAILCALL }
+/// Whether the frame at place `i`, the top one being 1, is that of a function that ended with a call of a native one, or of
+/// the library `ffi` and works for another function. LuaJIT forgets such functions.
+fn State.has_left(l: State, i: u64) -> bool {
+    let f = l.frames[l.frames.len() - i]
+    if f.kind == .Lua { return l.code[f.pc.to_u64() - 1] & 255 == M_TAILCALL }
+    if !WITH_JIT || i == 1 && !l.unframed || f.kind != .Native || f.pc < FIRST_INNER || f.pc >= FIRST_INNER + 23 { return false }
+    // a function of C is forgotten only when it is a metamethod
+    f.pc != FIRST_INNER + 7 || i < l.frames.len() && l.frames[l.frames.len() - i - 1].pc == FIRST_INNER + 22
+}
 
 /// The frame at a level, 0 being the function that runs. A native one without a frame isn't there: `None`, as beyond the end.
 fn State.frame_at(l: State, level: u64) -> Option<Frame> {
     let n = if l.unframed { level } else { level + 1 }
     if l.is_jit() {
         let i = 1u64
-        while i <= n && i <= l.frames.len() { if l.has_left(l.frames[l.frames.len() - i]) { n += 1 }; i += 1 }
+        while i <= n && i <= l.frames.len() { if l.has_left(i) { n += 1 }; i += 1 }
     }
     if n == 0 || n > l.frames.len() { .None } else { .Some(l.frames[l.frames.len() - n]) }
 }
@@ -71,10 +81,28 @@ fn State.push_source(l: State, mut m: Vec<u8>, source: u32) { if source == NONE 
 pub fn State.complain(mut l: State, message: [u8]) -> () fails { Raise } {
     if l.runs_lua() { l.trouble(message)? }
     // the functions that `ffi` has put around `type` and `tonumber` have no position
-    let m: Vec<u8> = if !l.is_jit() && l.function_at(0) is .Native(1 | 3) { [] } else { l.position(1) }
+    let m: Vec<u8> = if !l.is_jit() && l.function_at(0) is .Native(1 | 3) { [] }
+        // a metamethod that LuaJIT's `pairs` calls takes its place
+        else { l.position(if l.is_jit() && l.function_at(1) is .Native(id) && (id == N_PAIRS || id == N_IPAIRS) { 2 } else { 1 }) }
     m.push_bytes(message)
     l.error = l.text_value(m)
     fail Raise { }
+}
+
+/// Lets the last error, which `complain` raised, be one of the last line of a Lua function that has returned.
+pub fn State.blame_end(mut l: State, f: Value) {
+    let .Func(id) = f else { return }
+    let p = l.closures[id.to_u64()].proto
+    if p == NONE { return }
+    let skipped = l.position(1).len()
+    let m: Vec<u8> = []
+    l.push_source(mut m, l.protos[p.to_u64()].source)
+    m.push(':')
+    push_int(mut m, l.protos[p.to_u64()].last_line)
+    m.push_bytes(": ")
+    let old = l.text(l.error)
+    m.push_bytes(old[skipped..old.len])
+    l.error = l.text_value(m)
 }
 
 fn State.runs_lua(l: State) -> bool { !l.unframed && l.frames.len() > 0 && l.frames[l.frames.len() - 1].kind == .Lua }
@@ -405,7 +433,7 @@ pub fn State.want_type(mut l: State, c: Call, i: u64, name: str) -> () fails { R
 /// The type of a value as error messages name it.
 pub fn State.type_shown(l: State, v: Value) -> Vec<u8> {
     if !l.is_jit() && l.metamethod(v, E_NAME) is .Str(s) { return l.strings.get(s).to_vec() }
-    std.bytes.of_str(if v is .Light(_) { "light userdata" } else { type_name(v) })
+    std.bytes.of_str(if v is .Light(_) { "light userdata" } else if l.is_cdata(v) { "cdata" } else { type_name(v) })
 }
 
 /// LuaJIT's own functions in the order of their numbers, which begin with 2. A traceback gives the number of one that was called without a
@@ -420,7 +448,7 @@ fn State.fast_place(l: State, v: Value) -> u64 {
     if v is .Func(c) && l.closures[c.to_u64()].proto == NONE && l.closures[c.to_u64()].native == N_WRAPPED { return 37 }
     if v is .Func(c) && l.closures[c.to_u64()].native == N_GMATCH_STEP { return 216 }
     let .Native(id) = v else { return 0 }
-    let name: Vec<u8> = if id >= HOST { return if id == l.popen { 138 } else { 0 } } else if id == N_IPAIRS_STEP { std.bytes.of_str("ipairs_aux") }
+    let name: Vec<u8> = if id >= HOST && id < FIRST_BIT { return if id == l.popen { 138 } else { 0 } } else if id == N_IPAIRS_STEP { std.bytes.of_str("ipairs_aux") }
         else if id >= N_FILE && id < N_FILE + 9 { std.bytes.of_str("io_method_${word_at(FILE, id - N_FILE)}") } else { l.global_name(v) ?? return 0 }
     // LuaTeX has functions of its own in the place of these two
     if l.in_tex && (id == N_DOFILE || id == N_LOADFILE) { return 0 }
@@ -447,7 +475,6 @@ fn State.push_traceback(l: State, mut m: Vec<u8>, from: u64) {
             continue
         }
         left -= 1
-        if l.is_jit() && l.function_at(level) is .Native(nid) && nid >= 8280 && nid < 8540 { level += 1; continue }
         m.push_bytes("\n\t")
         let built_in = if WITH_JIT && l.is_jit() { l.fast_number(level) } else { 0 }
         let f = l.frame_at(level)
@@ -499,31 +526,53 @@ fn State.push_traceback(l: State, mut m: Vec<u8>, from: u64) {
     }
 }
 
+/// Counts an instruction; true if it is one to call the hook for.
+fn Hook.due(mut h: Hook) -> bool {
+    if h.events & 8 == 0 { return false }
+    h.left -= 1
+    if h.left > 0 { return false }
+    h.left = h.count
+    true
+}
+
 /// Runs the function a hook was set with. Hooks can't yield here.
 fn State.hook_step(mut l: State) -> Exit needs { C } fails { Raise } {
-    if l.in_hook || l.hook.events == 0 { return .Go }
-    let f = l.frames[l.frames.len() - 1]
+    if l.hook.events == 0 { return .Go }
+    let top = l.frames.len() - 1
+    let f = l.frames[top]
     // a step at a function's start or end
     let edge = field(l.code[f.pc.to_u64() - 1], 8)
+    if l.in_hook {
+        // Lua counts the instructions of the hook's own function too
+        if edge == 0 && !l.is_jit() { let _ = l.hook.due() }
+        return .Go
+    }
     if edge != 0 {
         if l.hook.events.to_u64() & edge == 0 { return .Go }
-        if edge == 1 { l.hook_line = -1 }
+        if edge == 1 { l.hook.line = -1 }
         return l.run_hook(if edge == 1 { "call" } else { "return" }, .Nil)?
     }
-    if l.hook.events & 8 != 0 {
-        l.hook_left -= 1
-        if l.hook_left == 0 {
-            l.hook_left = l.hook.count
-            return l.run_hook("count", .Nil)?
-        }
+    let lines = l.hook.events & 4 != 0
+    let counted = std.mem.take(mut l.hook.counted)
+    if !counted && l.hook.due() {
+        // the instruction comes again for its line
+        if lines { l.hook.counted = true; l.frames[top].pc -= 1 }
+        return l.run_hook("count", .Nil)?
     }
-    if l.hook.events & 4 != 0 {
-        let line = l.line_of(f)
+    if lines {
         let at = l.origin_of(f).to_i64()
-        let mark = f.func.to_i64() << 32 | at
-        let again = l.hook_line != line || at == 0 || mark <= l.hook_mark
-        l.hook_mark = mark
-        l.hook_line = line
+        let line = l.line_of(f)
+        let old = l.hook.mark
+        let again = if l.is_jit() {
+            l.hook.mark = f.func.to_i64() << 32 | at
+            std.mem.replace(mut l.hook.line, line) != line || at == 0 || l.hook.mark <= old
+        } else {
+            let depth = top.to_i64() << 32
+            l.hook.mark = depth | at
+            // after another function has run, the last instruction is the call of that
+            let last = if old >> 32 == top.to_i64() { old & 0xFFFFFFFF } else { at - 1 }
+            at == 0 || counted || at <= last || l.line_at(f, last.to_u64()) != line
+        }
         if again { return l.run_hook("line", .Int(line))? }
     }
     .Go

@@ -1,602 +1,1227 @@
-/// C declaration and type-name parser for `ffi.cdef` and `ffi.typeof`.
+/// Reads declarations and types of C. As in the original (lj_cparse.c) this isn't a checker: it is right about right C, and
+/// may take some that isn't.
 namespace luajitlibs
+
+/// The tokens that are more than one character.
+const K_NAME: u32 = 256
+const K_TEXT: u32 = 257
+const K_NUMBER: u32 = 258
+const K_END: u32 = 259
+const K_OR: u32 = 260
+const K_AND: u32 = 261
+const K_EQ: u32 = 262
+const K_NE: u32 = 263
+const K_LE: u32 = 264
+const K_GE: u32 = 265
+const K_SHL: u32 = 266
+const K_SHR: u32 = 267
+const K_ARROW: u32 = 268
+const K_VOID: u32 = 269
+const K_TYPEDEF: u32 = 284
+const K_EXTERN: u32 = 285
+const K_STATIC: u32 = 286
+const K_REGISTER: u32 = 288
+const K_EXTENSION: u32 = 289
+const K_ASM: u32 = 290
+const K_ATTRIBUTE: u32 = 291
+const K_DECLSPEC: u32 = 292
+const K_CONVENTION: u32 = 293
+const K_PTR_SIZE: u32 = 294
+const K_STRUCT: u32 = 295
+const K_UNION: u32 = 296
+const K_ENUM: u32 = 297
+const K_SIZEOF: u32 = 298
+const K_ALIGNOF: u32 = 299
+const TOKEN_NAMES: str = "<identifier> <string> <integer> <eof> || && == != <= >= << >> ->"
+
+/// The words of a declaration as bits, from `K_VOID` on.
+const D_VOID: u32 = 1
+const D_BOOL: u32 = 2
+const D_CHAR: u32 = 4
+const D_FLOAT: u32 = 16
+const D_LONG: u32 = 32
+const D_LONG_LONG: u32 = 64
+const D_SHORT: u32 = 128
+const D_COMPLEX: u32 = 256
+const D_SIGNED: u32 = 512
+const D_UNSIGNED: u32 = 1024
+const D_TYPEDEF: u32 = 1 << 15
+const D_EXTERN: u32 = 1 << 16
+const D_STATIC: u32 = 1 << 17
+const D_REGISTER: u32 = 1 << 19
+const D_STORAGE: u32 = 31 << 15
+
+const M_MANY: u32 = 1
+const M_ABSTRACT: u32 = 2
+const M_DIRECT: u32 = 4
+const M_FIELD: u32 = 8
+const M_KNOWN_ONLY: u32 = 16
+const M_SKIP: u32 = 32
+
+/// The sorts a name may stand for, usually and after `struct`.
+const USUAL_NAMES: u32 = 1 << T_KEYWORD | 1 << T_TYPEDEF | 1 << T_FUNC | 1 << T_EXTERN | 1 << T_CONSTVAL
+const STRUCT_NAMES: u32 = 1 << T_KEYWORD | 1 << T_STRUCT | 1 << T_ENUM
+
+/// A `$` in a declaration stands for one of these.
+enum Param { Name(str), Number(i32), Type(u32), Bad }
+
+/// The declaration makes no sense; `CParser.message` has the reason, or `bad_param` the number of a parameter.
+struct BadC {}
 
 struct CParser {
     src: Vec<u8>
     at: u64 = 0
-    /// Optional `$` parameter substitutions (ctype IDs or integer sizes).
-    param_tids: Vec<u32> = []
-    param_ints: Vec<i64> = []
-    param_idx: u64 = 0
-    err: str = ""
+    c: u8 = 0
+    token: u32 = 0
+    /// A number, or the type or other thing that a name stands for.
+    value: u32 = 0
+    id: u32 = 0
+    name: str = ""
+    entry: CType = CType {}
+    text: Vec<u8> = []
+    params: Vec<Param> = []
+    taken: u64 = 0
+    line: u32 = 1
+    depth: u32 = 0
+    sorts: u32 = USUAL_NAMES
+    mode: u32 = 0
+    /// What `#pragma pack` said, as powers of 2.
+    packs: Vec<u32> = [255]
+    message: str = ""
+    bad_param: u64 = 0
 }
 
-fn is_c_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
-fn is_c_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+/// A constant.
+@derive(Copy) struct Const { n: u32 = 0, id: u32 = 0 }
+
+/// One declaration. Its parts are in `parts`, chained by `next` in the order in which types are made of them.
+struct Decl {
+    parts: Vec<CType> = []
+    pos: u64 = 0
+    mode: u32 = 0
+    name: str = ""
+    /// What the name stood for already.
+    known: u32 = 0
+    redirected: str = ""
+    attr: u32 = 0
+    bits: u32 = 0
+    /// Where the declarators start, of which there may be several.
+    first: u64 = 0
+    first_attr: u32 = 0
+}
+
+/// The place of the highest bit.
+fn high_bit(n: u32) -> u32 { 31 - n.leading_zeros() }
 fn is_c_digit(c: u8) -> bool { c >= '0' && c <= '9' }
-fn is_c_alnum(c: u8) -> bool { is_c_alpha(c) || is_c_digit(c) }
+fn is_c_name(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128 || is_c_digit(c) }
+fn hex_digit(c: u8) -> Option<u32> {
+    if is_c_digit(c) { return .Some((c - '0').to_u32()) }
+    let small = c | 32
+    if small >= 'a' && small <= 'f' { .Some((small - 'a').to_u32() + 10) } else { .None }
+}
+fn with_align(info: u32, power: u32) -> u32 { info & ~F_ALIGN | (power & 15) << 16 }
 
-fn CParser.skip_ws(mut p: CParser, mut ffi: FfiState) {
+// ---- Messages ----
+
+@inline(never)
+fn CParser.bad(mut p: CParser, m: str) -> () fails { BadC } {
+    p.message = if p.line > 1 { "$m at line ${p.line}" } else { m.clone() }
+    fail BadC {}
+}
+
+@inline(never)
+fn CParser.bad_near(mut p: CParser, m: str, token: u32) -> () fails { BadC } {
+    let near = if token >= K_NAME && token <= K_NUMBER || token >= K_VOID {
+        if p.text.is_empty() { "$$" } else { str.from_utf8_lossy(p.text) }
+    } else { token_name(token) }
+    p.bad("$m near '$near'")?
+}
+
+fn CParser.wants(mut p: CParser, token: u32) -> () fails { BadC } { p.bad_near("'${token_name(token)}' expected", p.token)? }
+
+fn token_name(token: u32) -> str {
+    if token >= K_NAME { return lua.word_at(TOKEN_NAMES, token - K_NAME).clone() }
+    if token < 32 || token == 127 { "char($token)" } else { str.from_utf8_lossy([token.to_u8()]) }
+}
+
+fn CParser.cannot_index(mut p: CParser, f: FfiState, id: u32) -> () fails { BadC } { p.bad("'${f.shown(id)}' cannot be indexed")? }
+
+// ---- Tokens ----
+
+fn CParser.peek(p: CParser) -> u8 { if p.at < p.src.len() { p.src[p.at] } else { 0 } }
+
+fn CParser.get(mut p: CParser) -> u8 {
     loop {
-        while p.at < p.src.len() && is_c_space(p.src[p.at]) { p.at += 1 }
-        if p.at + 1 < p.src.len() && p.src[p.at] == '/' && p.src[p.at + 1] == '/' {
-            p.at += 2
-            while p.at < p.src.len() && p.src[p.at] != '\n' { p.at += 1 }
+        p.c = p.peek()
+        p.at += 1
+        if p.c != '\\' { break }
+        let c = p.peek()
+        if c != '\n' && c != '\r' { break }
+        p.at += 1
+        let d = p.peek()
+        if (d == '\n' || d == '\r') && d != c { p.at += 1 }
+        p.line += 1
+    }
+    p.c
+}
+
+fn CParser.new_line(mut p: CParser) {
+    let c = p.peek()
+    if (c == '\n' || c == '\r') && c != p.c { p.at += 1 }
+    p.line += 1
+}
+
+fn CParser.next(mut p: CParser, f: FfiState) -> () fails { BadC } { p.token = p.scan(f)? }
+
+fn CParser.scan(mut p: CParser, f: FfiState) -> u32 fails { BadC } {
+    p.text.clear()
+    loop {
+        if is_c_name(p.c) {
+            let number = is_c_digit(p.c)
+            loop { p.text.push(p.c); if !is_c_name(p.get()) { break } }
+            if number { p.read_number()?; return K_NUMBER }
+            p.name = str.from_utf8_lossy(p.text)
+            p.id = f.find_name(p.name, p.sorts)
+            p.entry = f.get(p.id)
+            return if p.entry.sort() == T_KEYWORD { p.entry.child() } else { K_NAME }
+        }
+        let c = p.c
+        match c {
+            0 => return K_END
+            '\n' | '\r' => { p.new_line(); let _ = p.get(); continue }
+            ' ' | '\t' | 11 | 12 => { let _ = p.get(); continue }
+            '"' | '\'' => return p.quoted()?
+            '$' => return p.param()?
+            _ => {}
+        }
+        let d = p.get()
+        if c == '/' && (d == '*' || d == '/') {
+            if d == '*' { p.skip_comment() } else { while d != '\n' && d != '\r' && d != 0 { d = p.get() } }
             continue
         }
-        if p.at + 1 < p.src.len() && p.src[p.at] == '/' && p.src[p.at + 1] == '*' {
-            p.at += 2
-            while p.at + 1 < p.src.len() && !(p.src[p.at] == '*' && p.src[p.at + 1] == '/') { p.at += 1 }
-            if p.at + 1 < p.src.len() { p.at += 2 }
-            continue
+        let both = match (c, d) {
+            ('|', '|') => K_OR
+            ('&', '&') => K_AND
+            ('=', '=') => K_EQ
+            ('!', '=') => K_NE
+            ('<', '=') => K_LE
+            ('>', '=') => K_GE
+            ('<', '<') => K_SHL
+            ('>', '>') => K_SHR
+            ('-', '>') => K_ARROW
+            _ => return c.to_u32()
         }
-        if p.at < p.src.len() && p.src[p.at] == '#' {
-            p.parse_pragma(mut ffi)
-            continue
+        let _ = p.get()
+        return both
+    }
+    0
+}
+
+fn CParser.skip_comment(mut p: CParser) {
+    loop {
+        if p.get() == '*' {
+            loop {
+                if p.get() == '/' { let _ = p.get(); return }
+                if p.c != '*' { break }
+            }
         }
-        break
+        if p.c == '\n' || p.c == '\r' { p.new_line() }
+        if p.c == 0 { return }
     }
 }
 
-fn CParser.parse_pragma(mut p: CParser, mut ffi: FfiState) {
-    let start = p.at
-    while p.at < p.src.len() && p.src[p.at] != '\n' { p.at += 1 }
-    let line = std.text.from_utf8_lossy(p.src[start..p.at].to_vec())
-    // Handle `#pragma pack(...)`
-    let idx: u64 = 0
-    while idx < line.len() && (line.byte(idx) == '#' || line.byte(idx) == ' ' || line.byte(idx) == '\t') { idx += 1 }
-    let rest = line[idx..]
-    if !rest.starts_with("pragma") { return }
-    let lp = std.bytes.find_byte(rest, 0, rest.len(), '(')
-    let rp = std.bytes.find_byte(rest, lp, rest.len(), ')')
-    if lp >= rest.len() || rp >= rest.len() { return }
-    let inner = rest[lp + 1..rp]
-    if inner.starts_with("push") {
-        ffi.pack_stack.push(ffi.pack_align)
-        let comma = std.bytes.find_byte(inner, 0, inner.len(), ',')
-        if comma < inner.len() {
-            let num_s = inner[comma + 1..]
-            let n = parse_simple_uint(num_s)
-            if n > 0 { ffi.pack_align = n }
+/// A number of up to 32 bits. One that `u` ends, or that is too big for a signed one, has no sign.
+fn CParser.read_number(mut p: CParser) -> () fails { BadC } {
+    let base: u64 = 10
+    let i: u64 = 0
+    let n = p.text.len()
+    if p.text[0] == '0' && n > 1 {
+        match p.text[1] | 32 {
+            'x' => { base = 16; i = 2 }
+            'b' => { base = 2; i = 2 }
+            _ => base = 8
         }
-    } else if inner.starts_with("pop") {
-        ffi.pack_align = ffi.pack_stack.try_pop() ?? 0
-    } else {
-        ffi.pack_align = parse_simple_uint(inner)
+    }
+    let unsigned = p.text[n - 1] | 32 == 'u'
+    if unsigned { n -= 1 }
+    let good = n > i
+    let x: u64 = 0
+    while i < n && good {
+        let d = (hex_digit(p.text[i]) ?? 16).to_u64()
+        x = x * base + d
+        good = d < base && x < 0x100000000
+        i += 1
+    }
+    if !good {
+        if p.mode & M_SKIP == 0 { p.bad_near("malformed number", K_NUMBER)? }
+        x = 0
+    }
+    p.value = x.to_u32()
+    p.id = if unsigned || x > 0x7FFFFFFF { CT_U32 } else { CT_I32 }
+}
+
+fn CParser.param(mut p: CParser) -> u32 fails { BadC } {
+    let c = p.get()
+    if is_c_name(c) || c == '$' { p.bad_near("syntax error", c.to_u32())? }
+    if p.taken >= p.params.len() { p.bad("wrong number of type parameters")? }
+    p.taken += 1
+    match p.params[p.taken - 1] {
+        .Name(s) => { p.name = s.clone(); p.id = 0; p.entry = CType {}; p.entry.info = T_ATTRIB << 28; K_NAME }
+        .Number(n) => { p.value = n.to_u32(); p.id = CT_I32; K_NUMBER }
+        .Type(id) => { p.id = id; '$' }
+        .Bad => { p.bad_param = p.taken + 1; fail BadC {} }
     }
 }
 
-fn parse_simple_uint(s: str) -> u64 {
-    let n: u64 = 0
-    let seen = false
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if is_c_digit(c) { n = n * 10 + (c - '0').to_u64(); seen = true }
-        else if seen { break }
+fn CParser.quoted(mut p: CParser) -> u32 fails { BadC } {
+    let end = p.c
+    let _ = p.get()
+    while p.c != end {
+        let c = p.c
+        if c == '\\' { c = p.get(); if c != 0 {
+            c = match c {
+                'a' => 7
+                'b' => 8
+                'f' => 12
+                'n' => 10
+                'r' => 13
+                't' => 9
+                'v' => 11
+                'e' => 27
+                'x' => {
+                    let n: u32 = 0
+                    while hex_digit(p.get()) is .Some(d) { n = n << 4 | d }
+                    p.text.push((n & 255).to_u8())
+                    continue
+                }
+                _ if is_c_digit(c) => {
+                    let n = (c - '0').to_u32()
+                    let more: u32 = 2
+                    while more > 0 && is_c_digit(p.get()) { n = n * 8 + (p.c - '0').to_u32(); more -= 1 }
+                    if more == 0 { let _ = p.get() }
+                    p.text.push((n & 255).to_u8())
+                    continue
+                }
+                _ => c
+            }
+        } }
+        if c == 0 { p.bad_near("unfinished string", K_END)? }
+        p.text.push(c)
+        let _ = p.get()
     }
+    let _ = p.get()
+    if end == '"' { p.name = str.from_utf8_lossy(p.text); return K_TEXT }
+    if p.text.len() != 1 { p.wants('\'')? }
+    p.value = p.text[0].to_i8().to_i32().to_u32()
+    p.id = CT_I32
+    K_NUMBER
+}
+
+fn CParser.opt(mut p: CParser, f: FfiState, token: u32) -> bool fails { BadC } {
+    if p.token != token { return false }
+    p.next(f)?
+    true
+}
+
+fn CParser.check(mut p: CParser, f: FfiState, token: u32) -> () fails { BadC } {
+    if p.token != token { p.wants(token)? }
+    p.next(f)?
+}
+
+fn CParser.at_type(p: CParser) -> bool {
+    p.token >= K_VOID && p.token <= K_ENUM || p.token == K_NAME && p.entry.sort() == T_TYPEDEF || p.token == '$'
+}
+
+// ---- Constants ----
+
+/// Only whole numbers of 32 bits are worked out; other things have a type and no value.
+fn CParser.comma(mut p: CParser, mut f: FfiState) -> Const fails { BadC } {
+    loop {
+        let k = p.sub(mut f, 0)?
+        if !p.opt(f, ',')? { return k }
+    }
+    Const {}
+}
+
+fn CParser.enter(mut p: CParser) -> () fails { BadC } {
+    p.depth += 1
+    if p.depth > 20 { p.bad("chunk has too many syntax levels")? }
+}
+
+fn CParser.unary(mut p: CParser, mut f: FfiState) -> Const fails { BadC } {
+    p.enter()?
+    let k = p.prefix(mut f)?
+    k = p.postfix(mut f, k)?
+    p.depth -= 1
+    k
+}
+
+@overflow(wrap)
+fn CParser.prefix(mut p: CParser, mut f: FfiState) -> Const fails { BadC } {
+    let token = p.token
+    match token {
+        K_NUMBER => { let k = Const { n: p.value, id: p.id }; p.next(f)?; return k }
+        '+' | '-' | '~' | '!' | '*' | '&' => {
+            p.next(f)?
+            let k = p.unary(mut f)?
+            match token {
+                '-' => k.n = 0 - k.n
+                '~' => k.n = ~k.n
+                '!' => k = Const { n: if k.n == 0 { 1 } else { 0 }, id: CT_I32 }
+                '*' => {
+                    let id = f.raw_target(k.id)
+                    let t = f.get(id)
+                    if !t.points() { p.cannot_index(f, id)? }
+                    k = Const { n: 0, id: t.child() }
+                }
+                '&' => k.id = f.pointer_to(k.id)
+                _ => {}
+            }
+            return k
+        }
+        '(' => {
+            p.next(f)?
+            if p.at_type() {
+                let id = p.abstract_type(mut f)?
+                p.check(f, ')')?
+                let k = p.unary(mut f)?
+                k.id = id
+                return k
+            }
+            let k = p.comma(mut f)?
+            p.check(f, ')')?
+            return k
+        }
+        K_SIZEOF | K_ALIGNOF => { p.next(f)?; return p.size_or_align(mut f, token == K_SIZEOF)? }
+        K_NAME => {
+            let k = match p.entry.sort() {
+                T_CONSTVAL => Const { n: p.entry.size, id: p.entry.child() }
+                T_EXTERN => Const { n: p.id, id: p.entry.child() }
+                T_FUNC => Const { n: p.id, id: p.id }
+                _ => { p.bad_near("unexpected symbol", token)?; Const {} }
+            }
+            p.next(f)?
+            return k
+        }
+        K_TEXT => {
+            let size: u64 = 1
+            while p.token == K_TEXT { size += p.name.len(); p.next(f)? }
+            return Const { n: size.to_u32(), id: CT_CCHAR_ARRAY }
+        }
+        _ => {}
+    }
+    p.bad_near("unexpected symbol", token)?
+    Const {}
+}
+
+fn CParser.size_or_align(mut p: CParser, mut f: FfiState, size: bool) -> Const fails { BadC } {
+    let k = Const {}
+    if p.opt(f, '(')? {
+        k = if p.at_type() { Const { n: 0, id: p.abstract_type(mut f)? } } else { p.comma(mut f)? }
+        p.check(f, ')')?
+    } else { k = p.unary(mut f)? }
+    let (info, n) = f.info_of(f.raw_target(k.id))
+    if !size { k.n = 1 << (info >> 16 & 15) }
+    else if n != NO_SIZE { k.n = n }
+    else if k.id != CT_CCHAR_ARRAY { p.bad("size of C type is unknown or too large")? }
+    k.id = CT_U32
+    k
+}
+
+fn CParser.postfix(mut p: CParser, mut f: FfiState, k: Const) -> Const fails { BadC } {
+    let k = k
+    loop {
+        if p.opt(f, '[')? {
+            let k2 = p.comma(mut f)?
+            let t = f.get(f.raw_target(k.id))
+            if !t.points() {
+                let id = f.raw_target(k2.id)
+                t = f.get(id)
+                if !t.points() { p.cannot_index(f, id)? }
+            }
+            p.check(f, ']')?
+            k = Const { n: 0, id: t.child() }
+        } else if p.token == '.' || p.token == K_ARROW {
+            let id = f.raw_target(k.id)
+            if p.token == K_ARROW {
+                if !f.get(id).points() { p.cannot_index(f, id)? }
+                id = f.raw_target(f.get(id).child())
+            }
+            p.next(f)?
+            if p.token != K_NAME { p.wants(K_NAME)? }
+            let s = f.get(id)
+            let field: u32 = 0
+            if s.sort() == T_STRUCT && s.size != NO_SIZE { field = f.find_field(id, p.name).0 }
+            let t = f.get(field)
+            if field == 0 || t.sort() == T_BITFIELD { p.bad("'${f.shown(id)}' has no member named '${p.name}'")? }
+            k = Const { n: if t.sort() == T_CONSTVAL { t.size } else { 0 }, id: t.child() }
+            p.next(f)?
+        } else { return k }
+    }
+    k
+}
+
+/// An expression of operators that bind at least as strongly as `level`.
+@overflow(wrap)
+fn CParser.sub(mut p: CParser, mut f: FfiState, level: u32) -> Const fails { BadC } {
+    let k = p.unary(mut f)?
+    loop {
+        let token = p.token
+        let own: u32 = match token {
+            '?' => 0
+            K_OR => 1
+            K_AND => 2
+            '|' => 3
+            '^' => 4
+            '&' => 5
+            K_EQ | K_NE => 6
+            '<' | '>' | K_LE | K_GE => 7
+            K_SHL | K_SHR => 8
+            '+' | '-' => 9
+            '*' | '/' | '%' => 10
+            _ => return k
+        }
+        if own < level { return k }
+        p.next(f)?
+        if own == 0 {
+            let a = p.comma(mut f)?
+            p.check(f, ':')?
+            let b = p.sub(mut f, 0)?
+            k = Const { n: if k.n != 0 { a.n } else { b.n }, id: std.num.max(a.id, b.id) }
+            continue
+        }
+        let r = if own == 10 { p.unary(mut f)? } else { p.sub(mut f, own + 1)? }
+        if own == 8 {
+            let by = r.n & 31
+            k.n = if token == K_SHL { k.n << by } else if k.id == CT_I32 { (k.n.to_i32() >> by.to_i32()).to_u32() } else { k.n >> by }
+            continue
+        }
+        if own < 3 || own == 6 || own == 7 {
+            // numbers with a sign keep their order when the upper bit is turned over
+            let turn: u32 = if k.id == CT_I32 && r.id == CT_I32 { 0x80000000 } else { 0 }
+            let (a, b) = (k.n ^ turn, r.n ^ turn)
+            let holds = match token {
+                K_OR => k.n != 0 || r.n != 0
+                K_AND => k.n != 0 && r.n != 0
+                K_EQ => a == b
+                K_NE => a != b
+                '<' => a < b
+                '>' => a > b
+                K_LE => a <= b
+                _ => a >= b
+            }
+            k = Const { n: if holds { 1 } else { 0 }, id: CT_I32 }
+            continue
+        }
+        if r.id > k.id { k.id = r.id }
+        if (token == '/' || token == '%') && (r.n == 0 || k.id == CT_I32 && k.n == 0x80000000 && r.n == 0xFFFFFFFF) { p.bad("invalid value")? }
+        let signed = k.id == CT_I32
+        k.n = match token {
+            '|' => k.n | r.n
+            '^' => k.n ^ r.n
+            '&' => k.n & r.n
+            '+' => k.n + r.n
+            '-' => k.n - r.n
+            '*' => k.n * r.n
+            '/' => if signed { (k.n.to_i32() / r.n.to_i32()).to_u32() } else { k.n / r.n }
+            _ => if signed { (k.n.to_i32() % r.n.to_i32()).to_u32() } else { k.n % r.n }
+        }
+    }
+    k
+}
+
+fn CParser.whole(mut p: CParser, mut f: FfiState) -> Const fails { BadC } {
+    let k = p.sub(mut f, 0)?
+    if !f.get(f.raw(k.id)).is_whole(true) { p.bad("invalid value")? }
+    k
+}
+
+fn CParser.size(mut p: CParser, mut f: FfiState) -> u32 fails { BadC } {
+    let k = p.whole(mut f)?
+    if k.n >= 0x80000000 { p.bad("size of C type is unknown or too large")? }
+    k.n
+}
+
+// ---- The parts of a declaration ----
+
+fn CParser.add(mut p: CParser, mut d: Decl, info: u32, size: u32) -> u64 fails { BadC } {
+    let top = d.parts.len()
+    if top >= 100 { p.bad("chunk has too many syntax levels")? }
+    let next = if top > 0 { d.parts[d.pos].next } else { 0 }
+    d.parts.push(CType { info, size, next })
+    d.parts[d.pos].next = top.to_u32()
+    top
+}
+
+fn CParser.push(mut p: CParser, mut d: Decl, info: u32, size: u32) -> () fails { BadC } { d.pos = p.add(mut d, info, size)? }
+
+/// Adds a type part by part, so that its parts can get the qualifiers of this declaration.
+fn CParser.push_type(mut p: CParser, f: FfiState, mut d: Decl, id: u32) -> () fails { BadC } {
+    let t = f.get(id)
+    let q = d.attr & F_QUAL
+    match t.sort() {
+        T_STRUCT | T_ENUM => {
+            p.push(mut d, T_TYPEDEF << 28 | id, 0)?
+            if q != 0 { p.push(mut d, T_ATTRIB << 28 | A_QUAL << 16, q)?; d.attr = d.attr & ~F_QUAL }
+        }
+        T_ATTRIB => {
+            if t.is_attrib(A_QUAL) { d.attr = d.attr & ~t.size }
+            p.push_type(f, mut d, t.child())?
+            p.push(mut d, t.info & ~0xFFFF, t.size)?
+        }
+        T_ARRAY => {
+            let info = t.info & ~0xFFFF
+            if !t.is_plain_array() { info = info | q; d.attr = d.attr & ~F_QUAL }
+            p.push_type(f, mut d, t.child())?
+            p.push(mut d, info, t.size)?
+            // it has its size already
+            d.parts[d.pos].sib = 1
+        }
+        T_FUNC => { p.push(mut d, t.info, t.size)?; d.parts[d.pos].sib = t.sib }
+        _ => { p.push(mut d, t.info | q, t.size)?; d.attr = d.attr & ~F_QUAL }
+    }
+}
+
+/// Makes the type of a declaration.
+fn CParser.make(mut p: CParser, mut f: FfiState, d: Decl) -> u32 fails { BadC } {
+    let id: u32 = 0
+    let i: u64 = 0
+    // of the type so far
+    let (outer, outer_size) = (0u32, NO_SIZE)
+    loop {
+        let t = d.parts[i]
+        let (info, size) = (t.info, t.size)
+        i = t.next.to_u64()
+        match t.sort() {
+            T_TYPEDEF => {
+                id = info & 0xFFFF
+                outer = f.get(id).info
+                outer_size = f.get(id).size
+                if i == 0 { break }
+                continue
+            }
+            T_ATTRIB => {
+                if t.is_attrib(A_QUAL) { outer = outer | size } else if t.is_attrib(A_ALIGN) { outer = with_align(outer, size) }
+                id = f.intern(info + id, size)
+                if i == 0 { break }
+                continue
+            }
+            T_FUNC => {
+                let r = f.get(f.raw(id))
+                if id != 0 && (r.sort() == T_FUNC || r.is_plain_array()) { p.bad("invalid C type")? }
+                while i != 0 && d.parts[i].sort() == T_ATTRIB { i = d.parts[i].next.to_u64() }
+                outer = info + id
+                outer_size = NO_SIZE
+                id = f.new_type(outer, size)
+                f.types[id.to_u64()].sib = t.sib
+                if i == 0 { break }
+                continue
+            }
+            T_NUM => {
+                // `mode` and `vector_size`
+                let (mode, vector) = (d.attr >> 8 & 255, d.attr >> 4 & 15)
+                if info & F_BOOL == 0 {
+                    if mode != 0 && (info & F_REAL == 0 || mode == 4 || mode == 8) {
+                        info = with_align(info, std.num.min(high_bit(mode), 4))
+                        size = mode
+                    }
+                    if vector != 0 && vector >= high_bit(size) {
+                        id = f.intern(info, size)
+                        size = 1 << vector
+                        info = T_ARRAY << 28 | info & F_QUAL | F_VECTOR | std.num.max(std.num.min(vector, 4), info >> 16 & 15) << 16
+                    }
+                }
+            }
+            T_PTR => {
+                if id != 0 && f.get(f.raw(id)).is_ref() { p.bad("invalid C type")? }
+                if t.is_ref() {
+                    info = info & ~F_VOLATILE
+                    while i != 0 && d.parts[i].sort() == T_ATTRIB { i = d.parts[i].next.to_u64() }
+                }
+            }
+            T_ARRAY => {
+                let of = CType { info: outer }
+                if t.sib == 0 {
+                    if of.is_ref() { p.bad("invalid C type")? }
+                    let all = if size == NO_SIZE { 0 } else { size.to_u64() * outer_size.to_u64() }
+                    if of.is_open() || outer_size == NO_SIZE || all >= 0x80000000 { p.bad("size of C type is unknown or too large")? }
+                    if size != NO_SIZE { size = all.to_u32() }
+                }
+                if outer & F_ALIGN > info & F_ALIGN { info = info & ~F_ALIGN | outer & F_ALIGN }
+                info = info | outer & F_QUAL
+            }
+            _ => {}
+        }
+        outer = info + id
+        outer_size = size
+        id = f.intern(outer, size)
+        if i == 0 { break }
+    }
+    id
+}
+
+// ---- Declarations ----
+
+/// Goes back to where the declarators start.
+fn Decl.again(mut d: Decl) {
+    d.pos = d.first
+    d.parts.truncate(d.first + 1)
+    d.parts[d.first].next = 0
+    d.attr = d.first_attr
+    d.name = ""
+    d.redirected = ""
+}
+
+/// The value of a constant of type `id`, which has no `sib` and no name yet.
+fn CParser.constant(mut p: CParser, mut f: FfiState, id: u32) -> u32 fails { BadC } {
+    let i = f.raw(id)
+    let t = f.get(i)
+    if !t.is_whole(true) || t.info & F_CONST == 0 || t.size > 4 { p.bad("invalid C type")? }
+    p.check(f, '=')?
+    let n = p.sub(mut f, 0)?.n
+    let free = 8 * (4 - t.size)
+    n = n << free
+    f.new_type(T_CONSTVAL << 28 | F_CONST | i, if t.info & F_UNSIGNED != 0 { n >> free } else { (n.to_i32() >> free.to_i32()).to_u32() })
+}
+
+fn CParser.size_attribute(mut p: CParser, mut f: FfiState) -> u32 fails { BadC } {
+    let before = p.sorts
+    p.sorts = USUAL_NAMES
+    p.check(f, '(')?
+    let n = p.size(mut f)?
+    p.sorts = before
+    p.check(f, ')')?
     n
 }
 
-fn CParser.peek(mut p: CParser, mut ffi: FfiState) -> u8 {
-    p.skip_ws(mut ffi)
-    if p.at < p.src.len() { p.src[p.at] } else { 0 }
-}
-
-fn CParser.eat(mut p: CParser, mut ffi: FfiState, ch: u8) -> bool {
-    p.skip_ws(mut ffi)
-    if p.at < p.src.len() && p.src[p.at] == ch { p.at += 1; return true }
-    false
-}
-
-fn CParser.read_ident(mut p: CParser, mut ffi: FfiState) -> str {
-    p.skip_ws(mut ffi)
-    let start = p.at
-    if start >= p.src.len() || !is_c_alpha(p.src[start]) { return "" }
-    while p.at < p.src.len() && is_c_alnum(p.src[p.at]) { p.at += 1 }
-    std.text.from_utf8_lossy(p.src[start..p.at].to_vec())
-}
-
-fn CParser.peek_ident(mut p: CParser, mut ffi: FfiState) -> str {
-    let saved = p.at
-    let s = p.read_ident(mut ffi)
-    p.at = saved
-    s
-}
-
-/// Reads an `asm("...")` redirection string if present; returns `Some(sym)`.
-fn CParser.read_asm_redir(mut p: CParser, mut ffi: FfiState) -> Option<str> {
-    let id = p.peek_ident(mut ffi)
-    if id != "asm" && id != "__asm" && id != "__asm__" { return .None }
-    let _ = p.read_ident(mut ffi)
-    if !p.eat(mut ffi, '(') { return .None }
-    let out: Vec<u8> = []
-    loop {
-        p.skip_ws(mut ffi)
-        if p.peek(mut ffi) == '"' {
-            p.at += 1
-            while p.at < p.src.len() && p.src[p.at] != '"' {
-                if p.src[p.at] == '\\' && p.at + 1 < p.src.len() { p.at += 1 }
-                out.push(p.src[p.at])
-                p.at += 1
-            }
-            if p.at < p.src.len() && p.src[p.at] == '"' { p.at += 1 }
-            continue
-        }
-        break
+fn CParser.align_attribute(mut p: CParser, mut f: FfiState, mut d: Decl) -> () fails { BadC } {
+    let power: u32 = 4
+    if p.token == '(' {
+        let n = p.size_attribute(mut f)?
+        power = if n == 0 { 0 } else { high_bit(n) }
     }
-    let _ = p.eat(mut ffi, ')')
-    .Some(std.text.from_utf8_lossy(out))
+    d.attr = with_align(d.attr, power) | P_ALIGNED
 }
 
-/// Skips `__attribute__((...))` or `__declspec(...)` or `asm(...)`.
-fn CParser.skip_attr(mut p: CParser, mut ffi: FfiState) -> bool {
-    let packed = false
-    loop {
-        let id = p.peek_ident(mut ffi)
-        if id == "__attribute__" || id == "__attribute" || id == "__declspec" || id == "__asm__" || id == "__asm" || id == "asm" {
-            let _ = p.read_ident(mut ffi)
-            if p.eat(mut ffi, '(') {
-                let depth: u64 = 1
-                let start = p.at
-                while p.at < p.src.len() && depth > 0 {
-                    if p.src[p.at] == '(' { depth += 1 }
-                    else if p.src[p.at] == ')' { depth -= 1 }
-                    p.at += 1
+fn CParser.asm_name(mut p: CParser, f: FfiState, mut d: Decl) -> () fails { BadC } {
+    p.next(f)?
+    p.check(f, '(')?
+    if p.token == K_TEXT { d.redirected = "" }
+    while p.token == K_TEXT { d.redirected = "${d.redirected}${p.name}"; p.next(f)? }
+    p.check(f, ')')?
+}
+
+/// `mode(...)`, as in `V4SF`: how many, the size, whole or real.
+fn CParser.mode_attribute(mut p: CParser, f: FfiState, mut d: Decl) -> () fails { BadC } {
+    p.check(f, '(')?
+    if p.token == K_NAME {
+        let s = std.bytes.of_str(p.name)
+        s.push_bytes([0u8, 0, 0, 0, 0])
+        let i: u64 = if s[0] == '_' && s[1] == '_' { 2 } else { 0 }
+        let count: u32 = 0
+        if s[i] == 'V' {
+            i += 1
+            count = s[i].to_u32().wrapping_sub('0')
+            i += 1
+            if is_c_digit(s[i]) { count = count * 10 + (s[i] - '0').to_u32(); i += 1 }
+        }
+        let size: u32 = match s[i] { 'Q' => 1, 'H' => 2, 'S' => 4, 'D' => 8, 'T' => 16, 'O' => 32, _ => 0 }
+        if size != 0 && (s[i + 1] == 'I' || s[i + 1] == 'F') {
+            d.attr = d.attr & ~0xFF00 | size << 8
+            if count != 0 { d.attr = d.attr & ~0xF0 | (high_bit(count * size) & 15) << 4 }
+        }
+        p.next(f)?
+    }
+    p.check(f, ')')?
+}
+
+/// Skips what an attribute has in parentheses.
+fn CParser.skip_attribute(mut p: CParser, f: FfiState) -> () fails { BadC } {
+    if p.opt(f, '(')? {
+        while p.token != ')' && p.token != K_END { p.next(f)? }
+        p.check(f, ')')?
+    }
+}
+
+fn CParser.attribute(mut p: CParser, mut f: FfiState, mut d: Decl) -> () fails { BadC } {
+    p.next(f)?
+    p.check(f, '(')?
+    p.check(f, '(')?
+    while p.token != ')' {
+        if p.token == K_NAME {
+            let name = p.name.clone()
+            if name.starts_with("__") && name.ends_with("__") && name.len() > 4 { name = name[2..name.len() - 2].clone() }
+            p.next(f)?
+            match name {
+                "aligned" => p.align_attribute(mut f, mut d)?
+                "packed" => d.attr = d.attr | P_PACKED
+                "mode" => p.mode_attribute(f, mut d)?
+                "vector_size" => {
+                    let n = p.size_attribute(mut f)?
+                    if n != 0 { d.attr = d.attr & ~0xF0 | (high_bit(n) & 15) << 4 }
                 }
-                let txt = std.text.from_utf8_lossy(p.src[start..p.at].to_vec())
-                if txt.contains("packed") { packed = true }
+                _ => p.skip_attribute(f)?
             }
+        } else if p.token >= K_VOID { p.next(f)?; p.skip_attribute(f)? } else { break }
+        if !p.opt(f, ',')? { break }
+    }
+    p.check(f, ')')?
+    p.check(f, ')')?
+}
+
+fn CParser.declspec(mut p: CParser, mut f: FfiState, mut d: Decl) -> () fails { BadC } {
+    p.next(f)?
+    p.check(f, '(')?
+    while p.token == K_NAME {
+        let align = p.name == "align"
+        p.next(f)?
+        if align { p.align_attribute(mut f, mut d)? } else { p.skip_attribute(f)? }
+    }
+    p.check(f, ')')?
+}
+
+/// Attributes and qualifiers.
+fn CParser.attributes(mut p: CParser, mut f: FfiState, mut d: Decl) -> () fails { BadC } {
+    loop {
+        match p.token {
+            280 => d.attr = d.attr | F_CONST
+            281 => d.attr = d.attr | F_VOLATILE
+            282 | K_EXTENSION | K_CONVENTION => {}
+            K_ATTRIBUTE => { p.attribute(mut f, mut d)?; continue }
+            K_ASM => { p.asm_name(f, mut d)?; continue }
+            K_DECLSPEC => { p.declspec(mut f, mut d)?; continue }
+            K_PTR_SIZE => d.attr = d.attr & ~0xFF00 | p.entry.size << 8
+            _ => return
+        }
+        p.next(f)?
+    }
+}
+
+/// The name after `struct`, `union` or `enum`: gives the type, whose definition may follow.
+fn CParser.tag(mut p: CParser, mut f: FfiState, mut d: Decl, info: u32) -> u32 fails { BadC } {
+    p.sorts = STRUCT_NAMES
+    p.next(f)?
+    p.attributes(mut f, mut d)?
+    p.sorts = USUAL_NAMES
+    let id: u32 = 0
+    if p.token != '{' {
+        if p.token != K_NAME { p.wants(K_NAME)? }
+        id = p.id
+        if id != 0 {
+            if (f.get(id).info ^ info) & (15 << 28 | F_UNION) != 0 { p.redefined(f, id)? }
+        } else {
+            if p.mode & M_KNOWN_ONLY != 0 { p.bad("undeclared or implicit tag '${p.name}'")? }
+            id = f.new_type(info, NO_SIZE)
+            f.add_name(id, p.name)
+        }
+        p.next(f)?
+    } else { id = f.new_type(info, NO_SIZE) }
+    if p.token == '{' {
+        let t = f.get(id)
+        if t.size != NO_SIZE || t.sib != 0 { p.redefined(f, id)? }
+        // it is being defined
+        f.types[id.to_u64()].sib = 1
+    }
+    id
+}
+
+fn CParser.redefined(mut p: CParser, f: FfiState, id: u32) -> () fails { BadC } { p.bad("attempt to redefine '${f.names[f.get(id).name.to_u64()]}'")? }
+
+/// Gives the fields of a structure their places, and the structure its size.
+@overflow(wrap)
+fn CParser.lay_out(mut p: CParser, mut f: FfiState, id: u32, of: u32) -> () fails { BadC } {
+    // both in bits
+    let (at, most) = (0u32, 0u32)
+    let power = of >> 16 & 15
+    let info = f.get(id).info
+    let i = f.get(id).sib
+    while i != 0 {
+        let t = f.get(i)
+        let attr = t.size
+        let field = t.sort() == T_FIELD
+        if field || t.is_attrib(A_SUBTYPE) && attr != 0 {
+            let (own, size) = f.info_of(t.child())
+            let width = 8 * size
+            info = info | own & (F_QUAL | F_VLA)
+            if size >= 0x20000000 || at + width < at || own & F_VLA != 0 {
+                // one without a size may be the last
+                if !(size == NO_SIZE && own >> 28 == T_ARRAY && info & F_UNION == 0) { p.bad("size of C type is unknown or too large")? }
+                width = 0
+            }
+            let align = own >> 16 & 15
+            let wanted = attr >> 16 & 15
+            if (attr | of) & P_PACKED != 0 || attr & P_ALIGNED != 0 && wanted > align { align = wanted }
+            align = std.num.min(align, p.packs[p.packs.len() - 1])
+            power = std.num.max(power, align)
+            let mask = (8u32 << align) - 1
+            let bits = t.info >> 16 & 127
+            if !field || bits == 127 {
+                bits = width
+                at = (at + mask) & ~mask
+                f.types[i.to_u64()].size = at >> 3
+            } else {
+                if bits == 0 || attr & P_ALIGNED != 0 || (attr | of) & P_PACKED == 0 && (at & mask) + bits > width { at = (at + mask) & ~mask }
+                if bits == width && at & mask == 0 {
+                    f.types[i.to_u64()].info = T_FIELD << 28 | t.child()
+                    f.types[i.to_u64()].size = at >> 3
+                } else {
+                    f.types[i.to_u64()].info = T_BITFIELD << 28 | own & (F_QUAL | F_UNSIGNED | F_BOOL) | width << 13 | bits << 8 | at & (width - 1)
+                    f.types[i.to_u64()].size = (at & ~(width - 1)) >> 3
+                }
+            }
+            if info & F_UNION != 0 { most = std.num.max(most, bits) } else { at += bits }
+        }
+        i = t.sib
+    }
+    if info & F_UNION != 0 { at = most }
+    let mask = (8u32 << power) - 1
+    f.types[id.to_u64()].info = info + (power << 16)
+    f.types[id.to_u64()].size = ((at + mask) & ~mask) >> 3
+}
+
+fn CParser.struct_type(mut p: CParser, mut f: FfiState, mut s: Decl, info: u32) -> u32 fails { BadC } {
+    let id = p.tag(mut f, mut s, info)?
+    if !p.opt(f, '{')? { return id }
+    let last = id
+    let ended = false
+    while p.token != '}' {
+        let d = Decl {}
+        let constant = p.words(mut f, mut d, D_STATIC)? != 0
+        d.mode = if constant { M_DIRECT } else { M_DIRECT | M_ABSTRACT | M_FIELD }
+        loop {
+            if ended { p.wants('}')? }
+            d.bits = NO_SIZE
+            p.declarator(mut f, mut d)?
+            let of = p.make(mut f, d)?
+            let field: u32 = 0
+            if constant { field = p.constant(mut f, of)?; f.types[field.to_u64()].name = f.name_id(d.name) } else {
+                let bits: u32 = 127
+                field = f.new_type(0, 0)
+                let t = f.get(f.raw(of))
+                let info = T_FIELD << 28
+                let size = d.attr
+                if d.bits == NO_SIZE {
+                    if t.sort() == T_ARRAY && t.size == NO_SIZE { ended = true }
+                    if d.name.is_empty() {
+                        // its fields are fields of this one
+                        if !(t.sort() == T_STRUCT && t.info & F_VLA == 0 || t.sort() == T_ENUM) { p.wants(K_NAME)? }
+                        info = T_ATTRIB << 28 | A_SUBTYPE << 16
+                        size = if t.sort() == T_STRUCT { d.attr | 0x80000000 } else { 0 }
+                        bits = 0
+                    }
+                } else {
+                    bits = d.bits
+                    if !t.is_whole(false) || bits == 0 && !d.name.is_empty() || t.size > 4 || bits > (if t.info & F_BOOL != 0 { 1 } else { 8 * t.size }) { p.bad_near("invalid value", ':')? }
+                }
+                f.types[field.to_u64()] = CType { info: info | bits << 16 | of, size, name: f.name_id(d.name) }
+            }
+            f.types[last.to_u64()].sib = field
+            last = field
+            if !p.opt(f, ',')? { break }
+            d.again()
+        }
+        p.check(f, ';')?
+    }
+    p.check(f, '}')?
+    f.types[last.to_u64()].sib = 0
+    p.attributes(mut f, mut s)?
+    p.lay_out(mut f, id, s.attr)?
+    id
+}
+
+fn CParser.enum_type(mut p: CParser, mut f: FfiState, mut s: Decl) -> u32 fails { BadC } {
+    let id = p.tag(mut f, mut s, T_ENUM << 28 | CT_VOID)?
+    if !p.opt(f, '{')? { return id }
+    let info = T_ENUM << 28 | 0x20000 | CT_U32
+    let k = Const { n: 0, id: CT_I32 }
+    let last = id
+    loop {
+        let name = p.name.clone()
+        if p.token != K_NAME { p.wants(K_NAME)? }
+        if p.id != 0 { p.bad("attempt to redefine '$name'")? }
+        p.next(f)?
+        if p.opt(f, '=')? {
+            k = p.whole(mut f)?
+            // big ones keep their value, but the type itself has a sign only if one of them is negative
+            let negative = k.n >= 0x80000000
+            if k.id != CT_U32 { k.id = CT_I32; if negative { info = T_ENUM << 28 | 0x20000 | CT_I32 } }
+            else if !negative { k.id = CT_I32 }
+        }
+        let c = f.new_type(T_CONSTVAL << 28 | F_CONST | k.id, k.n)
+        f.types[last.to_u64()].sib = c
+        last = c
+        f.add_name(c, name)
+        k.n = k.n.wrapping_add(1)
+        if k.n == 0x80000000 { k.id = CT_U32 }
+        if !p.opt(f, ',')? || p.token == '}' { break }
+    }
+    p.check(f, '}')?
+    f.types[id.to_u64()].info = info
+    f.types[id.to_u64()].size = 4
+    id
+}
+
+/// The words before a declarator; gives the storage classes, of which `allowed` are fine.
+fn CParser.words(mut p: CParser, mut f: FfiState, mut d: Decl, allowed: u32) -> u32 fails { BadC } {
+    let (words, size, known) = (0u32, 0u32, 0u32)
+    d.mode = p.mode
+    loop {
+        p.attributes(mut f, mut d)?
+        if p.token >= K_VOID && p.token <= K_REGISTER {
+            if p.entry.size != 0 {
+                if size != 0 { break }
+                size = p.entry.size
+            }
+            let bit = 1u32 << (p.token - K_VOID)
+            words = words | bit | (bit & words & D_LONG) << 1
+            if p.token >= K_TYPEDEF {
+                if allowed & bit == 0 { p.bad_near("bad storage class", p.token)? }
+            } else if known != 0 { break }
+            p.next(f)?
             continue
         }
-        if id == "__extension__" { let _ = p.read_ident(mut ffi); continue }
-        break
+        if size != 0 || known != 0 || words & (D_SHORT | D_LONG | D_SIGNED | D_UNSIGNED | D_COMPLEX) != 0 { break }
+        match p.token {
+            K_STRUCT => known = p.struct_type(mut f, mut d, T_STRUCT << 28)?
+            K_UNION => known = p.struct_type(mut f, mut d, T_STRUCT << 28 | F_UNION)?
+            K_ENUM => known = p.enum_type(mut f, mut d)?
+            K_NAME if p.entry.sort() == T_TYPEDEF => { known = p.entry.child(); p.next(f)? }
+            '$' => { known = p.id; p.next(f)? }
+            _ => break
+        }
     }
-    packed
-}
-
-/// Parses an integer constant expression (for array lengths and enum values).
-@overflow(wrap)
-fn CParser.parse_const_expr(mut p: CParser, mut ffi: FfiState) -> i64 { p.parse_bit_or(mut ffi) }
-
-@overflow(wrap)
-fn CParser.parse_bit_or(mut p: CParser, mut ffi: FfiState) -> i64 {
-    let v = p.parse_bit_xor(mut ffi)
-    while p.peek(mut ffi) == '|' && !(p.at + 1 < p.src.len() && p.src[p.at + 1] == '|') {
-        p.at += 1
-        v = v | p.parse_bit_xor(mut ffi)
+    if words & D_COMPLEX != 0 { known = if size == 4 { CT_CF32 } else { CT_CF64 } }
+    let q = d.attr & F_QUAL
+    if known != 0 { p.push_type(f, mut d, known)? }
+    else if words & D_VOID != 0 { p.push(mut d, T_VOID << 28 | q, NO_SIZE)?; d.attr = d.attr & ~F_QUAL }
+    else {
+        let info = if words & D_UNSIGNED != 0 { F_UNSIGNED } else { 0 }
+        if words & D_BOOL != 0 {
+            if words & ~(D_STORAGE | D_BOOL | 8 | D_SIGNED | D_UNSIGNED) != 0 { p.bad("invalid C type")? }
+            info = info | F_BOOL
+            if words & D_SIGNED == 0 { info = info | F_UNSIGNED }
+            if size == 0 { size = 1 }
+        } else if words & D_FLOAT != 0 { info = F_REAL }
+        else if words & D_CHAR != 0 {}
+        else if words & D_SHORT != 0 { size = 2 }
+        else if words & D_LONG_LONG != 0 { size = 8 }
+        else if words & D_LONG != 0 { info = info | F_LONG; size = 8 }
+        else if size == 0 {
+            if words & (D_SIGNED | D_UNSIGNED) == 0 { p.bad_near("declaration specifier expected", p.token)? }
+            size = 4
+        }
+        p.push(mut d, info | high_bit(size) << 16 | q, size)?
+        d.attr = d.attr & ~F_QUAL
     }
-    v
+    d.first = d.pos
+    d.first_attr = d.attr
+    words & D_STORAGE
 }
 
-@overflow(wrap)
-fn CParser.parse_bit_xor(mut p: CParser, mut ffi: FfiState) -> i64 {
-    let v = p.parse_bit_and(mut ffi)
-    while p.eat(mut ffi, '^') { v = v ^ p.parse_bit_and(mut ffi) }
-    v
+fn CParser.array(mut p: CParser, mut f: FfiState, mut d: Decl) -> () fails { BadC } {
+    let (info, count) = (T_ARRAY << 28, NO_SIZE)
+    p.attributes(mut f, mut d)?
+    if p.opt(f, '?')? { info = info | F_VLA } else if p.token != ']' { count = p.size(mut f)? }
+    p.check(f, ']')?
+    let _ = p.add(mut d, info, count)?
 }
 
-@overflow(wrap)
-fn CParser.parse_bit_and(mut p: CParser, mut ffi: FfiState) -> i64 {
-    let v = p.parse_shift(mut ffi)
-    while p.peek(mut ffi) == '&' && !(p.at + 1 < p.src.len() && p.src[p.at + 1] == '&') {
-        p.at += 1
-        v = v & p.parse_shift(mut ffi)
+fn CParser.function(mut p: CParser, mut f: FfiState, mut d: Decl) -> () fails { BadC } {
+    let (count, info, first, last) = (0u32, T_FUNC << 28, 0u32, 0u32)
+    if p.token != ')' {
+        loop {
+            if p.opt(f, '.')? {
+                p.check(f, '.')?
+                p.check(f, '.')?
+                info = info | F_VARARG
+                break
+            }
+            let a = Decl {}
+            let _ = p.words(mut f, mut a, D_REGISTER)?
+            a.mode = M_DIRECT | M_ABSTRACT
+            p.declarator(mut f, mut a)?
+            let id = p.make(mut f, a)?
+            let t = f.get(f.raw(id))
+            if t.sort() == T_VOID { break }
+            if t.is_plain_array() { id = f.pointer_to(t.child()) } else if t.sort() == T_FUNC { id = f.pointer_to(id) }
+            let field = f.new_type(T_FIELD << 28 | id, count)
+            f.types[field.to_u64()].name = f.name_id(a.name)
+            count += 1
+            if first == 0 { first = field } else { f.types[last.to_u64()].sib = field }
+            last = field
+            if !p.opt(f, ',')? { break }
+        }
     }
-    v
+    p.check(f, ')')?
+    if p.opt(f, '{')? {
+        // the body of a function is skipped
+        let level: u32 = 1
+        p.mode = p.mode | M_SKIP
+        loop {
+            if p.token == '{' { level += 1 }
+            else if p.token == '}' { level -= 1; if level == 0 { break } }
+            else if p.token == K_END { p.wants('}')? }
+            p.next(f)?
+        }
+        p.mode = p.mode & ~M_SKIP
+        p.token = ';'
+    }
+    let at = p.add(mut d, info, count)?
+    d.parts[at].sib = first
 }
 
-@overflow(wrap)
-fn CParser.parse_shift(mut p: CParser, mut ffi: FfiState) -> i64 {
-    let v = p.parse_add(mut ffi)
+fn CParser.declarator(mut p: CParser, mut f: FfiState, mut d: Decl) -> () fails { BadC } {
+    p.enter()?
     loop {
-        p.skip_ws(mut ffi)
-        if p.at + 1 < p.src.len() && p.src[p.at] == '<' && p.src[p.at + 1] == '<' {
-            p.at += 2
-            v = v << p.parse_add(mut ffi)
-        } else if p.at + 1 < p.src.len() && p.src[p.at] == '>' && p.src[p.at + 1] == '>' {
-            p.at += 2
-            v = v >> p.parse_add(mut ffi)
+        if p.opt(f, '*')? {
+            p.attributes(mut f, mut d)?
+            let small = d.attr >> 8 & 255 == 4
+            let q = d.attr & (F_QUAL | F_REF)
+            d.attr = d.attr & ~(F_QUAL | 0xFF00)
+            p.push(mut d, (if small { T_PTR << 28 | 0x20000 } else { T_PTR << 28 | 0x30000 }) + q, if small { 4 } else { 8 })?
+        } else if p.opt(f, '&')? || p.opt(f, K_AND)? {
+            d.attr = d.attr & ~(F_QUAL | 0xFF00)
+            p.push(mut d, T_PTR << 28 | F_CONST | F_REF | 0x30000, 8)?
         } else { break }
     }
-    v
-}
-
-@overflow(wrap)
-fn CParser.parse_add(mut p: CParser, mut ffi: FfiState) -> i64 {
-    let v = p.parse_mul(mut ffi)
+    let called = false
+    if p.opt(f, '(')? {
+        p.attributes(mut f, mut d)?
+        // this may be the list of a function's parameters
+        if d.mode & M_ABSTRACT != 0 && (p.token == ')' || p.at_type()) { called = true } else {
+            let pos = d.pos
+            p.declarator(mut f, mut d)?
+            p.check(f, ')')?
+            d.pos = pos
+        }
+    } else if p.token == K_NAME {
+        if d.mode & M_DIRECT == 0 { p.wants(K_END)? }
+        d.name = p.name.clone()
+        d.known = p.id
+        p.next(f)?
+    } else if d.mode & M_ABSTRACT == 0 { p.wants(K_NAME)? }
     loop {
-        if p.eat(mut ffi, '+') { v = v + p.parse_mul(mut ffi) }
-        else if p.eat(mut ffi, '-') { v = v - p.parse_mul(mut ffi) }
+        if !called && p.opt(f, '[')? { p.array(mut f, mut d)? }
+        else if called || p.opt(f, '(')? { called = false; p.function(mut f, mut d)? }
         else { break }
     }
-    v
+    if d.mode & M_FIELD != 0 && p.opt(f, ':')? { d.bits = p.size(mut f)? }
+    p.attributes(mut f, mut d)?
+    if d.parts[d.pos].sort() != T_FUNC && d.attr & P_ALIGNED != 0 && d.mode & M_FIELD == 0 { p.push(mut d, T_ATTRIB << 28 | A_ALIGN << 16, d.attr >> 16 & 15)? }
+    p.depth -= 1
 }
 
-@overflow(wrap)
-fn CParser.parse_mul(mut p: CParser, mut ffi: FfiState) -> i64 {
-    let v = p.parse_unary(mut ffi)
-    loop {
-        if p.eat(mut ffi, '*') { v = v * p.parse_unary(mut ffi) }
-        else if p.eat(mut ffi, '/') {
-            let d = p.parse_unary(mut ffi)
-            v = if d == 0 { 0 } else { v / d }
-        } else if p.eat(mut ffi, '%') {
-            let d = p.parse_unary(mut ffi)
-            v = if d == 0 { 0 } else { v % d }
-        } else { break }
-    }
-    v
+/// A type without a name.
+fn CParser.abstract_type(mut p: CParser, mut f: FfiState) -> u32 fails { BadC } {
+    let d = Decl {}
+    let _ = p.words(mut f, mut d, 0)?
+    d.mode = M_ABSTRACT
+    p.declarator(mut f, mut d)?
+    p.make(mut f, d)?
 }
 
-@overflow(wrap)
-fn CParser.parse_unary(mut p: CParser, mut ffi: FfiState) -> i64 {
-    if p.eat(mut ffi, '-') { return 0 - p.parse_unary(mut ffi) }
-    if p.eat(mut ffi, '+') { return p.parse_unary(mut ffi) }
-    if p.eat(mut ffi, '~') { return ~p.parse_unary(mut ffi) }
-    if p.eat(mut ffi, '!') { return if p.parse_unary(mut ffi) == 0 { 1 } else { 0 } }
-    if p.eat(mut ffi, '(') {
-        let v = p.parse_const_expr(mut ffi)
-        let _ = p.eat(mut ffi, ')')
-        return v
+/// `#pragma pack`; others are skipped, and so are those after a `#` with a number, which tells the line.
+fn CParser.directive(mut p: CParser, f: FfiState) -> () fails { BadC } {
+    let line = p.line
+    p.next(f)?
+    let number = p.token == K_NUMBER
+    if p.token == K_NAME && p.name == "line" {
+        p.next(f)?
+        if p.token != K_NUMBER { p.wants(K_NAME)? }
+        number = true
+    } else if !number {
+        if p.token != K_NAME || p.name != "pragma" { p.bad_near("unexpected symbol", p.token)? }
+        p.next(f)?
+        if p.token == K_NAME && p.name == "pack" { p.pack(f)?; return }
     }
-    let ch = p.peek(mut ffi)
-    if ch == '$' {
-        p.at += 1
-        if p.param_idx < p.param_ints.len() {
-            let v = p.param_ints[p.param_idx]
-            p.param_idx += 1
-            return v
-        }
-        return 0
-    }
-    if ch == '\'' {
-        p.at += 1
-        let c: i64 = 0
-        if p.at < p.src.len() {
-            if p.src[p.at] == '\\' && p.at + 1 < p.src.len() {
-                p.at += 1
-                c = match p.src[p.at] { 'n' => 10, 'r' => 13, 't' => 9, '0' => 0, x => x.to_i64() }
-                p.at += 1
-            } else { c = p.src[p.at].to_i64(); p.at += 1 }
-        }
-        if p.at < p.src.len() && p.src[p.at] == '\'' { p.at += 1 }
-        return c
-    }
-    if is_c_digit(ch) {
-        let base: u64 = 10
-        if ch == '0' && p.at + 1 < p.src.len() {
-            let n = p.src[p.at + 1] | 32
-            if n == 'x' { base = 16; p.at += 2 }
-            else if n == 'b' { base = 2; p.at += 2 }
-            else if is_c_digit(p.src[p.at + 1]) { base = 8; p.at += 1 }
-        }
-        let val: u64 = 0
-        while p.at < p.src.len() {
-            let c = p.src[p.at]
-            let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
-                else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u64() + 10 }
-                else { 99 }
-            if d >= base { break }
-            val = val * base + d
-            p.at += 1
-        }
-        while p.at < p.src.len() && ((p.src[p.at] | 32) == 'u' || (p.src[p.at] | 32) == 'l') { p.at += 1 }
-        return val.to_i64()
-    }
-    let id = p.read_ident(mut ffi)
-    if id == "sizeof" {
-        let _ = p.eat(mut ffi, '(')
-        let tid = p.parse_type_name(mut ffi)
-        let _ = p.eat(mut ffi, ')')
-        return ffi.types[tid.to_u64()].size.to_i64()
-    }
-    ffi.find_const(id) ?? 0
+    let now = p.value
+    while p.token != K_END && p.line == line { p.next(f)? }
+    if number { p.line = now }
 }
 
-/// Parses base type specifiers (`const unsigned long long`, `struct Foo { ... }`, `enum { ... }`, typedef name, `$`).
-/// Returns `(base_tid, is_typedef, is_const, is_static)`.
-fn CParser.parse_specifiers(mut p: CParser, mut ffi: FfiState) -> (u32, bool, bool, bool) {
-    let is_typedef = false
-    let is_const = false
-    let is_static = false
-    let is_unsigned = false
-    let is_signed = false
-    let is_short = false
-    let longs: u32 = 0
-    let is_complex = false
-    let base: Option<u32> = .None
-    let packed = false
+fn CParser.pack(mut p: CParser, f: FfiState) -> () fails { BadC } {
+    p.next(f)?
+    p.check(f, '(')?
+    if p.token == K_NAME {
+        match p.name {
+            "push" => { if p.packs.len() < 7 { p.packs.push(p.packs[p.packs.len() - 1]) } else { p.bad_near("chunk has too many syntax levels", p.token)? } }
+            "pop" => if p.packs.len() > 1 { let _ = p.packs.try_pop() }
+            _ => p.bad_near("unexpected symbol", p.token)?
+        }
+        p.next(f)?
+        if !p.opt(f, ',')? { p.check(f, ')')?; return }
+    }
+    let top = p.packs.len() - 1
+    if p.token == K_NUMBER {
+        p.packs[top] = if p.value != 0 { high_bit(p.value) } else { 0 }
+        p.next(f)?
+    } else { p.packs[top] = 255 }
+    p.check(f, ')')?
+}
 
-    loop {
-        if p.skip_attr(mut ffi) { packed = true }
-        if p.peek(mut ffi) == '$' && base is .None {
-            p.at += 1
-            if p.param_idx < p.param_tids.len() {
-                base = .Some(p.param_tids[p.param_idx])
-                p.param_idx += 1
-            } else { base = .Some(CT_VOID) }
-            continue
-        }
-        let id = p.peek_ident(mut ffi)
-        if id.is_empty() { break }
-        if id == "typedef" { let _ = p.read_ident(mut ffi); is_typedef = true; continue }
-        if id == "extern" || id == "inline" || id == "__inline" || id == "__inline__" || id == "register" || id == "auto" { let _ = p.read_ident(mut ffi); continue }
-        if id == "static" { let _ = p.read_ident(mut ffi); is_static = true; continue }
-        if id == "const" || id == "__const" || id == "__const__" { let _ = p.read_ident(mut ffi); is_const = true; continue }
-        if id == "volatile" || id == "__volatile__" || id == "restrict" || id == "__restrict" || id == "__restrict__" { let _ = p.read_ident(mut ffi); continue }
-        if id == "unsigned" { let _ = p.read_ident(mut ffi); is_unsigned = true; continue }
-        if id == "signed" || id == "__signed" || id == "__signed__" { let _ = p.read_ident(mut ffi); is_signed = true; continue }
-        if id == "short" { let _ = p.read_ident(mut ffi); is_short = true; continue }
-        if id == "long" { let _ = p.read_ident(mut ffi); longs += 1; continue }
-        if id == "complex" || id == "_Complex" || id == "__complex__" { let _ = p.read_ident(mut ffi); is_complex = true; continue }
-        if id == "void" { let _ = p.read_ident(mut ffi); base = .Some(CT_VOID); continue }
-        if id == "bool" || id == "_Bool" { let _ = p.read_ident(mut ffi); base = .Some(CT_BOOL); continue }
-        if id == "char" { let _ = p.read_ident(mut ffi); base = .Some(CT_I8); continue }
-        if id == "int" { let _ = p.read_ident(mut ffi); if base is .None { base = .Some(CT_I32) }; continue }
-        if id == "float" { let _ = p.read_ident(mut ffi); base = .Some(CT_F32); continue }
-        if id == "double" { let _ = p.read_ident(mut ffi); base = .Some(CT_F64); continue }
-        if id == "struct" || id == "union" {
-            let _ = p.read_ident(mut ffi)
-            if p.skip_attr(mut ffi) { packed = true }
-            base = .Some(p.parse_record(mut ffi, id == "union", packed))
-            continue
-        }
-        if id == "enum" {
-            let _ = p.read_ident(mut ffi)
-            base = .Some(p.parse_enum(mut ffi))
-            continue
-        }
-        if base is .None && !is_unsigned && !is_signed && !is_short && longs == 0 && !is_complex {
-            if ffi.find_typedef(id) is .Some(tid) {
-                let _ = p.read_ident(mut ffi)
-                base = .Some(tid)
-                continue
+fn CParser.declarations(mut p: CParser, mut f: FfiState) -> () fails { BadC } {
+    let alone = true
+    while p.token != K_END {
+        if p.opt(f, ';')? { alone = false; continue }
+        if p.token == '#' { p.directive(f)?; continue }
+        let d = Decl {}
+        let storage = p.words(mut f, mut d, D_TYPEDEF | D_EXTERN | D_STATIC)?
+        let first = d.parts[0]
+        // `struct a { ... };` declares nothing else
+        if !((p.token == ';' || p.token == K_END) && first.sort() == T_TYPEDEF && (f.get(f.raw(first.child())).sort() is T_STRUCT | T_ENUM)) {
+            loop {
+                p.declarator(mut f, mut d)?
+                let of = p.make(mut f, d)?
+                if !d.name.is_empty() && d.known == 0 { p.declare(mut f, d, of, storage)? }
+                if !p.opt(f, ',')? { break }
+                d.again()
             }
         }
-        break
+        if p.token == K_END && alone { break }
+        alone = false
+        p.check(f, ';')?
     }
-
-    let tid: u32 = if is_complex {
-        if base is .Some(b) && b == CT_F32 { CT_CF32 } else { CT_CF64 }
-    } else if base is .Some(b) {
-        if b == CT_I8 { if is_unsigned { CT_U8 } else { CT_I8 } }
-        else if b == CT_I32 {
-            if is_short { if is_unsigned { CT_U16 } else { CT_I16 } }
-            else if longs >= 1 { if is_unsigned { CT_U64 } else { CT_I64 } }
-            else { if is_unsigned { CT_U32 } else { CT_I32 } }
-        } else { b }
-    } else if is_short {
-        if is_unsigned { CT_U16 } else { CT_I16 }
-    } else if longs >= 1 {
-        if is_unsigned { CT_U64 } else { CT_I64 }
-    } else if is_unsigned { CT_U32 }
-    else { CT_I32 }
-    (tid, is_typedef, is_const, is_static)
 }
 
-fn CParser.parse_record(mut p: CParser, mut ffi: FfiState, is_union: bool, packed_in: bool) -> u32 {
-    let packed = packed_in
-    let tag = p.read_ident(mut ffi)
-    let key = if tag.is_empty() { "" } else if is_union { "union $tag" } else { "struct $tag" }
-    let tid: u32 = 0xFFFFFFFF
-    if !key.is_empty() {
-        if ffi.find_tag(key) is .Some(existing) { tid = existing }
-    }
-    if tid == 0xFFFFFFFF {
-        tid = ffi.types.len().to_u32()
-        ffi.types.push(CType { kind: if is_union { .Union } else { .Struct }, name: tag.clone(), complete: false })
-        if !key.is_empty() { ffi.tags.push((key, tid)) }
-    }
-    if !p.eat(mut ffi, '{') { return tid }
-    ffi.types[tid.to_u64()].fields.clear()
-    loop {
-        if p.eat(mut ffi, '}') { break }
-        if p.peek(mut ffi) == 0 { p.err = "unexpected EOF in struct/union"; break }
-        if p.eat(mut ffi, ';') { continue }
-        let (btid, _, fconst, _) = p.parse_specifiers(mut ffi)
-        // Anonymous nested struct/union member
-        if p.eat(mut ffi, ';') {
-            ffi.types[tid.to_u64()].fields.push(CField { name: "", tid: btid })
-            continue
+/// Gives the name of a declaration its meaning. Names that have one already keep it.
+fn CParser.declare(mut p: CParser, mut f: FfiState, d: Decl, of: u32, storage: u32) -> () fails { BadC } {
+    if storage & D_TYPEDEF != 0 { f.named_type(T_TYPEDEF << 28 | of, 0, d.name); return }
+    let id = of
+    if f.get(of).sort() != T_FUNC {
+        if storage & D_STATIC != 0 {
+            id = p.constant(mut f, of)?
+            f.add_name(id, d.name)
+            return
         }
-        loop {
-            let (ftid, fname) = p.parse_declarator(mut ffi, btid, fconst)
-            let bsz: u8 = 0
-            if p.eat(mut ffi, ':') { bsz = p.parse_const_expr(mut ffi).to_u8() }
-            if p.skip_attr(mut ffi) { packed = true }
-            ffi.types[tid.to_u64()].fields.push(CField { name: fname, tid: ftid, bit_size: bsz })
-            if !p.eat(mut ffi, ',') { break }
-        }
-        let _ = p.eat(mut ffi, ';')
+        id = f.new_type(T_EXTERN << 28 | of, 0)
     }
-    if p.skip_attr(mut ffi) { packed = true }
-    ffi.layout_record(tid, packed)
-    tid
+    if !d.redirected.is_empty() {
+        let a = f.new_type(T_ATTRIB << 28 | A_REDIR << 16, 0)
+        f.types[a.to_u64()].name = f.name_id(d.redirected)
+        f.types[a.to_u64()].sib = f.get(id).sib
+        f.types[id.to_u64()].sib = a
+    }
+    f.add_name(id, d.name)
 }
 
-fn CParser.parse_enum(mut p: CParser, mut ffi: FfiState) -> u32 {
-    let tag = p.read_ident(mut ffi)
-    let key = if tag.is_empty() { "" } else { "enum $tag" }
-    let tid: u32 = 0xFFFFFFFF
-    if !key.is_empty() {
-        if ffi.find_tag(key) is .Some(existing) { tid = existing }
+fn CParser.everything(mut p: CParser, mut f: FfiState) -> u32 fails { BadC } {
+    let _ = p.get()
+    p.next(f)?
+    let id: u32 = 0
+    if p.mode & M_MANY != 0 { p.declarations(mut f)? } else {
+        let d = Decl {}
+        let _ = p.words(mut f, mut d, 0)?
+        p.declarator(mut f, mut d)?
+        id = p.make(mut f, d)?
+        if p.token != K_END { p.wants(K_END)? }
     }
-    if tid == 0xFFFFFFFF {
-        tid = ffi.types.len().to_u32()
-        ffi.types.push(CType { kind: .Enum, size: 4, align: 4, elem: CT_I32, name: tag.clone() })
-        if !key.is_empty() { ffi.tags.push((key, tid)) }
-    }
-    if !p.eat(mut ffi, '{') { return tid }
-    let next_val: i64 = 0
-    let has_neg = false
-    loop {
-        if p.eat(mut ffi, '}') { break }
-        if p.peek(mut ffi) == 0 { break }
-        let name = p.read_ident(mut ffi)
-        if name.is_empty() { break }
-        if p.eat(mut ffi, '=') { next_val = p.parse_const_expr(mut ffi) }
-        if next_val < 0 { has_neg = true }
-        ffi.set_const(name, next_val)
-        next_val += 1
-        if !p.eat(mut ffi, ',') { let _ = p.eat(mut ffi, '}'); break }
-    }
-    ffi.types[tid.to_u64()].elem = if has_neg { CT_I32 } else { CT_U32 }
-    tid
+    if p.taken != p.params.len() { p.bad("wrong number of type parameters")? }
+    id
 }
 
-/// Declarator wrapper applied inside-out after suffixes are parsed.
-enum DeclStep {
-    Ptr(bool)
-    Arr(u64, bool)
-    Fn(Vec<CField>, bool)
-}
-
-fn CParser.parse_decl_steps(mut p: CParser, mut ffi: FfiState, mut steps: Vec<DeclStep>) -> str {
-    let ptrs: Vec<bool> = []
-    while p.eat(mut ffi, '*') {
-        let ptr_const = false
-        loop {
-            let id = p.peek_ident(mut ffi)
-            if id == "const" || id == "__const" { let _ = p.read_ident(mut ffi); ptr_const = true; continue }
-            if id == "volatile" || id == "restrict" || id == "__restrict" { let _ = p.read_ident(mut ffi); continue }
-            let _ = p.skip_attr(mut ffi)
-            break
-        }
-        ptrs.push(ptr_const)
-    }
-    let inner_steps: Vec<DeclStep> = []
-    let name: str = ""
-    if p.peek(mut ffi) == '(' {
-        let saved = p.at
-        p.at += 1
-        let inner_ch = p.peek(mut ffi)
-        // Check if parenthesized declarator `(*...)` or `(name)` vs function parameter list `(void)`/`(int a)`.
-        let is_paren_decl = inner_ch == '*' || inner_ch == '(' || inner_ch == '['
-        if is_paren_decl {
-            name = p.parse_decl_steps(mut ffi, mut inner_steps)
-            let _ = p.eat(mut ffi, ')')
-        } else {
-            p.at = saved
-        }
-    } else {
-        name = p.read_ident(mut ffi)
-    }
-    // Suffixes: `[N]`, `[?]`, `[]`, or `(params...)`
-    let suffixes: Vec<DeclStep> = []
-    loop {
-        if p.eat(mut ffi, '[') {
-            if p.eat(mut ffi, '?') {
-                let _ = p.eat(mut ffi, ']')
-                suffixes.push(.Arr(0, true))
-            } else if p.eat(mut ffi, ']') {
-                suffixes.push(.Arr(0, true))
-            } else {
-                let n = p.parse_const_expr(mut ffi)
-                let _ = p.eat(mut ffi, ']')
-                suffixes.push(.Arr(if n > 0 { n.to_u64() } else { 0 }, false))
-            }
-            continue
-        }
-        if p.eat(mut ffi, '(') {
-            let params: Vec<CField> = []
-            let vararg = false
-            if !p.eat(mut ffi, ')') {
-                loop {
-                    if p.peek(mut ffi) == '.' {
-                        while p.peek(mut ffi) == '.' { p.at += 1 }
-                        vararg = true
-                        let _ = p.eat(mut ffi, ')')
-                        break
-                    }
-                    let (pt, _, pc, _) = p.parse_specifiers(mut ffi)
-                    let (pfull, pname) = p.parse_declarator(mut ffi, pt, pc)
-                    if !(pfull == CT_VOID && pname.is_empty() && params.is_empty() && p.peek(mut ffi) == ')') {
-                        params.push(CField { name: pname, tid: pfull })
-                    }
-                    if p.eat(mut ffi, ',') { continue }
-                    let _ = p.eat(mut ffi, ')')
-                    break
-                }
-            }
-            suffixes.push(.Fn(move params, vararg))
-            continue
-        }
-        break
-    }
-    // Order: inner steps come first (closest to identifier), then suffixes left-to-right, then ptrs right-to-left.
-    for st in inner_steps {
-        match st {
-            .Ptr(c) => steps.push(.Ptr(c))
-            .Arr(n, v) => steps.push(.Arr(n, v))
-            .Fn(ps, va) => steps.push(.Fn(ps.clone(), va))
-        }
-    }
-    for st in suffixes {
-        match st {
-            .Ptr(c) => steps.push(.Ptr(c))
-            .Arr(n, v) => steps.push(.Arr(n, v))
-            .Fn(ps, va) => steps.push(.Fn(ps.clone(), va))
-        }
-    }
-    let pi = ptrs.len()
-    while pi > 0 {
-        pi -= 1
-        steps.push(.Ptr(ptrs[pi]))
-    }
-    name
-}
-
-/// Parses a C declarator (`*name[10]`, `int (*(*[1][2])[3][4])[5][6]`, etc.) given `base_tid`.
-fn CParser.parse_declarator(mut p: CParser, mut ffi: FfiState, base_tid: u32, _base_const: bool) -> (u32, str) {
-    let steps: Vec<DeclStep> = []
-    let name = p.parse_decl_steps(mut ffi, mut steps)
-    let tid = base_tid
-    let i = steps.len()
-    while i > 0 {
-        i -= 1
-        match steps[i] {
-            .Ptr(is_c) => { tid = ffi.ptr_of(tid, is_c) }
-            .Arr(nelem, is_vla) => { tid = ffi.array_of(tid, nelem, is_vla) }
-            .Fn(params, vararg) => {
-                let fid = ffi.types.len().to_u32()
-                ffi.types.push(CType { kind: .Func, size: 8, align: 8, elem: tid, fields: params.clone(), vararg })
-                tid = fid
-            }
-        }
-    }
-    (tid, name)
-}
-
-/// Parses a single C type name (used by `ffi.typeof`, `ffi.new`, `ffi.cast`, `ffi.sizeof`).
-fn CParser.parse_type_name(mut p: CParser, mut ffi: FfiState) -> u32 {
-    let (btid, _, is_c, _) = p.parse_specifiers(mut ffi)
-    let (tid, _) = p.parse_declarator(mut ffi, btid, is_c)
-    tid
-}
-
-/// Parses a sequence of C declarations (`ffi.cdef`).
-fn CParser.parse_cdef(mut p: CParser, mut ffi: FfiState) {
-    loop {
-        if p.peek(mut ffi) == 0 { break }
-        if p.eat(mut ffi, ';') { continue }
-        let (btid, is_typedef, is_const, is_static) = p.parse_specifiers(mut ffi)
-        if p.eat(mut ffi, ';') { continue }
-        loop {
-            let (tid, name) = p.parse_declarator(mut ffi, btid, is_const)
-            let asm_name = p.read_asm_redir(mut ffi)
-            let _ = p.skip_attr(mut ffi)
-            if asm_name is .None { asm_name = p.read_asm_redir(mut ffi) }
-            if p.eat(mut ffi, '=') {
-                let val = p.parse_const_expr(mut ffi)
-                if !name.is_empty() && (is_static || is_const) { ffi.set_const(name.clone(), val) }
-            }
-            if !name.is_empty() {
-                if asm_name is .Some(target) { ffi.set_redir(name.clone(), target) }
-                if is_typedef { ffi.set_typedef(name, tid) }
-                else { ffi.set_decl(name, tid) }
-            }
-            if !p.eat(mut ffi, ',') { break }
-        }
-        let _ = p.eat(mut ffi, ';')
-    }
+/// Reads a type, or declarations if `many`. After an error all types are as before.
+fn FfiState.parse(mut f: FfiState, mut p: CParser) -> u32 fails { BadC } {
+    let (count, hash) = (f.types.len(), f.hash.clone())
+    let id = p.everything(mut f) catch { BadC { .. } => { f.types.truncate(count); f.hash = move hash; fail BadC {} } }
+    id
 }

@@ -135,6 +135,11 @@ Files that hold the same but are made in another way: formats have a layout of t
 | `fontloader`: DecoType Nastaleeq Urdu of macOS | Has 1.4 thousand million pairs of kerns; both programs write them out until the memory is full. |
 | `mplib`: `figure:postscript()` after `finish` | Uses freed memory; ours gives nil. |
 | `ffi`: a fifth float argument of a callback, stack arguments that need a certain alignment, small integers after `...` | Loses or misplaces them; ours arrive as the machine wants. |
+| Virtual fonts: the steps `{"special",""}`, `{"pdf",""}`, and `{"font",0}` before a `char` | Goes beyond its buffer. |
+| Font tables: numbers for `type`, `format` and `identity` that mean nothing, `getcopy` of a character with `scale`, `extend=0`, `used=true`, two fonts of one name of which one has `cidinfo` | Reads memory that is not its own, or crashes. |
+| Scripts: errors, scanners and `tex.run` after `tex.initialize`; libraries used before it or without `kpse.set_program_name`; no `tex.finish` | Crashes; leaves part of the PDF file, where ours leaves an empty one. |
+| `tex.runtoks`: an error inside a coroutine | Ends the whole chunk; ours can be caught by a `pcall` there. LuajitTeX stops nested `runtoks` at 200. |
+| `lang.hyphenation()`, "local luacall N", `status.pdf_gone`, `status.pdf_ptr` | Random order and numbers; 0 in ours. |
 | `kpse.lookup` with `path` and `-output-directory`, when the file is not in that directory; `subdir` | Crashes; compares with freed memory. |
 | `ffi`: null pointers, "dasm_link error", failed assertions | Ends the program; ours works or gives an ordinary error. |
 
@@ -163,6 +168,19 @@ original nor ours can make a format of LaTeX 2026, whose Lua files are written f
 | One C function under two names, as `mplib.get_number` and `get_numeric` | Two functions that are not equal; to ours they are one. |
 | `md5.sumhexa`, `lfs.isfile`, `lfs.isdir`, `lfs.readlink` with a wrong argument | The message names a line of `luatex-core.lua`; ours have these functions built in. |
 | `mplib` with `math_mode="double"` | The native build rounds the last digit in another way than the release's LuaTeX, with which ours agrees. |
+| `ffi`: structures with arrays of floats, passed or given back by value; small structures among arguments on the stack; small arguments of a callback on the stack | Puts or looks for them in the wrong places, and often crashes. Ours follow the rules of C on Apple silicon. |
+| `ffi`: a `float` or `double` from C that is not a number and has unusual bits | Takes it for a value of another type; ours is `nan`. |
+
+LuaJIT's library `ffi` works: any C function, libraries, callbacks, and structures by value. It has these limits, also in `texluajit` and `mfluajit`:
+
+- At most 48 callbacks with whole results and 16 with floats exist at a time, where LuaJIT has room for about 500. Those made by `ffi.cast` or
+  stored somewhere stay until `free`; those made for an argument are used again, oldest first. Beyond that the error is "too many callbacks".
+- An error in a callback goes on when C comes back; until then C gets 0. LuaJIT leaves C at once. A callback that C calls outside any call from
+  `ffi`, as from `atexit`, gives 0 and does nothing.
+- C functions that give a structure of more than 4096 bytes: "NYI: cannot call this C function (yet)".
+- Negative whole numbers become unsigned as in C. LuaJIT does this only for numbers that it keeps as integers, and gives 0 for equal ones that it
+  has computed as floats: `ffi.new("uint64_t", x)` with `x` from `-0.5-0.5`.
+- `suboptarg` is in use as in LuaTeX's library.
 
 - The order of names in `pairs` is random in LuaJIT, from run to run; so `--jithash` can only be seen in `status.luatex_hashtype`.
 - `--jiton` and `jit.on` only change what `jit.status` says: there is no compiler to machine code. Documents still take half to two thirds of the time.
@@ -179,11 +197,10 @@ original nor ours can make a format of LaTeX 2026, whose Lua files are written f
   search paths and settings are looked up only when they are needed. `kpsewhich -debug=8` shows the paths used and not all of them. The size of the hash tables is our own.
 - `texlua`, `texluajit`: libraries written in C can be found and opened (`package.loadlib`, `package.cpath`), but their functions raise an error when called,
   because our machine does not offer Lua's C interface.
-- `texlua`: `collectgarbage("step")` does nothing until a whole collection is due, and count and line hooks may run a few times more or less.
+- `texlua`: `collectgarbage("step")` does nothing until a whole collection is due, and hooks for calls and returns see only the functions written in Lua.
 - `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
   to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 1.3 to 38 times as long, and 1.5 times as long as in its interpreter.
-  `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
-  has no prompt.
+  In `string.buffer`, `reserve`, `commit` and `ref` give no pointers into the buffer, and `-i` has no prompt.
 - `luatex`: Type 1 fonts with wide characters may not be multiple-master, CID-keyed or Type 3 fonts, and `/Metrics` in them is ignored; the release's tree has none of these.
 - `luatex`, `luahbtex`: `fontloader` reads no Type 3 fonts, and names in East Asian byte encodings are empty.
 - `luatex`, `luahbtex`: fonts cut down by `luaharfbuzzsubset` have the same characters but other bytes. Without `keep_everything` they lose `GSUB`, `GPOS`, `GDEF`

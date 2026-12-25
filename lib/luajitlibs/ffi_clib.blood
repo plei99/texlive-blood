@@ -1,328 +1,112 @@
-/// Fixed libc function table for `ffi.C` (Blood cannot call arbitrary runtime C signatures).
+/// Libraries of C: `ffi.C`, which has all that the program has already, and what `ffi.load` finds.
 namespace luajitlibs
 
-const CLIB_NAMES: [str; 42] = [
-    "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat",
-    "memcmp", "memcpy", "memmove", "memset", "memchr", "strchr", "strrchr", "strstr",
-    "atoi", "atol", "strtol", "strtod",
-    "malloc", "calloc", "realloc", "free",
-    "abs", "labs", "sin", "cos", "tan", "asin", "acos", "atan2", "sqrt", "pow", "floor", "ceil", "fmod", "exp", "log", "log2", "log10", "ldexp",
-    "getpid", "time"
-]
+/// The library that stands for all that are loaded.
+const EVERYWHERE: u64 = 0xFFFFFFFFFFFFFFFE
 
-fn ffi_clib_index(mut l: lua.State, mut jl: JitLibs, c: lua.Call) -> u64 fails { lua.Raise } {
-    let key = l.check_text(c, 2)?
-    let name = std.text.from_utf8_lossy(l.text(key).to_vec())
-    // Check enum / static const integer constants first
-    if jl.ffi.find_const(name) is .Some(v) { return l.give(c, .Float(v.to_f64())) }
-    let sym = jl.ffi.find_redir(name) ?? name.clone()
-    if sym == "errno" { return l.give(c, .Float(jl.ffi.last_errno.to_f64())) }
-    for i in 0u64..42 {
-        if CLIB_NAMES[i] == sym {
-            if jl.ffi.find_decl(name) is .Some(dtid) && jl.ffi.types[dtid.to_u64()].kind == .Func {
-                for di in 0..jl.ffi.clib_decls.len() {
-                    if jl.ffi.clib_decls[di].0 == i.to_u32() && jl.ffi.clib_decls[di].1 == dtid {
-                        return l.give(c, .Native(N_FFI_CFUNC_DECL + di.to_u32()))
-                    }
-                }
-                if jl.ffi.clib_decls.len() < 150 {
-                    let di = jl.ffi.clib_decls.len().to_u32()
-                    jl.ffi.clib_decls.push((i.to_u32(), dtid))
-                    return l.give(c, .Native(N_FFI_CFUNC_DECL + di))
-                }
-            }
-            return l.give(c, .Native(N_FFI_CFUNC + i.to_u32()))
+/// What a library may have under a name.
+const SYMBOLS: u32 = 1 << T_CONSTVAL | 1 << T_FUNC | 1 << T_EXTERN
+
+fn FfiState.library_value(f: FfiState, mut l: lua.State, handle: u64) -> lua.Value {
+    let v = l.new_user(KIND_CLIB, handle, f.library_meta)
+    l.set_user_value(v, .Table(l.new_table(0, 0)))
+    v
+}
+
+/// Why something wasn't found.
+fn load_error() -> Vec<u8> needs { Libc } {
+    let at = Libc.dlerror()
+    if at == 0 { std.bytes.of_str("dlopen failed") } else { bytes_at(at, Libc.length(at)) }
+}
+
+/// The file that a script for the linker names in the place of a library.
+fn library_in_script(name: str) -> Option<Vec<u8>> needs { lua.C } {
+    let text = lua.file_bytes(std.bytes.of_str(name)) catch { std.os.Errno { .. } => return .None }
+    let script = std.bytes.starts_with(text, std.bytes.of_str("/* GNU ld script"))
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 10)
+        let line = text[at..end]
+        // without that beginning only the first line counts
+        if at > 0 && !script { break }
+        at = end + 1
+        if !(std.bytes.starts_with(line, std.bytes.of_str("GROUP")) || std.bytes.starts_with(line, std.bytes.of_str("INPUT"))) { continue }
+        let i = std.bytes.find_byte(line, 0, line.len, '(')
+        if i == line.len { continue }
+        i += 1
+        while i < line.len && line[i] == ' ' { i += 1 }
+        let from = i
+        while i < line.len && line[i] != ' ' && line[i] != ')' { i += 1 }
+        return .Some(line[from..i].to_vec())
+    }
+    .None
+}
+
+fn load_library(mut l: lua.State, name: str, global: bool) -> u64 needs { Libc, lua.C } fails { lua.Raise } {
+    let file = name.clone()
+    if !name.contains("/") {
+        if !name.contains(".") { file = "$file.dylib" }
+        if !file.starts_with("lib") { file = "lib$file" }
+    }
+    // only when they are needed, and for all or only for the one who asks
+    let how: i32 = if global { 9 } else { 5 }
+    let handle = Libc.library(ended(std.bytes.of_str(file)), how)
+    if handle != 0 { return handle }
+    let why = load_error()
+    if !why.is_empty() && why[0] == '/' {
+        let end = std.bytes.find_byte(why, 0, why.len(), ':')
+        if end < why.len() && library_in_script(str.from_utf8_lossy(why[0..end])) is .Some(other) {
+            handle = Libc.library(ended(other), how)
+            if handle != 0 { return handle }
+            why = load_error()
         }
     }
-    l.complain("missing declaration for symbol '$name'")?
+    l.complain(why)?
     0
 }
 
-fn ffi_clib_call_decl(mut l: lua.State, mut jl: JitLibs, di: u32, c: lua.Call) -> u64 needs { lua.C, Libc } fails { lua.Raise } {
-    if di.to_u64() >= jl.ffi.clib_decls.len() { return 0 }
-    let (clib_idx, dtid) = jl.ffi.clib_decls[di.to_u64()]
-    let params = jl.ffi.types[dtid.to_u64()].fields.clone()
-    for pi in 0..params.len() {
-        let pkind = jl.ffi.types[params[pi].tid.to_u64()].kind
-        let arg = l.arg(c, pi + 1)
-        if pkind == .Ptr {
-            if arg is .Float(_) | .Int(_) | .True | .False {
-                l.complain("bad argument #${pi + 1} (cannot convert '${l.type_name_of(arg)}' to '${jl.ffi.type_desc(params[pi].tid)}')")?
-            }
-        }
+/// What a library has under the name that is the second argument: a constant, or an object with the address of a function or a variable.
+fn FfiState.symbol(mut f: FfiState, mut l: lua.State, c: lua.Call) -> lua.Value needs { Libc } fails { lua.Raise } {
+    let library = l.arg(c, 1)
+    let handle = l.user_data(library, KIND_CLIB) ?? { l.want_type(c, 1, "userdata")?; 0 }
+    let key = l.arg(c, 2)
+    if !(key is .Str(_)) { l.want_type(c, 2, "string")? }
+    let .Table(known) = l.user_value(library) else { return .Nil }
+    let v = l.raw_get(known, key)
+    if !(v is .Nil) { return v }
+    let name = str.from_utf8_lossy(l.text(key))
+    let id = f.find_name(name, SYMBOLS)
+    if id == 0 { l.complain("missing declaration for symbol '$name'")? }
+    let t = f.get(id)
+    if t.sort() == T_CONSTVAL { v = f.constant_value(t) } else {
+        if t.sib != 0 && f.get(t.sib).is_attrib(A_REDIR) { name = f.names[f.get(t.sib).name.to_u64()].clone() }
+        let at = Libc.symbol(handle, ended(std.bytes.of_str(name)))
+        if at == 0 { l.complain(load_error())? }
+        v = f.make_word(mut l, id, at)
     }
-    ffi_clib_call(mut l, mut jl, clib_idx, c)?
+    l.raw_set(known, key, v)
+    v
 }
 
-fn ffi_clib_newindex(mut l: lua.State, mut jl: JitLibs, c: lua.Call) -> u64 fails { lua.Raise } {
-    let key = l.check_text(c, 2)?
-    let name = std.text.from_utf8_lossy(l.text(key).to_vec())
-    let sym = jl.ffi.find_redir(name) ?? name.clone()
-    if sym == "errno" {
-        jl.ffi.last_errno = l.check_int(c, 3)?.to_i32()
-        return 0
+/// The type and the address of a variable, if that is what an object of a library is.
+fn FfiState.variable(f: FfiState, l: lua.State, v: lua.Value) -> Option<(u32, u64)> needs { Libc } {
+    if !l.is_cdata(v) { return .None }
+    let t = f.get(type_in(l, v))
+    if t.sort() == T_EXTERN { .Some((t.child(), load(place_of(l, v), 8))) } else { .None }
+}
+
+fn FfiState.library_get(mut f: FfiState, mut l: lua.State, c: lua.Call) -> u64 needs { Libc } fails { lua.Raise } {
+    let v = f.symbol(mut l, c)?
+    if f.variable(l, v) is .Some((id, at)) { v = f.value_at(mut l, id, at) }
+    l.give(c, v)
+}
+
+fn JitLibs.library_set(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> u64 needs { Own } fails { lua.Raise } {
+    let v = jl.ffi.symbol(mut l, c)?
+    if c.count > 2 && jl.ffi.variable(l, v) is .Some((id, at)) {
+        let (to, q) = jl.ffi.stripped(id)
+        if q & F_CONST == 0 { jl.put(mut l, to, at, l.arg(c, 3), 0)?; return 0 }
     }
-    l.complain("cannot write to C symbol '$name'")?
+    l.complain("attempt to write to constant location")?
     0
-}
-
-/// Reads a NUL-terminated byte slice from a Lua string or managed cdata pointer.
-fn read_cstr(l: lua.State, ffi: FfiState, v: lua.Value) -> Vec<u8> {
-    if v is .Str(_) {
-        let b = l.text(v)
-        return b[0..std.bytes.find_byte(b, 0, b.len, 0)].to_vec()
-    }
-    if ffi.obj_of(l, v) is .Some(obj) && obj.buf != NO_BUF {
-        let bytes = ffi.bufs[obj.buf.to_u64()].bytes
-        if obj.offset < bytes.len() {
-            let slice = bytes[obj.offset..bytes.len()]
-            return slice[0..std.bytes.find_byte(slice, 0, slice.len, 0)].to_vec()
-        }
-    }
-    []
-}
-
-fn read_n_bytes(l: lua.State, ffi: FfiState, v: lua.Value, n: u64) -> Vec<u8> {
-    if v is .Str(_) {
-        let b = l.text(v)
-        let lim = std.num.min(n, b.len)
-        return b[0..lim].to_vec()
-    }
-    let out: Vec<u8> = Vec.with_capacity<u8>(n)
-    if ffi.obj_of(l, v) is .Some(obj) && obj.buf != NO_BUF {
-        for i in 0..n { out.push(ffi.read_u8(obj.buf, obj.offset + i)) }
-    }
-    move out
-}
-
-@overflow(wrap)
-fn ffi_clib_call(mut l: lua.State, mut jl: JitLibs, idx: u32, c: lua.Call) -> u64 needs { lua.C, Libc } fails { lua.Raise } {
-    match idx {
-        0 => {
-            // strlen
-            let s = read_cstr(l, jl.ffi, l.arg(c, 1))
-            l.give(c, l.new_u64(s.len()))
-        }
-        1 => {
-            // strcmp
-            let a = read_cstr(l, jl.ffi, l.arg(c, 1))
-            let b = read_cstr(l, jl.ffi, l.arg(c, 2))
-            let r: i64 = match std.bytes.cmp(a, b) { .Less => -1, .Greater => 1, .Equal => 0 }
-            l.give(c, .Float(r.to_f64()))
-        }
-        2 => {
-            // strncmp
-            let n = lua_to_u64(l, jl.ffi, l.arg(c, 3))
-            let a = read_cstr(l, jl.ffi, l.arg(c, 1))
-            let b = read_cstr(l, jl.ffi, l.arg(c, 2))
-            let al = std.num.min(a.len(), n)
-            let bl = std.num.min(b.len(), n)
-            let r: i64 = match std.bytes.cmp(a[0..al], b[0..bl]) { .Less => -1, .Greater => 1, .Equal => 0 }
-            l.give(c, .Float(r.to_f64()))
-        }
-        3 => {
-            // strcpy
-            let dst = jl.ffi.obj_of(l, l.arg(c, 1)) ?? return l.give(c, l.arg(c, 1))
-            let src = read_cstr(l, jl.ffi, l.arg(c, 2))
-            for i in 0..src.len() { jl.ffi.write_u8(dst.buf, dst.offset + i, src[i]) }
-            jl.ffi.write_u8(dst.buf, dst.offset + src.len(), 0)
-            l.give(c, l.arg(c, 1))
-        }
-        4 => {
-            // strncpy
-            let dst = jl.ffi.obj_of(l, l.arg(c, 1)) ?? return l.give(c, l.arg(c, 1))
-            let src = read_cstr(l, jl.ffi, l.arg(c, 2))
-            let n = lua_to_u64(l, jl.ffi, l.arg(c, 3))
-            for i in 0..n { jl.ffi.write_u8(dst.buf, dst.offset + i, if i < src.len() { src[i] } else { 0 }) }
-            l.give(c, l.arg(c, 1))
-        }
-        5 => {
-            // strcat
-            let dst = jl.ffi.obj_of(l, l.arg(c, 1)) ?? return l.give(c, l.arg(c, 1))
-            let cur = read_cstr(l, jl.ffi, l.arg(c, 1))
-            let src = read_cstr(l, jl.ffi, l.arg(c, 2))
-            for i in 0..src.len() { jl.ffi.write_u8(dst.buf, dst.offset + cur.len() + i, src[i]) }
-            jl.ffi.write_u8(dst.buf, dst.offset + cur.len() + src.len(), 0)
-            l.give(c, l.arg(c, 1))
-        }
-        6 => {
-            // memcmp
-            let n = lua_to_u64(l, jl.ffi, l.arg(c, 3))
-            let a = read_n_bytes(l, jl.ffi, l.arg(c, 1), n)
-            let b = read_n_bytes(l, jl.ffi, l.arg(c, 2), n)
-            let r: i64 = match std.bytes.cmp(a, b) { .Less => -1, .Greater => 1, .Equal => 0 }
-            l.give(c, .Float(r.to_f64()))
-        }
-        7 | 8 => {
-            // memcpy / memmove
-            let dst = jl.ffi.obj_of(l, l.arg(c, 1)) ?? return l.give(c, l.arg(c, 1))
-            let n = lua_to_u64(l, jl.ffi, l.arg(c, 3))
-            let src = read_n_bytes(l, jl.ffi, l.arg(c, 2), n)
-            for i in 0..src.len() { jl.ffi.write_u8(dst.buf, dst.offset + i, src[i]) }
-            l.give(c, l.arg(c, 1))
-        }
-        9 => {
-            // memset
-            let dst = jl.ffi.obj_of(l, l.arg(c, 1)) ?? return l.give(c, l.arg(c, 1))
-            let ch = (lua_to_u64(l, jl.ffi, l.arg(c, 2)) & 255).to_u8()
-            let n = lua_to_u64(l, jl.ffi, l.arg(c, 3))
-            for i in 0..n { jl.ffi.write_u8(dst.buf, dst.offset + i, ch) }
-            l.give(c, l.arg(c, 1))
-        }
-        10 | 11 | 12 => {
-            // memchr / strchr / strrchr
-            let ch = (lua_to_u64(l, jl.ffi, l.arg(c, 2)) & 255).to_u8()
-            let src_v = l.arg(c, 1)
-            let obj = if jl.ffi.obj_of(l, src_v) is .Some(o) { o } else {
-                let s = read_cstr(l, jl.ffi, src_v)
-                let nb = jl.ffi.alloc_buf(s.len() + 1)
-                for i in 0..s.len() { jl.ffi.bufs[nb.to_u64()].bytes[i] = s[i] }
-                CDataObj { tid: CT_CHAR_PTR, buf: nb, offset: 0, byte_size: 8 }
-            }
-            if obj.buf == NO_BUF { return l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: CT_CHAR_PTR, buf: NO_BUF, offset: 0, byte_size: 8 })) }
-            let bytes = jl.ffi.bufs[obj.buf.to_u64()].bytes
-            let lim = if idx == 10 { std.num.min(obj.offset + lua_to_u64(l, jl.ffi, l.arg(c, 3)), bytes.len()) }
-                else {
-                    let z = std.bytes.find_byte(bytes, obj.offset, bytes.len(), 0)
-                    std.num.min(z + 1, bytes.len())
-                }
-            let found: Option<u64> = .None
-            if idx == 12 {
-                let i = lim
-                while i > obj.offset {
-                    i -= 1
-                    if bytes[i] == ch { found = .Some(i); break }
-                }
-            } else {
-                for i in obj.offset..lim { if bytes[i] == ch { found = .Some(i); break } }
-            }
-            let ptid = if idx == 10 { CT_VOID_PTR } else { CT_CHAR_PTR }
-            match found {
-                .Some(at) => l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: ptid, buf: obj.buf, offset: at, byte_size: 8 }))
-                .None => l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: ptid, buf: NO_BUF, offset: 0, byte_size: 8 }))
-            }
-        }
-        13 => {
-            // strstr
-            let hay = read_cstr(l, jl.ffi, l.arg(c, 1))
-            let ned = read_cstr(l, jl.ffi, l.arg(c, 2))
-            let pos: Option<u64> = .None
-            if ned.is_empty() { pos = .Some(0) }
-            else if ned.len() <= hay.len() {
-                for i in 0..hay.len() - ned.len() + 1 {
-                    if std.bytes.eq(hay[i..i + ned.len()], ned) { pos = .Some(i); break }
-                }
-            }
-            match pos {
-                .Some(at) => {
-                    if jl.ffi.obj_of(l, l.arg(c, 1)) is .Some(o) {
-                        l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: CT_CHAR_PTR, buf: o.buf, offset: o.offset + at, byte_size: 8 }))
-                    } else {
-                        let nb = jl.ffi.alloc_buf(hay.len() - at + 1)
-                        for i in 0..hay.len() - at { jl.ffi.bufs[nb.to_u64()].bytes[i] = hay[at + i] }
-                        l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: CT_CHAR_PTR, buf: nb, offset: 0, byte_size: 8 }))
-                    }
-                }
-                .None => l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: CT_CHAR_PTR, buf: NO_BUF, offset: 0, byte_size: 8 }))
-            }
-        }
-        14 | 15 => {
-            // atoi / atol
-            let s = read_cstr(l, jl.ffi, l.arg(c, 1))
-            let i: u64 = 0
-            while i < s.len() && is_c_space(s[i]) { i += 1 }
-            let neg = i < s.len() && s[i] == '-'
-            if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
-            let n: i64 = 0
-            while i < s.len() && is_c_digit(s[i]) { n = n * 10 + (s[i] - '0').to_i64(); i += 1 }
-            let res = if neg { 0 - n } else { n }
-            if idx == 15 { l.give(c, l.new_i64(res)) } else { l.give(c, .Float(res.to_i32().to_f64())) }
-        }
-        16 => {
-            // strtol(s, endptr, base)
-            let s = read_cstr(l, jl.ffi, l.arg(c, 1))
-            let base = lua_to_u64(l, jl.ffi, l.arg(c, 3)).to_i64()
-            let i: u64 = 0
-            while i < s.len() && is_c_space(s[i]) { i += 1 }
-            let neg = i < s.len() && s[i] == '-'
-            if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
-            let b: u64 = if base == 0 {
-                if i + 1 < s.len() && s[i] == '0' && (s[i + 1] | 32) == 'x' { i += 2; 16 }
-                else if i < s.len() && s[i] == '0' { 8 }
-                else { 10 }
-            } else {
-                if base == 16 && i + 1 < s.len() && s[i] == '0' && (s[i + 1] | 32) == 'x' { i += 2 }
-                base.to_u64()
-            }
-            let n: u64 = 0
-            while i < s.len() {
-                let ch = s[i]
-                let d: u64 = if ch >= '0' && ch <= '9' { (ch - '0').to_u64() }
-                    else if (ch | 32) >= 'a' && (ch | 32) <= 'z' { ((ch | 32) - 'a').to_u64() + 10 }
-                    else { 99 }
-                if d >= b { break }
-                n = n * b + d
-                i += 1
-            }
-            let res = if neg { 0 - n.to_i64() } else { n.to_i64() }
-            l.give(c, l.new_i64(res))
-        }
-        17 => {
-            // strtod
-            let s = read_cstr(l, jl.ffi, l.arg(c, 1))
-            let f = std.num.parse_f64_bytes(s) ?? 0.0
-            l.give(c, .Float(f))
-        }
-        18 => {
-            // malloc (managed buffer in FfiState.bufs)
-            let sz = lua_to_u64(l, jl.ffi, l.arg(c, 1))
-            let b = jl.ffi.alloc_buf(sz)
-            l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: CT_VOID_PTR, buf: b, offset: 0, byte_size: 8 }))
-        }
-        19 => {
-            // calloc
-            let count = lua_to_u64(l, jl.ffi, l.arg(c, 1))
-            let sz = lua_to_u64(l, jl.ffi, l.arg(c, 2))
-            let b = jl.ffi.alloc_buf(count * sz)
-            l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: CT_VOID_PTR, buf: b, offset: 0, byte_size: 8 }))
-        }
-        20 => {
-            // realloc
-            let sz = lua_to_u64(l, jl.ffi, l.arg(c, 2))
-            let nb = jl.ffi.alloc_buf(sz)
-            if jl.ffi.obj_of(l, l.arg(c, 1)) is .Some(old) && old.buf != NO_BUF {
-                let lim = std.num.min(sz, jl.ffi.bufs[old.buf.to_u64()].bytes.len())
-                for i in 0..lim { jl.ffi.bufs[nb.to_u64()].bytes[i] = jl.ffi.bufs[old.buf.to_u64()].bytes[i] }
-            }
-            l.give(c, jl.ffi.make_cdata(mut l, CDataObj { tid: CT_VOID_PTR, buf: nb, offset: 0, byte_size: 8 }))
-        }
-        21 => {
-            // free
-            if jl.ffi.obj_of(l, l.arg(c, 1)) is .Some(old) && old.buf != NO_BUF {
-                jl.ffi.bufs[old.buf.to_u64()].bytes.clear()
-            }
-            0
-        }
-        22 => { let x = lua_to_u64(l, jl.ffi, l.arg(c, 1)).to_i32(); l.give(c, .Float((if x < 0 { 0 - x } else { x }).to_f64())) }
-        23 => { let x = lua_to_u64(l, jl.ffi, l.arg(c, 1)).to_i64(); l.give(c, l.new_i64(if x < 0 { 0 - x } else { x })) }
-        24 => l.give(c, .Float(lua.C.sin(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        25 => l.give(c, .Float(lua.C.cos(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        26 => l.give(c, .Float(lua.C.tan(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        27 => l.give(c, .Float(lua.C.asin(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        28 => l.give(c, .Float(lua.C.acos(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        29 => l.give(c, .Float(lua.C.atan2(lua_to_f64(l, jl.ffi, l.arg(c, 1)), lua_to_f64(l, jl.ffi, l.arg(c, 2)))))
-        30 => l.give(c, .Float(lua_to_f64(l, jl.ffi, l.arg(c, 1)).sqrt()))
-        31 => l.give(c, .Float(lua.C.pow(lua_to_f64(l, jl.ffi, l.arg(c, 1)), lua_to_f64(l, jl.ffi, l.arg(c, 2)))))
-        32 => l.give(c, .Float(lua.C.floor(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        33 => l.give(c, .Float(lua.C.ceil(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        34 => l.give(c, .Float(lua.C.fmod(lua_to_f64(l, jl.ffi, l.arg(c, 1)), lua_to_f64(l, jl.ffi, l.arg(c, 2)))))
-        35 => l.give(c, .Float(lua.C.exp(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        36 => l.give(c, .Float(lua.C.log(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        37 => l.give(c, .Float(lua.C.log2(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        38 => l.give(c, .Float(lua.C.log10(lua_to_f64(l, jl.ffi, l.arg(c, 1)))))
-        39 => l.give(c, .Float(lua.C.ldexp(lua_to_f64(l, jl.ffi, l.arg(c, 1)), lua_to_u64(l, jl.ffi, l.arg(c, 2)).to_i32())))
-        40 => l.give(c, .Float(Libc.getpid().to_f64()))
-        41 => l.give(c, l.new_i64(lua.C.time(0)))
-        _ => 0
-    }
 }

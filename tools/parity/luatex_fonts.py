@@ -58,6 +58,8 @@ def font(r, path, glyphs, tables, face, faces_in_all):
         f['tounicode'] = 1
     if r.random() < .3:
         f['slant'], f['extend'] = r.choice(((167, 1000), (0, 1200), (-100, 900)))
+    if r.random() < .3:
+        f.update(r.choice(({'squeeze': 800}, {'squeeze': 1300, 'extend': 700, 'slant': 300}, {'mode': 1, 'width': 300}, {'mode': 2, 'width': 500, 'squeeze': 1100}, {'mode': 3}, {'stretch': 50, 'shrink': 50, 'step': 5}, {'extend': -900})))
     f['characters'] = {}
     for c in codes:
         x = f['characters'][c] = {'width': r.choice((0, r.randrange(size), 327680, -20000)), 'height': r.randrange(size), 'depth': r.randrange(-99999, size), 'index': r.randrange(top)}
@@ -69,7 +71,7 @@ def font(r, path, glyphs, tables, face, faces_in_all):
 def document(fonts, settings):
     lines = ['local list, last']
     for f, text in fonts:
-        lines.append('do local f = font.define(%s) for _, c in ipairs{%s} do local g = node.new("glyph") g.font = f g.char = c if last then last.next = g else list = g end last = g end end' % (lua(f), ','.join(map(str, text))))
+        lines.append('do local f = font.define(%s) for _, c in ipairs{%s} do local g = node.new("glyph") g.font = f g.char = c %s if last then last.next = g else list = g end last = g end end' % (lua(f), ','.join(map(str, text)), 'g.expansion_factor = c % 7 * 10000 - 30000' if f.get('step') else ''))
     lines.append('tex.box[0] = node.hpack(list)')
     return START + ''.join(r'\pdfvariable %s ' % s for s in settings) + '\n\\directlua{dofile("x.lua")}\\shipout\\box0 \\end\n', '\n'.join(lines)
 

@@ -1,0 +1,394 @@
+/// Calls of C functions by the rules of Apple silicon, and Lua functions that C calls.
+namespace luajitlibs
+
+/// A Lua function that C can call: the address C knows, the type, and when it was made. Those whose address the script
+/// has are `kept` until it frees them; of the others, which were made for an argument, the oldest makes room for a new one.
+@derive(Copy)
+struct Callback { at: u64 = 0, id: u32 = 0, kept: bool = false, age: u64 = 0 }
+
+/// A call that may lead back to Lua, which has to wait until nobody holds `JitLibs`.
+pub struct Waiting {
+    /// One: it is too big to be handed around.
+    job: Vec<ccall.Job>
+    result: Result
+    /// `FfiState.busy` before the call.
+    busy: u64
+    errno: i32
+}
+
+/// Where the result of a call goes.
+@derive(Copy)
+struct Result {
+    /// Its type, without attributes.
+    id: u32
+    /// For a structure or a complex number: the object made for it, where that is, its size, and how it comes.
+    given: lua.Value = .Nil
+    at: u64 = 0
+    size: u64 = 0
+    class: u32 = 0
+}
+
+/// More would be too many for the original.
+const MOST_STACKED: u64 = 248
+const NOT_YET: str = "NYI: cannot call this C function (yet)"
+
+// ---- Calls ----
+
+/// How a structure is passed: up to four floats of one size in a register each, which gives their size and, from bit 8 on,
+/// their number; 1 for up to 16 bytes in ordinary registers; 0 if only its address is passed.
+fn FfiState.class_of(f: FfiState, id: u32) -> u32 {
+    let t = f.get(id)
+    let one = t.info & F_UNION != 0
+    let (sizes, n) = (0u32, 0u32)
+    let i = t.sib
+    let other: u32 = if t.size <= 16 { 1 } else { 0 }
+    while i != 0 {
+        let field = f.get(i)
+        i = field.sib
+        let inner = field.sort() == T_FIELD || field.is_attrib(A_SUBTYPE)
+        if !inner { if field.sort() == T_BITFIELD { return other }; continue }
+        let part = f.raw(field.child())
+        let u = f.get(part)
+        if u.size == 0 { continue }
+        // LuaJIT itself doesn't look into arrays, and C then gets something else than what was passed
+        let many = 1u32
+        while u.sort() == T_ARRAY && !u.is_complex() && !u.is_vector() {
+            part = f.raw(u.child())
+            let item = f.get(part)
+            if item.size == 0 { return other }
+            many *= std.num.min(u.size / item.size, 5)
+            u = item
+        }
+        let (size, count) = if u.is_real() { (u.size, 1u32) } else if u.is_complex() { (u.size / 2, 2u32) } else if u.sort() == T_STRUCT {
+            let c = f.class_of(part)
+            if c <= 1 { return other }
+            (c & 255, c >> 8)
+        } else { return other }
+        count *= many
+        sizes = sizes | size
+        n = if one { std.num.max(n, count) } else { n + count }
+    }
+    if (sizes == 4 || sizes == 8) && n <= 4 { sizes | n << 8 } else { other }
+}
+
+/// The type of an argument that the function's type says nothing about.
+fn FfiState.open_type(mut f: FfiState, l: lua.State, v: lua.Value) -> u32 {
+    match v {
+        .Int(_) | .Float(_) => return CT_F64
+        .Str(_) => return CT_CCHAR_PTR
+        .True | .False => return CT_BOOL
+        _ => {}
+    }
+    let id = type_in(l, v)
+    if id == 0 { return CT_VOID_PTR }
+    let t = f.get(id)
+    if t.is_plain_array() { return f.pointer_to(t.child()) }
+    if t.sort() is T_STRUCT | T_FUNC { return f.pointer_to(id) }
+    if t.is_real() && t.size == 4 { CT_F64 } else { id }
+}
+
+/// Puts what is in memory on the stack, in pieces that keep its alignment.
+fn stack_up(mut job: ccall.Job, at: u64, size: u64, align: u64) needs { Libc } {
+    let piece = std.num.min(align, 8)
+    let i: u64 = 0
+    while i < size { let _ = job.add_stacked(load(at + i, piece), piece); i += piece }
+}
+
+/// Converts one argument to type `id` and puts it where it belongs; `named` if the function's type has it.
+fn JitLibs.pass(mut jl: JitLibs, mut l: lua.State, mut job: ccall.Job, id: u32, v: lua.Value, named: bool, how: u32) -> () needs { Own } fails { lua.Raise } {
+    let t = jl.ffi.get(id)
+    let size = t.size.to_u64()
+    let align = 1u64 << t.power().to_u64()
+    if !named { job.align(8) }
+    if t.sort() != T_STRUCT && !t.is_complex() {
+        if (t.sort() == T_NUM || t.is_vector()) && size > 8 { l.complain(NOT_YET)? }
+        let n = jl.scalar_of(mut l, id, v, how)?
+        if t.is_whole(false) && size < 4 { n = t.extend(n) }
+        let _ = if !named { job.add_stacked(n, if t.sort() == T_NUM { std.num.max(size, 4) } else { 8 }) }
+            else if t.is_real() || t.is_vector() { job.add_bits(n, size) }
+            else { job.add_whole(n, if t.sort() is T_NUM | T_ENUM { size } else { 8 }) }
+        return
+    }
+    let class = if t.is_complex() { t.size / 2 } else { jl.ffi.class_of(id) }
+    let (copy, at) = jl.ffi.make(mut l, id, size, t.info)
+    let _ = l.reserve(copy)
+    jl.put(mut l, id, at, v, how)?
+    if class == 0 { let _ = job.add_whole(at, 8); return }
+    let real = class > 1
+    let part = if real { (class & 255).to_u64() } else { 8 }
+    let count = (size + part - 1) / part
+    if named && job.fits(count, real) {
+        for i in 0..count {
+            let n = load(at + i * part, std.num.min(part, size - i * part))
+            let _ = if real { job.add_bits(n, part) } else { job.add_whole(n, 8) }
+        }
+    } else if real { stack_up(mut job, at, size, part) }
+    else {
+        // other structures fill words, which LuaJIT itself doesn't always do
+        job.align(std.num.max(align, 8))
+        for i in 0..count { let _ = job.add_stacked(load(at + i * 8, std.num.min(8, size - i * 8)), 8) }
+    }
+}
+
+/// Gets a call ready from the arguments after the first one, which is what is called.
+fn JitLibs.prepare(mut jl: JitLibs, mut l: lua.State, c: lua.Call, id: u32, mut job: ccall.Job) -> Result needs { Own } fails { lua.Raise } {
+    let t = jl.ffi.get(id)
+    let r = Result { id: jl.ffi.raw(t.child()) }
+    let u = jl.ffi.get(r.id)
+    if u.is_vector() && u.size != 8 { l.complain(NOT_YET)? }
+    if u.is_complex() || u.sort() == T_STRUCT {
+        r.size = u.size.to_u64()
+        r.class = if u.is_complex() { u.size / 2 } else { jl.ffi.class_of(r.id) }
+        let (given, at) = jl.ffi.make(mut l, t.child(), r.size, u.info)
+        let _ = l.reserve(given)
+        r.given = given
+        r.at = at
+        if r.class == 0 {
+            if r.size > ccall.LARGEST { l.complain(NOT_YET)? }
+            job.into = at
+            job.size = r.size
+        }
+        job.gives_floats = r.class > 1
+    } else { job.gives_floats = u.is_real() || u.is_vector() }
+    let i = t.sib
+    while i != 0 && jl.ffi.get(i).sort() == T_ATTRIB { i = jl.ffi.get(i).sib }
+    for n in 2..c.count + 1 {
+        let v = l.arg(c, n)
+        let named = i != 0
+        let d: u32 = 0
+        if named {
+            d = jl.ffi.get(i).child()
+            i = jl.ffi.get(i).sib
+        } else {
+            if t.info & F_VARARG == 0 { l.complain("wrong number of arguments for function call")? }
+            d = jl.ffi.open_type(l, v)
+        }
+        jl.pass(mut l, mut job, jl.ffi.raw(d), v, named, (n - 1).to_u32() * TO_ARGUMENT)?
+        if job.stacked() > MOST_STACKED { l.complain(NOT_YET)? }
+    }
+    if i != 0 { l.complain("wrong number of arguments for function call")? }
+    r
+}
+
+/// Calls the function of type `id` at an address. If there are Lua functions that it could call, the caller has to do it.
+fn JitLibs.call_c(mut jl: JitLibs, mut l: lua.State, c: lua.Call, id: u32, at: u64) -> CallAction needs { Own } fails { lua.Raise } {
+    let job = ccall.Job { at }
+    let busy = jl.ffi.busy
+    let r = jl.prepare(mut l, c, id, mut job) catch { lua.Raise { } => { jl.ffi.busy = busy; fail lua.Raise { } } }
+    if !jl.ffi.streaming {
+        // what C writes goes out at once, like what Lua writes
+        jl.ffi.streaming = true
+        let quiet = ccall.Job { at: common("setvbuf"), whole: [load(common("__stdoutp"), 8), 0, 2, 0, 0, 0, 0, 0] }
+        ccall.Reach.call(mut quiet)
+    }
+    l.flush_all()
+    if jl.ffi.slots != 0 { return .C(Waiting { job: [job], result: r, busy, errno: jl.ffi.errno }) }
+    store(Libc.errno(), 4, jl.ffi.errno.to_u32().to_u64())
+    ccall.Reach.call(mut job)
+    jl.ffi.errno = load(Libc.errno(), 4).to_u32().to_i32()
+    .Done(jl.ffi.give_result(mut l, c, r, r.bits_of(job)))
+}
+
+/// Takes what came back: puts a structure where it belongs, and gives the bits of anything else.
+fn Result.bits_of(r: Result, job: ccall.Job) -> u64 needs { Libc } {
+    if r.class > 1 {
+        let part = (r.class & 255).to_u64()
+        for i in 0..r.size / part { store(r.at + i * part, part, job.real[i].to_bits()) }
+    } else if r.class == 1 {
+        store(r.at, std.num.min(r.size, 8), job.whole[0])
+        if r.size > 8 { store(r.at + 8, r.size - 8, job.whole[1]) }
+    }
+    if job.gives_floats { job.real[0].to_bits() } else { job.whole[0] }
+}
+
+fn FfiState.give_result(mut f: FfiState, mut l: lua.State, c: lua.Call, r: Result, bits: u64) -> u64 needs { Libc } {
+    if f.get(r.id).sort() == T_VOID { return 0 }
+    l.give(c, if r.given is .Nil { f.value_of(mut l, r.id, bits) } else { r.given })
+}
+
+/// The Lua value of a scalar with these bits.
+fn FfiState.value_of(mut f: FfiState, mut l: lua.State, id: u32, bits: u64) -> lua.Value needs { Libc } {
+    let room: [u64; 1] = [bits]
+    f.value_at(mut l, id, Libc.address(room, 0, 0))
+}
+
+/// Makes the call that `call_c` left to the caller.
+fn finish_c(mut l: lua.State, c: lua.Call, w: Waiting, call: (mut lua.State, u32, lua.Call) -> u64) -> u64 needs { Own } fails { lua.Raise } {
+    let job = w.job[0]
+    let failed = false
+    store(Libc.errno(), 4, w.errno.to_u32().to_u64())
+    ccall.Reach.answered(mut job) { slot, mut r =>
+        // after an error there is nothing but 0 for C, until it comes back and the error goes on
+        if !failed { answer(mut l, slot, mut r, call) catch { lua.Raise { } => failed = true } }
+        if failed { r = ccall.Registers.none() }
+    }
+    let errno = load(Libc.errno(), 4)
+    let error = l.error
+    let at = place(mut l, .Native(N_C_ASKS + 1), [.Light(w.busy), .Light(errno), .Float(w.result.id.to_f64()), .Light(w.result.bits_of(job))])
+    l.invoke(at, 4, -1, call)?
+    if failed { l.error = error; fail lua.Raise { } }
+    if l.given == 0 { return 0 }
+    l.give(c, if w.result.given is .Nil { l.at(at) } else { w.result.given })
+}
+
+/// Puts a function and its arguments above everything that is in use.
+@inline(never)
+fn place(mut l: lua.State, f: lua.Value, args: [lua.Value]) -> u64 {
+    let at = l.height()
+    l.set_height(at + args.len)
+    l.set_height(at)
+    l.put(at, f)
+    for i in 0..args.len { l.put(at + 1 + i, args[i]) }
+    at
+}
+
+/// Runs a Lua function for C.
+fn answer(mut l: lua.State, slot: u32, mut r: ccall.Registers, call: (mut lua.State, u32, lua.Call) -> u64) -> () needs { Own } fails { lua.Raise } {
+    let here = l.reserve(.Nil)
+    let words = Vec.from_fn(25) { i =>
+        if i == 0 { lua.Value.Float(slot.to_f64()) } else { lua.Value.Light(if i < 9 { r.whole[i - 1] } else if i < 17 { r.real[i - 9].to_bits() } else { r.stack[i - 17] }) }
+    }
+    let at = place(mut l, .Native(N_C_ASKS), words)
+    l.invoke(at, words.len(), -1, call)?
+    l.put(here, l.at(at))
+    l.invoke(at, l.given - 1, 1, call)?
+    let given = l.at(at)
+    let _ = place(mut l, .Native(BACK_TO_C), [.Float(slot.to_f64()), given, l.at(here)])
+    l.invoke(at, 3, 1, call)?
+    r = ccall.Registers.none()
+    if l.at(at) is .Light(bits) { r.whole[0] = bits; r.real[0] = std.f64.from_bits(bits) }
+    l.set_height(here)
+}
+
+// ---- Functions for C ----
+
+fn slot_bit(i: u32) -> u64 { 1u64 << i.to_u64() }
+
+/// The type of function that a pointer of type `d` leads to, if C can call Lua by it, else 0.
+fn FfiState.callback_type(f: FfiState, d: u32) -> u32 {
+    let t = f.get(d)
+    if t.sort() != T_PTR { return 0 }
+    let id = f.raw(t.child())
+    let u = f.get(id)
+    if u.sort() != T_FUNC || u.info & F_VARARG != 0 { return 0 }
+    let r = f.get(f.raw(u.child()))
+    if r.sort() != T_VOID && !r.is_simple() { return 0 }
+    let count: u32 = 0
+    let i = u.sib
+    while i != 0 {
+        let a = f.get(i)
+        i = a.sib
+        if a.sort() == T_ATTRIB { continue }
+        count += 1
+        if count > 16 || !f.get(f.raw(a.child())).is_simple() { return 0 }
+    }
+    id
+}
+
+fn CType.is_simple(t: CType) -> bool { (t.sort() is T_ENUM | T_PTR) || t.sort() == T_NUM && t.size <= 8 }
+
+/// Makes a Lua function one for C, as a pointer of type `d`; gives its address, or nothing if the type is none of such a
+/// function. `passed` if it is an argument.
+fn FfiState.callback(mut f: FfiState, mut l: lua.State, d: u32, v: lua.Value, passed: bool) -> Option<u64> needs { Own } fails { lua.Raise } {
+    let id = f.callback_type(d)
+    if id == 0 { return .None }
+    if f.callbacks.is_empty() {
+        let first = ccall.Reach.slots()
+        if first == 0 { l.complain("too many callbacks")? }
+        f.callbacks = Vec.from_fn((ccall.WHOLE_SLOTS + ccall.REAL_SLOTS).to_u64(), { i => Callback { at: first + i * ccall.SLOT_BYTES } })
+        f.called = l.registry_table("ffi.callbacks")
+    }
+    let real = f.get(f.raw_child(id)).is_real()
+    let (from, to) = if real { (ccall.WHOLE_SLOTS, ccall.WHOLE_SLOTS + ccall.REAL_SLOTS) } else { (0u32, ccall.WHOLE_SLOTS) }
+    let (free, old, best) = (to, to, to)
+    for i in from..to {
+        let b = f.callbacks[i.to_u64()]
+        if f.slots & slot_bit(i) == 0 { if free == to { free = i }; continue }
+        if b.kept { continue }
+        if passed && b.id == id && l.same(l.item(f.called, i.to_i64() + 1), v) { best = i }
+        if f.busy & slot_bit(i) == 0 && (old == to || b.age < f.callbacks[old.to_u64()].age) { old = i }
+    }
+    if best == to { best = if free < to { free } else { old } }
+    if best == to { l.complain("too many callbacks")? }
+    f.age += 1
+    f.slots = f.slots | slot_bit(best)
+    // two arguments of one call need a place each
+    if passed { f.busy = f.busy | slot_bit(best) }
+    let at = f.callbacks[best.to_u64()].at
+    f.callbacks[best.to_u64()] = Callback { at, id, kept: !passed, age: f.age }
+    l.set_item(f.called, best.to_i64() + 1, v)
+    .Some(at)
+}
+
+/// `cb:free()` and `cb:set(f)`.
+fn FfiState.change_callback(mut f: FfiState, mut l: lua.State, c: lua.Call, set: bool) -> () needs { Libc } fails { lua.Raise } {
+    let v = l.arg(c, 2)
+    if set && !(v is .Func(_) | .Native(_)) { l.want_type(c, 2, "function")? }
+    let cb = l.arg(c, 1)
+    if !l.is_cdata(cb) { l.want_type(c, 1, "cdata")? }
+    if f.get(f.raw(type_in(l, cb))).sort() == T_PTR {
+        let at = load(place_of(l, cb), 8)
+        for i in 0..f.callbacks.len() {
+            if f.callbacks[i].at != at || f.slots & slot_bit(i.to_u32()) == 0 { continue }
+            if !set { f.slots = f.slots & ~slot_bit(i.to_u32()) }
+            l.set_item(f.called, i.to_i64() + 1, if set { v } else { .Nil })
+            return
+        }
+    }
+    l.complain("bad callback")?
+}
+
+/// C called a function: gives it, and its arguments from the registers.
+fn FfiState.asked(mut f: FfiState, mut l: lua.State, c: lua.Call) -> u64 needs { Libc } fails { lua.Raise } {
+    f.errno = load(Libc.errno(), 4).to_u32().to_i32()
+    let slot = (l.to_real(l.arg(c, 1)) ?? 0.0).to_u32()
+    if f.slots & slot_bit(slot) == 0 { l.complain("bad callback")? }
+    f.busy = f.busy | slot_bit(slot)
+    let r = ccall.Registers.none()
+    for i in 0u64..24 {
+        let .Light(n) = l.arg(c, i + 2) else { continue }
+        if i < 8 { r.whole[i] = n } else if i < 16 { r.real[i - 8] = std.f64.from_bits(n) } else { r.stack[i - 16] = n }
+    }
+    l.give_at(c, 0, l.item(f.called, slot.to_i64() + 1))
+    let i = f.get(f.callbacks[slot.to_u64()].id).sib
+    let n: u64 = 1
+    while i != 0 {
+        let a = f.get(i)
+        i = a.sib
+        if a.sort() == T_ATTRIB { continue }
+        let id = f.raw(a.child())
+        let t = f.get(id)
+        let v = if t.is_real() { lua.Value.Float(r.next_real(t.size == 4)) } else { f.value_of(mut l, id, r.next_whole(t.size.to_u64())) }
+        l.give_at(c, n, v)
+        n += 1
+    }
+    n
+}
+
+/// Makes the result of a Lua function what C gets.
+fn JitLibs.answered(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> lua.Value needs { Own } fails { lua.Raise } {
+    let slot = (l.to_real(l.arg(c, 1)) ?? 0.0).to_u64()
+    let id = jl.ffi.raw_child(jl.ffi.callbacks[slot].id)
+    let t = jl.ffi.get(id)
+    let n: u64 = 0
+    if t.sort() != T_VOID {
+        // the original blames the end of the function
+        n = jl.scalar_of(mut l, id, l.arg(c, 2), 0) catch { lua.Raise { } => { l.blame_end(l.arg(c, 3)); fail lua.Raise { } } }
+        if t.is_whole(false) { n = t.extend(n) }
+    }
+    l.flush_all()
+    store(Libc.errno(), 4, jl.ffi.errno.to_u32().to_u64())
+    .Light(n)
+}
+
+/// After a call that could lead back to Lua.
+fn FfiState.done(mut f: FfiState, mut l: lua.State, c: lua.Call) -> u64 needs { Libc } {
+    if l.arg(c, 1) is .Light(busy) { f.busy = busy }
+    if l.arg(c, 2) is .Light(errno) { f.errno = errno.to_u32().to_i32() }
+    let id = (l.to_real(l.arg(c, 3)) ?? 0.0).to_u32()
+    let .Light(bits) = l.arg(c, 4) else { return 0 }
+    let t = f.get(id)
+    if t.sort() == T_VOID { return 0 }
+    if t.sort() == T_STRUCT || t.is_complex() { return l.give(c, .Nil) }
+    l.give(c, f.value_of(mut l, id, bits))
+}

@@ -4,7 +4,7 @@
 `python3 tools/parity/luatex.py [-k SUBSTRING] [-v] [--bin DIR] [-j N] [--calls N] [--engine luajittex]`
 With `--engine luajittex` it is luajittex and luajithbtex against the native build in `bin/ref`, here and in the other suites called luatex_*.
 Every line of `luatex-docs/NAME.tex` after its line `%%` is a document of its own (cases `NAME-...`), with a format that each program made itself;
-`luatex_made.py` makes more of these: `vf-...` with virtual fonts and `callback-...`; `luatex_images.py` makes `image-...` `luatex_pdfe.py` `pdfe-...` and `luatex_fonts.py` `wide-...`.
+`luatex_made.py` makes more of these: `vf-...` with virtual fonts and `callback-...`; `luatex_images.py` makes `image-...` `luatex_pdfe.py` `pdfe-...`, `luatex_fonts.py` `wide-...`, `luatex_defined.py` `define-...` with fonts made in Lua and `luatex_boot.py` `boot-...` and `used-...` with scripts that start TeX and nodes in use.
 Every function of the Lua libraries gets good and bad arguments (cases `lib-...`), one process for each function.
 A call that ends the release by a signal is left out and counted; Blood does not copy crashes.
 Addresses of Lua objects are hidden, and the size of memory in a format's log.
@@ -18,7 +18,7 @@ BIN = os.path.join(ROOT, 'texlive-release/bin')
 RELEASE = os.path.join(BIN, 'universal-darwin')
 ENV = {'SOURCE_DATE_EPOCH': '1700000000', 'FORCE_SOURCE_DATE': '1', 'LC_ALL': 'C', 'max_print_line': '2000', 'VARTEXFONTS': './made'}
 sys.path.insert(0, HERE)
-import luatex_fonts, luatex_images, luatex_made, luatex_pdfe, tex
+import luatex_boot, luatex_defined, luatex_fonts, luatex_images, luatex_made, luatex_pdfe, tex
 
 LUAJIT = False
 
@@ -521,6 +521,8 @@ def main():
     todo += [(made, c) for c in shells() if o.k in c[0]]
     todo += [(made, c) for c in random_documents(o.random) if o.k in c[0]]
     todo += [(made, c) for c in luatex_images.cases() if o.k in c[0]] if o.k in 'image-' or o.k.startswith('image-') else []
+    todo += [(made, c) for c in luatex_defined.cases(luatex_images.dvipdfmx.SAMPLES['image.jpeg']) if o.k in c[0]] if o.k in 'define-' or o.k.startswith('define-') else []
+    todo += [(made, c) for c in luatex_boot.cases(luatex_images.dvipdfmx.SAMPLES['image.jpeg']) if o.k in c[0]]
     todo += [(made, c) for c in luatex_fonts.cases() if o.k in c[0]] if o.k in 'wide-' or o.k.startswith('wide-') else []
     todo += [(made, c) for c in luatex_pdfe.cases() if o.k in c[0]] if o.k in 'pdfe-' or o.k.startswith('pdfe-') else []
     bad = left_out = 0

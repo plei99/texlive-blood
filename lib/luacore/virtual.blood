@@ -305,6 +305,8 @@ fn Tex.copy_font_info(mut t: Tex, f: u64) -> u64 needs { Io } {
     k
 }
 
+@derive(Copy, Default) struct Spot { h: i32 = 0, v: i32 = 0 }
+
 /// What drawing a character of a virtual font has come to; Lua code in it changes this too.
 @derive(Default) struct Packet {
     /// The font whose size the moves are for, and the character.
@@ -314,10 +316,13 @@ fn Tex.copy_font_info(mut t: Tex, f: u64) -> u64 needs { Io } {
     ex: i32 = 0
     origin: Place = Place {}
     font: u64 = 0
-    h: i32 = 0
-    v: i32 = 0
-    scale: f32 = 1.0
-    stack: Vec<(i32, i32, f32)> = []
+    /// Where drawing goes on.
+    here: Spot = Spot {}
+    /// The places that `push` remembers: `level` is the last of them, and `here` is that of number `at`, whose entry is stale.
+    /// The two differ only after Lua code that has not ended what it began.
+    spots: Vec<Spot> = []
+    level: u64 = 0
+    at: u64 = 0
     /// Whether Lua code runs, which may use the library `vf`.
     lua: bool = false
 }
@@ -333,7 +338,7 @@ fn Tex.copy_font_info(mut t: Tex, f: u64) -> u64 needs { Io } {
     let steps = t.fonts[f].details(c).packets
     for i in steps.at.to_u64()..(steps.at + steps.len).to_u64() {
         t.draw_step(t.fonts[f].steps[i])
-        t.move_to(origin, t.packet.h.to_i64(), t.packet.v.to_i64())
+        t.move_to(origin, t.packet.here.h.to_i64(), t.packet.here.v.to_i64())
     }
     t.packet = move old
     t.at = origin
@@ -342,6 +347,19 @@ fn Tex.copy_font_info(mut t: Tex, f: u64) -> u64 needs { Io } {
 
 @inline @overflow(wrap) fn Packet.stretched(p: Packet, w: i32) -> i32 { if p.ex != 0 { round_xn_over_d(w, 1000 + p.ex, 1000) } else { w } }
 
+fn Packet.keep(mut p: Packet, i: u64, s: Spot) {
+    while p.spots.len() <= i { p.spots.push(Spot {}) }
+    p.spots[i] = s
+}
+
+/// Goes on at the place with number `i`.
+fn Packet.turn_to(mut p: Packet, i: u64) {
+    if i == p.at { return }
+    p.keep(p.at, p.here)
+    p.here = if i < p.spots.len() { p.spots[i] } else { Spot {} }
+    p.at = i
+}
+
 @overflow(wrap) fn Tex.draw_step(mut t: Tex, s: Step) needs { Io } {
     let size = t.packet.size
     match s {
@@ -349,43 +367,48 @@ fn Tex.copy_font_info(mut t: Tex, f: u64) -> u64 needs { Io } {
         .Push => {
             t.within.places += 1
             if t.within.places == PACKET_STACK { t.stop_with("vf", "packet_stack_level overflow") }
-            t.packet.stack.push((t.packet.h, t.packet.v, t.packet.scale))
+            t.packet.keep(t.packet.at, t.packet.here)
+            t.packet.level += 1
+            t.packet.at = t.packet.level
         }
         .Pop => {
             t.within.places -= 1
-            if t.packet.stack.is_empty() { t.stop_with("vf", "packet_stack_level underflow") }
-            let old: (i32, i32, f32) = t.packet.stack.try_pop() ?? (0, 0, 1.0f32)
-            t.packet.h = old.0
-            t.packet.v = old.1
-            t.packet.scale = old.2
+            if t.packet.level == 0 { t.stop_with("vf", "packet_stack_level underflow"); return }
+            t.packet.level -= 1
+            t.packet.turn_to(t.packet.level)
         }
         .Char(k) => {
             let (font, k, ex) = (t.packet.font, k.to_u64(), t.packet.ex)
             if !t.char_exists(font, k) { t.char_warning(font, k) }
             else if t.fonts[font].details(k).drawn && (t.packet.lua || k != t.packet.character || font != t.packet.outer) { t.packet_out(font, k, ex) }
             else { t.place_glyph(font, k, ex) }
-            t.packet.h += t.packet.stretched(if t.is_font(font.to_i32()) { t.char_width(font, k) } else { 0 })
+            t.packet.here.h += t.packet.stretched(if t.is_font(font.to_i32()) { t.char_width(font, k) } else { 0 })
         }
         .Rule { height, width } => { let (tall, wide) = (t.vf_scaled(size, height), t.vf_scaled(size, width)); t.packet_rule(tall, wide) }
-        .Right(x) => { let w = t.vf_scaled(size, x); t.packet.h += t.packet.stretched(w) }
-        .Down(x) => { let w = t.vf_scaled(size, x); t.packet.v += w }
+        .Right(x) => { let w = t.vf_scaled(size, x); t.packet.here.h += t.packet.stretched(w) }
+        .Down(x) => { let w = t.vf_scaled(size, x); t.packet.here.v += w }
         .Special(s) => { let text = t.fonts[t.packet.outer].bytes(s).to_vec(); t.pdf_literal(text, SCAN_SPECIAL, false) }
         .Pdf { mode, text } => { let text = t.fonts[t.packet.outer].bytes(text).to_vec(); t.pdf_literal(text, mode.to_u64(), false) }
         .Mode(m) => t.pdf_literal_mode(m)
         .Node(p) => t.hlist_out(p.to_u64())
         .Lua(place) => {
-            let (f, c, before) = (t.packet.outer, t.packet.character, t.packet.lua)
+            let (f, c, ex, at) = (t.packet.outer, t.packet.character, t.packet.ex, t.packet.at)
             t.packet.lua = true
+            // the original divides once too often, so that nothing is stretched there
+            t.packet.ex = ex / 1000
+            t.packet.turn_to(t.packet.level)
             t.run_held(place.to_u64(), .Usual, [.Int(f.to_i64()), .Int(c.to_i64())], "=[vf command]")
-            t.packet.lua = before
+            t.packet.turn_to(at)
+            t.packet.ex = ex
+            t.packet.lua = false
         }
         .Image(place) => t.packet_image(place.to_u64())
-        .Scale(x) => { t.packet.scale *= x; t.scale_text() }
+        .Scale(_) => t.scale_text()
     }
 }
 
 fn Tex.packet_rule(mut t: Tex, tall: i32, wide: i32) needs { Io } {
     let wide = if wide > 0 { t.packet.stretched(wide) } else { wide }
     if wide > 0 && tall > 0 { t.place_rule(0, wide, tall) }
-    t.packet.h += wide
+    t.packet.here.h += wide
 }

@@ -1,0 +1,160 @@
+/// What operators do with values of C: whole numbers of 64 bits, and addresses.
+namespace luajitlibs
+
+/// The metamethods in the order of their numbers from `N_FFI_CALL` on.
+const FFI_EVENTS: str = "__index __newindex __eq __len __lt __le __concat __call __add __sub __mul __div __mod __pow __unm __tostring __pairs __ipairs __gc"
+const V_INDEX: u32 = 0
+const V_NEWINDEX: u32 = 1
+const V_EQ: u32 = 2
+const V_LEN: u32 = 3
+const V_LT: u32 = 4
+const V_LE: u32 = 5
+const V_CONCAT: u32 = 6
+const V_CALL: u32 = 7
+const V_ADD: u32 = 8
+const V_SUB: u32 = 9
+const V_MUL: u32 = 10
+const V_DIV: u32 = 11
+const V_MOD: u32 = 12
+const V_POW: u32 = 13
+const V_UNM: u32 = 14
+const V_TOSTRING: u32 = 15
+const V_PAIRS: u32 = 16
+const V_IPAIRS: u32 = 17
+const V_GC: u32 = 18
+
+fn event_name(event: u32) -> str { lua.word_at(FFI_EVENTS, event) }
+
+/// An operand: a number has its bits in `bits`; `at` is the address that a pointer has in it, or the place of another value.
+@derive(Copy)
+struct Operand { id: u32 = 0, bits: u64 = 0, at: u64 = 0 }
+
+/// The operands of an operator, and whether both can be computed with.
+fn FfiState.operands(mut f: FfiState, mut l: lua.State, v: [lua.Value; 2], equal: bool) -> ([Operand; 2], bool) needs { Libc } {
+    let o = [Operand {}, Operand {}]
+    let good = true
+    for i in 0u64..2 {
+        match v[i] {
+            .Int(_) | .Float(_) => {
+                let s = number_source(l.to_real(v[i]) ?? 0.0)
+                o[i] = Operand { id: s.id, bits: s.bits }
+            }
+            .Nil => o[i] = Operand { id: CT_VOID_PTR }
+            .User(_) if l.is_cdata(v[i]) => {
+                let id = f.raw(type_in(l, v[i]))
+                let at = place_of(l, v[i])
+                let t = f.get(id)
+                if t.sort() == T_PTR {
+                    at = load(at, t.size.to_u64())
+                    if t.is_ref() { id = f.raw(t.child()) }
+                } else if t.sort() == T_FUNC { at = load(at, 8); id = f.pointer_to(id) }
+                if f.get(id).sort() == T_ENUM { id = f.get(id).child() }
+                let u = f.get(id)
+                o[i] = Operand { id, bits: if u.sort() == T_NUM && u.size <= 8 { load(at, u.size.to_u64()) } else { 0 }, at }
+            }
+            .Str(_) => {
+                good = false
+                let other = f.raw(type_in(l, v[1 - i]))
+                if other != 0 && f.get(other).sort() == T_ENUM {
+                    let (n, _, _) = f.find_field(other, str.from_utf8_lossy(l.text(v[i])))
+                    let t = f.get(n)
+                    if n != 0 && t.sort() == T_CONSTVAL { o[i] = Operand { id: t.child(), bits: t.size.to_u64() }; good = true }
+                    else {
+                        // the type is for the message, and the two are unequal
+                        o[i].at = 1
+                        o[1 - i] = Operand { id: other }
+                        break
+                    }
+                } else { o[i].at = if equal { f.lend(mut l, v[i]) } else { 0 } }
+            }
+            _ => { o[i].at = 1; good = false }
+        }
+    }
+    (o, good)
+}
+
+fn FfiState.sixty_four(f: FfiState, o: Operand, to: u32) -> u64 needs { Libc } { f.scalar(to, Source { id: o.id, bits: o.bits, at: o.at }, 0) ?? 0 }
+
+@overflow(wrap)
+fn FfiState.compute(mut f: FfiState, mut l: lua.State, event: u32, o: [Operand; 2]) -> Option<lua.Value> needs { Libc } {
+    let (t, u) = (f.get(o[0].id), f.get(o[1].id))
+    if t.sort() == T_NUM && u.sort() == T_NUM && t.size <= 8 && u.size <= 8 {
+        let big = t.info & F_UNSIGNED != 0 && t.size == 8 || u.info & F_UNSIGNED != 0 && u.size == 8
+        let to = if big { CT_U64 } else { CT_I64 }
+        let (a, b) = (f.sixty_four(o[0], to), f.sixty_four(o[1], to))
+        // numbers with a sign keep their order when the upper bit is turned over
+        let turn: u64 = if big { 0 } else { 1 << 63 }
+        return .Some(match event {
+            V_EQ => .of_bool(a == b)
+            V_LT => .of_bool(a ^ turn < b ^ turn)
+            V_LE => .of_bool(a ^ turn <= b ^ turn)
+            _ => if l.compute_64(event - V_ADD, a, b, big) is .Some(v) { v } else { return .None }
+        })
+    }
+    let (p, by) = (o[0], 1u64)
+    let points = t.sort() == T_PTR || t.is_plain_array()
+    let also = u.sort() == T_PTR || u.is_plain_array()
+    let index: u64 = 0
+    if points && also {
+        if event == V_EQ { return .Some(.of_bool(o[0].at == o[1].at)) }
+        if !(event is V_SUB | V_LT | V_LE) || !f.compatible(o[0].id, o[1].id, TO_ANY) { return .None }
+        if event == V_LT { return .Some(.of_bool(o[0].at < o[1].at)) }
+        if event == V_LE { return .Some(.of_bool(o[0].at <= o[1].at)) }
+        let size = f.size_of(t.child())
+        if size == 0 || size == NO_SIZE { return .None }
+        return .Some(.Float(((o[0].at - o[1].at).to_i64() / size.to_i32().to_i64()).to_i32().to_f64()))
+    } else if points && u.sort() == T_NUM && (event is V_ADD | V_SUB) {
+        index = f.sixty_four(o[1], CT_I64)
+        if event == V_SUB { index = 0 - index }
+    } else if also && t.sort() == T_NUM && event == V_ADD {
+        p = o[1]
+        index = f.sixty_four(o[0], CT_I64)
+    } else { return .None }
+    let item = f.get(p.id).child()
+    let size = f.size_of(item)
+    if size == NO_SIZE { return .None }
+    let id = f.pointer_to(item)
+    .Some(f.make_word(mut l, id, p.at + index * size.to_u64()))
+}
+
+/// An operator: the result, or the function that its types have for it.
+fn FfiState.operator(mut f: FfiState, mut l: lua.State, c: lua.Call, event: u32) -> CallAction needs { Libc } fails { lua.Raise } {
+    if c.count < 2 { l.want_type(c, 1, "cdata")? }
+    let v = [l.arg(c, 1), l.arg(c, 2)]
+    let (o, good) = f.operands(mut l, v, event == V_EQ)
+    if good && event != V_LEN && event != V_CONCAT && f.compute(mut l, event, o) is .Some(r) { return .Done(l.give(c, r)) }
+    for x in v {
+        if !l.is_cdata(x) { continue }
+        let m = f.event_of(mut l, type_in(l, x), event_name(event))
+        if !(m is .Nil) { return .Invoke { func: m, args: [v[0], v[1]], want: 1 } }
+    }
+    if event == V_EQ { return .Done(l.give(c, .of_bool(o[0].at == o[1].at))) }
+    f.refuse(mut l, event, v, o)?
+    .Done(0)
+}
+
+/// Says that an operator can't do with its operands.
+@cold
+fn FfiState.refuse(f: FfiState, mut l: lua.State, event: u32, v: [lua.Value; 2], o: [Operand; 2]) -> () fails { lua.Raise } {
+    let (first, second) = (0u64, 1u64)
+    let (does, joined) = if event == V_LEN { ("attempt to get length of", "") }
+        else if event == V_CONCAT { ("attempt to concatenate", " and ") }
+        else if event < V_ADD { ("attempt to compare", " with ") }
+        else { ("attempt to perform arithmetic on", " and ") }
+    for i in 0u64..2 {
+        if v[i] is .Str(_) && l.is_cdata(v[1 - i]) && f.get(o[1 - i].id).sort() == T_ENUM {
+            does = "cannot convert"
+            joined = " to "
+            first = i
+            second = 1 - i
+        }
+    }
+    let shown = "$does ${f.operand_shown(l, v[first], o[first])}$joined"
+    if !joined.is_empty() { shown.push(f.operand_shown(l, v[second], o[second])) }
+    l.complain(shown)?
+}
+
+@inline(never)
+fn FfiState.operand_shown(f: FfiState, l: lua.State, v: lua.Value, o: Operand) -> str {
+    "'${if o.id != 0 && l.is_cdata(v) { f.shown(o.id) } else { lua.type_name(v).clone() }}'"
+}

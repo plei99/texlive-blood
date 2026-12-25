@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""The library ffi of LuaTeX (luaffi) against the release.
+"""The library ffi of LuaTeX (luaffi), or LuaJIT's own, against the release.
 
-`python3 tools/parity/luatex_ffi.py [-k SUBSTRING] [-v] [--bin DIR] [-j N] [--random N] [--seed N]`
+`python3 tools/parity/luatex_ffi.py [-k SUBSTRING] [-v] [--bin DIR] [-j N] [--random N] [--seed N] [--engine texluajit]`
 A case is a list of pieces of Lua, each run under `pcall`, whose results are printed with addresses left out. `parse-`:
 declarations, their errors and constants. `layout-`: sizes and places in structures. `convert-`: every kind of value for every
 type. `arith-` and `compare-`: every operator between all kinds of values. `values-`: members, text, metatypes, `ffi.gc`.
 `calls-`: functions of the C library. `callback-`: Lua functions that C calls. `random-`: made up structures, constants, types and
-callbacks.
+callbacks. With `--engine texluajit` also `random-calls-`: functions of all kinds of arguments and results, structures too, in a
+library that is compiled for it; they write down what they got and call back.
 The release ends itself where one of its assertions fails, and crashes elsewhere: such a piece is counted and left out, and the
 others of its case are run one by one.
 """
@@ -33,6 +34,9 @@ function piece(n,s)
   print(n,plain(table.concat(r," | ")))
 end
 '''
+
+# LuaJIT has only one kind of numbers
+START_JIT = START.replace('math.type(v)..":"..tostring(v)', 'string.format("%.17g",v)')
 
 DECLARED = r'''ffi.cdef[[
 struct S {int a; char b; double c;}; struct V {int n; char v[?];}; enum E {A,B=5,C,D=-3,F}; struct und; typedef struct {int x,y;} P; union U {int i; float f; char s[4];};
@@ -331,13 +335,144 @@ def random_callback(r):
     return "local g={} local f=ffi.cast('%s(*)(%s)',function(...) for i=1,select('#',...) do g[i]=kind((select(i,...))) end return %s end) return kind(f(%s)),table.concat(g,' ')" % (result, ','.join(types), gives, ','.join(args))
 
 
+# Structures for calls, with their members: alike floats, small ones, and those that go by their address. LuaJIT itself passes arrays of
+# floats wrongly, so there are none.
+PASSED = {'F1': 'float a', 'F2': 'float a,b', 'F3': 'float a,b,c', 'F4': 'float a,b,c,d', 'F5': 'float a,b,c,d,e', 'D1': 'double a', 'D2': 'double a,b', 'D3': 'double a,b,c', 'D4': 'double a,b,c,d', 'D5': 'double a,b,c,d,e',
+          'FD': 'float a; double b', 'FI': 'float a; int b', 'I1': 'int a', 'I2': 'int a,b', 'I3': 'int a,b,c', 'C1': 'char a', 'C3': 'char a,b,c', 'C7': 'char a[7]', 'S5': 'short a[5]', 'L1': 'long long a', 'L2': 'long long a,b', 'L3': 'long long a,b,c', 'LC': 'long long a; char b',
+          'FF': 'struct F2 a; float b', 'UI': 'union {float a; int b;}', 'CF': 'complex float a', 'B9': 'char a[90]', 'A16': 'int a __attribute__((aligned(16)))', 'BF': 'int a:5; int b:20'}
+SCALARS = {'char': 1, 'signed char': 1, 'unsigned char': 1, 'short': 2, 'unsigned short': 2, 'int': 4, 'unsigned': 4, 'long long': 8, 'unsigned long long': 8, 'bool': 1, 'float': 4, 'double': 8, 'const char*': 8, 'void*': 8, 'enum Q': 4, 'complex float': 8, 'complex double': 16}
+TAGS = ''.join('struct %s {%s;};\n' % (n, b) for n, b in PASSED.items()) + 'enum Q {QA,QB=7,QC=-2};\n'
+WRITERS = r'''
+#include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stdarg.h>
+#include <complex.h>
+%s
+char seen[20000]; static char *at=seen;
+static void bytes(const char *what,const void *p,int n) {const unsigned char *b=p; at+=sprintf(at,"%%s:",what); for(int i=0;i<n;i++) at+=sprintf(at,"%%02x",b[i]); *at++=' '; *at=0;}
+void again(void) {at=seen; *at=0;}
+unsigned char given[100];
+// without a NaN, whose other bits LuaJIT itself takes for a value of another type
+void prepare(int seed) {for(int i=0;i<100;i++) given[i]=(seed*31+i*37)&127;}
+'''
+
+
+def random_value(r, t):
+    """A Lua value for an argument of a C type."""
+    if t.startswith('struct '):
+        n = r.randrange(4)
+        tag = t[7:]
+        if tag in ('FF', 'C7', 'S5', 'B9', 'UI', 'CF'):
+            return "ffi.new('%s')" % t if n == 0 else "fill(ffi.new('%s'),%d)" % (t, r.randrange(200))
+        return '{%s}' % ','.join(str(r.randrange(-14, 14)) for _ in range(PASSED[tag].count(',') + PASSED[tag].count(';') + 1)) if n else "fill(ffi.new('%s'),%d)" % (t, r.randrange(200))
+    if t == 'const char*':
+        return r.choice(['"text"', 'nil', '"%d"' % r.randrange(999)])
+    if t == 'void*':
+        return r.choice(['nil', "ffi.cast('void*',%d)" % r.randrange(1 << 40)])
+    if t == 'bool':
+        return r.choice(['true', 'false'])
+    if t == 'enum Q':
+        return r.choice(['"QB"', '"QC"', '3', "ffi.new('enum Q',1)"])
+    if t.startswith('complex'):
+        return r.choice(['3', '2i', "ffi.new('%s',1.5,-2)" % t, "ffi.new('complex',4,5)"])
+    if t in ('float', 'double'):
+        return r.choice([str(r.randrange(-900, 900) / 8), "ffi.new('float',2.5)", '%dLL' % r.randrange(99), str(r.randrange(1 << 40))])
+    return r.choice([str(r.randrange(-100, 100)), str(r.randrange(1 << 31)), str(r.randrange(-900, 900) / 8), '%dLL' % r.randrange(1 << 50), '-%dLL' % r.randrange(1 << 50), "ffi.new('short',-7)", '1e10'])
+
+
+def random_calls(r, count):
+    """C functions of random types: their code, their declarations for Lua, and pieces with calls of them."""
+    def some(k):
+        return ['struct ' + r.choice(list(PASSED)) if r.random() < .35 else r.choice(list(SCALARS)) for _ in range(k)]
+    code, declared, pieces = [], [], []
+    for n in range(count):
+        types = some(r.choice([0, 1, 2, 3, 5, 8, 12, 17, 24]))
+        result = r.choice(['void'] + some(2))
+        body = ''.join('bytes("%d",&a%d,sizeof a%d); ' % (i, i, i) for i in range(len(types)))
+        body = body.replace('bytes("%d",&a%d,sizeof a%d); ', '')
+        for i, t in enumerate(types):
+            if t in ('struct FD', 'struct LC', 'struct A16'):
+                # what is between and after the members means nothing
+                last = {'struct FD': 'a', 'struct LC': 'b', 'struct A16': 'a'}[t]
+                body = body.replace('bytes("%d",&a%d,sizeof a%d); ' % (i, i, i), 'bytes("%d",&a%d.%s,sizeof a%d.%s); ' % (i, i, last, i, last))
+            elif t == 'struct BF':
+                body = body.replace('bytes("%d",&a%d,sizeof a%d); ' % (i, i, i), '{int x=a%d.a,y=a%d.b; bytes("%d",&x,4); bytes("",&y,4);} ' % (i, i, i))
+            elif t == 'const char*':
+                body = body.replace('bytes("%d",&a%d,sizeof a%d); ' % (i, i, i), 'at+=sprintf(at,"%d:%%s ",a%d?a%d:"null"); ' % (i, i, i))
+        names = ','.join('%s a%d' % (t, i) for i, t in enumerate(types))
+        give = '' if result == 'void' else 'return "given";' if result == 'const char*' else 'return given[3]&1;' if result == 'bool' else '%s z; memcpy(&z,given,sizeof z); return z;' % result
+        code.append('%s f%d(%s) {%s%s}\n' % (result, n, names or 'void', body, give))
+        declared.append('%s f%d(%s);' % (result, n, names))
+        for _ in range(3):
+            args = ','.join(random_value(r, t) for t in types)
+            pieces.append("return checked(%d,lib.f%d,'%s','%s'%s)" % (r.randrange(200), n, result, ';'.join(types), ',' + args if args else ''))
+        pieces.append("lib.again() return lib.f%d(%s)" % (n, ','.join(random_value(r, t) for t in types[1:])))
+        # the same with a function for C, which gets and gives scalars
+        plain = [t for t in types if not t.startswith(('struct', 'complex'))][:16]
+        back = result if not result.startswith(('struct', 'complex')) else 'int'
+        k = ','.join('%s a%d' % (t, i) for i, t in enumerate(plain))
+        code.append('%s g%d(%s(*f)(%s)%s) {%sf(%s);}\n' % (back, n, back, ','.join(plain) or 'void', ',' + k if k else '', '' if back == 'void' else 'return ', ','.join('a%d' % i for i in range(len(plain)))))
+        declared.append('%s g%d(%s(*f)(%s)%s);' % (back, n, back, ','.join(plain), ',' + k if k else ''))
+        for _ in range(2):
+            gives = random_value(r, back) if back != 'void' else ''
+            pieces.append("return answered(lib.g%d,'%s',function() return %s end,'%s'%s)" % (n, back, gives or 'nil', ';'.join(plain), ''.join(',' + random_value(r, t) for t in plain)))
+    # any number of arguments
+    code.append('int v(int n,const char *k,...) {va_list l; va_start(l,k); for(int i=0;i<n;i++) switch(k[i]) {case \'d\': {double x=va_arg(l,double); bytes("d",&x,8); break;} case \'i\': {int x=va_arg(l,int); bytes("i",&x,4); break;} case \'l\': {long long x=va_arg(l,long long); bytes("l",&x,8); break;} case \'s\': at+=sprintf(at,"s:%s ",va_arg(l,char*)); break; case \'p\': {void *p=va_arg(l,void*); bytes("p",p,4); break;}} va_end(l); return n;}\n')
+    declared.append('int v(int n,const char *k,...);')
+    kinds = {'d': ['1', '2.5', "ffi.new('float',1.5)", "ffi.new('double',7)"], 'i': ["ffi.new('int',-3)", "ffi.new('short',-3)", "ffi.new('uint8_t',200)", 'true', "ffi.new('enum Q',7)"], 'l': ['5LL', '6ULL', 'nil'], 's': ['"abc"', "ffi.new('char[4]','xyz')"], 'p': ["ffi.new('int[2]',5,6)", "ffi.new('struct I2',7,8)"]}
+    for _ in range(20):
+        k = [r.choice('dilsp') for _ in range(r.randrange(14))]
+        pieces.append("lib.again() local n=lib.v(%d,'%s'%s) return n,ffi.string(lib.seen)" % (len(k), ''.join(k), ''.join(',' + r.choice(kinds[x]) for x in k)))
+    return WRITERS % TAGS + ''.join(code), 'ffi.cdef[==[' + TAGS + 'extern char seen[20000]; extern unsigned char given[100]; void again(void); void prepare(int seed); ' + ' '.join(declared) + ']==]', pieces
+
+
+PLAINLY = r'''
+function fill(x,n) local p=ffi.cast('unsigned char*',x) for i=0,ffi.sizeof(x)-1 do p[i]=(n*7+i*5)%%256 end return x end
+function plainly(x) if type(x)~="cdata" then return type(x)=="number" and string.format("%%.17g",x) or tostring(x) end
+  local t=tostring(ffi.typeof(x)):gsub(" &>",">") if t:find"%%*" then return x==nil and "null" or t end
+  if not t:find"struct" then return tostring(x) end
+  local tag=t:match"struct (%%w+)" if tag=="FD" or tag=="FI" or tag=="LC" or tag=="BF" then return t..plainly(x.a)..","..plainly(x.b) elseif tag=="A16" then return t..x.a end
+  local p,s=ffi.cast("const unsigned char*",x),{} for i=1,ffi.sizeof(ffi.typeof(t:match"<(.-)[ &]*>")) do s[i]=string.format("%%02x",p[i-1]) end return t..table.concat(s) end
+lib=ffi.load("%s")
+-- what C has to see of a value that is given for a type
+function converted(t,v) if t=="const char*" then return v end local p=ffi.new(t.."[1]") p[0]=v return p end
+function bytes(p,n) local b,s=ffi.cast("const unsigned char*",p),{} for i=1,n do s[i]=string.format("%%02x",b[i-1]) end return table.concat(s) end
+function checked(seed,f,result,types,...) lib.again() lib.prepare(seed) local x,seen=plainly(f(...)),ffi.string(lib.seen)
+  local i,w,good=0,{},true
+  for t in types:gmatch"[^;]+" do local v=select(i+1,...) local p=converted(t,v)
+    if t=="const char*" then v=v or "null" elseif t=="struct BF" then v=bytes(ffi.new("int[1]",p[0].a),4).." :"..bytes(ffi.new("int[1]",p[0].b),4)
+    elseif t=="struct FD" or t=="struct A16" then v=bytes(p,4) elseif t=="struct LC" then v=bytes(ffi.cast("char*",p)+8,1) else v=bytes(p,ffi.sizeof(t)) end
+    w[i+1]=i..":"..v.." " i=i+1 end
+  if table.concat(w)~=seen then good=false end
+  if result~="void" and result~="bool" and result~="const char*" then local p=ffi.new(result.."[1]") ffi.copy(p,lib.given,ffi.sizeof(result)) if plainly(p[0])~=x then good=false end end
+  return good and "right" or "WRONG",x,seen,good and "" or table.concat(w) end
+function answered(f,back,gives,types,...) local g,w,i={},{},0 local x=plainly(f(function(...) for i=1,select('#',...) do g[i]=plainly((select(i,...))) end return gives() end,...))
+  for t in types:gmatch"[^;]+" do local p=converted(t,(select(i+1,...))) i=i+1 if t=="const char*" then w[i]=p==nil and "null" or "ctype<const char *>" else w[i]=plainly(p[0]) end end
+  g,w=table.concat(g," "),table.concat(w," ") return g==w and "right" or "WRONG",x,g,g~=w and w or "" end
+'''
+
+
+def call_cases(count, seed, folder):
+    r = random.Random(seed)
+    out = []
+    for n in range(count):
+        code, declared, pieces = random_calls(r, 25)
+        name = os.path.join(folder, 'calls%d' % n)
+        with open(name + '.c', 'w') as f:
+            f.write(code)
+        subprocess.run(['clang', '-w', '-O1', '-dynamiclib', '-o', name + '.dylib', name + '.c'], check=True)
+        out += [('random-calls-%d-%d' % (n, i // 40), 'ffi=require"ffi" ' + declared + PLAINLY % (name + '.dylib'), pieces[i:i + 40]) for i in range(0, len(pieces), 40)]
+    return out
+
+
 def run(bin_dir, start, pieces):
     with tempfile.TemporaryDirectory(prefix='ffi') as d:
-        code = START + start + ''.join('piece(%d,%s)\n' % (i, long_text(p)) for i, p in enumerate(pieces))
+        code = (START_JIT if ENGINE != 'luatex' else START) + start + ''.join('piece(%d,%s)\n' % (i, long_text(p)) for i, p in enumerate(pieces))
         with open(os.path.join(d, 'x.lua'), 'w') as f:
             f.write(code)
         env = dict(os.environ, **luatex.ENV, PATH=bin_dir + ':/usr/bin:/bin', TZ='UTC')
-        r = subprocess.run([os.path.join(ROOT, 'tools/limited'), '-m', '4', '-f', '1', '-o', '20', 'timeout', '60', os.path.join(bin_dir, 'luatex'), '--luaonly', 'x.lua'], cwd=d, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        r = subprocess.run([os.path.join(ROOT, 'tools/limited'), '-m', '4', '-f', '1', '-o', '20', 'timeout', '60', os.path.join(bin_dir, ENGINE)] + ['--luaonly'] * (ENGINE == 'luatex') + ['x.lua'], cwd=d, env=env, stdin=subprocess.DEVNULL, capture_output=True)
         # where the assertion stands is not of interest
         out = re.sub(rb'(?m)^(Assertion failed:.*|\.\./.*/luaffi/\w+\.c:\d+)\n', b'', r.stdout + b'== errors ==\n' + r.stderr)
         return r.returncode, re.sub(rb'0x[0-9a-f]{4,}', b'ADDR', out).replace(d.encode(), b'WORK')
@@ -346,6 +481,8 @@ def run(bin_dir, start, pieces):
 def long_text(s):
     return '[====[%s]====]' % s
 
+
+ENGINE = 'luatex'
 
 # what falls in the library of C
 FATAL = ["return C.fputs('x',nil)==nil"]
@@ -364,17 +501,36 @@ def steady(want, again, got):
     return (want[0], b'\n'.join(lines[0])), (got[0], b'\n'.join(lines[2]))
 
 
+WRONG = b'"WRONG"'
+
+
+def judged(want, got):
+    """Leaves out the calls that the release makes wrongly and ours rightly. LuaJIT puts small structures and what callbacks get in
+    other places on the stack than C does."""
+    w, g = want[1].split(b'\n'), got[1].split(b'\n')
+    for i in range(min(len(w), len(g))):
+        if WRONG in g[i]:
+            g[i] += b' (ours)'
+        elif WRONG in w[i] and b'"right"' in g[i]:
+            w[i] = g[i]
+    return (want[0], b'\n'.join(w)), (got[0], b'\n'.join(g))
+
+
 def compare(a, release, mine, case):
     """What differs, and in how many pieces the release fails."""
     name, start, pieces = case
     want, got = run(release, start, pieces), run(mine, start, pieces)
     failed = want[0] in CRASHED or b'dasm_link error' in want[1]
+    if name.startswith('random-calls') and not failed:
+        want, got = judged(want, got)
     if not failed:
         for _ in range(16):
             if want != got:
                 want, got = steady(want, run(release, start, pieces), got)
         return ([] if want == got else [(pieces, want, got)]), 0
     if len(pieces) == 1:
+        if name.startswith('random-calls'):
+            return ([] if got[0] == 0 and WRONG not in got[1] else [(pieces, want, got)]), 1
         # ours has to stand, unless it is C that falls
         if pieces[0] in FATAL:
             return ([] if got[0] in CRASHED else [(pieces, want, got)]), 1
@@ -394,9 +550,19 @@ def main():
     ap.add_argument('--random', type=int, default=40)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('-j', type=int, default=8)
+    ap.add_argument('--engine', default='luatex', choices=['luatex', 'texluajit'])
     a = ap.parse_args()
-    release, mine = fonts.BINS[0], os.path.join(ROOT, 'texlive-release/bin', a.bin)
-    todo = [c for c in cases(a.random, a.seed) if a.k in c[0]]
+    global ENGINE
+    ENGINE = a.engine
+    release, mine = fonts.BINS[0] if a.engine == 'luatex' else os.path.join(ROOT, 'texlive-release/bin/ref'), os.path.join(ROOT, 'texlive-release/bin', a.bin)
+    folder = tempfile.TemporaryDirectory(prefix='ffi')
+    todo = cases(a.random, a.seed)
+    if a.engine == 'texluajit':
+        # ours has room for fewer callbacks, which here nobody gives back
+        parts = lambda c: 20 if 'callback' in c[0] else len(c[2])
+        todo = [('%s-%d' % (c[0], i), 'ffi=require"ffi" ' + c[1], c[2][i:i + parts(c)]) for c in todo for i in range(0, len(c[2]), parts(c))]
+        todo += call_cases(max(a.random // 8, 1), a.seed, folder.name)
+    todo = [c for c in todo if a.k in c[0]]
     bad = crashed = 0
     with ThreadPoolExecutor(a.j) as pool:
         for case, (found, lost) in zip(todo, pool.map(lambda c: compare(a, release, mine, c), todo)):
