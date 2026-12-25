@@ -74,3 +74,4 @@ def converted(args=[]):
                 yield ('dvi %s %d %s' % (' '.join(f), down, k), {'x.dvi': dvi(down, f, kanji * 4)}, args + ['-kanji=' + k, 'x.dvi'], mpost.CLOCK)
         yield ('dvi latin %d' % down, {'x.dvi': dvi(down, ['cmr10', 'ptmr8t'], [65, 200, 34, 66])}, args + ['x', 'y'], mpost.CLOCK)
     yield ('dvi strange character', {'x.dvi': dvi(0, ['rml'], [0x9999, 0x21, 0xFFFF, 0x7F7F])}, args + ['x'], mpost.CLOCK)
+    yield ('dvi bad preamble', {'x.dvi': b'\x00' * 16}, args + ['x'], mpost.CLOCK)

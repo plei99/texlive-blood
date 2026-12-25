@@ -50,7 +50,7 @@ these groups.
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. The release's `mf-nowin` crashes when a trap test shows the screen before there is a log. |
 | `mf` with a window | Draws rectangles one pixel too wide, and shows nothing new after the window was covered. Ours paints exactly the pixels asked for and draws them again. |
 | `mflua`, `mfluajit` | Their font builder (`otfcc`) crashes in half of the OpenType fonts of TeX Live, as it turns negative numbers into unsigned ones; reads freed memory for the message about bad JSON and past the end of a number it prints; and forgets the place in the command line. |
-| `dvipng`, `dvigif` | Crash with a bus error in some runs with raw PostScript specials, always with `--gamma -1`, and crash or hang on damaged files. |
+| `dvipng`, `dvigif` | Crash with a bus error in some runs with raw PostScript specials, always with `--gamma -1`, read uninitialised bytes past an empty `-T` argument, and crash or hang on damaged files. |
 | `dvisvgm` | Crashes on some damaged files; `dvisvgm:bbox` with some arguments never ends. |
 | `dvips` | A message about a missing figure cuts its name off after 500 characters; a truncated PK character packet reads past its end into adjacent raster memory, and `-z` leaves `head.tmp`/`body.tmp` on a fatal error. |
 | `xdvipdfmx` | Fixed limits on the DVI and PostScript stacks, Type 1 stems and charstrings, ligatures, long names; vertical text in some fonts writes uninitialised memory; `-M` without a file crashes; a failed converter leaves temporary files and is not reported as one. |

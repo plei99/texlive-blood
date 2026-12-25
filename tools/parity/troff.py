@@ -95,3 +95,5 @@ def cases():
         yield one('broken %d' % i, False, b)
         yield one('broken groff %d' % i, True, b)
     yield one('input', False, text(False, 3, 5), 'cp /dev/stdin y.log')
+    bad = dict(device(False), **{'TR': 'name TR\ncharset\nA\tbad\n', 'x.t': 'x res 720 1 1\nx font 1 TR\np1\nf1\ns10\ncA\n', 'x.mp': PROGRAM % ' draw btex text 0 etex;'})
+    yield ('troff bad desc', bad, ['-troff', '-interaction=nonstopmode', 'x'], {'TROFF': 'cat x.t', 'TRFONTS': '.'})
