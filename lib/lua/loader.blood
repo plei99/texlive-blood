@@ -42,6 +42,9 @@ fn State.open_package(mut l: State) needs { C } {
 
 const N_TABLE_NEW_MOD: u32 = 425
 const N_TABLE_CLEAR_MOD: u32 = 426
+const N_CLIB_STUB: u32 = 427
+const DL_ERR_LIB: u8 = 1
+const DL_ERR_FUNC: u8 = 2
 
 /// Sets a search path from the environment; `;;` in that stands for the default.
 fn State.set_path(mut l: State, t: u32, field: str, variable: str, usual: str) needs { C } {
@@ -119,7 +122,70 @@ fn State.load_problem(mut l: State, name: [u8], file: [u8], problem: [u8]) -> ()
     l.complain(m)?
 }
 
-const NO_LIBRARIES: str = "dynamic libraries not enabled; check your Lua installation"
+fn dl_error() -> Vec<u8> needs { C } {
+    let p = C.dlerror()
+    if p == 0 { return bytes_of("unknown error") }
+    let b = Vec.zeroed_u8(2048)
+    let n = C.copy_text(mut b, p, 2048)
+    b.truncate(std.num.min(n, 2047))
+    move b
+}
+
+fn State.clibs_table(mut l: State) -> u32 {
+    if l.get_name(l.registry, "_CLIBS") is .Table(t) { return t }
+    let t = l.new_table(0, 0)
+    l.set_name(l.registry, "_CLIBS", .Table(t))
+    t
+}
+
+/// Loads a shared library with `dlopen` and resolves `sym` with `dlsym` (matching Lua's `lookforfunc`).
+/// C libraries that require the Lua C API cannot execute against this VM, so resolved symbols become
+/// a callable stub that reports that if invoked.
+fn State.look_for_func(mut l: State, path: [u8], sym: [u8]) -> Result<Value, (u8, Vec<u8>)> needs { C } {
+    let clibs = l.clibs_table()
+    let path_v = l.text_value(path)
+    let handle: u64 = match l.raw_get(clibs, path_v) { .Light(h) => h, _ => 0 }
+    if handle == 0 {
+        let seeglb = !sym.is_empty() && sym[0] == '*'
+        // macOS RTLD_NOW (2) | RTLD_GLOBAL (8) or RTLD_LOCAL (4)
+        let flags: i32 = 2 | (if seeglb { 8 } else { 4 })
+        provide { std.mem.Arena } { handle = C.dlopen(c_text(path), flags) }
+        if handle == 0 { return .Err((DL_ERR_LIB, dl_error())) }
+        l.raw_set(clibs, path_v, .Light(handle))
+    }
+    if !sym.is_empty() && sym[0] == '*' { return .Ok(.True) }
+    let f: u64 = 0
+    provide { std.mem.Arena } { f = C.dlsym(handle, c_text(sym)) }
+    if f == 0 { return .Err((DL_ERR_FUNC, dl_error())) }
+    .Ok(l.native_closure(N_CLIB_STUB, [path_v, l.text_value(sym)]))
+}
+
+fn State.load_c_func(mut l: State, file: [u8], modname: [u8]) -> Result<Value, (u8, Vec<u8>)> needs { C } {
+    let m = replaced(modname, ".", "_")
+    let mark = std.bytes.find_byte(m, 0, m.len(), '-')
+    if mark < m.len() {
+        let sym = bytes_of("luaopen_")
+        sym.push_bytes(m[0..mark])
+        match l.look_for_func(file, sym) {
+            .Ok(v) => return .Ok(v)
+            .Err((kind, msg)) => { if kind != DL_ERR_FUNC { return .Err((kind, move msg)) } }
+        }
+        let sym2 = bytes_of("luaopen_")
+        sym2.push_bytes(m[mark + 1..m.len()])
+        return l.look_for_func(file, sym2)
+    }
+    let sym = bytes_of("luaopen_")
+    sym.push_bytes(m)
+    l.look_for_func(file, sym)
+}
+
+/// Loads a C module found by a host searcher (e.g. kpathsea), raising Lua's standard error on failure.
+pub fn State.load_c_module(mut l: State, c: Call, name: [u8], file: [u8]) -> u64 needs { C } fails { Raise } {
+    match l.load_c_func(file, name) {
+        .Ok(f) => l.give(c, f)
+        .Err((_, msg)) => { l.load_problem(name, file, msg)?; 0 }
+    }
+}
 
 fn State.package_function(mut l: State, id: u32, c: Call) -> u64 needs { C } fails { Raise } {
     match id {
@@ -131,11 +197,27 @@ fn State.package_function(mut l: State, id: u32, c: Call) -> u64 needs { C } fai
         }
         N_MODULE => { let _ = l.check_string(c, 1)?; DEFER }
         N_PACKAGE => {
-            let _ = l.check_string(c, 1)?
-            let _ = l.check_string(c, 2)?
-            let _ = l.give_failure(c, NO_LIBRARIES, 0)
-            l.stack[c.func + 2] = l.text_value("absent")
-            3
+            let path = l.text(l.check_text(c, 1)?).to_vec()
+            let init = l.text(l.check_text(c, 2)?).to_vec()
+            match l.look_for_func(path, init) {
+                .Ok(v) => l.give(c, v)
+                .Err((kind, msg)) => {
+                    let _ = l.give_failure(c, msg, 0)
+                    l.stack[c.func + 2] = l.text_value(if kind == DL_ERR_LIB { "open" } else { "init" })
+                    3
+                }
+            }
+        }
+        N_CLIB_STUB => {
+            let file = l.text(l.upvalue(c.func, 0)).to_vec()
+            let sym = l.text(l.upvalue(c.func, 1)).to_vec()
+            let m = bytes_of("cannot call C function '")
+            m.push_bytes(sym)
+            m.push_bytes("' from '")
+            m.push_bytes(file)
+            m.push_bytes("' (no Lua C API)")
+            l.complain(m)?
+            0
         }
         417 => {
             let name = l.text(l.check_text(c, 1)?).to_vec()
@@ -198,8 +280,23 @@ fn State.package_function(mut l: State, id: u32, c: Call) -> u64 needs { C } fai
                 part.truncate(dot)
             }
             let .Some(file) = l.find_module(part, "cpath", mut tried)? else { return l.give_text(c, tried) }
-            l.load_problem(name, file, NO_LIBRARIES)?
-            0
+            match l.load_c_func(file, name) {
+                .Ok(f) => {
+                    if l.is_jit() { l.give(c, f) } else { l.give_two(c, f, l.text_value(file)) }
+                }
+                .Err((kind, msg)) => {
+                    if id == N_FIND_ROOT && kind == DL_ERR_FUNC {
+                        let m = bytes_of("\n\tno module '")
+                        m.push_bytes(name)
+                        m.push_bytes("' in file '")
+                        m.push_bytes(file)
+                        m.push(39)
+                        return l.give_text(c, m)
+                    }
+                    l.load_problem(name, file, msg)?
+                    0
+                }
+            }
         }
     }
 }
