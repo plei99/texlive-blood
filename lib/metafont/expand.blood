@@ -2,9 +2,60 @@
 namespace metafont
 
 /// Reads the next token that cannot be expanded.
-fn Meta.get_x_next(mut m: Meta) needs { Io } {
+@inline(never) @overflow(wrap) fn Meta.get_x_next(mut m: Meta) needs { Io } {
+    if m.input.index > MAX_IN_OPEN {
+        let p = m.input.loc
+        if p >= m.hi_mem {
+            let w = m.mem[p]
+            let sym = w.a.to_u64()
+            if sym < EXPR_BASE {
+                let s = m.symbols[sym]
+                if s.cmd >= MIN_COMMAND.to_u32() && s.cmd < OUTER.to_u32() {
+                    m.input.loc = w.b.to_u64()
+                    m.cur = Token { cmd: s.cmd.to_u64(), sym, arg: s.arg.to_i64() }
+                    return
+                }
+            } else if sym < SUFFIX_BASE {
+                m.input.loc = w.b.to_u64()
+                m.cur = Token { cmd: CAPSULE_TOKEN, sym: 0, arg: m.params[m.input.limit + sym - EXPR_BASE].to_i64() }
+                return
+            }
+        } else if p != 0 {
+            let w = m.mem[p]
+            if w.a == (TOKEN << 16 | KNOWN).to_u32() {
+                m.input.loc = w.b.to_u64()
+                m.cur = Token { cmd: NUMERIC_TOKEN, sym: 0, arg: m.value(p) }
+                return
+            }
+            if (w.a >> 16) != TOKEN.to_u32() {
+                m.input.loc = w.b.to_u64()
+                m.cur = Token { cmd: CAPSULE_TOKEN, sym: 0, arg: p.to_i64() }
+                return
+            }
+        }
+    }
+    m.get_x_next_slow()
+}
+
+@inline(never) fn Meta.get_x_next_slow(mut m: Meta) needs { Io } {
     m.get_next()
     if m.cur.cmd >= MIN_COMMAND { return }
+    m.expand_x_next()
+}
+
+@inline(never) fn Meta.expand_x_next(mut m: Meta) needs { Io } {
+    if m.fast_edges && !in_capsule(m.cur_type) {
+        let (kt, ke) = (m.cur_type, m.cur_exp)
+        m.cur_type = VACUOUS
+        loop {
+            if m.cur.cmd == DEFINED_MACRO { m.macro_call(m.cur.held(), 0, m.cur.sym) } else { m.expand() }
+            m.get_next()
+            if m.cur.cmd >= MIN_COMMAND { break }
+        }
+        m.cur_type = kt
+        m.cur_exp = ke
+        return
+    }
     let kept = m.stash_cur_exp()
     loop {
         if m.cur.cmd == DEFINED_MACRO { m.macro_call(m.cur.held(), 0, m.cur.sym) } else { m.expand() }
@@ -121,12 +172,52 @@ fn Meta.run_script_tokens(mut m: Meta) needs { Io } {
     m.flush_cur_exp(0)
 }
 
+/// Calls a `vardef` macro without allocating a temporary argument list on the common no-parameter path.
+@inline(never) @overflow(wrap) fn Meta.macro_call_vardef(mut m: Meta, def: u64, prefix: u64, at: u64, suffix: u64, has_suffix: bool) needs { Io } {
+    let r = m.link(def)
+    if m.info(r) == GENERAL_MACRO && !m.on(TRACING_MACROS) {
+        m.add_mac_ref(def)
+        m.leave_finished_lists()
+        let add_n: u64 = if has_suffix { 3 } else { 2 }
+        if m.param_ptr + add_n > m.max_params {
+            m.max_params = m.param_ptr + add_n
+            if m.max_params > PARAM_SIZE { m.overflow("parameter stack size", PARAM_SIZE.to_i64()) }
+        }
+        m.begin_token_list(def, MACRO)
+        m.input.name = 0
+        m.input.loc = m.link(r)
+        let k = m.param_ptr
+        m.params[k] = prefix.to_u32()
+        m.params[k + 1] = at.to_u32()
+        if has_suffix { m.params[k + 2] = suffix.to_u32() }
+        m.param_ptr = k + add_n
+        return
+    }
+    let tail = if has_suffix {
+        let p = m.single(suffix)
+        let post = m.get_avail()
+        m.mem[post] = Word { a: at.to_u32(), b: p.to_u32() }
+        post
+    } else { m.single(at) }
+    let head = m.get_avail()
+    m.mem[head] = Word { a: prefix.to_u32(), b: tail.to_u32() }
+    m.macro_call(def, head, 0)
+}
+
 /// Calls the macro `def`. `args` lists the arguments known already: for a `vardef` its name and `@`, for
 /// a binary operator its operands. `name` is the macro's symbol, or 0 for a `vardef`.
 fn Meta.macro_call(mut m: Meta, def: u64, args: u64, name: u64) needs { Io } {
     let r = m.link(def)
+    if args == 0 && m.info(r) == GENERAL_MACRO && !m.on(TRACING_MACROS) {
+        m.add_mac_ref(def)
+        m.leave_finished_lists()
+        m.begin_token_list(def, MACRO)
+        m.input.name = name
+        m.input.loc = m.link(r)
+        return
+    }
     m.add_mac_ref(def)
-    let a = Arguments { list: args, name }
+    let a = Arguments { list: args, name, fast: m.fast_edges && args == 0 }
     let q = args
     while q != 0 { a.n += 1; a.tail = q; q = m.link(q) }
     if m.on(TRACING_MACROS) {
@@ -143,20 +234,27 @@ fn Meta.macro_call(mut m: Meta, def: u64, args: u64, name: u64) needs { Io } {
     r = m.scan_delimited_arguments(r, mut a)
     if m.info(r) != GENERAL_MACRO { m.scan_plain_argument(m.info(r), mut a) }
     m.leave_finished_lists()
-    if m.params.len() + a.n > m.max_params { m.max_params = m.params.len() + a.n }
+    if m.param_ptr + a.n > m.max_params { m.max_params = m.param_ptr + a.n }
     if m.max_params > PARAM_SIZE { m.overflow("parameter stack size", PARAM_SIZE.to_i64()) }
     m.begin_token_list(def, MACRO)
     m.input.name = name
     m.input.loc = m.link(r)
     if a.n > 0 {
-        let p = a.list
-        while p != 0 { m.params.push(m.mem[p].a); p = m.link(p) }
-        m.flush_list(a.list)
+        let k = m.param_ptr
+        if a.fast {
+            for i in 0..a.n { m.params[k + i] = a.items[i] }
+            m.param_ptr = k + a.n
+        } else {
+            let p = a.list
+            while p != 0 { m.params[k] = m.mem[p].a; k += 1; p = m.link(p) }
+            m.param_ptr = k
+            m.flush_list(a.list)
+        }
     }
 }
 
-/// The arguments of a macro call so far, in a list of `n` nodes.
-struct Arguments { list: u64 = 0, tail: u64 = 0, n: u64 = 0, name: u64 = 0 }
+/// The arguments of a macro call so far: inline in `items` on the common fast path, or in `list`.
+struct Arguments { list: u64 = 0, tail: u64 = 0, n: u64 = 0, name: u64 = 0, items: [u32; 8] = [0; 8], fast: bool = false }
 
 fn Meta.print_macro_name(mut m: Meta, a: Arguments) needs { Io } {
     if a.name != 0 { m.slow_print(m.sym_text(a.name)); return }
@@ -175,11 +273,24 @@ fn Meta.print_arg(mut m: Meta, q: u64, n: u64, kind: u64) needs { Io } {
 }
 
 /// Adds the current expression to the arguments.
-fn Meta.add_argument(mut m: Meta, mut a: Arguments, kind: u64) needs { Io } {
-    let p = m.get_avail()
+@overflow(wrap) fn Meta.add_argument(mut m: Meta, mut a: Arguments, kind: u64) needs { Io } {
     let x = if m.cur_type == TOKEN_LIST { m.cur_exp.to_u64() } else { m.stash_cur_exp() }
-    m.set_info(p, x)
     if m.on(TRACING_MACROS) { m.begin_diagnostic(); m.print_arg(x, a.n, kind); m.end_diagnostic(false) }
+    if a.fast {
+        if a.n < 8 {
+            a.items[a.n] = x.to_u32()
+            a.n += 1
+            return
+        }
+        // Spill the 8 buffered items to an arena list on rare >8-argument calls.
+        a.fast = false
+        for i in 0u64..8 {
+            let node = m.single(a.items[i].to_u64())
+            if a.list == 0 { a.list = node } else { m.set_link(a.tail, node) }
+            a.tail = node
+        }
+    }
+    let p = m.single(x)
     if a.list == 0 { a.list = p } else { m.set_link(a.tail, p) }
     a.tail = p
     a.n += 1
@@ -301,7 +412,7 @@ fn Meta.scan_text_arg(mut m: Meta, left: u64, right: u64) needs { Io } {
         } else if m.cur.cmd == RIGHT_DELIMITER {
             if m.cur.held() == left { balance -= 1; if balance == 0 { break } }
         } else if m.cur.cmd == LEFT_DELIMITER && m.cur.held() == right { balance += 1 }
-        let q = m.cur_tok()
+        let q = if m.cur.sym != 0 { m.single(m.cur.sym) } else { m.cur_tok() }
         m.set_link(p, q)
         p = q
     }
@@ -311,12 +422,13 @@ fn Meta.scan_text_arg(mut m: Meta, left: u64, right: u64) needs { Io } {
 }
 
 /// Puts `p` on the parameter stack.
-fn Meta.stack_argument(mut m: Meta, p: u64) needs { Io } {
-    if m.params.len() == m.max_params {
+@overflow(wrap) fn Meta.stack_argument(mut m: Meta, p: u64) needs { Io } {
+    if m.param_ptr == m.max_params {
         m.max_params += 1
         if m.max_params > PARAM_SIZE { m.overflow("parameter stack size", PARAM_SIZE.to_i64()) }
     }
-    m.params.push(p.to_u32())
+    m.params[m.param_ptr] = p.to_u32()
+    m.param_ptr += 1
 }
 
 // Conditions. A condition within another saves the outer one's state in a node of two words.

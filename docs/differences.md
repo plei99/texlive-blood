@@ -6,6 +6,7 @@ these groups.
 ## Memory figures and limits
 
 - The log's "words of memory out of" may be lower: boxes share their contents, and free nodes are kept by size.
+  METAFONT counts no pictures there, as it keeps them elsewhere (except under `-ini`).
 - Fixed limits of the C programs are not copied where they only end the program (`ps2pk` runs out of memory on
   `qtmbi.pfb`). A document that needs more than
   the release's 5,000,000 words of memory may go through.

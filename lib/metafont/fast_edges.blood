@@ -1,0 +1,1110 @@
+/// Flat array representation of pictures used when exact Knuth `mem` layout is not required (`!ini && lua_mode == 0`).
+///
+/// Each row stores up to 13 edges inline and takes a cache line of 64 bytes; rows with more edges
+/// spill all of them into `EdgeGrid.overflow[extra - 1]`. Within a row, `0..sorted` is ascending and
+/// `sorted..len` is unsorted in append order.
+namespace metafont
+
+const INLINE_EDGES: u64 = 13
+
+@derive(Copy) struct EdgeRow {
+    data: [u32; 13] = [0; 13]
+    len: u32 = 0
+    sorted: u32 = 0
+    extra: u32 = 0
+}
+
+const EMPTY_LOW: i64 = ZERO_FIELD + 4095
+const EMPTY_HIGH: i64 = ZERO_FIELD - 4095
+
+@derive(std.Default) struct EdgeGrid {
+    first_row: i64 = EMPTY_LOW
+    last_row: i64 = EMPTY_HIGH
+    first_col: i64 = EMPTY_LOW
+    last_col: i64 = EMPTY_HIGH
+    col_offset: i64 = ZERO_FIELD
+    row_base: i64 = 0
+    rows: Vec<EdgeRow> = []
+    overflow: Vec<Vec<u32>> = []
+}
+
+const FAST_EDGE_TAG: u32 = 0x7FFFFFFE
+
+@inline fn Meta.is_fast_edges(m: Meta, h: u64) -> bool { m.mem[h].b == FAST_EDGE_TAG }
+@inline fn Meta.grid_id(m: Meta, h: u64) -> u64 { m.mem[h].a.to_u64() }
+
+@inline fn Meta.edge_col_offset(m: Meta, h: u64) -> i64 {
+    if m.is_fast_edges(h) { m.grids[m.grid_id(h)].col_offset } else { m.column_offset(h) }
+}
+
+/// Allocates or recycles an empty `EdgeGrid` and returns its id.
+fn Meta.alloc_grid(mut m: Meta) -> u64 {
+    if m.free_grids.try_pop() is .Some(id) {
+        let i = id.to_u64()
+        m.grids[i].first_row = ZERO_FIELD + 4095
+        m.grids[i].last_row = ZERO_FIELD - 4095
+        m.grids[i].first_col = ZERO_FIELD + 4095
+        m.grids[i].last_col = ZERO_FIELD - 4095
+        m.grids[i].col_offset = ZERO_FIELD
+        m.grids[i].row_base = 0
+        m.grids[i].overflow.clear()
+        return i
+    }
+    let id = m.grids.len()
+    m.grids.push(EdgeGrid {})
+    id
+}
+
+/// Releases grid `id` back to the free pool, retaining backing rows for reuse.
+fn Meta.release_grid(mut m: Meta, id: u64) {
+    m.grids[id].first_row = ZERO_FIELD + 4095
+    m.grids[id].last_row = ZERO_FIELD - 4095
+    m.grids[id].overflow.clear()
+    m.free_grids.push(id.to_u32())
+}
+
+/// Attaches a fast `EdgeGrid` to empty picture header `h` (or returns its existing grid id).
+@inline fn Meta.ensure_fast_grid(mut m: Meta, h: u64) -> u64 {
+    if m.is_fast_edges(h) { return m.grid_id(h) }
+    let id = m.alloc_grid()
+    m.grids[id].first_row = m.first_row(h)
+    m.grids[id].last_row = m.last_row(h)
+    m.grids[id].first_col = m.first_column(h)
+    m.grids[id].last_col = m.last_column(h)
+    m.grids[id].col_offset = m.column_offset(h)
+    m.mem[h] = Word { a: id.to_u32(), b: FAST_EDGE_TAG }
+    id
+}
+
+@inline @overflow(wrap) fn EdgeGrid.push_edge(mut g: EdgeGrid, idx: u64, edge: u32) {
+    let n = g.rows[idx].len.to_u64()
+    if n < INLINE_EDGES && g.rows[idx].extra == 0 {
+        g.rows[idx].data[n] = edge
+        g.rows[idx].len = (n + 1).to_u32()
+    } else {
+        g.push_edge_slow(idx, edge)
+    }
+}
+
+@cold @overflow(wrap) fn EdgeGrid.push_edge_slow(mut g: EdgeGrid, idx: u64, edge: u32) {
+    let extra = g.rows[idx].extra
+    let len = g.rows[idx].len
+    if extra == 0 {
+        let v: Vec<u32> = Vec.with_capacity(24)
+        for i in 0u64..len.to_u64() { v.push(g.rows[idx].data[i]) }
+        v.push(edge)
+        g.overflow.push(move v)
+        g.rows[idx].extra = g.overflow.len().to_u32()
+        g.rows[idx].len = len + 1
+    } else {
+        g.overflow[extra.to_u64() - 1].push(edge)
+        g.rows[idx].len = len + 1
+    }
+}
+
+@overflow(wrap) fn EdgeGrid.shift(mut g: EdgeGrid, delta: i64) {
+    if g.first_row > g.last_row { return }
+    let d = delta.to_u32()
+    let a = (g.first_row - g.row_base).to_u64()
+    let b = (g.last_row - g.row_base + 1).to_u64()
+    for idx in a..b {
+        let len = g.rows[idx].len.to_u64()
+        if len == 0 { continue }
+        let extra = g.rows[idx].extra
+        if extra == 0 {
+            for i in 0u64..len { g.rows[idx].data[i] += d }
+        } else {
+            let v = g.overflow[extra.to_u64() - 1].slice_mut(0, len)
+            for i in 0..v.len { v[i] += d }
+        }
+    }
+}
+
+/// Resets only the 8-byte header of each row (leaving `data` unzeroed since only `0..len` is read).
+@inline @overflow(wrap) fn clear_rows(mut dst: [EdgeRow]) {
+    for i in 0..dst.len {
+        dst[i].len = 0
+        dst[i].sorted = 0
+        dst[i].extra = 0
+    }
+}
+
+/// Ensures rows `nl0..nr0` and column bounds `ml..=mr` fit in grid `g`.
+@overflow(wrap) fn EdgeGrid.prep(mut g: EdgeGrid, ml: i64, mr: i64, nl0: i64, nr0: i64) {
+    let nl = nl0 + ZERO_FIELD
+    let nr = nr0 - 1 + ZERO_FIELD
+    if ml + ZERO_FIELD < g.first_col { g.first_col = ml + ZERO_FIELD }
+    if mr + ZERO_FIELD > g.last_col { g.last_col = mr + ZERO_FIELD }
+    let offset = g.col_offset - ZERO_FIELD
+    if !valid_range(g.first_col + offset) || !valid_range(g.last_col + offset) {
+        let delta = 8 * (g.col_offset - ZERO_FIELD)
+        g.col_offset = ZERO_FIELD
+        g.shift(0 - delta)
+    }
+    if g.first_row > g.last_row {
+        if nl > nr { g.first_row = nr + 1; g.last_row = nr; return }
+        let count = (nr - nl + 1).to_u64()
+        let pad: u64 = 16
+        g.row_base = nl - pad.to_i64()
+        g.first_row = nl
+        g.last_row = nr
+        let need = pad + count
+        if need > g.rows.len() {
+            g.rows.reserve(need - g.rows.len())
+            while g.rows.len() < need { g.rows.push(EdgeRow {}) }
+        }
+        clear_rows(mut g.rows.slice_mut(pad, need))
+        return
+    }
+    if nl < g.first_row {
+        if nl >= g.row_base {
+            let a = (nl - g.row_base).to_u64()
+            let b = (g.first_row - g.row_base).to_u64()
+            clear_rows(mut g.rows.slice_mut(a, b))
+            g.first_row = nl
+        } else {
+            let extra = (g.row_base - nl).to_u64() + 32
+            let first_i = (g.first_row - g.row_base).to_u64()
+            let active_end = (g.last_row - g.row_base + 1).to_u64()
+            let need = active_end + extra
+            if need > g.rows.len() {
+                g.rows.reserve(need - g.rows.len())
+                while g.rows.len() < need { g.rows.push(EdgeRow {}) }
+            }
+            let dst = g.rows.slice_mut(0, need)
+            let k = active_end
+            while k > first_i { k -= 1; dst[k + extra] = dst[k] }
+            clear_rows(mut dst[32..first_i + extra])
+            g.row_base -= extra.to_i64()
+            g.first_row = nl
+        }
+    }
+    if nr > g.last_row {
+        let need = (nr - g.row_base + 1).to_u64()
+        if need > g.rows.len() {
+            g.rows.reserve(need - g.rows.len())
+            while g.rows.len() < need { g.rows.push(EdgeRow {}) }
+        }
+        let a = (g.last_row + 1 - g.row_base).to_u64()
+        let b = (nr + 1 - g.row_base).to_u64()
+        clear_rows(mut g.rows.slice_mut(a, b))
+        g.last_row = nr
+    }
+}
+
+/// Sorts the first `n` elements of `a` ascending, where `0..s` is already sorted.
+@inline @overflow(wrap) fn sort_inline_data(mut a: [u32; 13], n: u64, s: u64) {
+    if s >= n || n > INLINE_EDGES { return }
+    if n == 2 {
+        if a[0] > a[1] { let t = a[0]; a[0] = a[1]; a[1] = t }
+        return
+    }
+    let i = if s > 1 { s } else { 1 }
+    while i < n {
+        let key = a[i]
+        let j = i
+        while j > 0 && a[j - 1] > key { a[j] = a[j - 1]; j -= 1 }
+        a[j] = key
+        i += 1
+    }
+}
+
+/// Sorts a slice of edges where `0..sorted` is already sorted.
+@overflow(wrap) fn sort_u32_slice(mut a: [u32], sorted: u64) {
+    let n = a.len
+    if sorted >= n { return }
+    if n > 64 && n - sorted > 16 {
+        // Shell sort for rare huge rows so worst case stays fast
+        let gap = n >> 1
+        while gap > 0 {
+            for i in gap..n {
+                let key = a[i]
+                let j = i
+                while j >= gap && a[j - gap] > key { a[j] = a[j - gap]; j -= gap }
+                a[j] = key
+            }
+            gap = gap >> 1
+        }
+        return
+    }
+    let i = if sorted > 1 { sorted } else { 1 }
+    while i < n {
+        let key = a[i]
+        let j = i
+        while j > 0 && a[j - 1] > key { a[j] = a[j - 1]; j -= 1 }
+        a[j] = key
+        i += 1
+    }
+}
+
+@derive(Copy) struct FlatState { k: u64, idx: u64, edge: i64, left: i64 }
+@derive(Copy) struct SteepState { k: u64, done: i64, idx: u64, edge: i64, left: i64 }
+
+@overflow(wrap) fn lay_flat_fast(mut rows: [EdgeRow], mv: [i64], st0: FlatState, step: u64, dx: i64) -> FlatState {
+    let st = st0
+    while st.left > 0 {
+        let ne = st.edge + dx * mv[st.k]
+        let n = rows[st.idx].len.to_u64()
+        if n >= INLINE_EDGES || rows[st.idx].extra != 0 { return st }
+        rows[st.idx].data[n] = ne.to_u32()
+        rows[st.idx].len = (n + 1).to_u32()
+        st.edge = ne
+        st.idx += step
+        st.k += 1
+        st.left -= 1
+    }
+    st
+}
+
+@overflow(wrap) fn lay_steep_fast(mut rows: [EdgeRow], mv: [i64], st0: SteepState, step: u64, dx: i64) -> SteepState {
+    let st = st0
+    while st.left > 0 {
+        if st.done == mv[st.k] { st.k += 1; st.done = 0; st.edge += dx; continue }
+        let n = rows[st.idx].len.to_u64()
+        if n >= INLINE_EDGES || rows[st.idx].extra != 0 { return st }
+        rows[st.idx].data[n] = st.edge.to_u32()
+        rows[st.idx].len = (n + 1).to_u32()
+        st.idx += step
+        st.done += 1
+        st.left -= 1
+    }
+    st
+}
+
+@overflow(wrap) fn Meta.grid_move_to_edges(mut m: Meta, octant: u64, m0: i64, n0: i64, m1: i64, n1: i64) needs { Io } {
+    let steep = octant > SWITCH_XY
+    let (left, right, low, high) = if steep { (n0, n1, m0, m1) } else { (m0, m1, n0, n1) }
+    let leftward = (octant - 1) & NEGATE_X != 0
+    let down = (octant - 1) & NEGATE_Y != 0
+    let column = left
+    let dx: i64 = 8
+    if leftward { dx = 0 - 8; column = 0 - left; let old = left; left = 0 - right; right = 0 - old }
+    let n = low
+    if down { n = 0 - low - 1; let old = low; low = 0 - high; high = 0 - old }
+    let id = m.ensure_fast_grid(m.cur_edges)
+    let g = std.mem.take(mut m.grids[id])
+    g.prep(left, right, low, high)
+    let e0 = 8 * (column + g.col_offset) + ZERO_W + if down { m.cur_wt } else { 0 - m.cur_wt }
+    let rows_left = high - low
+    let mlen = m.moves_len
+    if rows_left > 0 {
+        let idx = (n + ZERO_FIELD - g.row_base).to_u64()
+        let step: u64 = if down { 0u64.wrapping_sub(1) } else { 1 }
+        if steep {
+            let st = SteepState { k: 0, done: 0, idx, edge: e0, left: rows_left }
+            while st.left > 0 {
+                st = lay_steep_fast(mut g.rows.slice_mut(0, g.rows.len()), m.moves[0..mlen], st, step, dx)
+                if st.left == 0 { break }
+                g.push_edge_slow(st.idx, st.edge.to_u32())
+                st.idx += step
+                st.done += 1
+                st.left -= 1
+            }
+        } else {
+            let st = FlatState { k: 0, idx, edge: e0, left: rows_left }
+            while st.left > 0 {
+                st = lay_flat_fast(mut g.rows.slice_mut(0, g.rows.len()), m.moves[0..mlen], st, step, dx)
+                if st.left == 0 { break }
+                st.edge += dx * m.moves[st.k]
+                g.push_edge_slow(st.idx, st.edge.to_u32())
+                st.idx += step
+                st.k += 1
+                st.left -= 1
+            }
+        }
+    }
+    m.grids[id] = move g
+    if m.on(TRACING_EDGES) {
+        let dn: i64 = if down { 0 - 1 } else { 1 }
+        let at = n
+        let e = e0
+        for k in 0..mlen {
+            if steep {
+                for _ in 0..m.moves[k] { m.trace_new_edge(e, at); at += dn }
+                e += dx
+            } else if at != n + dn * rows_left {
+                e += dx * m.moves[k]
+                m.trace_new_edge(e, at)
+                at += dn
+            }
+        }
+    }
+}
+
+@overflow(wrap) fn Meta.grid_line_edges(mut m: Meta, x0: i64, y0: i64, x1: i64, y1: i64) needs { Io } {
+    let n = round_unscaled(y0)
+    let n1 = round_unscaled(y1)
+    if n == n1 { return }
+    let m0 = round_unscaled(x0)
+    let m1 = round_unscaled(x1)
+    let (left, right) = if m0 <= m1 { (m0, m1) } else { (m1, m0) }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let yt = n * ONE - ONE / 2
+    let (y, end) = (y0 - yt, y1 - yt)
+    let tracing = m.on(TRACING_EDGES)
+    let up = n < n1
+    let id = m.ensure_fast_grid(m.cur_edges)
+    let g = std.mem.take(mut m.grids[id])
+    if up { g.prep(left, right, n, n1) } else { g.prep(left, right, n1, n); n -= 1 }
+    let base = 8 * g.col_offset + ZERO_W + if up { 0 - m.cur_wt } else { m.cur_wt }
+    let idx = (n + ZERO_FIELD - g.row_base).to_u64()
+    let step: u64 = if up { 1 } else { 0u64.wrapping_sub(1) }
+    if up { y = ONE - y }
+    loop {
+        let tx = m.mul_frac(dx, m.div_frac(y, dy))
+        if up {
+            if compare_products(dx, y, dy, tx) < 0 { tx -= 1 }
+            tx = x0 + tx
+        } else {
+            if compare_products(dx, y, dy, tx) < 0 { tx += 1 }
+            tx = x0 - tx
+        }
+        let edge = 8 * round_unscaled(tx) + base
+        g.push_edge(idx, edge.to_u32())
+        if tracing {
+            m.grids[id] = move g
+            m.trace_new_edge(edge, n)
+            g = std.mem.take(mut m.grids[id])
+        }
+        y += ONE
+        if up {
+            end -= ONE
+            if end < ONE { break }
+            idx += step
+            n += 1
+        } else {
+            end += ONE
+            if end >= 0 { break }
+            idx += step
+            n -= 1
+        }
+    }
+    m.grids[id] = move g
+}
+
+/// Culls sorted edge slice `a[0..len]` in place; returns the new edge count.
+@inline @overflow(wrap) fn cull_u32_slice(mut a: [u32], len: u64, to: Cull) -> u64 {
+    if len > a.len { return 0 }
+    let (total, prev) = (0i64, 0i64)
+    let (i, out) = (0u64, 0u64)
+    while i < len {
+        let col = a[i] >> 3
+        while i < len && (a[i] >> 3) == col {
+            total += (a[i] & 7).to_i64() - ZERO_W
+            i += 1
+        }
+        let w = if total >= to.low && total <= to.high { to.inside } else { to.outside }
+        if w != prev {
+            if out < len { a[out] = ((col << 3).to_i64() + ZERO_W + w - prev).to_u32() }
+            out += 1
+            prev = w
+        }
+    }
+    out
+}
+
+@derive(Copy) struct CullBounds { min_n: i64, max_n: i64, min_d: i64, max_d: i64 }
+
+/// Fast cull over a slice of purely inline rows (`overflow.is_empty()`).
+@overflow(wrap) fn cull_inline_rows(mut rows: [EdgeRow], first_row: i64, to: Cull) -> CullBounds {
+    let far: i64 = 0xFFFFFFF
+    let b = CullBounds { min_n: far, max_n: 0, min_d: far, max_d: 0 }
+    let n = first_row
+    for i in 0..rows.len {
+        let len = rows[i].len.to_u64()
+        if len == 2 {
+            let e0 = rows[i].data[0]
+            let e1 = rows[i].data[1]
+            if e0 > e1 { let t = e0; e0 = e1; e1 = t }
+            let c0 = e0 >> 3
+            let c1 = e1 >> 3
+            if c0 != c1 {
+                let t0 = (e0 & 7).to_i64() - ZERO_W
+                let w0 = if t0 >= to.low && t0 <= to.high { to.inside } else { to.outside }
+                let t1 = t0 + (e1 & 7).to_i64() - ZERO_W
+                let w1 = if t1 >= to.low && t1 <= to.high { to.inside } else { to.outside }
+                let out: u64 = 0
+                let fe: i64 = 0
+                let le: i64 = 0
+                if w0 != 0 {
+                    let v0 = ((c0 << 3).to_i64() + ZERO_W + w0).to_u32()
+                    rows[i].data[0] = v0
+                    fe = v0.to_i64()
+                    le = fe
+                    out = 1
+                }
+                if w1 != w0 {
+                    let v1 = ((c1 << 3).to_i64() + ZERO_W + w1 - w0).to_u32()
+                    rows[i].data[out] = v1
+                    if out == 0 { fe = v1.to_i64() }
+                    le = v1.to_i64()
+                    out += 1
+                }
+                rows[i].len = out.to_u32()
+                rows[i].sorted = out.to_u32()
+                if out > 0 {
+                    if b.min_n == far { b.min_n = n }
+                    b.max_n = n
+                    if fe < b.min_d { b.min_d = fe }
+                    if le > b.max_d { b.max_d = le }
+                }
+                n += 1
+                continue
+            }
+            rows[i].data[0] = e0
+            rows[i].data[1] = e1
+            let out = cull_u32_slice(mut rows[i].data, 2, to)
+            rows[i].len = out.to_u32()
+            rows[i].sorted = out.to_u32()
+            if out > 0 {
+                if b.min_n == far { b.min_n = n }
+                b.max_n = n
+                let first_e = rows[i].data[0].to_i64()
+                let last_e = rows[i].data[out - 1].to_i64()
+                if first_e < b.min_d { b.min_d = first_e }
+                if last_e > b.max_d { b.max_d = last_e }
+            }
+        } else if len == 4 {
+            let e0 = rows[i].data[0]
+            let e1 = rows[i].data[1]
+            let e2 = rows[i].data[2]
+            let e3 = rows[i].data[3]
+            if rows[i].sorted < 4 {
+                if e0 > e1 { let t = e0; e0 = e1; e1 = t }
+                if e2 > e3 { let t = e2; e2 = e3; e3 = t }
+                if e0 > e2 { let t = e0; e0 = e2; e2 = t }
+                if e1 > e3 { let t = e1; e1 = e3; e3 = t }
+                if e1 > e2 { let t = e1; e1 = e2; e2 = t }
+            }
+            let c0 = e0 >> 3; let c1 = e1 >> 3; let c2 = e2 >> 3; let c3 = e3 >> 3
+            if c0 != c1 && c1 != c2 && c2 != c3 {
+                let t0 = (e0 & 7).to_i64() - ZERO_W
+                let w0 = if t0 >= to.low && t0 <= to.high { to.inside } else { to.outside }
+                let t1 = t0 + (e1 & 7).to_i64() - ZERO_W
+                let w1 = if t1 >= to.low && t1 <= to.high { to.inside } else { to.outside }
+                let t2 = t1 + (e2 & 7).to_i64() - ZERO_W
+                let w2 = if t2 >= to.low && t2 <= to.high { to.inside } else { to.outside }
+                let t3 = t2 + (e3 & 7).to_i64() - ZERO_W
+                let w3 = if t3 >= to.low && t3 <= to.high { to.inside } else { to.outside }
+                let out: u64 = 0
+                let fe: i64 = 0
+                let le: i64 = 0
+                if w0 != 0 {
+                    let v = ((c0 << 3).to_i64() + ZERO_W + w0).to_u32()
+                    rows[i].data[0] = v; fe = v.to_i64(); le = fe; out = 1
+                }
+                if w1 != w0 {
+                    let v = ((c1 << 3).to_i64() + ZERO_W + w1 - w0).to_u32()
+                    rows[i].data[out] = v; if out == 0 { fe = v.to_i64() }; le = v.to_i64(); out += 1
+                }
+                if w2 != w1 {
+                    let v = ((c2 << 3).to_i64() + ZERO_W + w2 - w1).to_u32()
+                    rows[i].data[out] = v; if out == 0 { fe = v.to_i64() }; le = v.to_i64(); out += 1
+                }
+                if w3 != w2 {
+                    let v = ((c3 << 3).to_i64() + ZERO_W + w3 - w2).to_u32()
+                    rows[i].data[out] = v; if out == 0 { fe = v.to_i64() }; le = v.to_i64(); out += 1
+                }
+                rows[i].len = out.to_u32()
+                rows[i].sorted = out.to_u32()
+                if out > 0 {
+                    if b.min_n == far { b.min_n = n }
+                    b.max_n = n
+                    if fe < b.min_d { b.min_d = fe }
+                    if le > b.max_d { b.max_d = le }
+                }
+                n += 1
+                continue
+            }
+            rows[i].data[0] = e0; rows[i].data[1] = e1; rows[i].data[2] = e2; rows[i].data[3] = e3
+            let out = cull_u32_slice(mut rows[i].data, 4, to)
+            rows[i].len = out.to_u32()
+            rows[i].sorted = out.to_u32()
+            if out > 0 {
+                if b.min_n == far { b.min_n = n }
+                b.max_n = n
+                let first_e = rows[i].data[0].to_i64()
+                let last_e = rows[i].data[out - 1].to_i64()
+                if first_e < b.min_d { b.min_d = first_e }
+                if last_e > b.max_d { b.max_d = last_e }
+            }
+        } else if len > 0 && len <= INLINE_EDGES {
+            let s = rows[i].sorted.to_u64()
+            if s < len { sort_inline_data(mut rows[i].data, len, s) }
+            let out = cull_u32_slice(mut rows[i].data, len, to)
+            rows[i].len = out.to_u32()
+            rows[i].sorted = out.to_u32()
+            if out > 0 {
+                if b.min_n == far { b.min_n = n }
+                b.max_n = n
+                let first_e = rows[i].data[0].to_i64()
+                let last_e = rows[i].data[out - 1].to_i64()
+                if first_e < b.min_d { b.min_d = first_e }
+                if last_e > b.max_d { b.max_d = last_e }
+            }
+        }
+        n += 1
+    }
+    b
+}
+
+@derive(Copy) struct MixedCull { bounds: CullBounds, any_overflow: bool }
+
+/// Culls a grid that may have overflow rows, keeping inline rows on a borrowed slice.
+@inline(never) @overflow(wrap) fn cull_mixed_rows(mut rows: [EdgeRow], mut overflow: Vec<Vec<u32>>, first_row: i64, to: Cull) -> MixedCull {
+    let far: i64 = 0xFFFFFFF
+    let cb = CullBounds { min_n: far, max_n: 0, min_d: far, max_d: 0 }
+    let any_ov = false
+    let n = first_row
+    for i in 0..rows.len {
+        let len = rows[i].len.to_u64()
+        if len != 0 {
+            let extra = rows[i].extra
+            if extra == 0 {
+                if len == 2 {
+                    let e0 = rows[i].data[0]
+                    let e1 = rows[i].data[1]
+                    if e0 > e1 { let t = e0; e0 = e1; e1 = t }
+                    let c0 = e0 >> 3
+                    let c1 = e1 >> 3
+                    if c0 != c1 {
+                        let t0 = (e0 & 7).to_i64() - ZERO_W
+                        let w0 = if t0 >= to.low && t0 <= to.high { to.inside } else { to.outside }
+                        let t1 = t0 + (e1 & 7).to_i64() - ZERO_W
+                        let w1 = if t1 >= to.low && t1 <= to.high { to.inside } else { to.outside }
+                        let out: u64 = 0
+                        if w0 != 0 { rows[i].data[0] = ((c0 << 3).to_i64() + ZERO_W + w0).to_u32(); out = 1 }
+                        if w1 != w0 { rows[i].data[out] = ((c1 << 3).to_i64() + ZERO_W + w1 - w0).to_u32(); out += 1 }
+                        rows[i].len = out.to_u32()
+                        rows[i].sorted = out.to_u32()
+                        if out > 0 {
+                            if cb.min_n == far { cb.min_n = n }
+                            cb.max_n = n
+                            let fe = rows[i].data[0].to_i64()
+                            let le = rows[i].data[out - 1].to_i64()
+                            if fe < cb.min_d { cb.min_d = fe }
+                            if le > cb.max_d { cb.max_d = le }
+                        }
+                        n += 1
+                        continue
+                    }
+                    rows[i].data[0] = e0
+                    rows[i].data[1] = e1
+                }
+                let s = rows[i].sorted.to_u64()
+                if s < len { sort_inline_data(mut rows[i].data, len, s) }
+                let out = cull_u32_slice(mut rows[i].data, len, to)
+                rows[i].len = out.to_u32()
+                rows[i].sorted = out.to_u32()
+                if out > 0 {
+                    if cb.min_n == far { cb.min_n = n }
+                    cb.max_n = n
+                    let fe = rows[i].data[0].to_i64()
+                    let le = rows[i].data[out - 1].to_i64()
+                    if fe < cb.min_d { cb.min_d = fe }
+                    if le > cb.max_d { cb.max_d = le }
+                }
+            } else {
+                let s = rows[i].sorted.to_u64()
+                let ov = extra.to_u64() - 1
+                let v = std.mem.take(mut overflow[ov])
+                let sl = v.slice_mut(0, len)
+                if s < len { sort_u32_slice(mut sl, s) }
+                let out = cull_u32_slice(mut sl, len, to)
+                if out <= INLINE_EDGES {
+                    for k in 0..out { rows[i].data[k] = v[k] }
+                    rows[i].extra = 0
+                    v.clear()
+                } else { v.truncate(out); any_ov = true }
+                rows[i].len = out.to_u32()
+                rows[i].sorted = out.to_u32()
+                if out > 0 {
+                    if cb.min_n == far { cb.min_n = n }
+                    cb.max_n = n
+                    let fe = (if out <= INLINE_EDGES { rows[i].data[0] } else { v[0] }).to_i64()
+                    let le = (if out <= INLINE_EDGES { rows[i].data[out - 1] } else { v[out - 1] }).to_i64()
+                    if fe < cb.min_d { cb.min_d = fe }
+                    if le > cb.max_d { cb.max_d = le }
+                }
+                overflow[ov] = move v
+            }
+        }
+        n += 1
+    }
+    MixedCull { bounds: cb, any_overflow: any_ov }
+}
+
+@inline(never) @overflow(wrap) fn Meta.grid_cull_edges(mut m: Meta, low: i64, high: i64, outside: i64, inside: i64) {
+    let h = m.cur_edges
+    let id = m.grid_id(h)
+    let g = std.mem.take(mut m.grids[id])
+    if g.first_row > g.last_row { m.grids[id] = move g; m.init_edges(h); return }
+    let to = Cull { low, high, outside, inside }
+    let a = (g.first_row - g.row_base).to_u64()
+    let b_end = (g.last_row - g.row_base + 1).to_u64()
+    let bounds = if g.overflow.is_empty() {
+        cull_inline_rows(mut g.rows.slice_mut(a, b_end), g.first_row, to)
+    } else {
+        let ov = std.mem.take(mut g.overflow)
+        let res = cull_mixed_rows(mut g.rows.slice_mut(a, b_end), mut ov, g.first_row, to)
+        if !res.any_overflow { ov.clear() }
+        g.overflow = move ov
+        res.bounds
+    }
+    if bounds.min_n > bounds.max_n {
+        m.grids[id] = move g
+        m.init_edges(h)
+        return
+    }
+    g.first_row = bounds.min_n
+    g.last_row = bounds.max_n
+    let shift = ZERO_FIELD - g.col_offset
+    g.first_col = bounds.min_d / 8 + shift
+    g.last_col = bounds.max_d / 8 + shift
+    m.grids[id] = move g
+    m.changed(h)
+}
+
+/// Encodes sorted edges `a[0..len]` into GF run bytes in `out`.
+@overflow(wrap) fn slice_row_runs(a: [u32], len: u64, mut out: [u8]) -> RowRuns {
+    let r = RowRuns {}
+    if len > a.len { return r }
+    let black = false
+    let i: u64 = 0
+    while i < len {
+        let col = a[i] >> 3
+        while i < len && (a[i] >> 3) == col {
+            r.weight += (a[i] & 7).to_i64() - ZERO_W
+            i += 1
+        }
+        if (r.weight > 0) == black { continue }
+        black = !black
+        let at = col.to_i64()
+        if r.first == NO_COLUMN { r.first = at } else {
+            let d = at - r.last
+            if d < 64 { out[r.bytes] = d.to_u8(); r.bytes += 1 } else if d < 256 {
+                out[r.bytes] = PAINT_1
+                out[r.bytes + 1] = d.to_u8()
+                r.bytes += 2
+            } else {
+                out[r.bytes] = PAINT_1 + 1
+                out[r.bytes + 1] = (d >> 8).to_u8()
+                out[r.bytes + 2] = d.to_u8()
+                r.bytes += 3
+            }
+        }
+        r.last = at
+    }
+    r
+}
+
+@inline @overflow(wrap) fn gf_emit_paint(mut out: [u8], pos: u64, d: i64) -> u64 {
+    if d < 64 {
+        out[pos] = d.to_u8()
+        pos + 1
+    } else if d < 256 {
+        out[pos] = PAINT_1
+        out[pos + 1] = d.to_u8()
+        pos + 2
+    } else {
+        out[pos] = PAINT_1 + 1
+        out[pos + 1] = (d >> 8).to_u8()
+        out[pos + 2] = d.to_u8()
+        pos + 3
+    }
+}
+
+@inline @overflow(wrap) fn gf_emit_start(mut out: [u8], pos0: u64, down: i64, right: i64) -> u64 {
+    let pos = pos0
+    if down == 1 {
+        if right <= MAX_NEW_ROW {
+            out[pos] = NEW_ROW_0 + right.to_u8()
+            return pos + 1
+        }
+        out[pos] = SKIP_0
+        pos += 1
+    } else if down > 1 {
+        let skipped = down - 1
+        if skipped < 256 {
+            out[pos] = SKIP_1
+            out[pos + 1] = skipped.to_u8()
+            pos += 2
+        } else {
+            out[pos] = SKIP_1 + 1
+            out[pos + 1] = (skipped >> 8).to_u8()
+            out[pos + 2] = skipped.to_u8()
+            pos += 3
+        }
+    }
+    gf_emit_paint(mut out, pos, right)
+}
+
+@inline(never) @overflow(wrap) fn Meta.grid_put_picture(mut m: Meta, code: i64, back: i64, dx: i64, dy: i64) needs { Io } {
+    let h = m.cur_edges
+    let id = m.grid_id(h)
+    let g = std.mem.take(mut m.grids[id])
+    let offset = g.col_offset
+    let left = g.first_col - ZERO_FIELD + offset
+    let none: i64 = 4096
+    let last_row = none
+    if m.pixels.runs.is_empty() { m.pixels.runs = Vec.zeroed_u8(ROW_BYTES) }
+    let runs = std.mem.take(mut m.pixels.runs)
+    if g.first_row <= g.last_row {
+        let a = (g.first_row - g.row_base).to_u64()
+        let b = (g.last_row - g.row_base).to_u64()
+        let n = g.last_row - ZERO_FIELD
+        if g.overflow.is_empty() {
+            let rows = g.rows.slice_mut(a, b + 1)
+            let out = runs.slice_mut(0, runs.len())
+            let pos: u64 = 0
+            let limit = out.len - 64
+            let i = rows.len
+            while i > 0 {
+                i -= 1
+                let len = rows[i].len.to_u64()
+                if len == 2 {
+                    let e0 = rows[i].data[0]
+                    let e1 = rows[i].data[1]
+                    if e0 > e1 { let t = e0; e0 = e1; e1 = t; rows[i].data[0] = e0; rows[i].data[1] = e1 }
+                    rows[i].sorted = 2
+                    let c0 = (e0 >> 3).to_i64()
+                    let c1 = (e1 >> 3).to_i64()
+                    let w0 = (e0 & 7).to_i64() - ZERO_W
+                    let w1 = w0 + (e1 & 7).to_i64() - ZERO_W
+                    if c0 != c1 && w0 > 0 && w1 == 0 {
+                        if last_row == none { m.pixels.begin(code, back, g.first_col + dx - ZERO_FIELD, g.last_col + dx - ZERO_FIELD, g.first_row + dy - ZERO_FIELD, n + dy) }
+                        if pos >= limit { m.pixels.sink.waiting.push_bytes(out[..pos]); pos = 0 }
+                        pos = gf_emit_start(mut out, pos, if last_row == none { 0 } else { last_row - n }, c0 - left)
+                        pos = gf_emit_paint(mut out, pos, c1 - c0)
+                        last_row = n
+                        let rcol = c1 - offset + dx
+                        if rcol > m.pixels.right { m.pixels.right = rcol }
+                        n -= 1
+                        continue
+                    }
+                } else if len == 4 && rows[i].sorted == 4 {
+                    let e0 = rows[i].data[0]; let e1 = rows[i].data[1]; let e2 = rows[i].data[2]; let e3 = rows[i].data[3]
+                    let c0 = (e0 >> 3).to_i64(); let c1 = (e1 >> 3).to_i64(); let c2 = (e2 >> 3).to_i64(); let c3 = (e3 >> 3).to_i64()
+                    let w0 = (e0 & 7).to_i64() - ZERO_W
+                    let w1 = w0 + (e1 & 7).to_i64() - ZERO_W
+                    let w2 = w1 + (e2 & 7).to_i64() - ZERO_W
+                    let w3 = w2 + (e3 & 7).to_i64() - ZERO_W
+                    if c0 < c1 && c1 < c2 && c2 < c3 && w0 > 0 && w1 <= 0 && w2 > 0 && w3 == 0 {
+                        if last_row == none { m.pixels.begin(code, back, g.first_col + dx - ZERO_FIELD, g.last_col + dx - ZERO_FIELD, g.first_row + dy - ZERO_FIELD, n + dy) }
+                        if pos >= limit { m.pixels.sink.waiting.push_bytes(out[..pos]); pos = 0 }
+                        pos = gf_emit_start(mut out, pos, if last_row == none { 0 } else { last_row - n }, c0 - left)
+                        pos = gf_emit_paint(mut out, pos, c1 - c0)
+                        pos = gf_emit_paint(mut out, pos, c2 - c1)
+                        pos = gf_emit_paint(mut out, pos, c3 - c2)
+                        last_row = n
+                        let rcol = c3 - offset + dx
+                        if rcol > m.pixels.right { m.pixels.right = rcol }
+                        n -= 1
+                        continue
+                    }
+                }
+                if len > 0 && len <= INLINE_EDGES {
+                    if pos > 0 { m.pixels.sink.waiting.push_bytes(out[..pos]); pos = 0 }
+                    let s = rows[i].sorted.to_u64()
+                    if s < len { sort_inline_data(mut rows[i].data, len, s); rows[i].sorted = len.to_u32() }
+                    let rr = slice_row_runs(rows[i].data, len, mut out)
+                    if rr.first != NO_COLUMN {
+                        if last_row == none { m.pixels.begin(code, back, g.first_col + dx - ZERO_FIELD, g.last_col + dx - ZERO_FIELD, g.first_row + dy - ZERO_FIELD, n + dy) }
+                        m.pixels.start_row(if last_row == none { 0 } else { last_row - n }, rr.first - left)
+                        m.pixels.sink.waiting.push_bytes(out[..rr.bytes])
+                        last_row = n
+                    }
+                    if rr.weight != 0 { m.say_nl("(There's unbounded black in character shipped out!)") }
+                    m.pixels.right = std.num.max(m.pixels.right, rr.last - offset + dx)
+                }
+                n -= 1
+            }
+            if pos > 0 { m.pixels.sink.waiting.push_bytes(out[..pos]) }
+        } else {
+            let idx = b
+            loop {
+                let len = g.rows[idx].len.to_u64()
+                if len > 0 {
+                    let extra = g.rows[idx].extra
+                    let s = g.rows[idx].sorted.to_u64()
+                    let rr = RowRuns {}
+                    if extra == 0 {
+                        if s < len { sort_inline_data(mut g.rows[idx].data, len, s); g.rows[idx].sorted = len.to_u32() }
+                        rr = slice_row_runs(g.rows[idx].data, len, mut runs.slice_mut(0, runs.len()))
+                    } else {
+                        let ov = extra.to_u64() - 1
+                        if s < len {
+                            sort_u32_slice(mut g.overflow[ov].slice_mut(0, len), s)
+                            g.rows[idx].sorted = len.to_u32()
+                        }
+                        rr = slice_row_runs(g.overflow[ov][0..len], len, mut runs.slice_mut(0, runs.len()))
+                    }
+                    if rr.first != NO_COLUMN {
+                        if last_row == none { m.pixels.begin(code, back, g.first_col + dx - ZERO_FIELD, g.last_col + dx - ZERO_FIELD, g.first_row + dy - ZERO_FIELD, n + dy) }
+                        m.pixels.start_row(if last_row == none { 0 } else { last_row - n }, rr.first - left)
+                        m.pixels.sink.waiting.push_bytes(runs[..rr.bytes])
+                        last_row = n
+                    }
+                    if rr.weight != 0 { m.say_nl("(There's unbounded black in character shipped out!)") }
+                    m.pixels.right = std.num.max(m.pixels.right, rr.last - offset + dx)
+                }
+                if idx == a { break }
+                idx -= 1
+                n -= 1
+            }
+        }
+    }
+    m.pixels.runs = move runs
+    m.grids[id] = move g
+    if last_row == none {
+        m.pixels.begin(code, back, 0, 0, 0, 0)
+        m.pixels.right = std.num.max(m.pixels.right, 0)
+        m.pixels.bottom = std.num.min(m.pixels.bottom, 0)
+    } else { m.pixels.bottom = std.num.min(m.pixels.bottom, last_row + dy) }
+}
+
+fn Meta.grid_copy_edges(mut m: Meta, h: u64) -> u64 needs { Io } {
+    let sid = m.grid_id(h)
+    let hh = m.get_node(EDGE_HEADER_SIZE)
+    let did = m.alloc_grid()
+    let src = std.mem.take(mut m.grids[sid])
+    let dst = std.mem.take(mut m.grids[did])
+    dst.first_row = src.first_row
+    dst.last_row = src.last_row
+    dst.first_col = src.first_col
+    dst.last_col = src.last_col
+    dst.col_offset = src.col_offset
+    dst.row_base = src.row_base
+    dst.rows = src.rows.clone()
+    dst.overflow.clear()
+    for i in 0..src.overflow.len() { dst.overflow.push(src.overflow[i].clone()) }
+    m.grids[sid] = move src
+    m.grids[did] = move dst
+    m.mem[hh] = Word { a: did.to_u32(), b: FAST_EDGE_TAG }
+    m.changed(hh)
+    hh
+}
+
+@overflow(wrap) fn Meta.grid_total_weight(m: Meta, h: u64) -> i64 {
+    let id = m.grid_id(h)
+    if m.grids[id].first_row > m.grids[id].last_row { return 0 }
+    let n: i64 = 0
+    let a = (m.grids[id].first_row - m.grids[id].row_base).to_u64()
+    let b = (m.grids[id].last_row - m.grids[id].row_base + 1).to_u64()
+    for idx in a..b {
+        let r = m.grids[id].rows[idx]
+        let len = r.len.to_u64()
+        if len == 0 { continue }
+        if r.extra == 0 {
+            for k in 0..len { let e = r.data[k].to_i64(); n -= weight_in(e) * (e / 8) }
+        } else {
+            let v = m.grids[id].overflow[r.extra.to_u64() - 1][0..len]
+            for k in 0..len { let e = v[k].to_i64(); n -= weight_in(e) * (e / 8) }
+        }
+    }
+    n
+}
+
+@overflow(wrap) fn Meta.grid_negate_edges(mut m: Meta, h: u64) {
+    let id = m.grid_id(h)
+    let g = std.mem.take(mut m.grids[id])
+    if g.first_row <= g.last_row {
+        let a = (g.first_row - g.row_base).to_u64()
+        let b = (g.last_row - g.row_base + 1).to_u64()
+        for idx in a..b {
+            let r = g.rows[idx]
+            let len = r.len.to_u64()
+            if len == 0 { continue }
+            let sc = r.sorted.to_u64()
+            if r.extra == 0 {
+                for i in 0..len { let e = r.data[i].to_i64(); r.data[i] = (e - 2 * weight_in(e)).to_u32() }
+                if sc > 1 { sort_inline_data(mut r.data, sc, 0) }
+                g.rows[idx] = r
+            } else {
+                let sl = g.overflow[r.extra.to_u64() - 1].slice_mut(0, len)
+                for i in 0..len { let e = sl[i].to_i64(); sl[i] = (e - 2 * weight_in(e)).to_u32() }
+                if sc > 1 { sort_u32_slice(mut sl[0..sc], 0) }
+            }
+        }
+    }
+    m.grids[id] = move g
+    m.changed(h)
+}
+
+/// Merges sorted `dst[0..ds]` and `src[0..ss]` (shifted by `delta`) into `out`,
+/// then appends `dst[ds..dl]` followed by `src[ss..sl]` (shifted by `delta`).
+@overflow(wrap) fn merge_row_edges(dst: [u32], ds: u64, dl: u64, src: [u32], ss: u64, sl: u64, delta: u32, mut out: [u32]) {
+    let (i, j, k) = (0u64, 0u64, 0u64)
+    while i < ds && j < ss {
+        let a = dst[i]
+        let b = src[j] + delta
+        if b <= a { out[k] = b; j += 1 } else { out[k] = a; i += 1 }
+        k += 1
+    }
+    while i < ds { out[k] = dst[i]; i += 1; k += 1 }
+    while j < ss { out[k] = src[j] + delta; j += 1; k += 1 }
+    for p in ds..dl { out[k] = dst[p]; k += 1 }
+    for p in ss..sl { out[k] = src[p] + delta; k += 1 }
+}
+
+@overflow(wrap) fn Meta.grid_merge_edges(mut m: Meta, h: u64) {
+    let c = m.cur_edges
+    let sid = m.grid_id(h)
+    let src = std.mem.take(mut m.grids[sid])
+    if src.first_row > src.last_row { m.grids[sid] = move src; return }
+    let did = m.ensure_fast_grid(c)
+    let dst = std.mem.take(mut m.grids[did])
+    if src.first_col < dst.first_col || src.last_col > dst.last_col || src.first_row < dst.first_row || src.last_row > dst.last_row {
+        dst.prep(src.first_col - ZERO_FIELD, src.last_col - ZERO_FIELD, src.first_row - ZERO_FIELD, src.last_row - ZERO_FIELD + 1)
+    }
+    let delta = (8 * (dst.col_offset - src.col_offset)).to_u32()
+    let sa = (src.first_row - src.row_base).to_u64()
+    let sb = (src.last_row - src.row_base + 1).to_u64()
+    let da = (src.first_row - dst.row_base).to_u64()
+    let scratch: Vec<u32> = []
+    for off in 0..(sb - sa) {
+        let sr = src.rows[sa + off]
+        let slen = sr.len.to_u64()
+        if slen == 0 { continue }
+        let di = da + off
+        let ss = sr.sorted.to_u64()
+        let dr = dst.rows[di]
+        let dl = dr.len.to_u64()
+        let ds = dr.sorted.to_u64()
+        if ss == 0 {
+            // Fast path: no sorted edges in src, so simply append src's unsorted edges onto dst's.
+            if sr.extra == 0 {
+                for k in 0..slen { dst.push_edge(di, sr.data[k] + delta) }
+            } else {
+                let sv = src.overflow[sr.extra.to_u64() - 1][0..slen]
+                for k in 0..slen { dst.push_edge(di, sv[k] + delta) }
+            }
+        } else {
+            let new_len = dl + slen
+            let new_s = ds + ss
+            if new_len <= INLINE_EDGES {
+                let tmp: [u32; 13] = [0; 13]
+                if sr.extra == 0 {
+                    merge_row_edges(dr.data, ds, dl, sr.data, ss, slen, delta, mut tmp)
+                } else {
+                    merge_row_edges(dr.data, ds, dl, src.overflow[sr.extra.to_u64() - 1][0..slen], ss, slen, delta, mut tmp)
+                }
+                for k in 0..new_len { dst.rows[di].data[k] = tmp[k] }
+                dst.rows[di].len = new_len.to_u32()
+                dst.rows[di].sorted = new_s.to_u32()
+            } else {
+                if scratch.len() < new_len { scratch.reserve(new_len - scratch.len()); while scratch.len() < new_len { scratch.push(0) } }
+                let out = scratch.slice_mut(0, new_len)
+                if dr.extra == 0 && sr.extra == 0 {
+                    merge_row_edges(dr.data, ds, dl, sr.data, ss, slen, delta, mut out)
+                } else if dr.extra == 0 {
+                    merge_row_edges(dr.data, ds, dl, src.overflow[sr.extra.to_u64() - 1][0..slen], ss, slen, delta, mut out)
+                } else if sr.extra == 0 {
+                    merge_row_edges(dst.overflow[dr.extra.to_u64() - 1][0..dl], ds, dl, sr.data, ss, slen, delta, mut out)
+                } else {
+                    merge_row_edges(dst.overflow[dr.extra.to_u64() - 1][0..dl], ds, dl, src.overflow[sr.extra.to_u64() - 1][0..slen], ss, slen, delta, mut out)
+                }
+                if dr.extra == 0 {
+                    let v: Vec<u32> = Vec.with_capacity(new_len + 8)
+                    for k in 0..new_len { v.push(out[k]) }
+                    dst.overflow.push(move v)
+                    dst.rows[di].extra = dst.overflow.len().to_u32()
+                } else {
+                    let ov = dr.extra.to_u64() - 1
+                    let v = std.mem.take(mut dst.overflow[ov])
+                    v.clear()
+                    v.reserve(new_len)
+                    for k in 0..new_len { v.push(out[k]) }
+                    dst.overflow[ov] = move v
+                }
+                dst.rows[di].len = new_len.to_u32()
+                dst.rows[di].sorted = new_s.to_u32()
+            }
+        }
+    }
+    src.first_row = ZERO_FIELD + 4095
+    src.last_row = ZERO_FIELD - 4095
+    src.rows.clear()
+    src.overflow.clear()
+    m.grids[sid] = move src
+    m.grids[did] = move dst
+    m.changed(c)
+}
+
+@overflow(wrap) fn Meta.grid_move_edges(mut m: Meta, h: u64, tx: i64, ty: i64) needs { Io } {
+    let id = m.grid_id(h)
+    let g = std.mem.take(mut m.grids[id])
+    if g.first_col + tx <= 0 || g.last_col + tx >= 8192 || g.first_row + ty <= 0 || g.last_row + ty >= 8191 || magnitude(tx) >= 4096 || magnitude(ty) >= 4096 {
+        m.grids[id] = move g
+        m.err("Too far to shift")
+        m.help(["I can't shift the picture as requested---it would", "make some coordinates too large or too small.", "Proceed, and I'll omit the transformation."])
+        m.put_get_error()
+        return
+    }
+    if tx != 0 || ty != 0 { m.changed(h) }
+    if tx != 0 {
+        if !valid_range(g.col_offset - tx) {
+            let delta = 8 * (g.col_offset - ZERO_FIELD)
+            g.col_offset = ZERO_FIELD
+            g.shift(0 - delta)
+        }
+        g.first_col += tx
+        g.last_col += tx
+        g.col_offset -= tx
+    }
+    if ty != 0 {
+        g.first_row += ty
+        g.last_row += ty
+        g.row_base += ty
+    }
+    m.grids[id] = move g
+}
+
+/// Converts a fast `EdgeGrid` back to Knuth's linked-list representation in `m.mem`, for rare operations.
+@cold fn Meta.materialize_edges(mut m: Meta, h: u64) needs { Io } {
+    if !m.is_fast_edges(h) { return }
+    let id = m.grid_id(h)
+    let g = std.mem.take(mut m.grids[id])
+    m.free_grids.push(id.to_u32())
+    m.mem[h] = Word { a: h.to_u32(), b: h.to_u32() }
+    m.set_first_row(h, g.first_row)
+    m.set_last_row(h, g.last_row)
+    m.set_first_column(h, g.first_col)
+    m.set_last_column(h, g.last_col)
+    m.mem[h + 3] = Word { a: g.col_offset.to_u32(), b: 0 }
+    m.changed(h)
+    if g.first_row > g.last_row { m.set_rover(h, h, 0); return }
+    let end = m.sentinel()
+    let prev = h
+    let a = (g.first_row - g.row_base).to_u64()
+    let b = (g.last_row - g.row_base + 1).to_u64()
+    for idx in a..b {
+        let q = m.get_node(ROW_SIZE)
+        m.set_link(prev, q)
+        m.set_knil(q, prev)
+        prev = q
+        let r = g.rows[idx]
+        let len = r.len.to_u64()
+        let sc = r.sorted.to_u64()
+        // build sorted list preserving order
+        let tail = q + 1
+        if r.extra == 0 {
+            for k in 0..sc { let s = m.single(r.data[k].to_u64()); m.set_link(tail, s); tail = s }
+            m.set_link(tail, end)
+            let u: u64 = if sc > 0 { 0 } else { VOID }
+            for k in sc..len { let s = m.single(r.data[k].to_u64()); m.set_link(s, u); u = s }
+            m.set_unsorted(q, u)
+        } else {
+            let v = g.overflow[r.extra.to_u64() - 1][0..len]
+            for k in 0..sc { let s = m.single(v[k].to_u64()); m.set_link(tail, s); tail = s }
+            m.set_link(tail, end)
+            let u: u64 = if sc > 0 { 0 } else { VOID }
+            for k in sc..len { let s = m.single(v[k].to_u64()); m.set_link(s, u); u = s }
+            m.set_unsorted(q, u)
+        }
+    }
+    m.set_link(prev, h)
+    m.set_knil(h, prev)
+    m.set_rover(h, h, g.last_row + 1)
+}

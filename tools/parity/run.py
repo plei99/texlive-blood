@@ -5,6 +5,7 @@ own directory (a native build stands in for programs the release lacks, see refb
 usage: run.py PROGRAM [-k SUBSTRING] [-v] [--bin DIR]
 
 tools/parity/PROGRAM.py lists the cases: `cases()` yields (name, {file: contents}, arguments, environment).
+`setup(binary, dir)`, if there is one, puts files that all cases need into a directory, and gives the environment for them.
 """
 import argparse, difflib, importlib, os, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ BINS = [os.path.join(ROOT, 'texlive-release/bin', d) for d in ('universal-darwin
 sys.path.insert(0, HERE)
 
 
-def run(bin_dir, program, files, args, env):
+def run(bin_dir, program, files, args, env, more={}):
     with tempfile.TemporaryDirectory() as top:
         d = os.path.join(top, 'w')
         os.mkdir(d)
@@ -28,6 +29,7 @@ def run(bin_dir, program, files, args, env):
                 with open(p, 'wb') as f:
                     f.write(data.encode() if isinstance(data, str) else data)
         e = {k: v for k, v in os.environ.items() if not k.startswith(('TEX', 'BIB', 'BST'))}
+        e.update(more)
         e.update(env, PATH=bin_dir + ':/usr/bin:/bin')
         try:
             r = subprocess.run([program] + args, cwd=d, env=e, stdin=subprocess.DEVNULL, capture_output=True,
@@ -62,13 +64,17 @@ def main():
     # the release's ttf2pk for arm64 leaves glyphs blank, `%' and `&' among them; the same source built here doesn't
     bins = BINS if os.path.exists(os.path.join(BINS[0], o.program)) and o.program != 'ttf2pk' else [os.path.join(ROOT, 'texlive-release/bin/ref'), BINS[1]]
 
+    setup = getattr(importlib.import_module(o.program), 'setup', None)
+    kept = [tempfile.TemporaryDirectory() for b in bins] if setup else []
+    more = [setup(os.path.join(b, o.program), k.name) for b, k in zip(bins, kept)] or [{}, {}]
+
     def both(c):
-        r = [run(b, o.program, *c[1:]) for b in bins]
+        r = [run(b, o.program, *c[1:], more=m) for b, m in zip(bins, more)]
         for n in range(3):                  # some write the time, which may have changed in between
             if r[0] == r[1]:
                 if n: again.append(c[0])
                 break
-            r = [run(b, o.program, *c[1:]) for b in bins]
+            r = [run(b, o.program, *c[1:], more=m) for b, m in zip(bins, more)]
         return r
     bad, again = 0, []
     with ThreadPoolExecutor(8) as pool:

@@ -17,9 +17,23 @@ fn Meta.scan_primary(mut m: Meta) needs { Io } {
             LEFT_DELIMITER => { m.scan_delimited(t.sym, t.held()); done = false }
             BEGIN_GROUP => { m.scan_group(); done = false }
             STRING_TOKEN => { m.cur_type = STRING; m.cur_exp = t.arg; done = false }
-            NUMERIC_TOKEN => m.scan_numeric_primary(t.arg)
+            NUMERIC_TOKEN => {
+                m.cur_exp = t.arg
+                m.cur_type = KNOWN
+                m.get_x_next()
+                if m.cur.cmd == SLASH || (m.cur.cmd >= MIN_PRIMARY && m.cur.cmd < NUMERIC_TOKEN) {
+                    m.scan_numeric_tail(t.arg)
+                }
+            }
             NULLARY => { m.do_nullary(t.held()); done = false }
-            UNARY | TYPE_NAME | CYCLE | PLUS_OR_MINUS => { m.get_x_next(); m.scan_primary(); m.do_unary(t.held()) }
+            PLUS_OR_MINUS => {
+                m.get_x_next()
+                m.scan_primary()
+                if m.fast_edges && m.cur_type == KNOWN && m.par(TRACING_COMMANDS) <= TWO {
+                    if t.held() == MINUS { m.cur_exp = 0 - m.cur_exp }
+                } else { m.do_unary(t.held()) }
+            }
+            UNARY | TYPE_NAME | CYCLE => { m.get_x_next(); m.scan_primary(); m.do_unary(t.held()) }
             PRIMARY_BINARY => m.scan_of_operation(t.held())
             STR_OP => m.suffix_to_string()
             INTERNAL_QUANTITY => {
@@ -35,7 +49,10 @@ fn Meta.scan_primary(mut m: Meta) needs { Io } {
                 if !done { m.cur_type = KNOWN; m.cur_exp = m.par(t.held()) }
             }
             CAPSULE_TOKEN => { m.make_exp_copy(t.held()); done = false }
-            TAG_TOKEN => { if !m.scan_variable(flag) { continue } }
+            TAG_TOKEN => {
+                let ok = if m.fast_edges { m.scan_variable_fast(flag) } else { m.scan_variable_slow(flag) }
+                if !ok { continue }
+            }
             _ => { m.bad_exp("A primary"); continue }
         }
         if !done { m.get_x_next() }
@@ -78,8 +95,7 @@ fn Meta.scan_primary(mut m: Meta) needs { Io } {
     if m.cur.cmd != COMMA || m.cur_type < KNOWN { m.check_delimiter(left, right); return }
     let p = m.get_node(VALUE_SIZE)
     m.set_kind(p, PAIR, CAPSULE)
-    m.init_big_node(p)
-    let q = m.held(p)
+    let q = if m.fast_edges { m.init_capsule_big(p, PAIR) } else { m.init_big_node(p); m.held(p) }
     m.stash_in(q)
     m.get_x_next()
     m.scan_expression()
@@ -128,11 +144,8 @@ fn Meta.stash_in(mut m: Meta, p: u64) needs { Io } {
     if m.on(TRACING_COMMANDS) { m.show_cmd_mod(m.cur.cmd, m.cur.held()) }
 }
 
-/// A number, perhaps a fraction, perhaps times what follows.
-@inline(never) fn Meta.scan_numeric_primary(mut m: Meta, value: i64) needs { Io } {
-    m.cur_exp = value
-    m.cur_type = KNOWN
-    m.get_x_next()
+/// Remainder of a numeric primary when followed by `/` or implicit multiplication.
+@inline(never) fn Meta.scan_numeric_tail(mut m: Meta, value: i64) needs { Io } {
     let (num, denom) = (0i64, 0i64)
     if m.cur.cmd == SLASH {
         m.get_x_next()
@@ -148,6 +161,23 @@ fn Meta.stash_in(mut m: Meta, p: u64) needs { Io } {
         m.get_x_next()
     }
     if m.cur.cmd < MIN_PRIMARY || m.cur.cmd >= NUMERIC_TOKEN { return }
+    if m.fast_edges && m.par(TRACING_COMMANDS) <= TWO {
+        let lv = m.cur_exp
+        m.cur_type = VACUOUS
+        m.scan_primary()
+        if m.cur_type == KNOWN {
+            m.check_arith()
+            m.cur_exp = if magnitude(num) < magnitude(denom) { m.mul_frac(m.cur_exp, m.div_frac(num, denom)) } else { m.mul(lv, m.cur_exp) }
+            m.check_arith()
+            return
+        }
+        let p = m.known_capsule(lv)
+        if magnitude(num) >= magnitude(denom) || m.cur_type < COLOR { m.do_binary(p, TIMES) } else {
+            m.frac_mult(num, denom)
+            m.free_node(p, VALUE_SIZE)
+        }
+        return
+    }
     let p = m.stash_cur_exp()
     m.scan_primary()
     if magnitude(num) >= magnitude(denom) || m.cur_type < COLOR { m.do_binary(p, TIMES) } else {
@@ -175,6 +205,392 @@ fn Meta.stash_in(mut m: Meta, p: u64) needs { Io } {
 /// Reads a variable; with `flag`, one that is followed by that command stays a list of tokens. False if it
 /// turned out to be a macro, whose replacement comes next.
 @inline(never) fn Meta.scan_variable(mut m: Meta, flag: u64) -> bool needs { Io } {
+    if m.fast_edges { return m.scan_variable_fast(flag) }
+    m.scan_variable_slow(flag)
+}
+
+/// Materializes `vals` as a token list.
+@inline(never) fn Meta.materialize_parts(mut m: Meta, vals: [i64], is_num: [bool]) -> u64 needs { Io } {
+    if vals.len == 0 { return 0 }
+    let first = if is_num[0] { m.new_num_tok(vals[0]) } else { m.single(vals[0].to_u64()) }
+    let tail = first
+    for i in 1..vals.len {
+        let next = if is_num[i] { m.new_num_tok(vals[i]) } else { m.single(vals[i].to_u64()) }
+        m.set_link(tail, next)
+        tail = next
+    }
+    first
+}
+
+/// Materializes `root` followed by `vals` as a token list.
+@inline(never) fn Meta.materialize_var(mut m: Meta, root: u64, vals: [i64], is_num: [bool]) -> u64 needs { Io } {
+    let h = m.single(root)
+    if vals.len > 0 { m.set_link(h, m.materialize_parts(vals, is_num)) }
+    h
+}
+
+@inline fn is_var_tail(cmd: u64) -> bool { cmd == LEFT_BRACKET || (cmd >= INTERNAL_QUANTITY && cmd <= NUMERIC_TOKEN) }
+
+/// Scans the suffix of a root-level `SUFFIXED_MACRO` (such as `z@#`) and calls it without buffering.
+@inline(never) @overflow(wrap) fn Meta.scan_root_suffixed_macro(mut m: Meta, root: u64, def: u64) -> bool needs { Io } {
+    m.add_mac_ref(def)
+    m.get_x_next()
+    let suffix: u64 = 0
+    let tail: u64 = 0
+    loop {
+        if m.cur.cmd == LEFT_BRACKET {
+            m.get_x_next()
+            m.scan_expression()
+            if m.cur.cmd != RIGHT_BRACKET { m.rescan_bracket() } else {
+                if m.cur_type != KNOWN { m.bad_subscript() }
+                m.cur = Token { cmd: NUMERIC_TOKEN, sym: 0, arg: m.cur_exp }
+            }
+        }
+        if m.cur.cmd > NUMERIC_TOKEN || m.cur.cmd < INTERNAL_QUANTITY { break }
+        let t = if m.cur.cmd == NUMERIC_TOKEN { m.new_num_tok(m.cur.arg) } else { m.single(m.cur.sym) }
+        if suffix == 0 { suffix = t } else { m.set_link(tail, t) }
+        tail = t
+        m.get_x_next()
+    }
+    m.back_input()
+    let at = m.single(root)
+    m.macro_call_vardef(def, 0, at, suffix, true)
+    m.mem[def].a -= 1
+    m.get_x_next()
+    false
+}
+
+/// Finishes looking up a variable whose fast read-only lookup missed (creates nodes or reports error).
+@inline(never) fn Meta.finish_var_parts(mut m: Meta, root: u64, vals: [i64], is_num: [bool]) needs { Io } {
+    let p = m.find_variable_parts(root, vals, is_num)
+    if p != 0 {
+        if m.typ(p) == KNOWN { m.cur_type = KNOWN; m.cur_exp = m.value(p) } else { m.copy_value(p) }
+    } else {
+        let q = m.materialize_var(root, vals, is_num)
+        m.obliterated(q)
+        m.help_lines[2] = "While I was evaluating the suffix of this variable,"
+        m.help_lines[3] = "something was redefined, and it's no longer a variable!"
+        m.help_lines[4] = "In order to get back on my feet, I've inserted `0' instead."
+        m.put_get_flush_error(0)
+        m.flush_node_list(q)
+    }
+}
+
+/// Fast variable scan: keeps the 1-token path lean (minimal register frame) and delegates multi-token tails.
+@inline(never) @overflow(wrap) fn Meta.scan_variable_fast(mut m: Meta, flag: u64) -> bool needs { Io } {
+    let root = m.cur.sym
+    let sym0 = m.symbols[root]
+    let arg0 = sym0.arg.to_u64()
+    let type_node: u64 = 0
+    if arg0 != 0 && (sym0.cmd & 127) == TAG_TOKEN.to_u32() {
+        let kind = m.typ(arg0)
+        if kind == UNSUFFIXED_MACRO {
+            let at = m.single(root)
+            m.macro_call_vardef(m.held(arg0), 0, at, 0, false)
+            m.get_x_next()
+            return false
+        }
+        if kind == SUFFIXED_MACRO { return m.scan_root_suffixed_macro(root, m.held(arg0)) }
+        if kind == STRUCTURED { type_node = arg0 }
+    }
+    m.get_x_next()
+    // 1-token variable (e.g. `u`, `w`, `h`, `stem`, `currentpicture`)
+    if !is_var_tail(m.cur.cmd) {
+        if m.cur.cmd == flag {
+            m.cur_type = TOKEN_LIST
+            m.cur_exp = m.single(root).to_i64()
+            return true
+        }
+        let s = m.symbols[root]
+        if (s.cmd & 127) == TAG_TOKEN.to_u32() {
+            let p = s.arg.to_u64()
+            if p != 0 {
+                let pt = m.typ(p)
+                if pt == KNOWN { m.cur_type = KNOWN; m.cur_exp = m.value(p); return true }
+                if pt == STRUCTURED { p = m.attr_head(p); pt = m.typ(p) }
+                if pt == KNOWN { m.cur_type = KNOWN; m.cur_exp = m.value(p); return true }
+                if pt < STRUCTURED && pt != UNDEFINED { m.copy_value(p); return true }
+                if pt == UNDEFINED { m.set_typ(p, NUMERIC); m.set_value(p, 0); m.copy_value(p); return true }
+            }
+        }
+        let ev: [i64; 0] = []
+        let eb: [bool; 0] = []
+        m.finish_var_parts(root, ev, eb)
+        return true
+    }
+    if m.cur.cmd == LEFT_BRACKET {
+        return m.scan_variable_more(flag, root, 0, false, 0, false, 0, false, 0, 0, type_node != 0)
+    }
+    // 2-token variable (e.g. `x1`, `y2`, `w3`, `p1`)
+    let num0 = m.cur.cmd == NUMERIC_TOKEN
+    let v0 = if num0 { m.cur.arg } else { m.cur.sym.to_i64() }
+    let p0_found: u64 = 0
+    if type_node != 0 {
+        type_node = type_step(m.mem, type_node, v0, num0)
+        if type_node != 0 {
+            let kind = m.typ(type_node)
+            if kind == UNSUFFIXED_MACRO {
+                let prefix = m.single(root)
+                let at = if num0 { m.new_num_tok(v0) } else { m.single(v0.to_u64()) }
+                m.macro_call_vardef(m.held(type_node), prefix, at, 0, false)
+                m.get_x_next()
+                return false
+            }
+            if kind == SUFFIXED_MACRO {
+                let def = m.held(type_node)
+                m.add_mac_ref(def)
+                m.get_x_next()
+                return m.scan_variable_more(flag, root, v0, num0, 0, false, 1, true, 1, def, false)
+            }
+            p0_found = type_node
+            if kind != STRUCTURED { type_node = 0 }
+        }
+    }
+    m.get_x_next()
+    if !is_var_tail(m.cur.cmd) {
+        if m.cur.cmd == flag {
+            let h = m.single(root)
+            let t = if num0 { m.new_num_tok(v0) } else { m.single(v0.to_u64()) }
+            m.set_link(h, t)
+            m.cur_type = TOKEN_LIST
+            m.cur_exp = h.to_i64()
+            return true
+        }
+        if p0_found != 0 {
+            let p: u64 = 0
+            if num0 {
+                let f = search_subscr(m.mem, arg0 + 1, v0)
+                if f.hit { p = f.node }
+            } else { p = p0_found }
+            if p != 0 {
+                let pt = m.typ(p)
+                if pt == STRUCTURED { p = m.attr_head(p); pt = m.typ(p) }
+                if pt == KNOWN { m.cur_type = KNOWN; m.cur_exp = m.value(p); return true }
+                if pt != UNDEFINED { m.copy_value(p); return true }
+            }
+        }
+        let sv = [v0]
+        let sb = [num0]
+        m.finish_var_parts(root, sv, sb)
+        return true
+    }
+    if m.cur.cmd == LEFT_BRACKET {
+        return m.scan_variable_more(flag, root, v0, num0, 0, false, 1, false, 0, 0, type_node != 0)
+    }
+    // 3-token variable (e.g. `x1r`, `y2l`, `x3e`)
+    let num1 = m.cur.cmd == NUMERIC_TOKEN
+    let v1 = if num1 { m.cur.arg } else { m.cur.sym.to_i64() }
+    let p1_ok = false
+    if type_node != 0 {
+        type_node = type_step(m.mem, type_node, v1, num1)
+        if type_node != 0 {
+            let kind = m.typ(type_node)
+            if kind == UNSUFFIXED_MACRO {
+                let prefix = m.single(root)
+                let t0 = if num0 { m.new_num_tok(v0) } else { m.single(v0.to_u64()) }
+                m.set_link(prefix, t0)
+                let at = if num1 { m.new_num_tok(v1) } else { m.single(v1.to_u64()) }
+                m.macro_call_vardef(m.held(type_node), prefix, at, 0, false)
+                m.get_x_next()
+                return false
+            }
+            if kind == SUFFIXED_MACRO {
+                let def = m.held(type_node)
+                m.add_mac_ref(def)
+                m.get_x_next()
+                return m.scan_variable_more(flag, root, v0, num0, v1, num1, 2, true, 2, def, false)
+            }
+            p1_ok = true
+            if kind != STRUCTURED { type_node = 0 }
+        }
+    }
+    m.get_x_next()
+    if !is_var_tail(m.cur.cmd) {
+        if m.cur.cmd == flag {
+            let h = m.single(root)
+            let t0 = if num0 { m.new_num_tok(v0) } else { m.single(v0.to_u64()) }
+            let t1 = if num1 { m.new_num_tok(v1) } else { m.single(v1.to_u64()) }
+            m.set_link(h, t0)
+            m.set_link(t0, t1)
+            m.cur_type = TOKEN_LIST
+            m.cur_exp = h.to_i64()
+            return true
+        }
+        if p1_ok {
+            let p = lookup_p2(m.mem, arg0, v0, num0, v1, num1)
+            if p != 0 {
+                if m.typ(p) == KNOWN { m.cur_type = KNOWN; m.cur_exp = m.value(p) } else { m.copy_value(p) }
+                return true
+            }
+        }
+        let sv = [v0, v1]
+        let sb = [num0, num1]
+        m.finish_var_parts(root, sv, sb)
+        return true
+    }
+    m.scan_variable_more(flag, root, v0, num0, v1, num1, 2, false, 0, 0, type_node != 0)
+}
+
+/// General stack-buffered continuation for bracketed subscripts, >= 4-token variables, and nested suffixed macros.
+@inline(never) @overflow(wrap) fn Meta.scan_variable_more(mut m: Meta, flag: u64, root: u64, v0: i64, num0: bool, v1: i64, num1: bool, n0: u64, has_post0: bool, post_idx0: u64, def0: u64, check_macro0: bool) -> bool needs { Io } {
+    let vals: [i64; 8] = [v0, v1, 0, 0, 0, 0, 0, 0]
+    let is_num: [bool; 8] = [num0, num1, false, false, false, false, false, false]
+    let n = n0
+    let has_post = has_post0
+    let post_idx = post_idx0
+    let def = def0
+    let kind: u64 = if check_macro0 { STRUCTURED } else { UNDEFINED }
+    loop {
+        if m.cur.cmd == LEFT_BRACKET {
+            m.get_x_next()
+            m.scan_expression()
+            if m.cur.cmd != RIGHT_BRACKET { m.rescan_bracket() } else {
+                if m.cur_type != KNOWN { m.bad_subscript() }
+                m.cur = Token { cmd: NUMERIC_TOKEN, sym: 0, arg: m.cur_exp }
+            }
+        }
+        if m.cur.cmd > NUMERIC_TOKEN || m.cur.cmd < INTERNAL_QUANTITY { break }
+        if n == 8 {
+            return m.finish_long_variable(flag, root, vals, is_num, n, has_post, post_idx, def, kind)
+        }
+        let num = m.cur.cmd == NUMERIC_TOKEN
+        vals[n] = if num { m.cur.arg } else { m.cur.sym.to_i64() }
+        is_num[n] = num
+        n += 1
+        if kind != UNDEFINED {
+            let next = type_so_far_parts(m.mem, m.symbols, root, vals[0..n], is_num[0..n])
+            kind = next.0
+            let q = next.1
+            if kind == UNSUFFIXED_MACRO {
+                let prefix = m.materialize_var(root, vals[0..n - 1], is_num[0..n - 1])
+                let at = m.materialize_parts(vals[n - 1..n], is_num[n - 1..n])
+                m.macro_call_vardef(m.held(q), prefix, at, 0, false)
+                m.get_x_next()
+                return false
+            }
+            if kind == SUFFIXED_MACRO {
+                has_post = true
+                post_idx = n
+                def = m.held(q)
+                m.add_mac_ref(def)
+                kind = UNDEFINED
+            }
+        }
+        m.get_x_next()
+    }
+    if has_post {
+        m.back_input()
+        let prefix: u64 = 0
+        let at: u64 = 0
+        if post_idx == 0 {
+            at = m.single(root)
+        } else {
+            prefix = m.materialize_var(root, vals[0..post_idx - 1], is_num[0..post_idx - 1])
+            at = m.materialize_parts(vals[post_idx - 1..post_idx], is_num[post_idx - 1..post_idx])
+        }
+        let suffix = m.materialize_parts(vals[post_idx..n], is_num[post_idx..n])
+        m.macro_call_vardef(def, prefix, at, suffix, true)
+        m.mem[def].a -= 1
+        m.get_x_next()
+        return false
+    }
+    if m.cur.cmd == flag {
+        m.cur_type = TOKEN_LIST
+        m.cur_exp = m.materialize_var(root, vals[0..n], is_num[0..n]).to_i64()
+        return true
+    }
+    m.finish_var_parts(root, vals[0..n], is_num[0..n])
+    true
+}
+
+@cold fn Meta.finish_long_variable(mut m: Meta, flag: u64, root: u64, vals: [i64; 8], is_num: [bool; 8], n: u64, has_post: bool, post_idx: u64, def0: u64, kind0: u64) -> bool needs { Io } {
+    let head = m.get_avail()
+    let post: u64 = 0
+    let tail = head
+    let def = def0
+    let kind = kind0
+    if has_post {
+        let prefix: u64 = if post_idx == 0 { 0 } else { m.materialize_var(root, vals[0..post_idx - 1], is_num[0..post_idx - 1]) }
+        m.set_link(head, prefix)
+        let at: u64 = if post_idx == 0 { m.single(root) } else { m.materialize_parts(vals[post_idx - 1..post_idx], is_num[post_idx - 1..post_idx]) }
+        let rest = m.materialize_parts(vals[post_idx..n], is_num[post_idx..n])
+        m.set_link(at, rest)
+        post = m.get_avail()
+        m.set_link(post, at)
+        tail = at
+        while m.link(tail) != 0 { tail = m.link(tail) }
+    } else {
+        let list = m.materialize_var(root, vals[0..n], is_num[0..n])
+        m.set_link(head, list)
+        tail = list
+        while m.link(tail) != 0 { tail = m.link(tail) }
+    }
+    loop {
+        let t = m.cur_tok()
+        m.set_link(tail, t)
+        if kind != UNDEFINED {
+            let next = m.type_so_far(m.link(head))
+            kind = next.0
+            let q = next.1
+            if kind == UNSUFFIXED_MACRO {
+                m.set_link(tail, 0)
+                let p = m.single(t)
+                m.mem[head] = Word { a: m.link(head).to_u32(), b: p.to_u32() }
+                m.macro_call(m.held(q), head, 0)
+                m.get_x_next()
+                return false
+            }
+            if kind == SUFFIXED_MACRO {
+                m.set_link(tail, 0)
+                post = m.get_avail()
+                m.set_link(post, t)
+                def = m.held(q)
+                m.add_mac_ref(def)
+                kind = UNDEFINED
+            }
+        }
+        m.get_x_next()
+        tail = t
+        if m.cur.cmd == LEFT_BRACKET {
+            m.get_x_next()
+            m.scan_expression()
+            if m.cur.cmd != RIGHT_BRACKET { m.rescan_bracket() } else {
+                if m.cur_type != KNOWN { m.bad_subscript() }
+                m.cur = Token { cmd: NUMERIC_TOKEN, sym: 0, arg: m.cur_exp }
+            }
+        }
+        if m.cur.cmd > NUMERIC_TOKEN || m.cur.cmd < INTERNAL_QUANTITY { break }
+    }
+    if post != 0 {
+        m.back_input()
+        let p = m.get_avail()
+        let q = m.link(post)
+        m.mem[head] = Word { a: m.link(head).to_u32(), b: post.to_u32() }
+        m.mem[post] = Word { a: q.to_u32(), b: p.to_u32() }
+        m.set_info(p, m.link(q))
+        m.set_link(q, 0)
+        m.macro_call(def, head, 0)
+        m.mem[def].a -= 1
+        m.get_x_next()
+        return false
+    }
+    let q = m.link(head)
+    m.free_avail(head)
+    if m.cur.cmd == flag { m.cur_type = TOKEN_LIST; m.cur_exp = q.to_i64(); return true }
+    let p = m.find_variable(q)
+    if p != 0 { m.make_exp_copy(p) } else {
+        m.obliterated(q)
+        m.help_lines[2] = "While I was evaluating the suffix of this variable,"
+        m.help_lines[3] = "something was redefined, and it's no longer a variable!"
+        m.help_lines[4] = "In order to get back on my feet, I've inserted `0' instead."
+        m.put_get_flush_error(0)
+    }
+    m.flush_node_list(q)
+    true
+}
+
+/// Arena-backed variable scan used in exact `ini`/`mflua` mode.
+@inline(never) fn Meta.scan_variable_slow(mut m: Meta, flag: u64) -> bool needs { Io } {
     let head = m.get_avail()
     let tail = head
     // the suffix after the name of a macro that takes one
@@ -246,6 +662,23 @@ fn Meta.stash_in(mut m: Meta, p: u64) needs { Io } {
     true
 }
 
+/// The type of the variable named by `root` + `vals`, as far as it exists, and its node.
+@inline @overflow(wrap) fn type_so_far_parts(mem: [Word], symbols: [Symbol], root: u64, vals: [i64], is_num: [bool]) -> (u64, u64) {
+    let symbol = symbols[root]
+    if (symbol.cmd & 127) != TAG_TOKEN.to_u32() || symbol.arg == 0 { return (UNDEFINED, 0) }
+    let q = symbol.arg.to_u64()
+    for i in 0..vals.len {
+        if (mem[q].a & 0xFFFF) != STRUCTURED.to_u32() { return (UNDEFINED, q) }
+        q = mem[mem[q + 1].a.to_u64()].b.to_u64()
+        if !is_num[i] {
+            let name = vals[i].to_u32()
+            loop { q = mem[q].b.to_u64(); if mem[q + 2].a >= name { break } }
+            if mem[q + 2].a > name { return (UNDEFINED, q) }
+        }
+    }
+    ((mem[q].a & 0xFFFF).to_u64(), q)
+}
+
 /// The type of the variable that `list` names, as far as it exists, and its node.
 fn Meta.type_so_far(m: Meta, list: u64) -> (u64, u64) {
     let p = list
@@ -296,6 +729,53 @@ fn Meta.missing_bracket(mut m: Meta, lines: [str]) needs { Io } {
 
 /// The point `a[b,c]`, once `a` has been read.
 @inline(never) fn Meta.scan_mediation(mut m: Meta) needs { Io } {
+    if m.fast_edges && m.cur_type == KNOWN && m.par(TRACING_COMMANDS) <= TWO {
+        let av = m.cur_exp
+        m.cur_type = VACUOUS
+        m.get_x_next()
+        m.scan_expression()
+        if m.cur.cmd != COMMA { m.rescan_bracket(); m.cur_type = KNOWN; m.cur_exp = av; return }
+        if m.cur_type == KNOWN {
+            let bv = m.cur_exp
+            m.cur_type = VACUOUS
+            m.get_x_next()
+            m.scan_expression()
+            m.missing_bracket(["I've scanned an expression of the form `a[b,c',", "so a right bracket should have come next.", "I shall pretend that one was there."])
+            if m.cur_type == KNOWN {
+                m.check_arith()
+                let diff = m.add(m.cur_exp, 0 - bv)
+                m.check_arith()
+                let prod = m.mul(av, diff)
+                m.check_arith()
+                m.cur_exp = m.add(bv, prod)
+                m.check_arith()
+                m.get_x_next()
+                return
+            }
+            let r = m.stash_cur_exp()
+            let p = m.known_capsule(av)
+            let q = m.known_capsule(bv)
+            m.cur_type = KNOWN
+            m.cur_exp = bv
+            m.do_binary(r, MINUS)
+            m.do_binary(p, TIMES)
+            m.do_binary(q, PLUS)
+            m.get_x_next()
+            return
+        }
+        let p = m.known_capsule(av)
+        let q = m.stash_cur_exp()
+        m.get_x_next()
+        m.scan_expression()
+        m.missing_bracket(["I've scanned an expression of the form `a[b,c',", "so a right bracket should have come next.", "I shall pretend that one was there."])
+        let r = m.stash_cur_exp()
+        m.make_exp_copy(q)
+        m.do_binary(r, MINUS)
+        m.do_binary(p, TIMES)
+        m.do_binary(q, PLUS)
+        m.get_x_next()
+        return
+    }
     let p = m.stash_cur_exp()
     m.get_x_next()
     m.scan_expression()
@@ -313,7 +793,8 @@ fn Meta.missing_bracket(mut m: Meta, lines: [str]) needs { Io } {
 }
 
 fn Meta.scan_suffix(mut m: Meta) needs { Io } {
-    let h = m.get_avail()
+    let h = if m.fast_edges { 0 } else { m.get_avail() }
+    let first: u64 = 0
     let t = h
     loop {
         if m.cur.cmd == LEFT_BRACKET {
@@ -330,12 +811,11 @@ fn Meta.scan_suffix(mut m: Meta) needs { Io } {
             TAG_TOKEN | INTERNAL_QUANTITY => { p = m.single(m.cur.sym) }
             _ => break
         }
-        m.set_link(t, p)
+        if t == 0 { first = p } else { m.set_link(t, p) }
         t = p
         m.get_x_next()
     }
-    m.cur_exp = m.link(h).to_i64()
-    m.free_avail(h)
+    if h != 0 { m.cur_exp = m.link(h).to_i64(); m.free_avail(h) } else { m.cur_exp = first.to_i64() }
     m.cur_type = TOKEN_LIST
 }
 
@@ -352,7 +832,7 @@ fn Meta.take_operator(mut m: Meta, macro_cmd: u64) -> Operator needs { Io } {
 
 /// Applies `o` to capsule `p` and the current expression. True if it was a macro, whose replacement must now
 /// be read as an operand.
-fn Meta.apply(mut m: Meta, p: u64, o: Operator) -> bool needs { Io } {
+@inline(never) fn Meta.apply(mut m: Meta, p: u64, o: Operator) -> bool needs { Io } {
     if !o.is_macro { m.do_binary(p, o.arg); return false }
     m.back_input()
     let q = m.get_avail()
@@ -366,12 +846,38 @@ fn Meta.apply(mut m: Meta, p: u64, o: Operator) -> bool needs { Io } {
     true
 }
 
+@inline(never) fn Meta.known_capsule(mut m: Meta, v: i64) -> u64 needs { Io } {
+    let p = m.get_node(VALUE_SIZE)
+    m.set_kind(p, KNOWN, CAPSULE)
+    m.set_value(p, v)
+    m.set_link(p, VOID)
+    p
+}
+
 fn Meta.scan_secondary(mut m: Meta) needs { Io } {
     loop {
         if m.cur.cmd < MIN_PRIMARY || m.cur.cmd > MAX_PRIMARY { m.bad_exp("A secondary") }
         m.scan_primary()
         loop {
             if m.cur.cmd > SECONDARY_BINARY || m.cur.cmd < AND_COMMAND { return }
+            if m.fast_edges && m.cur_type == KNOWN && m.cur.cmd != SECONDARY_PRIMARY_MACRO && m.par(TRACING_COMMANDS) <= TWO {
+                let op = m.cur.held()
+                if op == TIMES || op == OVER {
+                    let lv = m.cur_exp
+                    m.cur_type = VACUOUS
+                    m.get_x_next()
+                    m.scan_primary()
+                    if m.cur_type == KNOWN && (op == TIMES || m.cur_exp != 0) {
+                        m.check_arith()
+                        m.cur_exp = if op == TIMES { m.mul(lv, m.cur_exp) } else { m.div(lv, m.cur_exp) }
+                        m.check_arith()
+                        continue
+                    }
+                    let p = m.known_capsule(lv)
+                    m.do_binary(p, op)
+                    continue
+                }
+            }
             let p = m.stash_cur_exp()
             let o = m.take_operator(SECONDARY_PRIMARY_MACRO)
             m.scan_primary()
@@ -387,6 +893,24 @@ fn Meta.scan_tertiary(mut m: Meta) needs { Io } {
         if m.cur_type == FUTURE_PEN { m.materialize_pen() }
         loop {
             if m.cur.cmd > TERTIARY_BINARY || m.cur.cmd < PLUS_OR_MINUS { return }
+            if m.fast_edges && m.cur_type == KNOWN && m.cur.cmd != TERTIARY_SECONDARY_MACRO && m.par(TRACING_COMMANDS) <= TWO {
+                let op = m.cur.held()
+                if op == PLUS || op == MINUS {
+                    let lv = m.cur_exp
+                    m.cur_type = VACUOUS
+                    m.get_x_next()
+                    m.scan_secondary()
+                    if m.cur_type == KNOWN {
+                        m.check_arith()
+                        m.cur_exp = m.add(lv, if op == MINUS { 0 - m.cur_exp } else { m.cur_exp })
+                        m.check_arith()
+                        continue
+                    }
+                    let p = m.known_capsule(lv)
+                    m.do_binary(p, op)
+                    continue
+                }
+            }
             let p = m.stash_cur_exp()
             let o = m.take_operator(TERTIARY_SECONDARY_MACRO)
             m.scan_secondary()
@@ -455,6 +979,33 @@ fn Meta.scan_expression(mut m: Meta) needs { Io } {
         loop {
             let cmd = m.cur.cmd
             if cmd > EQUALS || cmd < LEFT_BRACE || cmd == EQUALS && flag == ASSIGNMENT { return }
+            if m.fast_edges && m.cur_type == KNOWN && cmd >= EXPRESSION_BINARY && m.par(TRACING_COMMANDS) <= TWO {
+                let op = m.cur.held()
+                if op >= LESS_THAN && op <= UNEQUAL_TO {
+                    let lv = m.cur_exp
+                    m.cur_type = VACUOUS
+                    m.get_x_next()
+                    m.scan_tertiary()
+                    if m.cur_type == KNOWN {
+                        m.check_arith()
+                        let x = m.add(lv, 0 - m.cur_exp)
+                        m.cur_exp = truth(match op {
+                            LESS_THAN => x < 0
+                            LESS_OR_EQUAL => x <= 0
+                            GREATER_THAN => x > 0
+                            GREATER_OR_EQUAL => x >= 0
+                            EQUAL_TO => x == 0
+                            _ => x != 0
+                        })
+                        m.cur_type = BOOLEAN
+                        m.check_arith()
+                        continue
+                    }
+                    let p = m.known_capsule(lv)
+                    m.do_binary(p, op)
+                    continue
+                }
+            }
             let p = m.stash_cur_exp()
             if cmd < AMPERSAND || cmd == AMPERSAND && (m.typ(p) == PAIR || m.typ(p) == PATH) {
                 if !m.scan_path(p) { return }
@@ -472,7 +1023,7 @@ fn Meta.scan_expression(mut m: Meta) needs { Io } {
 struct Join { cmd: u64 = 0, kind: u64 = OPEN, x: i64 = 0, y: i64 = 0 }
 
 /// Reads the rest of the path that begins with capsule `left`. False if that is no point and no path.
-fn Meta.scan_path(mut m: Meta, left: u64) -> bool needs { Io } {
+@inline(never) fn Meta.scan_path(mut m: Meta, left: u64) -> bool needs { Io } {
     m.unstash_cur_exp(left)
     if m.cur_type != PAIR && m.cur_type != PATH { return false }
     let (p, q) = m.open_path()
@@ -545,14 +1096,24 @@ fn Meta.known_pair(mut m: Meta) -> (i64, i64) needs { Io } {
         m.put_get_flush_error(0)
         return (0, 0)
     }
-    let p = m.held(m.cur_exp.to_u64())
+    let c = m.cur_exp.to_u64()
+    let p = m.held(c)
+    if m.typ(p) == KNOWN && m.typ(p + 2) == KNOWN {
+        let x = m.value(p)
+        let y = m.value(p + 2)
+        m.free_node(p, PAIR_SIZE)
+        m.free_node(c, VALUE_SIZE)
+        m.cur_type = KNOWN
+        m.cur_exp = 0
+        return (x, y)
+    }
     let x = m.known_part(p, "Undefined x coordinate has been replaced by 0", "I need a `known' x value for this part of the path.")
     let y = m.known_part(p + 2, "Undefined y coordinate has been replaced by 0", "I need a `known' y value for this part of the path.")
     m.flush_cur_exp(0);
     (x, y)
 }
 
-fn Meta.known_part(mut m: Meta, p: u64, what: str, help: str) -> i64 needs { Io } {
+@cold fn Meta.known_part(mut m: Meta, p: u64, what: str, help: str) -> i64 needs { Io } {
     if m.typ(p) == KNOWN { return m.value(p) }
     m.disp_err(p, what)
     m.coordinate_help(help)
@@ -584,7 +1145,7 @@ fn Meta.scan_join(mut m: Meta, mut j: Join, q: u64) -> bool needs { Io } {
 }
 
 /// Reads a direction in braces into the current expression; gives its kind.
-fn Meta.scan_direction(mut m: Meta) -> u64 needs { Io } {
+@inline(never) fn Meta.scan_direction(mut m: Meta) -> u64 needs { Io } {
     m.get_x_next()
     let t = CURL
     if m.cur.cmd == CURL_COMMAND {

@@ -2,7 +2,7 @@
 
 The release's `mf` needs an X11 library that this machine lacks, so run it as `run.py mf-nowin`.
 """
-import os
+import os, subprocess
 from run import ROOT
 
 FONTS = os.path.join(ROOT, 'texlive-release/texmf-dist/fonts/source/public')
@@ -13,6 +13,12 @@ CLOCK = {'SOURCE_DATE_EPOCH': '1700000000', 'FORCE_SOURCE_DATE': '1', 'TZ': 'UTC
 def read(p):
     with open(p, 'rb') as f:
         return f.read()
+
+
+def setup(binary, d):
+    """Makes the base that runs without `-ini` load."""
+    subprocess.run([binary, '-ini', '-jobname=mf', '-progname=mf', '-translate-file=cp227.tcx', 'mf.ini'], cwd=d, stdin=subprocess.DEVNULL, capture_output=True, executable=binary, env=dict(os.environ, **CLOCK))
+    return {'MFBASES': d + ':'}
 
 
 def ini(*words):
@@ -178,6 +184,24 @@ def bare(name, body, *more):
     return ('bare ' + name, {'x.mf': body + '\nend\n'}, list(more) + ini('\\scrollmode; tracingonline := 1; input x'), CLOCK)
 
 
+def loaded(name, body, before='scrollmode; tracingonline := 1;'):
+    """A run as users make them. Pictures are kept in another way than under `-ini`."""
+    return ('loaded ' + name, {'x.mf': body + '\nend\n'}, ['-progname=mf', '-base=mf', '\\' + before + ' input x'], CLOCK)
+
+
+# more edges in a row than 16 bits count, and pictures added, taken away, copied, culled, turned and shifted
+FULL_ROW = '''path p; p := (0,0)--(3,0)--(3,2)--(0,2)--cycle; picture v; v := nullpicture;
+for j = 1 upto 12: for i = 1 upto 3400: addto v contour p; endfor endfor
+show totalweight v; cull v keeping (1,infinity); show totalweight v; show v;'''
+ALGEBRA = '''picture a, b, c, d; a := nullpicture; addto a contour fullcircle scaled 20; addto a doublepath (0,0)..(9,30)..(40,2) withpen pencircle scaled 3;
+b := a shifted (5,7); addto b contour unitsquare scaled 17 withweight -2; show a, b; c = a + b; show c; c := c - a; show c; c := -c; show c; show totalweight c, length c;
+d := a + b + (b shifted (-30,-9)) - a; show d; cull d keeping (1,2) withweight 3; show d; cull d dropping (3,3); show d; cull d keeping (-1,-1); show d;
+c := b rotated 90; show c; c := b reflectedabout ((0,0),(1,1)); show c; c := a xscaled 2 yscaled 3; show c; c := (a + b) yscaled -1; show c; addto c also b; show c;
+for i = 1 upto 9: addto a contour unitsquare scaled 9 shifted (i,i); addto a also a shifted (i,-i); endfor show a; cull a keeping (2,infinity); show a;
+addto a also b withweight 2; show a; a := a shifted (4000,0); show a; a := a shifted (4000,0); b := a - a; show b; cull b keeping (1,1); show b;
+charwd := 5; charht := 9; chardp := 0; charcode := 65; shipout d; charcode := 66; shipout a; charcode := 67; shipout nullpicture; charcode := 68; shipout -d;'''
+
+
 def cases():
     for a in (['-help'], ['--version'], ['-version', '-ini'], ['-bogus'], ['-ini', '-bogus', '\\end'], ['-interaction=foo', '-ini', '\\end'],
               ['-ini'], [], ['-ini', '-jobname', 'foo', '\\show 1; end'], ['-ini', '-jobname=foo bar', '\\show 1; end'], ['-ini', '-jobname="foo', '\\end'],
@@ -198,11 +222,18 @@ def cases():
         yield plain(name, body, 'tracingonline := 1;')
         for i in range(0, len(lines), 40):
             yield bare('%s %d' % (name, i), '\n'.join(lines[i:i + 40]))
+        yield loaded(name, body)
+        yield loaded(name + ' traced', body, 'tracingall; tracingonline := 0; tracingstats := 0; tracingcapsules := 0; scrollmode;')
         yield bare(name + ' traced', 'tracingcommands := 3; tracingmacros := 1; tracingequations := 1; tracingrestores := 1; tracingcapsules := 1; tracingchoices := 1;\n' + body)
         yield plain(name + ' traced', body, 'tracingall; tracingonline := 0;')
     for v in ((1, 0, 0, 0, 0, 0), (0, 1, 1, 1, 0, 1), (1, 2, 1, 1, 1, 2), (1, 2, 1, 3, -1, 2), (0, 0, 1, 0, 1, 2)):
         yield bare('pictures %s' % (v,), PICTURES % v)
         yield plain('pictures %s' % (v,), PICTURES % v)
+        yield loaded('pictures %s' % (v,), PICTURES % v)
+        yield loaded('traced pictures %s' % (v,), PICTURES % v, 'scrollmode; tracingedges := 1; tracingoutput := 1; tracingpens := 1; tracingspecs := 1;')
+    yield loaded('full row', FULL_ROW)
+    yield loaded('algebra', ALGEBRA)
+    yield plain('algebra', ALGEBRA + ' end')
     for v in (('-1', 0, '1, 2, 3'), ('200', 1, '255'), ('65', 2, '"abc"'), ('300', 3, '"x", 5')):
         yield bare('metrics %s' % (v,), METRICS % v)
     for v in (('10', '-1'), ('0', '3'), ('.5', '250'), ('3000', '255'), ('128', '0')):
@@ -229,6 +260,7 @@ def cases():
         font = font.split('/')[-1]
         for mode in ('cx', 'ljfour', 'proof') if font in ('cmr10', 'logo10', 'manfnt', 'cmex10') else ('cx',):
             yield ('font %s %s' % (font, mode), {}, ini('\\input plain; input modes; mode := %s; tracingstats := 1; batchmode; input %s' % (mode, font)), CLOCK)
+            yield ('loaded font %s %s' % (font, mode), {}, ['-progname=mf', '-base=mf', '\\mode=%s; batchmode; input %s' % (mode, font)], CLOCK)
     for mode in ('smoke', 'epson', 'supre'):
         yield ('font mag ' + mode, {}, ini('\\input plain; input modes; mode := %s; mag := magstep 1.5; input logo8' % mode), CLOCK)
     for t in ('tracingtitles', 'tracingequations', 'tracingcapsules', 'tracingchoices', 'tracingspecs', 'tracingpens', 'tracingcommands', 'tracingrestores', 'tracingmacros', 'tracingedges', 'tracingoutput', 'tracingstats'):
