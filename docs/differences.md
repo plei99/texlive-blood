@@ -139,11 +139,11 @@ Files that hold the same but are made in another way: formats have a layout of t
 
 - `mpost`: in PNG files, a line cut by a clip path with corners may differ in a single pixel (seen in 1 of about 1,000 figures).
 - `mf`, `mflua`: the X11 window was tested against a server made for the tests, not a real one. `XDM-AUTHORIZATION-1` is absent.
-- `mflua`, `mfluajit`: `otfcc` does not share subroutines (`-O2`, `-O3`), so its CFF fonts are larger.
-- `dvipng`: the FreeType version with `-d 32`.
 - Traces of file searches (`KPATHSEA_DEBUG`, `--kpathsea-debug`, `-d` of the DVI programs) have the text of the original for each step, but often fewer steps, as
   search paths and settings are looked up only when they are needed. `kpsewhich -debug=8` shows the paths used and not all of them. The size of the hash tables is our own.
-- `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
+- `texlua`, `texluajit`: libraries written in C can be found and opened (`package.loadlib`, `package.cpath`), but their functions raise an error when called,
+  because our machine does not offer Lua's C interface.
+- `texlua`: `ffi` is absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` does nothing until a whole collection is due, and count and line hooks may run a few times more or less.
 - `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
   to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 4 to 27 times as long.
@@ -151,4 +151,4 @@ Files that hold the same but are made in another way: formats have a layout of t
   has no prompt.
 - `luatex`, `luahbtex`: `luaharfbuzzsubset.subset` raises an error, and `luaharfbuzz` reads no `dfont` files. `mplib` was not tested with the package `luamplib`,
   which the release's tree does not have.
-- Text shaping (`lib/shape`): dictionary-based line breaks for Thai, Lao, Khmer and Burmese, extents of colour glyphs.
+- Text shaping (`lib/shape`): the boxes of glyphs with colour gradients (`COLR` version 1) that have no clip box.

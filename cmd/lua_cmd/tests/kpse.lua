@@ -1,4 +1,4 @@
-local function p(...) local r={...} for i=1,select("#",...) do r[i]=tostring(r[i]):gsub("0x%x+","P"):gsub("bin/new","BIN"):gsub("bin/universal%-darwin","BIN"):sub(1,400) end print(table.concat(r,"\t",1,select("#",...))) end
+local function p(...) local r={...} for i=1,select("#",...) do r[i]=tostring(r[i]):gsub("0x%x+","P"):gsub("bin/[%w%-]+","BIN"):sub(1,400) end print(table.concat(r,"\t",1,select("#",...))) end
 p(pcall(kpse.find_file,"a")) p(pcall(kpse.find_file)) p(pcall(kpse.find_file,1)) p(pcall(kpse.expand_var)) p(pcall(kpse.expand_var,"x")) p(pcall(kpse.show_path,"zz")) p(pcall(kpse.show_path)) p(pcall(kpse.lookup,"x")) p(pcall(kpse.readable_file,"x")) p(kpse.check_permission("ls")) p(pcall(kpse.in_name_ok,"x")) p(pcall(kpse.set_program_name))
 p(pcall(require,"nosuchmod"))
 print(os.getenv("SELFAUTOLOC"),os.getenv("progname"),os.getenv("engine"))
