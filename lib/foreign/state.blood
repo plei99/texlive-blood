@@ -1,0 +1,193 @@
+/// The library `ffi` of LuaTeX: C types, C values and calls of C functions from Lua.
+///
+/// The original is luaffi, which reads declarations with its own rules and prints types its own way. Everything a script
+/// can see is as there; what is behind it is not: types are told by numbers and not by tables of Lua.
+namespace foreign
+
+/// Kinds of userdata.
+const VALUE_DATA: u32 = 152
+const TYPE_DATA: u32 = 153
+const MODULE_DATA: u32 = 154
+/// Not of userdata: of the strings that C has got.
+const TEXT_DATA: u32 = 155
+
+/// What the library knows.
+pub struct Ffi {
+    /// The number of the library's first function.
+    base: u32 = 0
+    families: Vec<Family> = []
+    /// Types that values have; a value knows the number of its own.
+    kinds: Vec<Type> = []
+    kind_ids: std.Map<Type, u32> = std.Map.new<Type, u32>()
+    types: std.Map<str, Type> = std.Map.new<str, Type>()
+    /// Functions and variables by their name, and the symbols that `__asm__` gave them.
+    functions: std.Map<str, Type> = std.Map.new<str, Type>()
+    symbols: std.Map<str, Vec<u8>> = std.Map.new<str, Vec<u8>>()
+    unnamed: i64 = 1
+    /// Lua tables: values of enumerations, metatables, and what to call when a value goes away.
+    constants: u32 = 0
+    value_meta: u32 = 0
+    /// The metatable of values that have something to be called.
+    ending_meta: u32 = 0
+    type_meta: u32 = 0
+    module_meta: u32 = 0
+    endings: u32 = 0
+    /// C's streams for files of Lua, by the file.
+    streams: u32 = 0
+    /// Copies of Lua strings that C has got, by the number of the string.
+    lent: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    /// How many things that are gone are left for others.
+    left: u64 = 0
+    errno: i32 = 0
+    /// Functions for C that lead to Lua: who uses them, which are in use, and which can't be given to others now.
+    callbacks: Vec<Callback> = []
+    slots: u64 = 0
+    busy: u64 = 0
+    age: u64 = 0
+    /// Whether so many belong to values that one should look for those that are gone.
+    crowded: bool = false
+    /// The place that a result of a callback has for messages.
+    result_at: i64 = 0
+    /// Whether a value is being called: messages then don't know who and where it is.
+    nameless: bool = false
+    /// The Lua table with their functions.
+    functions_called: u32 = 0
+    /// A call that is left to the caller, and values that only it knows of.
+    job: ccall.Job = ccall.Job {}
+    kept: Vec<lua.Value> = []
+    /// Whether C's own output is set up.
+    streaming: bool = false
+}
+
+/// A value and where it stands on the stack that the original has at this moment: its messages name places on it, and
+/// some of its mistakes are about the place of another value.
+struct Slot {
+    v: lua.Value
+    at: i64
+    /// 0 if the place is told from the bottom, else how far it is from the top: things that are put on top change what it means.
+    back: u8 = 0
+    top: i64
+    /// Whether the thing above it is a table.
+    above: bool = false
+    /// What stands there instead of the value: 1 for nil, 2 for a table.
+    instead: u8 = 0
+}
+
+/// The place that its number means after one more thing was put on top.
+fn Slot.moved(s: Slot, table: bool) -> Slot {
+    if s.back == 0 { return s }
+    let shows = if s.back == 1 { table } else { s.above }
+    Slot { at: s.at + 1, instead: if shows { 2 } else { 1 }, ..s }
+}
+
+/// Raises the error for a value that can't be made into another type.
+fn Ffi.mismatch(f: Ffi, mut l: lua.State, s: Slot, to: str) -> () needs { Machine } fails { lua.Raise } {
+    let t = if s.instead == 0 { f.see(l, s.v).0 } else { Type {} }
+    let from = if t.kind != .Invalid { "cdata<${f.name_of(t)}>" } else { "lua<${match s.instead { 1 => "nil", 2 => "table", _ => lua.type_name(s.v) }}>" }
+    let m = l.text_value("unable to convert argument ${s.at} from $from to cdata<$to>")
+    l.raise_value(m)?
+}
+
+/// The type of a C value and where it is; what a reference or a pointer leads to is there. Type `.Invalid` for all else.
+fn Ffi.see(f: Ffi, l: lua.State, v: lua.Value) -> (Type, u64) needs { Machine } {
+    let at = l.user_data(v, VALUE_DATA) ?? return (Type {}, 0)
+    let t = f.type_in(l, v)
+    (t, if t.reference || t.stars > 0 && !t.array { load(at, 8) } else { at })
+}
+
+/// The type that belongs to a value or to a type as a value.
+fn Ffi.type_in(f: Ffi, l: lua.State, v: lua.Value) -> Type {
+    if l.user_value(v) is .Int(n) { f.now(f.kinds[n.to_u64()]) } else { Type {} }
+}
+
+fn Ffi.kind_id(mut f: Ffi, t: Type) -> lua.Value {
+    if f.kind_ids.lookup(t) is .Some(n) { return .Int(n.to_i64()) }
+    let n = f.kinds.len().to_u32()
+    f.kinds.push(t)
+    f.kind_ids.insert(t, n)
+    .Int(n.to_i64())
+}
+
+fn no_memory(mut l: lua.State) -> () fails { lua.Raise } {
+    let v = l.text_value("not enough memory")
+    l.raise_value(v)?
+}
+
+/// A new value with zeros, and where it is. It lives in the memory of its Lua object, which never moves.
+fn Ffi.make(mut f: Ffi, mut l: lua.State, t: Type) -> (lua.Value, u64) needs { Machine } fails { lua.Raise } {
+    let n = if t.reference { 8 } else { f.size_of(mut l, t)? }
+    if (t.array || t.sized) && t.more >> 40 != 0 { no_memory(mut l)? }
+    // bits are read and written eight bytes at a time
+    let room: Vec<u8> = Vec.filled(n + 8, 0)
+    let at = Machine.address(room, 0, 0)
+    let v = l.new_user(VALUE_DATA, at, f.value_meta)
+    l.set_user_bytes(v, move room)
+    let id = f.kind_id(t)
+    l.set_user_value(v, id)
+    (v, at)
+}
+
+/// A value of eight bytes.
+fn Ffi.make_word(mut f: Ffi, mut l: lua.State, t: Type, n: u64) -> lua.Value needs { Machine } fails { lua.Raise } {
+    let (v, at) = f.make(mut l, t)?
+    store(at, 8, n)
+    v
+}
+
+/// A type as a value.
+fn Ffi.type_value(mut f: Ffi, mut l: lua.State, t: Type) -> lua.Value {
+    let v = l.new_user(TYPE_DATA, 0, f.type_meta)
+    let id = f.kind_id(t)
+    l.set_user_value(v, id)
+    v
+}
+
+/// The type that an argument names or has.
+fn Ffi.want_type(mut f: Ffi, mut l: lua.State, c: lua.Call, i: u64) -> Type fails { lua.Raise } {
+    let v = l.arg(c, i)
+    if l.text_or_number(v) is .Some(s) { return f.type_from(mut l, l.text(s).to_vec())? }
+    if l.user_data(v, VALUE_DATA) is .None && l.user_data(v, TYPE_DATA) is .None { l.complain("expected cdata, ctype or string for arg #$i")? }
+    f.type_in(l, v)
+}
+
+fn Ffi.type_from(mut f: Ffi, mut l: lua.State, move text: Vec<u8>) -> Type fails { lua.Raise } {
+    let r = Reader { text: move text }
+    let base = f.base_type(mut l, mut r)?
+    let d = Declared {}
+    f.declarator(mut l, mut r, base, mut d)?
+}
+
+fn load(at: u64, n: u64) -> u64 needs { Machine } {
+    let b: [u8; 8] = [0; 8]
+    let _ = Machine.read(mut b, at, n)
+    std.bytes.load_u64_le(b, 0)
+}
+
+fn store(at: u64, n: u64, x: u64) needs { Machine } {
+    let b: [u8; 8] = [0; 8]
+    for i in 0u64..8 { b[i] = (x >> i * 8 & 255).to_u8() }
+    let _ = Machine.write(at, b, n)
+}
+
+/// Reads a whole number of 1, 2, 4 or 8 bytes.
+fn load_whole(at: u64, size: u64, unsigned: bool) -> i64 needs { Machine } {
+    let n = load(at, size)
+    if unsigned || size > 7 { return n.to_i64() }
+    let free = 64 - size * 8
+    (n << free).to_i64() >> free.to_i64()
+}
+
+fn load_real(at: u64, small: bool) -> f64 needs { Machine } {
+    if small { std.f32.from_bits(load(at, 4).to_u32()).to_f64() } else { std.f64.from_bits(load(at, 8)) }
+}
+
+fn store_real(at: u64, small: bool, x: f64) needs { Machine } {
+    if small { store(at, 4, x.to_f32().to_bits().to_u64()) } else { store(at, 8, x.to_bits()) }
+}
+
+/// The bytes of C memory.
+fn bytes_at(at: u64, n: u64) -> Vec<u8> needs { Machine } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { Machine.read(mut out, at, n) }
+    out
+}

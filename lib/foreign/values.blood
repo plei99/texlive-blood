@@ -1,0 +1,369 @@
+/// What can be done with C values: members, arithmetic, comparing, and how they look as text.
+namespace foreign
+
+/// Functions from the metatables of values and of types.
+fn Ffi.value_function(mut f: Ffi, mut l: lua.State, id: u32, c: lua.Call) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let x = l.arg(c, 1)
+    let (t, at) = f.see(l, x)
+    match id - VALUES {
+        0 => {
+            f.want_value(mut l, c, 1)?
+            let own = f.user_field(mut l, t, "__call")
+            if !(own is .Nil) { return .Call(own, given(l, c), -1) }
+            if t.stars > 0 || t.kind != .Callable { l.complain("only function callbacks are callable")? }
+            f.check_call(mut l, t)?
+            f.call(mut l, c, 1, t, load(at, 8), false)?
+        }
+        1 => { f.want_value(mut l, c, 1)?; f.free_function(mut l, t, at); .Done(0) }
+        2 => {
+            f.want_value(mut l, c, 1)?
+            if c.count < 2 { l.bad_argument(2, "function expected, got table")? }
+            if !is_function(l.arg(c, 2)) { l.want_type(c, 2, "function")? }
+            f.set_function(mut l, t, at, l.arg(c, 2))?
+            .Done(0)
+        }
+        3 => { f.want_value(mut l, c, 1)?; f.read_member(mut l, c, t, at)? }
+        4 => { f.want_value(mut l, c, 1)?; f.write_member(mut l, c, t, at)? }
+        5 | 6 | 7 | 8 | 9 | 10 => f.calculate(mut l, c, id - VALUES - 5)?
+        11 => {
+            let own = f.user_field(mut l, t, "__unm")
+            if !(own is .Nil) { return .Call(own, [x], -1) }
+            let n = f.whole_operand(mut l, c, 1, t, at)?
+            if t.stars > 0 { l.complain("can't negate a pointer value")? }
+            let v = f.make_word(mut l, WORD_TYPE, 0i64.wrapping_sub(n).to_u64())?
+            .Done(l.give(c, v))
+        }
+        12 | 13 | 14 => f.compare(mut l, c, id - VALUES - 12)?
+        15 => {
+            let own = f.user_field(mut l, t, "__tostring")
+            if !(own is .Nil) { return .Call(own, [x], -1) }
+            let s = f.shown(mut l, c, t, at)?
+            .Done(l.give(c, l.text_value(s)))
+        }
+        16 => {
+            let (_, own) = f.either_field(mut l, c, "__concat")
+            let y = l.arg(c, 2)
+            if own is .Nil { .Join(x, y) } else { .Call(own, [x, y], -1) }
+        }
+        17 | 18 | 19 => {
+            let name = match id - VALUES { 17 => "__len", 18 => "__pairs", _ => "__ipairs" }
+            let own = f.user_field(mut l, t, name)
+            if own is .Nil { l.complain("type ${f.name_of(t)} does not implement the $name metamethod")? }
+            .Call(own, [x], -1)
+        }
+        20 => {
+            let ending = l.raw_get(f.endings, x)
+            if ending is .Nil { .Done(0) } else { .End(ending, x) }
+        }
+        21 => {
+            let made = f.want_type(mut l, c, 1)?
+            let own = f.user_field(mut l, made, "__new")
+            if own is .Nil { f.new_value(mut l, c, false)? } else { .Call(own, given(l, c), 1) }
+        }
+        22 => f.new_value(mut l, c, false)?
+        23 => {
+            let made = f.want_type(mut l, c, 1)?
+            let own = f.user_field(mut l, made, "__index")
+            let key = l.arg(c, 2)
+            if own is .Table(k) {
+                own = l.raw_get(k, key)
+                if !(own is .Nil) { return .Done(l.give(c, own)) }
+            }
+            if own is .Nil { f.no_member(mut l, made, key)? }
+            .Call(own, [x, key], -1)
+        }
+        _ => {
+            let made = f.want_type(mut l, c, 1)?
+            .Done(l.give(c, l.text_value("ctype<${f.name_of(made)}>")))
+        }
+    }
+}
+
+/// The field of the user's metatable of the first or the second operand, and which it was.
+fn Ffi.either_field(f: Ffi, mut l: lua.State, c: lua.Call, name: str) -> (u64, lua.Value) needs { Machine, ccall.Reach, lua.C } {
+    for i in 1u64..3 {
+        let (t, _) = f.see(l, l.arg(c, i))
+        let own = f.user_field(mut l, t, name)
+        if !(own is .Nil) { return (i, own) }
+    }
+    (0, .Nil)
+}
+
+/// Where the member `key` of a value is, and its type.
+fn Ffi.find(f: Ffi, l: lua.State, t: Type, key: lua.Value) -> Option<(u64, Type)> needs { Machine, ccall.Reach, lua.C } {
+    match key {
+        .Int(_) | .Float(_) | .User(_) => {
+            if t.stars == 0 || t.is_void_pointer() { return .None }
+            let i = if key is .User(_) { f.index_in(l, key) ?? return .None } else { (l.to_integer(key) ?? 0).to_u64() }
+            let at = i.wrapping_mul(t.step())
+            // there is nothing before a pointer
+            if at.to_i64() < 0 { .None } else { .Some((at, Type { reference: false, ..t.followed() })) }
+        }
+        .Str(_) => if !t.is_record() || t.array || t.stars > 1 { .None } else { f.member(l, t, key) }
+        _ => .None
+    }
+}
+
+fn Ffi.read_member(mut f: Ffi, mut l: lua.State, c: lua.Call, t: Type, from: u64) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let (x, key) = (l.arg(c, 1), l.arg(c, 2))
+    if t.stars == 0 {
+        if t.kind == .Callable { return .Done(l.give(c, l.raw_get(f.ending_meta, key))) }
+        if t.is_complex() {
+            let small = t.kind == .ComplexFloat
+            let name = key_text(mut l, key)
+            if name != "re" && name != "im" { l.complain("invalid member for complex number")? }
+            return .Done(l.give(c, .Float(load_real(if name == "re" { from } else { from + t.size / 2 }, small))))
+        }
+    }
+    let .Some((offset, m)) = f.find(l, t, key) else {
+        let own = f.user_field(mut l, t, "__index")
+        if own is .Nil { f.no_member(mut l, t, key)? }
+        if own is .Table(_) { return .Get(own, key, f.no_member_text(mut l, t, key)) }
+        return .Call(own, [x, key], -1)
+    }
+    let at = from.wrapping_add(offset)
+    if m.array || m.stars == 0 && m.is_record() && !m.bits { return .Done(l.give(c, f.make_word(mut l, Type { reference: true, ..m }, at)?)) }
+    be_there(mut l, at)?
+    if m.bits {
+        let mask = (1u64 << (m.width() & 63)) - 1
+        let v: lua.Value = match m.kind {
+            .Int64 => f.make_word(mut l, Type { unsigned: true, ..WORD_TYPE }, load(at, 8) >> m.shift() & mask)?
+            .Bool => if load(at, 1) >> m.shift() & 1 != 0 { .True } else { .False }
+            .Int8 | .Int16 | .Int32 => .Int((load(at, m.size) >> m.shift() & mask).to_i64())
+            _ => { l.complain("Inavaid data type")?; .Nil }
+        }
+        return .Done(l.give(c, v))
+    }
+    if m.stars > 0 || m.kind == .Callable { return .Done(l.give(c, f.make_word(mut l, m, load(at, 8))?)) }
+    let v = f.plain(mut l, m, at)?
+    if v is .Nil { l.complain("internal error: invalid member type")? }
+    .Done(l.give(c, v))
+}
+
+/// A number, a truth value or a complex number as Lua gets it, whole numbers of eight bytes as C values; nil for all else.
+fn Ffi.plain(mut f: Ffi, mut l: lua.State, t: Type, at: u64) -> lua.Value needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    match t.kind {
+        .Bool => if load(at, 1) != 0 { .True } else { .False }
+        .Int8 | .Int16 | .Int32 | .Enum => .Int(load_whole(at, t.size, t.unsigned))
+        .Float | .Double => .Float(load_real(at, t.kind == .Float))
+        .Int64 | .Address | .ComplexFloat | .ComplexDouble => {
+            let (v, to) = f.make(mut l, t)?
+            Machine.shift(to, at, t.size)
+            v
+        }
+        _ => .Nil
+    }
+}
+
+fn Ffi.write_member(mut f: Ffi, mut l: lua.State, c: lua.Call, t: Type, from: u64) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let (x, key, v) = (l.arg(c, 1), l.arg(c, 2), l.arg(c, 3))
+    let .Some((offset, m)) = f.find(l, t, key) else {
+        let own = f.user_field(mut l, t, "__newindex")
+        if own is .Nil { f.no_member(mut l, t, key)? }
+        if t.consts != 0 { l.complain("can't set const data")? }
+        return if own is .Table(_) { .Set(own, key, v) } else { .Call(own, [x, key, v], -1) }
+    }
+    if m.consts & 1 != 0 { l.complain("can't set const data")? }
+    be_there(mut l, from.wrapping_add(offset))?
+    f.set(mut l, Slot { v, at: 3, top: 5 }, from.wrapping_add(offset), m, true)?
+    .Done(0)
+}
+
+/// An operand as a whole number.
+fn Ffi.whole_operand(f: Ffi, mut l: lua.State, c: lua.Call, i: u64, t: Type, at: u64) -> i64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if t.kind == .Invalid { l.check_float(c, i)?.to_i64() } else { f.address_in(mut l, argument(l, c, i), t, at)? }
+}
+
+/// An operand as a complex number.
+fn Ffi.pair_operand(f: Ffi, mut l: lua.State, c: lua.Call, i: u64, t: Type, at: u64) -> (f64, f64) needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if t.kind == .Invalid { return (l.check_float(c, i)?, 0.0) }
+    if !t.is_complex() { f.mismatch(mut l, argument(l, c, i), "complex")? }
+    let small = t.kind == .ComplexFloat
+    (load_real(at, small), load_real(at + t.size / 2, small))
+}
+
+/// The operand of higher rank tells the type of the result.
+fn Type.rank(t: Type) -> u64 {
+    if t.stars > 0 { return 5 }
+    match t.kind { .ComplexDouble => 7, .ComplexFloat => 6, .Address => 4, .Int64 => if t.unsigned { 3 } else { 2 }, .Int32 | .Int16 | .Int8 => 2, _ => 0 }
+}
+
+/// Gives a whole number the type of an operand.
+fn Ffi.give_whole(mut f: Ffi, mut l: lua.State, c: lua.Call, t: Type, n: i64) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if t.kind != .Invalid && !(t.kind is .Bool | .Int8 | .Int16 | .Int32 | .Int64 | .Enum) { l.complain("Unsupported type for this operation")? }
+    let (v, at) = f.make(mut l, t)?
+    store(at, std.num.min(f.size_of(mut l, t)?, 8), n.to_u64())
+    .Done(l.give(c, v))
+}
+
+/// The division of complex numbers as the runtime library of C has it, with its care for the ends of the range.
+fn divided(x: (f64, f64), y: (f64, f64)) -> (f64, f64) needs { Machine, ccall.Reach } {
+    let (a, b) = x
+    let (c, d) = y
+    // the larger part by its exponent; one that is no number does not count
+    let big = if c.abs() > d.abs() || d.is_nan() { c.abs() } else { d.abs() }
+    let e = call_math("logb", big, 0.0, 0.0, 0.0).0
+    let n: i64 = 0
+    if e - e == 0.0 { n = e.to_i64(); c = scaled(c, 0 - n); d = scaled(d, 0 - n) }
+    let below = c * c + d * d
+    let re = scaled((a * c + b * d) / below, 0 - n)
+    let im = scaled((b * c - a * d) / below, 0 - n)
+    if !(re.is_nan() && im.is_nan()) { return (re, im) }
+    let (x_ends, y_ends) = (is_finite(a) && is_finite(b), is_finite(c) && is_finite(d))
+    if below == 0.0 && !(a.is_nan() && b.is_nan()) { return (with_sign(f64.INFINITY, c) * a, with_sign(f64.INFINITY, c) * b) }
+    if (a.is_infinite() || b.is_infinite()) && y_ends {
+        a = endless(a)
+        b = endless(b)
+        return (f64.INFINITY * (a * c + b * d), f64.INFINITY * (b * c - a * d))
+    }
+    if big.is_infinite() && x_ends {
+        c = endless(c)
+        d = endless(d)
+        return (0.0 * (a * c + b * d), 0.0 * (b * c - a * d))
+    }
+    (re, im)
+}
+fn scaled(x: f64, n: i64) -> f64 needs { Machine, ccall.Reach } {
+    let job = ccall.Job { at: common("scalbn"), whole: [n.to_u64(), 0, 0, 0, 0, 0, 0, 0], real: [x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], gives_floats: true }
+    ccall.Reach.call(mut job)
+    job.real[0]
+}
+fn is_finite(x: f64) -> bool { x - x == 0.0 }
+fn with_sign(x: f64, sign: f64) -> f64 { if sign.to_bits() >> 63 != 0 { -x } else { x } }
+/// 1 for an endless part and 0 for any other, with its sign.
+fn endless(x: f64) -> f64 { with_sign(if x.is_infinite() { 1.0 } else { 0.0 }, x) }
+
+fn as_real(n: i64, unsigned: bool) -> f64 { if unsigned { n.to_u64().to_f64() } else { n.to_f64() } }
+
+/// `+ - * / % ^`, by their numbers from 0.
+@overflow(wrap)
+fn Ffi.calculate(mut f: Ffi, mut l: lua.State, c: lua.Call, op: u32) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let (which, own) = f.either_field(mut l, c, match op { 0 => "__add", 1 => "__sub", 2 => "__mul", 3 => "__div", 4 => "__mod", _ => "__pow" })
+    if which > 0 { return .Call(own, [l.arg(c, 1), l.arg(c, 2)], -1) }
+    let (a, at_a) = f.see(l, l.arg(c, 1))
+    let (b, at_b) = f.see(l, l.arg(c, 2))
+    let t = if a.rank() > b.rank() { a } else { b }
+    if t.is_complex() {
+        let x = f.pair_operand(mut l, c, 1, a, at_a)?
+        let y = f.pair_operand(mut l, c, 2, b, at_b)?
+        let (re, im): (f64, f64) = match op {
+            0 => (x.0 + y.0, x.1 + y.1)
+            1 => (x.0 - y.0, x.1 - y.1)
+            4 => { l.complain("NYI: complex mod")?; (0.0, 0.0) }
+            _ => {
+                if op == 3 { divided(x, y) } else {
+                    call_math(if op == 2 { "__muldc3" } else { "cpow" }, x.0, x.1, y.0, y.1)
+                }
+            }
+        }
+        let (v, at) = f.make(mut l, t)?
+        let small = t.kind == .ComplexFloat
+        store_real(at, small, re)
+        store_real(at + t.size / 2, small, im)
+        return .Done(l.give(c, v))
+    }
+    if op > 1 && (a.stars > 0 || b.stars > 0) { l.complain("can't operate on a pointer value")? }
+    let x = f.whole_operand(mut l, c, 1, a, at_a)?
+    let y = f.whole_operand(mut l, c, 2, b, at_b)?
+    if op < 2 {
+        if op == 1 { if b.stars > 0 { l.complain("NYI: can't subtract a pointer value")? } }
+        else if a.stars > 0 && b.stars > 0 { l.complain("can't add two pointers")? }
+        let sign = if op == 0 { 1i64 } else { -1 }
+        if a.stars > 0 { return f.give_whole(mut l, c, Type { array: false, ..a }, x + a.step().to_i64() * y * sign)? }
+        if b.stars > 0 { return f.give_whole(mut l, c, Type { array: false, ..b }, y + b.step().to_i64() * x)? }
+        return f.give_whole(mut l, c, t, x + y * sign)?
+    }
+    if op == 5 {
+        let p = call_math("pow", as_real(x, t.unsigned), as_real(y, t.unsigned), 0.0, 0.0).0
+        return f.give_whole(mut l, c, t, if t.unsigned { p.to_u64().to_i64() } else { p.to_i64() })?
+    }
+    let n = if op == 2 { x * y }
+        // the machine gives 0 for a division by zero
+        else if y == 0 { if op == 3 { 0 } else { x } }
+        else if t.unsigned { if op == 3 { (x.to_u64() / y.to_u64()).to_i64() } else { (x.to_u64() % y.to_u64()).to_i64() } }
+        else if y == -1 { if op == 3 { 0 - x } else { 0 } }
+        else if op == 3 { x / y } else { x % y }
+    f.give_whole(mut l, c, t, n)?
+}
+
+/// `== < <=`, by their numbers from 0.
+fn Ffi.compare(mut f: Ffi, mut l: lua.State, c: lua.Call, op: u32) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let (which, own) = f.either_field(mut l, c, match op { 0 => "__eq", 1 => "__lt", _ => "__le" })
+    if which > 0 { return .Call(own, [l.arg(c, 1), l.arg(c, 2)], -1) }
+    let (a, at_a) = f.see(l, l.arg(c, 1))
+    let (b, at_b) = f.see(l, l.arg(c, 2))
+    if a.is_complex() || b.is_complex() {
+        let x = f.pair_operand(mut l, c, 1, a, at_a)?
+        let y = f.pair_operand(mut l, c, 2, b, at_b)?
+        if op > 0 { l.complain("complex numbers are non-orderable")? }
+        return .Done(give_truth(mut l, c, x.0 == y.0 && x.1 == y.1))
+    }
+    let x = f.whole_operand(mut l, c, 1, a, at_a)?
+    let y = f.whole_operand(mut l, c, 2, b, at_b)?
+    let plain_a = a.kind == .Address && a.unsigned
+    let plain_b = b.kind == .Address && b.unsigned
+    let fits = if a.stars > 0 && b.stars > 0 { a.is_void_pointer() || b.is_void_pointer() || a.kind == b.kind && a.family == b.family }
+        else if a.stars > 0 { a.null && b.kind == .Callable || plain_b }
+        else if b.stars > 0 { b.null && a.kind == .Callable || plain_a }
+        else { true }
+    if !fits {
+        if op > 0 {
+            // the original names the first type twice, the second time with what it knows of the other
+            let t = if a.kind == .Invalid { WORD_TYPE } else { a }
+            let n = f.name_of(t)
+            t.family = b.family
+            l.complain("trying to compare incompatible types $n and ${f.name_of(t)}")?
+        }
+        return .Done(l.give(c, .False))
+    }
+    // numbers without a sign, unless one of the two has one
+    let turn = if a.stars > 0 || b.stars > 0 || a.unsigned && b.unsigned { 0x8000000000000000u64 } else { 0 }
+    let (p, q) = ((x.to_u64() ^ turn).to_i64(), (y.to_u64() ^ turn).to_i64())
+    .Done(give_truth(mut l, c, match op { 0 => p == q, 1 => p < q, _ => p <= q }))
+}
+
+/// Whether an address can't be one: the first 4 GB of a program are kept free, and there is nothing beyond 47 bits.
+fn is_nowhere(at: u64) -> bool { at >> 32 == 0 || at >> 47 != 0 }
+fn be_there(mut l: lua.State, at: u64) -> () fails { lua.Raise } { if is_nowhere(at) { l.complain("attempt to follow a null pointer")? } }
+
+fn address_text(at: u64) -> str {
+    let out: Vec<u8> = []
+    lua.push_address(mut out, .Light(at))
+    str.from_utf8_lossy(out)
+}
+
+/// A value as text.
+fn Ffi.shown(f: Ffi, mut l: lua.State, c: lua.Call, t: Type, at: u64) -> str needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if t.stars > 0 || t.reference || t.is_record() { return "cdata<${f.name_of(t)}>: ${address_text(at)}" }
+    match t.kind {
+        .ComplexDouble | .ComplexFloat => {
+            let small = t.kind == .ComplexFloat
+            // as Lua writes numbers
+            let out: Vec<u8> = []
+            out.push_bytes(l.text(l.text_or_number(.Float(load_real(at, small))) ?? .Nil))
+            out.push('+')
+            out.push_bytes(l.text(l.text_or_number(.Float(load_real(at + t.size / 2, small))) ?? .Nil))
+            out.push('i')
+            str.from_utf8_lossy(out)
+        }
+        // the bytes at the function's place, as the original has it
+        .Callable => {
+            let to = load(at, 8)
+            let about: Vec<u8> = Vec.filled(32, 0)
+            let known = Machine.owner(to, mut about) != 0
+            "cdata<${f.name_of(t)}>: ${address_text(if known { load(to, 8) } else { 0 })}"
+        }
+        .Address => address_text(load(at, 8))
+        .Bool => if load(at, 1) != 0 { "true" } else { "false" }
+        .Int8 | .Int16 | .Int32 | .Int64 => {
+            let n = load_whole(at, t.size, t.unsigned)
+            if t.unsigned { "${n.to_u64()}" } else { "$n" }
+        }
+        .Float | .Double => {
+            let out: Vec<u8> = []
+            lua.push_f(mut out, load_real(at, t.kind == .Float))
+            str.from_utf8_lossy(out)
+        }
+        _ => "${f.address_in(mut l, argument(l, c, 1), t, at)?}"
+    }
+}

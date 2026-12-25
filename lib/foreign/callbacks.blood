@@ -1,0 +1,217 @@
+/// Lua functions that C calls.
+///
+/// `ccall` has a fixed number of functions for C. One that belongs to a C value is taken until `free` is called or the
+/// value is gone; one that was made for an argument or a member may be given to another function when all are in use, the
+/// oldest first. The original makes a new one each time and keeps it for ever.
+namespace foreign
+
+/// Who uses a function for C.
+@derive(Copy)
+struct Callback {
+    /// Its address, 0 if it was never used.
+    at: u64 = 0
+    family: u32 = 0
+    /// Where the C value is that it belongs to.
+    owner: u64 = 0
+    age: u64 = 0
+}
+
+/// What a call of a function that may call Lua needs again when it comes back.
+@derive(Copy)
+pub struct Waiting {
+    /// That of its type.
+    family: u32
+    /// How many things the original has on its stack.
+    top: i64
+    /// `Ffi.busy` and `Ffi.result_at` before.
+    busy: u64 = 0
+    result_at: i64 = 0
+}
+
+/// Values may not have the last ones, so that there is always one for an argument.
+const KEPT_FREE: u64 = 4
+
+fn slot_bit(i: u32) -> u64 { 1u64 << i.to_u64() }
+
+fn same_function(a: lua.Value, b: lua.Value) -> bool {
+    match a {
+        .Func(x) => if b is .Func(y) { x == y } else { false }
+        .Native(x) => if b is .Native(y) { x == y } else { false }
+        _ => false
+    }
+}
+
+fn Type.is_real(t: Type) -> bool { t.stars == 0 && !t.reference && (t.kind is .Float | .Double | .ComplexFloat | .ComplexDouble) }
+
+/// Fails for what C can't get from Lua or give to it.
+fn Ffi.check_callback(f: Ffi, mut l: lua.State, t: Type) -> () fails { lua.Raise } {
+    if t.open { l.complain("can't create callbacks with varargs")? }
+    let g = f.families[t.family.to_u64()]
+    for a in g.members { if !fits_callback(a) || a.kind == .Void && a.stars == 0 && !a.reference { l.complain("NYI: callback arg type")? } }
+    if !fits_callback(g.result) { l.complain("NYI: callback return type")? }
+    let r = ccall.Registers.none()
+    for m in g.members {
+        let a = f.now(m)
+        if !a.is_real() { let _ = r.next_whole(if a.stars > 0 || a.reference { 8 } else { a.size }) }
+        else if a.is_complex() { let _ = r.next_pair(a.kind == .ComplexFloat) }
+        else { let _ = r.next_real(a.kind == .Float) }
+    }
+    if r.missed { l.complain("too many arguments for a callback")? }
+}
+
+fn fits_callback(t: Type) -> bool { t.stars > 0 || t.reference || !(t.is_record() || (t.kind is .LongDouble | .ComplexLongDouble | .Function | .Callable)) }
+
+/// Finds the place of a function that has one, below `ccall.WHOLE_SLOTS + ccall.REAL_SLOTS`.
+fn Ffi.slot_at(f: Ffi, at: u64) -> Option<u32> {
+    for i in 0..f.callbacks.len() { if f.callbacks[i].at == at && f.slots & slot_bit(i.to_u32()) != 0 { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Makes a Lua function, or nil, one for C of type `t`; gives its place.
+fn Ffi.callback(mut f: Ffi, mut l: lua.State, function: lua.Value, t: Type, owned: bool) -> u32 needs { ccall.Reach } fails { lua.Raise } {
+    f.check_callback(mut l, t)?
+    if f.callbacks.is_empty() {
+        f.callbacks = Vec.filled((ccall.WHOLE_SLOTS + ccall.REAL_SLOTS).to_u64(), Callback {})
+        f.functions_called = l.registry_table("ffi.callbacks")
+    }
+    let real = f.families[t.family.to_u64()].result.is_real()
+    let (from, to) = if real { (ccall.WHOLE_SLOTS, ccall.WHOLE_SLOTS + ccall.REAL_SLOTS) } else { (0u32, ccall.WHOLE_SLOTS) }
+    let (free, old, best) = (NONE, NONE, NONE)
+    let owners: u64 = 1
+    for i in from..to {
+        let c = f.callbacks[i.to_u64()]
+        if f.slots & slot_bit(i) == 0 { if NONE == free { free = i }; continue }
+        if c.owner != 0 { owners += 1; continue }
+        if !owned && c.family == t.family && same_function(l.item(f.functions_called, i.to_i64() + 1), function) { best = i }
+        if f.busy & slot_bit(i) == 0 && (NONE == old || c.age < f.callbacks[old.to_u64()].age) { old = i }
+    }
+    let most = (to - from).to_u64() - KEPT_FREE
+    f.crowded = owners >= most
+    if NONE == best && (!owned || owners <= most) { best = if NONE != free { free } else { old } }
+    if NONE == best { l.complain("too many callbacks")? }
+    f.age += 1
+    f.slots = f.slots | slot_bit(best)
+    f.callbacks[best.to_u64()] = Callback { at: ccall.Reach.slot(best), family: t.family, owner: 0, age: f.age }
+    l.set_item(f.functions_called, best.to_i64() + 1, function)
+    best
+}
+
+/// A C value with a Lua function in it.
+fn Ffi.callback_value(mut f: Ffi, mut l: lua.State, function: lua.Value, t: Type) -> lua.Value needs { Machine, ccall.Reach } fails { lua.Raise } {
+    let i = f.callback(mut l, function, t, true)?
+    let (v, at) = f.make(mut l, Type { made: true, ..t })?
+    store(at, 8, f.callbacks[i.to_u64()].at)
+    f.callbacks[i.to_u64()].owner = at
+    v
+}
+
+/// The address of a Lua function for C that belongs to no value.
+fn Ffi.lend_function(mut f: Ffi, mut l: lua.State, function: lua.Value, t: Type) -> u64 needs { ccall.Reach } fails { lua.Raise } {
+    let i = f.callback(mut l, function, t, false)?
+    f.busy = f.busy | slot_bit(i)
+    f.callbacks[i.to_u64()].at
+}
+
+/// `free` of a value.
+fn Ffi.free_function(mut f: Ffi, mut l: lua.State, t: Type, at: u64) needs { Machine } {
+    if !t.made || t.stars > 0 { return () }
+    if f.slot_at(load(at, 8)) is .Some(i) && f.callbacks[i.to_u64()].owner == at {
+        f.slots = f.slots & ~slot_bit(i)
+        l.set_item(f.functions_called, i.to_i64() + 1, .Nil)
+    }
+    store(at, 8, 0)
+}
+
+/// `set` of a value.
+fn Ffi.set_function(mut f: Ffi, mut l: lua.State, t: Type, at: u64, function: lua.Value) -> () needs { Machine } fails { lua.Raise } {
+    if !t.made { l.complain("can't set the function for a non-lua callback")? }
+    if load(at, 8) == 0 { l.complain("can't set the function for a free'd callback")? }
+    if f.slot_at(load(at, 8)) is .Some(i) { l.set_item(f.functions_called, i.to_i64() + 1, function) }
+}
+
+/// A value is gone: C may still call its function, until the place is needed.
+fn Ffi.disown(mut f: Ffi, at: u64) { for i in 0..f.callbacks.len() { if f.callbacks[i].owner == at { f.callbacks[i].owner = 0 } } }
+
+/// What a C function that runs Lua functions needs before it is called with `job`.
+pub fn Ffi.before(mut f: Ffi, mut l: lua.State, mut w: Waiting) -> ccall.Job needs { Machine } {
+    w.result_at = f.result_at
+    f.result_at = w.top + 2
+    // structures made for this call are only known to it
+    for v in f.kept { let _ = l.reserve(v) }
+    f.kept.clear()
+    store(Machine.errno(), 4, f.errno.to_u32().to_u64())
+    f.job
+}
+
+/// Takes what came back from it. An error in a Lua function that C called goes on from here.
+pub fn Ffi.after(mut f: Ffi, mut l: lua.State, c: lua.Call, w: Waiting, job: ccall.Job, failed: bool) -> u64 needs { Machine } fails { lua.Raise } {
+    f.errno = load(Machine.errno(), 4).to_u32().to_i32()
+    f.busy = w.busy
+    f.result_at = w.result_at
+    if failed { fail lua.Raise { } }
+    f.give_result(mut l, c, w.family, job)?
+}
+
+/// C called a function: puts it and its arguments in registers, for `State.invoke`. Gives the first and their number.
+pub fn Ffi.asked(mut f: Ffi, mut l: lua.State, slot: u32, mut r: ccall.Registers) -> (u64, u64) needs { Machine } fails { lua.Raise } {
+    let function = if f.slots & slot_bit(slot) != 0 { l.item(f.functions_called, slot.to_i64() + 1) } else { lua.Value.Nil }
+    f.busy = f.busy | slot_bit(slot)
+    let family = f.callbacks[slot.to_u64()].family.to_u64()
+    let count = f.families[family].members.len()
+    let first = l.free_slot()
+    l.put(first, function)
+    for i in 0..count {
+        let a = f.now(f.families[family].members[i])
+        let v: lua.Value = .Nil
+        if a.stars > 0 || a.reference || (a.kind is .Address | .Int64) { v = f.make_word(mut l, a, r.next_whole(8))? } else {
+            match a.kind {
+                .Float | .Double => v = .Float(r.next_real(a.kind == .Float))
+                .ComplexFloat | .ComplexDouble => {
+                    let small = a.kind == .ComplexFloat
+                    let (x, y) = r.next_pair(small)
+                    let (made, at) = f.make(mut l, a)?
+                    store_real(at, small, x)
+                    store_real(at + a.size / 2, small, y)
+                    v = made
+                }
+                .Bool => v = if r.next_whole(1) & 255 != 0 { .True } else { .False }
+                _ => {
+                    let size = if a.kind == .Enum { 4 } else { a.size }
+                    v = .Int(narrowed(r.next_whole(size), size, a.unsigned))
+                }
+            }
+        }
+        l.put(first + 1 + i, v)
+    }
+    (first, count)
+}
+
+/// Makes a result what C gets for it.
+pub fn Ffi.answer(mut f: Ffi, mut l: lua.State, slot: u32, v: lua.Value, mut r: ccall.Registers) -> () needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let t = f.now(f.families[f.callbacks[slot.to_u64()].family.to_u64()].result)
+    let s = Slot { v, at: f.result_at, top: f.result_at }
+    if t.stars > 0 || t.reference { r.whole[0] = f.typed_pointer_in(mut l, s, t)? }
+    else if t.kind == .Enum { r.whole[0] = f.choice_in(mut l, Slot { back: 2, above: true, ..s }, t)? }
+    else {
+        s.back = 1
+        let foreign = v is .User(_) && f.see(l, v).0.kind == .Invalid
+        match t.kind {
+            .Void => {}
+            .Address => if !foreign { r.whole[0] = f.whole_in(mut l, s, "uintptr_t", true)? }
+            .Float | .Double => { let x = f.real_in(mut l, s)?; r.give_real(0, x, t.kind == .Float) }
+            .ComplexFloat | .ComplexDouble => {
+                if foreign { nameless(mut l, -1, "number expected, got nil")? }
+                let (x, y) = f.pair_in(mut l, s)?
+                r.give_real(0, x, t.kind == .ComplexFloat)
+                r.give_real(1, y, t.kind == .ComplexFloat)
+            }
+            _ => r.whole[0] = f.whole_in(mut l, s, if t.unsigned { "uint64_t" } else { "int64_t" }, false)?
+        }
+    }
+}
+
+/// The lower bytes of a whole number as a number of their own.
+fn narrowed(n: u64, size: u64, unsigned: bool) -> i64 {
+    let free = 64 - size * 8
+    if unsigned { (n << free >> free).to_i64() } else { (n << free).to_i64() >> free.to_i64() }
+}

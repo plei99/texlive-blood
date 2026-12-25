@@ -1,0 +1,733 @@
+/// Reads C declarations.
+namespace foreign
+
+/// What a declaration names: the variable, and where the strings are that tell the name of its symbol.
+struct Declared { name: Token = Token {}, with_symbol: bool = false, symbol: u64 = 0 }
+
+/// The type being read is either the reader's own or, inside of `int *(*f(int))[3]`, what a function gives.
+fn Ffi.type_at(f: Ffi, own: Type, at: Option<u32>) -> Type { if at is .Some(g) { f.families[g.to_u64()].result } else { own } }
+fn Ffi.set_type_at(mut f: Ffi, mut own: Type, at: Option<u32>, t: Type) { if at is .Some(g) { f.families[g.to_u64()].result = t } else { own = t } }
+
+/// `cdef`: all declarations of a text.
+fn Ffi.declare(mut f: Ffi, mut l: lua.State, move text: Vec<u8>) -> () fails { lua.Raise } {
+    let r = Reader { text }
+    if f.root(mut l, mut r)? { r.wrong(mut l, "pragma pop without an associated push")? }
+}
+
+/// Reads up to the end, or to `#pragma pack(pop)`, which gives true.
+fn Ffi.root(mut f: Ffi, mut l: lua.State, mut r: Reader) -> bool fails { lua.Raise } {
+    let t = Token {}
+    while r.token(mut l, mut t)? {
+        if t.kind == ';' || t.is("__extension__ extern") { continue }
+        if t.kind == '#' {
+            if f.pragma(mut l, mut r)? { return true }
+        } else if t.kind != WORD { r.wrong(mut l, "unexpected character")? }
+        else if t.is("typedef") { f.define(mut l, mut r)? }
+        else {
+            r.put_back()
+            f.declaration(mut l, mut r)?
+        }
+    }
+    false
+}
+
+fn Ffi.pragma(mut f: Ffi, mut l: lua.State, mut r: Reader) -> bool fails { lua.Raise } {
+    let bad = "invalid pack directive"
+    r.check(mut l, WORD, "pragma", "unexpected pre processor directive")?
+    r.check(mut l, WORD, "pack", "unexpected pre processor directive")?
+    r.check(mut l, '(', "", bad)?
+    let t = Token {}
+    r.want(mut l, mut t, 2156)?
+    if t.kind == NUMBER {
+        if !(t.number is 1 | 2 | 4 | 8 | 16) { r.wrong(mut l, "pack directive with invalid pack size")? }
+        r.mask = (t.number - 1).to_u64()
+        r.check(mut l, ')', "", bad)?
+    } else if t.is("push") {
+        let (line, mask) = (r.line, r.mask)
+        r.check(mut l, ')', "", bad)?
+        if !f.root(mut l, mut r)? { l.complain("reached end of string without a pragma pop to match the push on line $line")? }
+        r.mask = mask
+    } else if t.is("pop") {
+        r.check(mut l, ')', "", bad)?
+        return true
+    } else { r.wrong(mut l, bad)? }
+    false
+}
+
+fn Ffi.define(mut f: Ffi, mut l: lua.State, mut r: Reader) -> () fails { lua.Raise } {
+    let base = f.base_type(mut l, mut r)?
+    let t = Token { kind: ',' }
+    while t.kind == ',' {
+        let d = Declared {}
+        let made = f.declarator(mut l, mut r, base, mut d)?
+        if d.name.text.is_empty() { r.wrong(mut l, "Can't have a typedef without a name")? }
+        if made.any_length { r.wrong(mut l, "Can't typedef a variable length array")? }
+        f.types.insert(d.name.text, made)
+        r.want(mut l, mut t, 1988)?
+        if t.kind != ';' && t.kind != ',' { r.wrong(mut l, "Unexpected character in typedef")? }
+    }
+}
+
+/// Variables and functions, or only a type.
+fn Ffi.declaration(mut f: Ffi, mut l: lua.State, mut r: Reader) -> () fails { lua.Raise } {
+    let made = f.base_type(mut l, mut r)?
+    let family = made.family
+    let t = Token { kind: ',' }
+    // the name of a symbol stays for the next name too
+    let symbol = 0u64
+    while t.kind == ',' {
+        let d = Declared { with_symbol: true, symbol }
+        // what one name adds to the type stays for the next one
+        made.family = family
+        made = f.declarator(mut l, mut r, made, mut d)?
+        symbol = d.symbol
+        if !d.name.text.is_empty() {
+            if d.symbol != 0 { let s = r.strings(mut l, d.symbol)?; f.symbols.insert(d.name.text.clone(), move s) }
+            f.functions.insert(d.name.text.clone(), made)
+        }
+        if !r.token(mut l, mut t)? { return () }
+        if t.kind == '{' {
+            let line = r.line
+            let open = 1i64
+            while open > 0 && r.token(mut l, mut t)? { if t.kind == '}' { open -= 1 } else if t.kind == '{' { open += 1 } }
+            if open > 0 { l.complain("missing closing bracket for line $line")? }
+            return ()
+        }
+        if t.kind == '=' { return f.constant_value(mut l, mut r, made, d.name.text)? }
+        if t.kind != ';' && t.kind != ',' { r.wrong(mut l, "missing semicolon")? }
+    }
+}
+
+/// `static const int x = 5;`
+fn Ffi.constant_value(mut f: Ffi, mut l: lua.State, mut r: Reader, t: Type, name: str) -> () fails { lua.Raise } {
+    let n = f.constant(mut l, mut r)?
+    r.check(mut l, ';', "", "expected ; after constant definition")?
+    if !(t.kind is .Int8 | .Int16 | .Int32) { r.wrong(mut l, "expected a valid 8-, 16-, or 32-bit signed or unsigned integer type after 'static const'")? }
+    l.set_name(f.constants, name, .Int(if t.unsigned { n & 0xFFFFFFFF } else { n.to_i32().to_i64() }))
+}
+
+/// Strings one after the other, from a place on.
+fn Reader.strings(r: Reader, mut l: lua.State, at: u64) -> Vec<u8> fails { lua.Raise } {
+    let again = Reader { text: r.text.clone(), next: at }
+    let out: Vec<u8> = []
+    let t = Token {}
+    loop {
+        again.want(mut l, mut t, 2028)?
+        if t.kind != QUOTED { return out }
+        let b = std.mem.take(mut t.quoted)
+        let i = 0u64
+        while i < b.len() {
+            let c = b[i]
+            i += 1
+            if c != '\\' { out.push(c); continue }
+            c = if i < b.len() { b[i] } else { 0 }
+            i += 1
+            let k = std.bytes.find_byte("\\\"'nrbtfave", 0, 11, c)
+            if k < 11 { let made: [u8] = [92, 34, 39, 10, 13, 8, 9, 12, 7, 11, 27]; out.push(made[k]) }
+            else if c == 'x' {
+                if i + 2 > b.len() || digit(b[i]) > 15 || digit(b[i + 1]) > 15 { l.complain("parse error in string")? }
+                out.push((digit(b[i]) * 16 + digit(b[i + 1])).to_u8())
+                i += 2
+            } else {
+                if !is_digit(c) { l.complain("parse error in string")? }
+                let n = digit(c)
+                let end = std.num.min(b.len(), i + 2)
+                while i < end && is_digit(b[i]) { n = n * 10 + digit(b[i]) & 255; i += 1 }
+                out.push(n.to_u8())
+            }
+        }
+    }
+}
+
+/// The type at the start of a declaration, without `*` and what else belongs to a name.
+fn Ffi.base_type(mut f: Ffi, mut l: lua.State, mut r: Reader) -> Type fails { lua.Raise } {
+    let made = Type {}
+    let t = Token {}
+    r.want(mut l, mut t, 1268)?
+    let d = Declared {}
+    loop {
+        if t.kind != WORD { r.wrong(mut l, "unexpected value before type name")? }
+        if t.is(CONST) { made.consts = 1; r.want(mut l, mut t, 1277)?; continue }
+        if t.is(VOLATILE) || t.is(RESTRICT) || t.is("static inline __inline __inline__") { r.want(mut l, mut t, 1284)?; continue }
+        if !f.attribute(mut l, mut r, mut t, mut made, mut d)? { break }
+        r.want(mut l, mut t, 1287)?
+    }
+    if t.is("struct union enum") {
+        made.kind = if t.is("struct") { .Struct } else if t.is("union") { .Union } else { .Enum }
+        f.record(mut l, mut r, mut made)?
+    } else {
+        r.put_back()
+        let name = r.type_name(mut l)?
+        let .Some(known) = f.types.lookup(name) else { l.complain("unknown type ${t.text} on line ${r.line}")?; return made }
+        made = f.use_type(r, made, known)
+    }
+    while r.token(mut l, mut t)? {
+        if t.is(CONST) || t.is(VOLATILE) { continue }
+        r.put_back()
+        break
+    }
+    made
+}
+
+const CONST: str = "const __const __const__"
+const VOLATILE: str = "volatile __volatile __volatile__"
+const RESTRICT: str = "restrict __restrict __restrict__"
+
+/// A known type with what was said before its name.
+fn Ffi.use_type(f: Ffi, r: Reader, said: Type, known: Type) -> Type {
+    let t = f.now(known)
+    t.consts |= said.consts
+    t.packed = said.packed
+    t.mask = if t.packed { 0 } else { std.num.max(std.num.min(r.mask, t.mask), said.mask) }
+    t
+}
+
+/// The name that a type of one or more words has in the list.
+fn Reader.type_name(mut r: Reader, mut l: lua.State) -> str fails { lua.Raise } {
+    let t = Token {}
+    r.want(mut l, mut t, 949)?
+    let seen: u32 = 0
+    while t.kind == WORD {
+        let (i, found) = (0u32, false)
+        for w in "unsigned signed short char int __int8 __int16 __int32 __int64 double float complex _Complex register long".split(" ") {
+            if w == t.text { found = true; break }
+            i += 1
+        }
+        if !found { break }
+        seen |= if i == 14 && seen & 1 << 14 != 0 { 1 << 15 } else { 1 << i }
+        if !r.token(mut l, mut t)? { break }
+    }
+    // `register` alone counts for nothing
+    seen &= ~(1u32 << 13)
+    if seen == 0 { return t.text }
+    r.put_back()
+    let u = if seen & 1 != 0 && seen & 10 != 10 { "u" } else { "" }
+    if seen & 40 != 0 { "${u}int8_t" }
+    else if seen & 64 != 0 { "${u}int16_t" }
+    else if seen & 128 != 0 { "${u}int32_t" }
+    else if seen & 0x8100 != 0 { "${u}int64_t" }
+    else if seen & 0x1800 != 0 { if seen & 0x4000 != 0 { "complex long double" } else if seen & 0x400 != 0 { "complex float" } else { "complex double" } }
+    else if seen & 0x200 != 0 { if seen & 0x4000 != 0 { "long double" } else { "double" } }
+    else if seen & 0x400 != 0 { "float" }
+    else if seen & 4 != 0 { "${u}int16_t" }
+    else if seen & 0x4000 != 0 { "${u}int64_t" }
+    else { "${u}int32_t" }
+}
+
+/// Reads an attribute, if the token begins one.
+fn Ffi.attribute(mut f: Ffi, mut l: lua.State, mut r: Reader, mut t: Token, mut made: Type, mut d: Declared) -> bool fails { lua.Raise } {
+    if d.with_symbol && t.is("__asm__ __asm") {
+        r.check(mut l, '(', "", "unexpected token after __asm__")?
+        d.symbol = r.next
+        r.want(mut l, mut t, 1084)?
+        while t.kind == QUOTED { r.want(mut l, mut t, 1086)? }
+        if t.kind != ')' { r.wrong(mut l, "unexpected token after __asm__")? }
+        return true
+    }
+    if t.is("__attribute__ __declspec") {
+        r.check(mut l, '(', "", "expected parenthesis after __attribute__ or __declspec")?
+        let depth = 1i64
+        while depth > 0 {
+            r.want(mut l, mut t, 1099)?
+            if t.kind == '(' { depth += 1 } else if t.kind == ')' { depth -= 1 }
+            else if t.is("align aligned __aligned__") {
+                let mask: u64 = 0
+                r.want(mut l, mut t, 1112)?
+                if t.kind == ')' { mask = 7; r.put_back() }
+                else {
+                    if t.kind != '(' { r.wrong(mut l, "expected align(#)")? }
+                    r.want(mut l, mut t, 1121)?
+                    if t.kind != NUMBER { r.wrong(mut l, "expected align(#)")? }
+                    if !(t.number is 1 | 2 | 4 | 8 | 16) { r.wrong(mut l, "unsupported align size")? }
+                    mask = (t.number - 1).to_u64()
+                    r.check(mut l, ')', "", "expected align(#)")?
+                }
+                made.mask = std.num.max(mask, made.mask)
+            } else if t.is("packed __packed__") { made.mask = 0; made.packed = true }
+            else if t.is("mode __mode__") { r.mode(mut l, mut t, mut made)? }
+            else { set_convention(t.text, mut made) }
+        }
+        return true
+    }
+    if t.is("__cdecl __fastcall __stdcall") { set_convention(t.text, mut made); return true }
+    t.is("__extension__ extern")
+}
+
+fn set_convention(word: str, mut t: Type) {
+    if is_one_of(word, "cdecl __cdecl__ __cdecl") { t.convention = 0 }
+    else if is_one_of(word, "stdcall __stdcall__ __stdcall") { t.convention = 1 }
+    else if is_one_of(word, "fastcall __fastcall__ __fastcall") { t.convention = 2 }
+}
+
+/// `mode(SI)`: gcc's way to give a type another size.
+fn Reader.mode(mut r: Reader, mut l: lua.State, mut t: Token, mut made: Type) -> () fails { lua.Raise } {
+    r.check(mut l, '(', "", "expected mode(MODE)")?
+    r.want(mut l, mut t, 1155)?
+    if t.kind != WORD { r.wrong(mut l, "expected mode(MODE)")? }
+    let (kind, size): (Kind, u64) =
+        if made.kind == .Float || made.kind == .Double { if t.is("SF __SF__") { (.Float, 4) } else if t.is("DF __DF__") { (.Double, 8) } else { (.Invalid, 0) } }
+        else if t.is("QI __QI__ byte __byte__") { (.Int8, 1) }
+        else if t.is("HI __HI__") { (.Int16, 2) }
+        else if t.is("SI __SI__") { (.Int32, 4) }
+        else if t.is("DI __DI__ word __word__ pointer __pointer__") { (.Int64, 8) }
+        else { (.Invalid, 0) }
+    if size == 0 { r.wrong(mut l, "unexpected mode")? }
+    made.kind = kind
+    made.size = size
+    made.mask = size - 1
+    r.check(mut l, ')', "", "expected mode(MODE)")?
+}
+
+/// A structure, union or enumeration, from its name on. With members it becomes defined.
+fn Ffi.record(mut f: Ffi, mut l: lua.State, mut r: Reader, mut made: Type) -> () fails { lua.Raise } {
+    let t = Token {}
+    r.want(mut l, mut t, 804)?
+    if t.kind == WORD {
+        if f.types.lookup(t.text) is .Some(known) {
+            if known.kind != made.kind { l.complain("type '${f.name_of(Type { family: known.family, ..made })}' previously declared as '${f.name_of(known)}'")? }
+            made = f.use_type(r, made, known)
+        } else {
+            made.family = f.new_family()
+            f.families[made.family.to_u64()].name = t.text.clone()
+            f.types.insert(t.text.clone(), made)
+        }
+        if !r.token(mut l, mut t)? { return () }
+    } else {
+        made.family = f.new_family()
+        f.families[made.family.to_u64()].name = "${f.unnamed}"
+        f.unnamed += 1
+    }
+    if t.kind != '{' { r.put_back(); return () }
+    if made.defined { l.complain("redefinition in line ${r.line}")? }
+    if made.kind == .Enum { f.enumeration(mut l, mut r, mut made)? } else {
+        let parts = f.record_members(mut l, mut r)?
+        f.lay_out(mut l, r, mut made, parts)?
+    }
+    made.defined = true
+    f.families[made.family.to_u64()].whole = .Some(made)
+}
+
+fn Ffi.enumeration(mut f: Ffi, mut l: lua.State, mut r: Reader, mut made: Type) -> () fails { lua.Raise } {
+    let t = Token {}
+    let value: i32 = -1
+    let bad = "unexpected token in enum at line"
+    loop {
+        r.want(mut l, mut t, 332)?
+        if t.kind == '}' { break }
+        if t.kind != WORD { l.complain("$bad ${r.line}")? }
+        let name = t.text.clone()
+        r.want(mut l, mut t, 344)?
+        if t.kind == ',' || t.kind == '}' { value = value.wrapping_add(1) }
+        else if t.kind == '=' {
+            value = f.constant(mut l, mut r)?.to_i32()
+            r.want(mut l, mut t, 352)?
+        } else { l.complain("$bad ${r.line}")? }
+        l.set_name(f.constants, name, .Int(value.to_i64()))
+        f.families[made.family.to_u64()].values.push((name, value.to_i64()))
+        if t.kind == '}' { break }
+        if t.kind != ',' { l.complain("$bad ${r.line}")? }
+    }
+    made.size = 4
+    made.mask = 3
+}
+
+/// The members of a structure or union with their names.
+fn Ffi.record_members(mut f: Ffi, mut l: lua.State, mut r: Reader) -> Vec<(str, Type)> fails { lua.Raise } {
+    let out: Vec<(str, Type)> = []
+    let t = Token {}
+    loop {
+        r.want(mut l, mut t, 647)?
+        if t.kind == '}' { return out }
+        r.put_back()
+        let base = f.base_type(mut l, mut r)?
+        t.kind = ','
+        while t.kind == ',' {
+            let d = Declared {}
+            let m = f.declarator(mut l, mut r, base, mut d)?
+            if !m.is_pointer() && !m.defined { r.wrong(mut l, "member type is undefined")? }
+            if !m.is_pointer() && m.kind == .Void { r.wrong(mut l, "member type can not be void")? }
+            m.named = !d.name.text.is_empty()
+            out.push((d.name.text, m))
+            r.want(mut l, mut t, 697)?
+            if t.kind != ';' && t.kind != ',' { r.wrong(mut l, "unexpected token in struct definition")? }
+        }
+    }
+}
+
+/// Gives the members their places. Members of parts without a name become the structure's own.
+fn Ffi.lay_out(mut f: Ffi, mut l: lua.State, r: Reader, mut made: Type, parts: Vec<(str, Type)>) -> () fails { lua.Raise } {
+    let bit: u64 = 0
+    let g = Family {}
+    for (name, part) in parts {
+        let m = f.now(part)
+        f.place(mut l, r, mut made, mut m, mut bit)?
+        if m.named {
+            g.members.push(m)
+            g.set_name(name, m)
+        } else if m.is_record() && m.family != NONE {
+            let from = f.families[m.family.to_u64()]
+            for x in from.members { let y = f.now(x); y.offset += m.offset; g.members.push(y) }
+            for (n, x) in from.names { let y = f.now(x); y.offset += m.offset; g.set_name(n, y) }
+        }
+    }
+    made.size = std.num.max(made.size + (bit + 7) / 8, 1)
+    made.size = up_to(made.size, made.mask)
+    let at = made.family.to_u64()
+    f.families[at].members = move g.members
+    f.families[at].names = move g.names
+}
+
+fn Ffi.place(f: Ffi, mut l: lua.State, r: Reader, mut made: Type, mut m: Type, mut bit: u64) -> () fails { lua.Raise } {
+    let one = if m.is_pointer() { 8 } else { m.size }
+    if made.kind == .Union {
+        if m.grows || m.any_length { l.complain("NYI: variable sized members in unions")? }
+        made.size = std.num.max(made.size, if m.bits { m.mask + 1 } else if m.array { m.more * one } else { one })
+    } else if m.bits {
+        if m.named && m.width() == 0 { r.wrong(mut l, "zero length bitfields must be unnamed")? }
+        // close together, but not over a border of the type
+        let used = (made.size & m.mask) * 8 + bit
+        if !m.packed && (m.width() == 0 || used + m.width() > m.size * 8) {
+            made.size = up_to(made.size + (bit + 7) / 8, m.mask)
+            bit = 0
+        }
+        m.set_shift(bit)
+        m.offset = made.size
+        bit += m.width()
+        made.size += bit / 8
+        bit %= 8
+        if !m.named { m.mask = 0 }
+    } else {
+        made.size = up_to(made.size + (bit + 7) / 8, m.mask)
+        bit = 0
+        m.offset = made.size
+        if m.any_length { made.grows = true; made.more = one }
+        else if m.grows { made.size += m.size; made.grows = true; made.more = m.more }
+        else { made.size += if m.array { m.more * one } else { one } }
+    }
+    made.mask = std.num.max(made.mask, m.mask)
+    if m.has_bits || m.bits { made.has_bits = true }
+}
+
+/// What follows the base type for one name: `*`, the name, lengths of arrays, arguments. Gives the whole type.
+fn Ffi.declarator(mut f: Ffi, mut l: lua.State, mut r: Reader, base: Type, mut d: Declared) -> Type fails { lua.Raise } {
+    let t = base
+    let (family, _) = f.inner(mut l, mut r, base.family, mut t, .None, mut d)?
+    let word = Token {}
+    while r.token(mut l, mut word)? { if !f.attribute(mut l, mut r, mut word, mut t, mut d)? { r.put_back(); break } }
+    t.family = f.canonical(family, t)
+    t
+}
+
+/// The same inside of parentheses too. Gives the family that the type has then, and where the type is that comes next.
+fn Ffi.inner(mut f: Ffi, mut l: lua.State, mut r: Reader, family: u32, mut own: Type, at: Option<u32>, mut d: Declared) -> (u32, Option<u32>) fails { lua.Raise } {
+    let (made, place) = (family, at)
+    let t = Token {}
+    while r.token(mut l, mut t)? {
+        let x = f.type_at(own, place)
+        if t.kind == '*' {
+            if x.stars == MOST_STARS { r.wrong(mut l, TOO_DEEP)? }
+            x.stars += 1
+            x.consts = x.consts << 1 & 15
+            if !x.packed { x.mask = std.num.max(std.num.min(7, r.mask), x.mask) }
+        } else if t.kind == '&' { x.reference = true }
+        else if f.attribute(mut l, mut r, mut t, mut x, mut d)? { }
+        else if t.kind == '(' {
+            let (g, p) = f.function(mut l, mut r, family, mut own, place, mut d)?
+            made = g
+            place = p
+            continue
+        } else if t.kind == '[' { f.array(mut l, mut r, mut x)? }
+        else if t.kind == ':' {
+            let n = f.constant(mut l, mut r)?
+            let most: i64 = match x.kind { .Bool => 1, .Int8 => 8, .Int16 => 16, .Int32 | .Enum => 32, .Int64 => 64, _ => -1 }
+            if x.stars > 0 || n < 0 || n > most { r.wrong(mut l, "invalid bitfield")? }
+            x.bits = true
+            x.set_width(n.to_u64())
+        } else if t.kind != WORD { r.put_back(); break }
+        else if t.is(CONST) { x.consts |= 1 }
+        else if t.is(VOLATILE) || t.is(RESTRICT) { }
+        else { d.name = Token { kind: WORD, text: t.text.clone() } }
+        f.set_type_at(mut own, place, x)
+    }
+    (made, place)
+}
+
+const TOO_DEEP: str = "maximum number of pointer derefs reached - use a struct to break up the pointers"
+
+fn Ffi.array(mut f: Ffi, mut l: lua.State, mut r: Reader, mut x: Type) -> () fails { lua.Raise } {
+    if x.stars == MOST_STARS { l.complain(TOO_DEEP)? }
+    x.array = true
+    x.stars += 1
+    x.consts = x.consts << 1 & 15
+    let t = Token {}
+    r.want(mut l, mut t, 1774)?
+    if x.stars == 1 && !x.defined { r.wrong(mut l, "array of undefined type")? }
+    if x.grows || x.any_length { r.wrong(mut l, "can't have an array of a variably sized type")? }
+    if t.kind == ']' { x.more = 0; return () }
+    if t.kind == '?' { x.any_length = true; x.more = x.step() }
+    else if t.is(RESTRICT) { x.more = 0 }
+    else {
+        r.put_back()
+        let n = f.constant(mut l, mut r)?
+        if n < 0 { r.wrong(mut l, "array size can not be negative")? }
+        x.more = n.to_u64()
+    }
+    r.check(mut l, ']', "", "invalid character in array")?
+}
+
+/// A function type from its first parenthesis on: the one before `*name` or before the arguments. The type read so far
+/// becomes what the function gives, and that is also where reading goes on.
+fn Ffi.function(mut f: Ffi, mut l: lua.State, mut r: Reader, family: u32, mut own: Type, at: Option<u32>, mut d: Declared) -> (u32, Option<u32>) fails { lua.Raise } {
+    let made = f.new_family()
+    let place = at
+    f.families[made.to_u64()].result = Type { family, ..f.type_at(own, at) }
+    f.set_type_at(mut own, at, Type { kind: .Function, size: 8, mask: std.num.min(7, r.mask), defined: true })
+    let whole = made
+    if d.name.kind == END {
+        let t = Token {}
+        loop {
+            r.want(mut l, mut t, 1679)?
+            let x = f.type_at(own, place)
+            if t.kind == '*' {
+                if x.kind == .Function { x.kind = .Callable }
+                else if x.stars == MOST_STARS { r.wrong(mut l, TOO_DEEP)? }
+                else { x.stars += 1; x.consts = x.consts << 1 & 15 }
+            } else if !f.attribute(mut l, mut r, mut t, mut x, mut d)? {
+                r.put_back()
+                let (g, p) = f.inner(mut l, mut r, made, mut own, place, mut d)?
+                whole = g
+                place = p
+                break
+            }
+            f.set_type_at(mut own, place, x)
+        }
+        r.check(mut l, ')', "", "unexpected token in function")?
+        r.check(mut l, '(', "", "unexpected token in function")?
+    }
+    let x = f.type_at(own, place)
+    let args = f.arguments(mut l, mut r, mut x)?
+    f.set_type_at(mut own, place, x)
+    f.families[made.to_u64()].members = move args
+    (whole, .Some(made))
+}
+
+/// Arguments up to the closing parenthesis.
+fn Ffi.arguments(mut f: Ffi, mut l: lua.State, mut r: Reader, mut x: Type) -> Vec<Type> fails { lua.Raise } {
+    let out: Vec<Type> = []
+    let t = Token {}
+    loop {
+        r.want(mut l, mut t, 1574)?
+        if t.kind == ')' { return out }
+        if !out.is_empty() {
+            if t.kind != ',' { r.wrong(mut l, "unexpected token in function argument ${out.len()}")? }
+            r.want(mut l, mut t, 1585)?
+        }
+        if t.kind == DOTS {
+            x.open = true
+            r.check(mut l, ')', "", "unexpected token after ... in function")?
+            return out
+        }
+        if t.kind != WORD { r.wrong(mut l, "unexpected token in function argument ${out.len() + 1}")? }
+        r.put_back()
+        let base = f.base_type(mut l, mut r)?
+        let d = Declared {}
+        let a = f.declarator(mut l, mut r, base, mut d)?
+        a.array = false
+        if a.kind == .Void && a.stars == 0 {
+            if !out.is_empty() { r.wrong(mut l, "can't have argument of type void")? }
+            r.check(mut l, ')', "", "unexpected void in function")?
+            return out
+        }
+        out.push(a)
+    }
+}
+
+/// The family of a function type that all types written the same way share.
+fn Ffi.canonical(mut f: Ffi, family: u32, t: Type) -> u32 {
+    if t.kind != .Callable && t.kind != .Function || NONE == family { return family }
+    let at = family.to_u64()
+    if !f.families[at].name.is_empty() { return family }
+    let given = f.families[at].result
+    given.family = f.canonical(given.family, given)
+    f.families[at].result = given
+    let front = ""
+    f.push_front(mut front, given)
+    if given.kind != .Function && given.kind != .Callable { front.push(" ") }
+    front.push(match t.convention { 1 => "(__stdcall *", 2 => "(__fastcall *", _ => "(*" })
+    let back = ")("
+    for i in 0..f.families[at].members.len() {
+        if i > 0 { back.push(", ") }
+        f.push_front(mut back, f.families[at].members[i])
+        f.push_back(mut back, f.families[at].members[i])
+    }
+    back.push(")")
+    f.push_back(mut back, given)
+    let whole = "$front$back"
+    if f.types.lookup(whole) is .Some(known) {
+        // nothing else knows of this one
+        if at + 1 == f.families.len() { let _ = f.families.try_pop() }
+        return known.family
+    }
+    f.families[at].front = move front
+    f.families[at].back = move back
+    f.families[at].name = whole.clone()
+    f.types.insert(whole, Type { family, ..t })
+    family
+}
+
+/// Works out a constant and leaves what follows it.
+fn Ffi.constant(mut f: Ffi, mut l: lua.State, mut r: Reader) -> i64 fails { lua.Raise } {
+    let t = Token {}
+    r.want(mut l, mut t, 2695)?
+    let n = f.choice(mut l, mut r, mut t)?
+    if t.kind != END { r.put_back() }
+    n
+}
+
+fn Ffi.choice(mut f: Ffi, mut l: lua.State, mut r: Reader, mut t: Token) -> i64 fails { lua.Raise } {
+    let n = f.combined(mut l, mut r, mut t, 0)?
+    if t.kind != '?' { return n }
+    r.want(mut l, mut t, 2677)?
+    let yes = f.choice(mut l, mut r, mut t)?
+    if t.kind != ':' { r.wrong(mut l, "invalid ternery (? :) in constant")? }
+    r.want(mut l, mut t, 2682)?
+    let no = f.choice(mut l, mut r, mut t)?
+    if n != 0 { yes } else { no }
+}
+
+fn truth(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+/// How strongly an operator binds, 0 for what is none, and its place in the original.
+fn operator(kind: u8) -> (u64, i64) {
+    match kind {
+        EITHER => (1, 2661)
+        BOTH => (2, 2645)
+        '|' => (3, 2629)
+        '^' => (4, 2613)
+        '&' => (5, 2597)
+        EQUAL => (6, 2577)
+        UNEQUAL => (6, 2581)
+        '<' => (7, 2549)
+        AT_MOST => (7, 2553)
+        '>' => (7, 2557)
+        AT_LEAST => (7, 2561)
+        SHIFT_LEFT => (8, 2529)
+        SHIFT_RIGHT => (8, 2533)
+        '+' => (9, 2509)
+        '-' => (9, 2513)
+        '*' => (10, 2485)
+        '/' => (10, 2489)
+        '%' => (10, 2493)
+        _ => (0, 0)
+    }
+}
+
+/// Operators that bind more than `least`. The right side of `&&` and `||` is not even read when the left side decides.
+fn Ffi.combined(mut f: Ffi, mut l: lua.State, mut r: Reader, mut t: Token, least: u64) -> i64 fails { lua.Raise } {
+    let a = f.single(mut l, mut r, mut t)?
+    // what follows such a right side has to bind less
+    let most: u64 = 10
+    loop {
+        let op = t.kind
+        let (level, place) = operator(op)
+        if level <= least || level > most { return a }
+        most = level
+        r.want(mut l, mut t, place)?
+        if op == BOTH && a == 0 || op == EITHER && a != 0 { a = truth(a != 0); continue }
+        let b = f.combined(mut l, mut r, mut t, level)?
+        let steps = b & 63
+        a = match op {
+            EITHER | BOTH => truth(b != 0)
+            '|' => a | b
+            '^' => a ^ b
+            '&' => a & b
+            EQUAL => truth(a == b)
+            UNEQUAL => truth(a != b)
+            '<' => truth(a < b)
+            AT_MOST => truth(a <= b)
+            '>' => truth(a > b)
+            AT_LEAST => truth(a >= b)
+            SHIFT_LEFT => a << steps
+            SHIFT_RIGHT => a >> steps
+            '+' => a.wrapping_add(b)
+            '-' => a.wrapping_sub(b)
+            '*' => a.wrapping_mul(b)
+            '/' => if b == 0 { 0 } else if b == -1 { 0i64.wrapping_sub(a) } else { a / b }
+            _ => if b == 0 { a } else if b == -1 { 0 } else { a % b }
+        }
+    }
+}
+
+/// A constant with what is before it.
+fn Ffi.single(mut f: Ffi, mut l: lua.State, mut r: Reader, mut t: Token) -> i64 fails { lua.Raise } {
+    let op = t.kind
+    let place: i64 = match op { '!' => 2431, '~' => 2435, '+' => 2439, '-' => 2443, _ => 0 }
+    if place > 0 {
+        r.want(mut l, mut t, place)?
+        let n = f.single(mut l, mut r, mut t)?
+        return match op { '!' => truth(n == 0), '~' => ~n, '-' => 0i64.wrapping_sub(n), _ => n }
+    }
+    if t.is("sizeof alignof __alignof__ __alignof") {
+        let sized = t.is("sizeof")
+        r.want(mut l, mut t, 2455)?
+        if t.kind != '(' { l.complain("invalid sizeof at line ${r.line}")? }
+        let base = f.base_type(mut l, mut r)?
+        let d = Declared {}
+        let made = f.declarator(mut l, mut r, base, mut d)?
+        r.want(mut l, mut t, 2464)?
+        if t.kind != ')' { l.complain("invalid sizeof at line ${r.line}")? }
+        r.token(mut l, mut t)?
+        return if sized { f.size_of(mut l, made)?.to_i64() } else { made.mask.to_i64() + 1 }
+    }
+    let n = 0i64
+    match t.kind {
+        NUMBER => n = t.number
+        WORD => {
+            let v = l.get_name(f.constants, t.text)
+            if !(v is .Int(_)) { l.complain("use of undefined constant ${t.text} on line ${r.line}")? }
+            n = l.to_integer(v) ?? 0
+        }
+        // the quote itself stands behind nothing
+        QUOTED => n = if t.quoted.is_empty() { t.number } else { character(t.quoted) }
+        '(' => {
+            // a cast is left out
+            let (next, last, line, mask) = (r.next, r.last, r.line, r.mask)
+            let cast = true
+            f.cast(mut l, mut r) catch { _ => { cast = false } }
+            if cast { r.token(mut l, mut t)?; return f.single(mut l, mut r, mut t)? }
+            r.next = next; r.last = last; r.line = line; r.mask = mask
+            n = f.constant(mut l, mut r)?
+            r.want(mut l, mut t, 2408)?
+            if t.kind != ')' { l.complain("error whilst parsing constant at line ${r.line}")? }
+        }
+        _ => l.complain("unexpected token whilst parsing constant at line ${r.line}")?
+    }
+    r.token(mut l, mut t)?
+    n
+}
+
+/// Reads a type and its closing parenthesis, and fails for anything else.
+fn Ffi.cast(mut f: Ffi, mut l: lua.State, mut r: Reader) -> () fails { lua.Raise } {
+    let t = Token {}
+    let base = f.base_type(mut l, mut r)?
+    let d = Declared {}
+    let made = f.declarator(mut l, mut r, base, mut d)?
+    r.want(mut l, mut t, 2351)?
+    if t.kind != ')' || !d.name.text.is_empty() || made.stars > 0 { l.complain("invalid cast")? }
+}
+
+/// The number of a character in quotes: of all others only the first counts.
+fn character(b: [u8]) -> i64 {
+    let c = b[0].to_i64()
+    if b.len() > 1 && b[0] == '\\' {
+        let k = std.bytes.find_byte("'\"?\\abfnrtve", 0, 12, b[1])
+        if k < 12 { let made: [u8] = [39, 34, 63, 92, 7, 8, 12, 10, 13, 9, 11, 27]; return made[k].to_i64() }
+        c = if b[1] == 'x' { 0 } else { b[1].to_i64() - 48 }
+        for i in 2..b.len() {
+            let d = b[i].to_i64()
+            c = if b[1] != 'x' { c * 8 + d - 48 } else if is_digit(b[i]) { c * 16 + d - 48 } else { c * 16 + d - 87 }
+            c = c.to_i8().to_i64()
+        }
+    }
+    c.to_i8().to_i64()
+}

@@ -134,6 +134,18 @@ Files that hold the same but are made in another way: formats have a layout of t
 | `fontloader`: damaged tables, codes and lookups that name nothing, feature files with some mistakes | Crashes, loops, or shows unset memory. |
 | `fontloader`: DecoType Nastaleeq Urdu of macOS | Has 1.4 thousand million pairs of kerns; both programs write them out until the memory is full. |
 | `mplib`: `figure:postscript()` after `finish` | Uses freed memory; ours gives nil. |
+| `ffi`: a fifth float argument of a callback, stack arguments that need a certain alignment, small integers after `...` | Loses or misplaces them; ours arrive as the machine wants. |
+| `ffi`: null pointers, "dasm_link error", failed assertions | Ends the program; ours works or gives an ordinary error. |
+
+The library `ffi` works, callbacks included, with these limits:
+
+- At most 48 callbacks with whole results and 16 with floats exist at a time. Those made for an argument are used again, oldest first; beyond that
+  the error is "too many callbacks". Callback values are collected, where the original keeps them for ever.
+- An error in a callback goes on when C comes back; until then C gets 0. `coroutine.yield` in one is an error. A callback that C calls outside any
+  call from `ffi`, as from `atexit`, gives 0, and only 8 words of its arguments can be on the stack. A call may have 48.
+- C's variable `suboptarg` is in use during calls that may call back, so callbacks cannot use `getsubopt` across them.
+- `ffi.debug()` lacks `abi`, `callbacks`, `functions`, `jit` and `types`. What only the original's own program exports is not found by `ffi.C`.
+  Userdata of other libraries, passed as a pointer, is 256 zero bytes.
 
 ## LuajitTeX and LuajitHBTeX
 
@@ -166,14 +178,13 @@ original nor ours can make a format of LaTeX 2026, whose Lua files are written f
   search paths and settings are looked up only when they are needed. `kpsewhich -debug=8` shows the paths used and not all of them. The size of the hash tables is our own.
 - `texlua`, `texluajit`: libraries written in C can be found and opened (`package.loadlib`, `package.cpath`), but their functions raise an error when called,
   because our machine does not offer Lua's C interface.
-- `texlua`: `ffi` is absent; the `tex`, `pdf` and `node` libraries come with the
-  LuaTeX engine. `collectgarbage("step")` does nothing until a whole collection is due, and count and line hooks may run a few times more or less.
+- `texlua`: `collectgarbage("step")` does nothing until a whole collection is due, and count and line hooks may run a few times more or less.
 - `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
   to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 1.3 to 38 times as long, and 1.5 times as long as in its interpreter.
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
   has no prompt.
 - `luatex`: Type 1 fonts with wide characters may not be multiple-master, CID-keyed or Type 3 fonts, and `/Metrics` in them is ignored; the release's tree has none of these.
-- `luatex`, `luahbtex`: `fontloader` reads no Type 3 fonts, and names in East Asian byte encodings are empty. The library `ffi` is absent.
+- `luatex`, `luahbtex`: `fontloader` reads no Type 3 fonts, and names in East Asian byte encodings are empty.
 - `luatex`, `luahbtex`: fonts cut down by `luaharfbuzzsubset` have the same characters but other bytes. Without `keep_everything` they lose `GSUB`, `GPOS`, `GDEF`
   and hinting, pinning only some axes of a variable font gives a fixed one, and fonts with `CFF2` are refused. `mplib` was not tested with the package
   `luamplib`, which the release's tree does not have.

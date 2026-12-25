@@ -1,0 +1,180 @@
+/// Calls of C functions, and what else libraries have.
+namespace foreign
+
+const TOO_MANY: str = "too many arguments for the stack"
+
+/// Fails for what can't be called.
+fn Ffi.check_call(f: Ffi, mut l: lua.State, t: Type) -> () fails { lua.Raise } {
+    let g = f.families[t.family.to_u64()]
+    if t.convention != 0 && t.open { l.complain("vararg is only allowed with the c calling convention")? }
+    for a in g.members { if a.stars == 0 && !a.reference && (a.is_record() || a.kind is .LongDouble | .ComplexLongDouble | .Function | .Void) { l.complain("NYI: call arg type")? } }
+    let r = g.result
+    if r.stars == 0 && !r.reference && (r.is_record() || r.kind is .LongDouble | .ComplexLongDouble | .Function) { l.complain("NYI: call return type")? }
+}
+
+/// Calls the function that a native closure stands for.
+fn Ffi.call_known(mut f: Ffi, mut l: lua.State, c: lua.Call) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let .Light(at) = l.upvalue(c.func, 0) else { return .Done(0) }
+    let .Int(kind) = l.upvalue(c.func, 1) else { return .Done(0) }
+    f.call(mut l, c, 0, f.kinds[kind.to_u64()], at, true)?
+}
+
+/// Calls the function at `at`, whose arguments come after the first `skip` ones. If C could call Lua, the call itself is
+/// left to the caller.
+fn Ffi.call(mut f: Ffi, mut l: lua.State, c: lua.Call, skip: u64, t: Type, at: u64, placed: bool) -> Rest needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let family = t.family.to_u64()
+    let named = f.families[family].members.len()
+    let count = c.count - skip
+    if count < named || count > named && !t.open {
+        let m = if count < named { "Too few arguments" } else { "Too many arguments" }
+        if placed { l.complain(m)? }
+        let v = l.text_value(m)
+        l.raise_value(v)?
+    }
+    let job = ccall.Job { at }
+    let top = count.to_i64()
+    let room = true
+    f.nameless = !placed
+    for i in 0..named {
+        let a = f.now(f.families[family].members[i])
+        let s = Slot { v: l.arg(c, skip + i + 1), at: i.to_i64() + 1, top }
+        if a.stars > 0 || a.reference {
+            let p = f.typed_pointer_in(mut l, s, a)?
+            top += 1
+            room = job.add_whole(p, 8) && room
+            continue
+        }
+        room = room && match a.kind {
+            .Callable => { let p = f.function_in(mut l, s, a, true)?; job.add_whole(p, 8) }
+            .Enum => { let n = f.choice_in(mut l, s, a)?; job.add_whole(n, 4) }
+            .Address => { let n = f.whole_in(mut l, s, "uintptr_t", true)?; job.add_whole(n, 8) }
+            .Float | .Double => { let x = f.real_in(mut l, s)?; job.add_real(x, a.kind == .Float) }
+            .ComplexFloat | .ComplexDouble => { let (x, y) = f.pair_in(mut l, s)?; job.add_pair(x, y, a.kind == .ComplexFloat) }
+            .Bool => { let n = f.whole_in(mut l, s, "int64_t", false)?; job.add_whole(if n != 0 { 1 } else { 0 }, 1) }
+            _ => {
+                let n = f.whole_in(mut l, s, if a.unsigned { "uint64_t" } else { "int64_t" }, false)?
+                job.add_whole(narrowed(n, a.size, a.unsigned).to_u64(), a.size)
+            }
+        }
+    }
+    for i in named..count {
+        let n = f.open_argument(mut l, Slot { v: l.arg(c, skip + i + 1), at: i.to_i64() + 1, top })?
+        room = job.add_stacked(n, 8) && room
+    }
+    if !room { l.complain(TOO_MANY)? }
+    if !f.streaming {
+        // what C writes goes out at once, like what Lua writes
+        f.streaming = true
+        let _ = call_common("setvbuf", [load(common("__stdoutp"), 8), 0, 2, 0, 0, 0, 0, 0])
+    }
+    l.flush_all()
+    job.gives_floats = f.families[t.family.to_u64()].result.is_real()
+    if f.slots != 0 {
+        f.job = job
+        return .C(Waiting { family: t.family, top })
+    }
+    store(Machine.errno(), 4, f.errno.to_u32().to_u64())
+    ccall.Reach.call(mut job)
+    f.errno = load(Machine.errno(), 4).to_u32().to_i32()
+    .Done(f.give_result(mut l, c, t.family, job)?)
+}
+
+/// Gives Lua what came back from a function of type `family`.
+fn Ffi.give_result(mut f: Ffi, mut l: lua.State, c: lua.Call, family: u32, job: ccall.Job) -> u64 needs { Machine } fails { lua.Raise } {
+    let r = f.families[family.to_u64()].result
+    let n = job.whole[0]
+    if r.stars > 0 || r.reference || r.kind == .Address || r.kind == .Callable { return l.give(c, f.make_word(mut l, f.now(r), n)?) }
+    let v: lua.Value = match r.kind {
+        .Void => return 0
+        .Bool => if n & 255 != 0 { .True } else { .False }
+        .Int64 => .Int(n.to_i64())
+        .Float | .Double => .Float(job.given_real(0, r.kind == .Float))
+        .ComplexFloat | .ComplexDouble => {
+            let (v, to) = f.make(mut l, r)?
+            let small = r.kind == .ComplexFloat
+            store_real(to, small, job.given_real(0, small))
+            store_real(to + r.size / 2, small, job.given_real(1, small))
+            v
+        }
+        _ => .Int(narrowed(n, r.size, r.unsigned))
+    }
+    l.give(c, v)
+}
+
+/// An argument that the function's type says nothing about.
+fn Ffi.open_argument(mut f: Ffi, mut l: lua.State, s: Slot) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    match s.v {
+        .Nil | .False => return 0
+        .True => return 1
+        .Int(_) | .Float(_) => return (l.to_real(s.v) ?? 0.0).to_bits()
+        .Str(_) => return f.lend(mut l, s.v)
+        .Light(p) => return p
+        .User(_) => {
+            let (t, at) = f.see(l, s.v)
+            if t.kind == .Invalid { return f.other_data(mut l, s.v) }
+            if t.stars > 0 || t.kind == .Address { return at }
+            if t.kind is .Int8 | .Int16 | .Int32 | .Int64 { return load_whole(at, t.size, t.unsigned).to_u64() }
+        }
+        _ => {}
+    }
+    f.mismatch(mut l, s, "vararg")?
+    0
+}
+
+fn Ffi.load_library(f: Ffi, mut l: lua.State, c: lua.Call) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let s = l.check_text(c, 1)?
+    let name = str.from_utf8_lossy(l.text(s))
+    for tried in [name.clone(), "$name.dylib", "lib$name.dylib"] {
+        let library = Machine.library(ended(std.bytes.of_str(tried)), 9)
+        if library != 0 {
+            let v = f.module_value(mut l, library)
+            return l.give(c, v)
+        }
+    }
+    l.complain("could not load library $name")?
+    0
+}
+
+/// The symbol that a name of a library stands for: its place, 0 if there is none, its type and its own name.
+fn Ffi.symbol(f: Ffi, mut l: lua.State, c: lua.Call) -> (u64, Type, str) needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let s = l.check_text(c, 2)?
+    let name = str.from_utf8_lossy(l.text(s))
+    let t = f.functions.lookup(name) ?? { l.complain("missing declaration for function/global $name")?; Type {} }
+    if f.symbols.lookup(name) is .Some(other) { name = str.from_utf8_lossy(other) }
+    let library = l.user_data(l.arg(c, 1), MODULE_DATA) ?? 0
+    (Machine.symbol(library, ended(std.bytes.of_str(name))), f.now(t), name)
+}
+
+/// `ffi.C.name`
+fn Ffi.module_get(mut f: Ffi, mut l: lua.State, c: lua.Call) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let (m, key) = (l.arg(c, 1), l.arg(c, 2))
+    let known = l.user_value(m)
+    if known is .Table(k) { let v = l.raw_get(k, key); if !(v is .Nil) { return l.give(c, v) } }
+    let v = l.raw_get(f.constants, key)
+    if !(v is .Nil) { return l.give(c, v) }
+    let (at, t, name) = f.symbol(mut l, c)?
+    if at == 0 { l.complain("failed to find function/global $name")? }
+    if t.kind == .Function && t.stars == 0 {
+        f.check_call(mut l, t)?
+        let kind = f.kind_id(t)
+        v = l.native_closure(f.base + CALL, [.Light(at), kind])
+        if known is .Table(k) { l.raw_set(k, key, v) }
+    } else if t.stars == 1 && t.kind == .Int8 {
+        let from = if t.array { at } else { load(at, 8) }
+        if from != 0 { v = l.made_text(bytes_at(from, Machine.length(from))) }
+    } else if t.array || t.stars == 0 && t.is_record() { v = f.make_word(mut l, Type { reference: true, ..t }, at)? }
+    else if t.stars > 0 || t.kind == .Callable { v = f.make_word(mut l, t, load(at, 8))? }
+    else {
+        v = f.plain(mut l, t, at)?
+        if v is .Nil { l.complain("NYI - global value type")? }
+    }
+    l.give(c, v)
+}
+
+fn Ffi.module_set(mut f: Ffi, mut l: lua.State, c: lua.Call) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let (at, t, name) = f.symbol(mut l, c)?
+    if at == 0 { l.complain("failed to find global $name")? }
+    if t.kind == .Function || t.array || t.consts & 1 != 0 { l.complain("can not set global $name")? }
+    f.set(mut l, Slot { v: l.arg(c, 3), at: 3, top: 4 }, at, t, true)?
+    0
+}

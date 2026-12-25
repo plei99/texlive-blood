@@ -1,0 +1,294 @@
+/// Lua values as C values.
+namespace foreign
+
+/// The address of a C function that the library gave out.
+fn Ffi.address_of(f: Ffi, l: lua.State, v: lua.Value) -> Option<u64> {
+    let (id, first) = l.host_closure(v) ?? return .None
+    if id == f.base + CALL && first is .Light(at) { .Some(at) } else { .None }
+}
+
+fn is_function(v: lua.Value) -> bool { v is .Func(_) || v is .Native(_) }
+fn is_number(v: lua.Value) -> bool { v is .Int(_) || v is .Float(_) }
+
+/// What C gets for userdata of other kinds: a stream for a file, some memory of its own for the rest.
+fn Ffi.other_data(mut f: Ffi, mut l: lua.State, v: lua.Value) -> u64 needs { Machine, ccall.Reach, lua.C } {
+    if v is .Light(p) { return p }
+    let n = l.file_descriptor(v) ?? -1
+    if n >= 0 && n < 3 { return load(common(match n { 0 => "__stdinp", 1 => "__stdoutp", _ => "__stderrp" }), 8) }
+    if l.raw_get(f.streams, v) is .Light(p) { return p }
+    let p = if n < 0 { Machine.calloc(16, 16) } else { 0 }
+    for how in ["r+", "w", "r"] {
+        if p == 0 { p = Machine.stream(n, ended(std.bytes.of_str(how))) }
+    }
+    if p != 0 && n >= 0 { let _ = call_common("setvbuf", [p, 0, 2, 0, 0, 0, 0, 0]) }
+    l.raw_set(f.streams, v, .Light(p))
+    p
+}
+
+/// A copy of a string for C, with a zero after it. It is there as long as the string is.
+fn Ffi.lend(mut f: Ffi, mut l: lua.State, v: lua.Value) -> u64 needs { Machine, ccall.Reach, lua.C } {
+    let .Str(id) = v else { return 0 }
+    if f.lent.lookup(id) is .Some(at) { return at }
+    let text = l.text(v)
+    let at = Machine.calloc(text.len + 1, 1)
+    if text.len > 0 { Machine.write(at, text, text.len) }
+    f.lent.insert(id, at)
+    l.watch_text(id, TEXT_DATA)
+    at
+}
+
+/// The number in a C value, as an address or a whole number.
+fn Ffi.address_in(f: Ffi, mut l: lua.State, s: Slot, t: Type, at: u64) -> i64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if t.stars > 0 { return at.to_i64() }
+    match t.kind {
+        .Address | .Callable | .Int64 | .Int32 | .Int16 | .Int8 => load_whole(at, if t.kind == .Callable { 8 } else { t.size }, t.unsigned)
+        _ => { f.mismatch(mut l, s, "intptr_t")?; 0 }
+    }
+}
+
+/// A value as a number of the C type `to`. `free` lets pointers and what can be one pass too.
+fn Ffi.whole_in(mut f: Ffi, mut l: lua.State, s: Slot, to: str, free: bool) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    match s.v {
+        .Nil | .False => return 0
+        .True => return 1
+        .Int(_) | .Float(_) => return (l.to_integer(s.v) ?? 0).to_u64()
+        _ => {}
+    }
+    let (t, at) = f.see(l, s.v)
+    if t.kind == .Invalid {
+        if free {
+            if s.v is .Str(_) { return f.lend(mut l, s.v) }
+            if s.v is .Light(p) { return p }
+            if s.v is .User(_) { return f.other_data(mut l, s.v) }
+            if f.address_of(l, s.v) is .Some(p) { return p }
+        }
+        f.mismatch(mut l, if s.v is .User(_) { s.moved(false) } else { s }, to)?
+    }
+    let here = s.moved(t.family != NONE)
+    if t.stars > 0 || t.is_record() {
+        if !free { f.mismatch(mut l, here, to)? }
+        return at
+    }
+    let x = match t.kind {
+        .ComplexDouble | .Double => load_real(at, false)
+        .ComplexFloat | .Float => load_real(at, true)
+        _ => return f.address_in(mut l, here, t, at)?.to_u64()
+    }
+    if to == "int64_t" { x.to_i64().to_u64() } else { x.to_u64() }
+}
+
+/// A value as a `double`.
+fn Ffi.real_in(mut f: Ffi, mut l: lua.State, s: Slot) -> f64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if is_number(s.v) { return l.to_real(s.v) ?? 0.0 }
+    let (t, at) = f.see(l, s.v)
+    if t.stars == 0 {
+        if t.kind == .ComplexDouble || t.kind == .Double { return load_real(at, false) }
+        if t.kind == .ComplexFloat || t.kind == .Float { return load_real(at, true) }
+    }
+    f.whole_in(mut l, s, "double", false)?.to_i64().to_f64()
+}
+
+/// `bad_argument` for a function that has no name.
+fn nameless(mut l: lua.State, i: i64, m: str) -> () fails { lua.Raise } { let v = l.text_value("bad argument #$i to '?' ($m)"); l.raise_value(v)? }
+
+/// A value as a complex number: a pair in a table, or a number.
+fn Ffi.pair_in(mut f: Ffi, mut l: lua.State, s: Slot) -> (f64, f64) needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if is_number(s.v) { return (l.to_real(s.v) ?? 0.0, 0.0) }
+    if s.v is .Table(k) {
+        let a = f.real_in(mut l, Slot { v: l.item(k, 1), at: s.top + 1, back: 1, top: s.top + 1 })?
+        let v = l.item(k, 2)
+        let b = if v is .Nil { a } else { f.real_in(mut l, Slot { v, at: s.top + 1, back: 1, top: s.top + 1 })? }
+        return (a, b)
+    }
+    if !(s.v is .User(_)) { f.mismatch(mut l, s, "complex")? }
+    let (t, at) = f.see(l, s.v)
+    match t.kind {
+        .ComplexDouble => (load_real(at, false), load_real(at + 8, false))
+        .ComplexFloat => (load_real(at, true), load_real(at + 4, true))
+        .Double | .Float => (load_real(at, t.kind == .Float), 0.0)
+        .Invalid => {
+            if s.back > 0 { l.bad_argument(lua.FROM_END + 2, "number expected, got table")? }
+            let m = "number expected, got ${str.from_utf8_lossy(l.type_shown(s.v))}"
+            if f.nameless { nameless(mut l, s.at, m)? }
+            l.bad_argument(s.at.to_u64(), m)?
+            (0.0, 0.0)
+        }
+        _ => (f.address_in(mut l, s.moved(t.family != NONE), t, at)?.to_f64(), 0.0)
+    }
+}
+
+/// A value of an enumeration, which may be told by its name.
+fn Ffi.choice_in(mut f: Ffi, mut l: lua.State, s: Slot, t: Type) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    match s.v {
+        .Nil => return 0
+        .Int(_) | .Float(_) => return (l.to_integer(s.v) ?? 0).to_u64()
+        .User(_) => return f.whole_in(mut l, s, "int64_t", false)?
+        .Str(_) => {
+            let name = l.text(s.v)
+            for (n, x) in f.families[t.family.to_u64()].values { if std.bytes.eq(std.bytes.of_str(n), name) { return x.to_u64() } }
+            f.mismatch(mut l, s.moved(false), f.name_of(t))?
+        }
+        _ => f.mismatch(mut l, s, f.name_of(t))?
+    }
+    0
+}
+
+/// A value as an address, and the type of what is there.
+fn Ffi.pointer_in(mut f: Ffi, mut l: lua.State, s: Slot) -> (u64, Type) needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let any = Type { kind: .Void, stars: 1 }
+    match s.v {
+        .Nil => return (0, Type { null: true, ..any })
+        .Int(_) | .Float(_) => return ((l.to_real(s.v) ?? 0.0).to_u64(), Type { kind: .Address, unsigned: true })
+        .Light(p) => return (p, any)
+        .Str(_) => {
+            let at = f.lend(mut l, s.v)
+            return (at, Type { kind: .Int8, stars: 1, array: true, size: 1, consts: 2, more: l.text(s.v).len })
+        }
+        .User(_) => {
+            let (t, at) = f.see(l, s.v)
+            if t.kind == .Invalid { return (f.other_data(mut l, s.v), any) }
+            if t.is_record() { return (at, t) }
+            return (f.address_in(mut l, s, t, at)?.to_u64(), t)
+        }
+        _ => f.mismatch(mut l, s, "pointer")?
+    }
+    (0, any)
+}
+
+/// A value as a pointer of type `t`. A table becomes a structure that is there for the time of a call.
+fn Ffi.typed_pointer_in(mut f: Ffi, mut l: lua.State, place: Slot, t: Type) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let s = Slot { back: 0, ..place }
+    if t.stars == 1 && t.is_record() && s.v is .Table(_) {
+        let own = Type { stars: 0, array: false, ..t }
+        let (v, at) = f.make(mut l, own)?
+        f.kept.push(v)
+        f.set_record(mut l, Slot { top: s.top + 1, ..s }, at, own, true)?
+        return at
+    }
+    let (at, from) = f.pointer_in(mut l, s)?
+    if t.stars == 1 && from.stars == 0 && from.is_record() {
+        from.stars = 1
+        from.consts = from.consts << 1 & 15
+    }
+    let fits = t.is_void_pointer() || from.is_void_pointer() || from.null
+        || t.kind == from.kind && t.family == from.family && t.stars == from.stars && from.consts & ~t.consts == 0
+    if !fits { f.mismatch(mut l, s, f.name_of(t))? }
+    at
+}
+
+/// A value as the address of a function of type `t`.
+fn Ffi.function_in(mut f: Ffi, mut l: lua.State, place: Slot, t: Type, checked: bool) -> u64 needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    let s = Slot { back: 0, ..place }
+    if s.v is .Nil { return 0 }
+    if is_function(s.v) {
+        if f.address_of(l, s.v) is .Some(p) { return p }
+        return f.lend_function(mut l, s.v, t)?
+    }
+    if s.v is .Light(p) && !checked { return p }
+    if s.v is .User(_) {
+        let (from, at) = f.see(l, s.v)
+        if from.kind == .Invalid { if !checked { return f.other_data(mut l, s.v) } }
+        else if from.null { return 0 }
+        else if !checked && (from.stars > 0 || from.kind == .Address) { be_there(mut l, at)?; return load(at, 8) }
+        else if from.kind == .Callable && (!checked || from.convention == t.convention && from.family == t.family) { return load(at, 8) }
+    }
+    f.mismatch(mut l, s, f.name_of(t))?
+    0
+}
+
+/// Writes a value of Lua as one of type `t`. `checked` is for all but `ffi.cast`, which takes more.
+fn Ffi.set(mut f: Ffi, mut l: lua.State, s: Slot, at: u64, t: Type, checked: bool) -> () needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if t.array { return f.set_array(mut l, s, at, t, checked)? }
+    if t.stars > 0 || t.reference {
+        if s.v is .Table(_) { l.complain("Can't set a pointer member to a struct that's about to be freed")? }
+        let p = if checked { f.typed_pointer_in(mut l, s, t)? } else { f.pointer_in(mut l, Slot { back: 0, ..s })?.0 }
+        store(at, 8, p)
+        return ()
+    }
+    if t.bits {
+        let n = f.whole_in(mut l, s, "uint64_t", false)?
+        let (width, shift) = (t.width() & 63, t.shift())
+        let keep = 0u64.wrapping_sub(1u64 << ((shift + t.width()) & 63)) | (1u64 << shift) - 1
+        store(at, 8, (n & (1u64 << width) - 1) << shift | load(at, 8) & keep)
+        return ()
+    }
+    if t.is_record() { return f.set_record(mut l, s, at, t, checked)? }
+    match t.kind {
+        .Bool => { let n = f.whole_in(mut l, s, "int64_t", !checked)?; store(at, 1, if n != 0 { 1 } else { 0 }) }
+        .Int8 | .Int16 | .Int32 | .Int64 => { let n = f.whole_in(mut l, s, if t.unsigned { "uint64_t" } else { "int64_t" }, !checked)?; store(at, t.size, n) }
+        .Address => { let n = f.whole_in(mut l, s, "uintptr_t", true)?; store(at, 8, n) }
+        .Float | .Double => { let x = f.real_in(mut l, s)?; store_real(at, t.kind == .Float, x) }
+        .ComplexFloat | .ComplexDouble => {
+            let (a, b) = f.pair_in(mut l, s)?
+            let small = t.kind == .ComplexFloat
+            store_real(at, small, a)
+            store_real(at + t.size / 2, small, b)
+        }
+        .Enum => { let n = f.choice_in(mut l, s, t)?; store(at, 4, n) }
+        .Callable => { let p = f.function_in(mut l, s, t, checked)?; store(at, 8, p) }
+        _ => f.mismatch(mut l, s, f.name_of(t))?
+    }
+}
+
+fn Ffi.set_array(mut f: Ffi, mut l: lua.State, s: Slot, at: u64, t: Type, checked: bool) -> () needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if s.v is .Str(_) && t.stars == 1 && t.kind == .Int8 {
+        let text = l.text(s.v).to_vec()
+        text.push(0)
+        let n = if t.any_length { text.len() } else { std.num.min(text.len(), t.more) }
+        if n > 0 { let _ = Machine.write(at, text, n) }
+        return ()
+    }
+    let .Table(k) = s.v else { return f.mismatch(mut l, s, f.name_of(t))? }
+    let one = Type { stars: t.stars - 1, consts: t.consts >> 1, array: false, ..t }
+    let step = t.step()
+    let item = Slot { v: .Nil, at: s.top + 1, back: 1, top: s.top + 1 }
+    if t.any_length {
+        for i in 0..l.items(k) { f.set(mut l, Slot { v: l.item(k, i.to_i64() + 1), ..item }, at + step * i, one, checked)? }
+    } else if l.item(k, 2) is .Nil {
+        // one for all
+        let v = l.item(k, 1)
+        if v is .Nil { let n = f.size_of(mut l, t)?; let _ = Machine.fill(at, 0, n) }
+        else { for i in 0..t.more { f.set(mut l, Slot { v, ..item }, at + step * i, one, checked)? } }
+    } else {
+        for i in 0..t.more {
+            let v = l.item(k, i.to_i64() + 1)
+            if v is .Nil { let _ = Machine.fill(at + step * i, 0, (t.more - i) * step); break }
+            f.set(mut l, Slot { v, ..item }, at + step * i, one, checked)?
+        }
+    }
+}
+
+fn Ffi.set_record(mut f: Ffi, mut l: lua.State, s: Slot, at: u64, t: Type, checked: bool) -> () needs { Machine, ccall.Reach, lua.C } fails { lua.Raise } {
+    if s.v is .User(_) {
+        let from = if checked { f.typed_pointer_in(mut l, s, t)? } else { f.pointer_in(mut l, Slot { back: 0, ..s })?.0 }
+        be_there(mut l, from)?
+        Machine.shift(at, from, t.size)
+        return ()
+    }
+    let .Table(k) = s.v else { return f.mismatch(mut l, s, f.name_of(t))? }
+    let n = f.size_of(mut l, t)?
+    Machine.fill(at, 0, n)
+    let (first, other) = (false, false)
+    let place = 0u64
+    while l.next_pair(k, mut place) is .Some((key, v)) {
+        let is_one = (l.to_real(key) ?? 0.0) == 1.0
+        if !first && is_one && (l.to_real(v) ?? 0.0) != 0.0 { first = true }
+        else if !other && !(is_number(key) && is_one) { other = true }
+        let (from, m) = f.member(l, t, key) ?? { l.complain("type ${f.name_of(t)} has no member ${key_text(mut l, key)}")?; continue }
+        f.set(mut l, Slot { v, at: s.top + 2, back: 2, top: s.top + 3, above: m.family != NONE }, at + from, m, checked)?
+    }
+    if first && !other && t.kind != .Union {
+        // the first value for all, but for the last member
+        let v = l.item(k, 1)
+        let count = f.families[t.family.to_u64()].members.len()
+        for i in 2..count {
+            let (from, m) = f.member(l, t, .Int(i.to_i64())) ?? break
+            f.set(mut l, Slot { v, at: s.top + 1, back: 2, top: s.top + 2, above: m.family != NONE }, at + from, m, checked)?
+        }
+    }
+}
+
+/// A key for a message, as `lua_tostring` gives it.
+fn key_text(mut l: lua.State, v: lua.Value) -> str {
+    if l.text_or_number(v) is .Some(s) { str.from_utf8_lossy(l.text(s)) } else { "(null)" }
+}
