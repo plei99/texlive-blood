@@ -279,10 +279,19 @@ def ended_by_signal(got):
     return got['status'] == b'timeout' or int(got['status']) < 0
 
 
-def library_functions():
-    text = 'for _, l in ipairs{%s} do local k = {} local t = _G for w in l:gmatch("[^.]+") do t = t[w] end for n in pairs(t) do k[#k+1] = tostring(n) end table.sort(k) for _, n in ipairs(k) do print(l .. "." .. n) end end' % ','.join('"%s"' % l for l in LIBS)
+# LuaJIT's own libraries and the others that need no TeX: `-k std-NAME`
+STANDARD = 'string table math bit bit32 os debug unicode.utf8 unicode.ascii unicode.grapheme unicode.latin1 lpeg md5 sha2 lfs kpse coroutine lua zlib'
+# these give the time or a new name, change the system or the state that the calls are made in, or wait
+SKIP |= set("""string.dump os.exit os.exec os.spawn os.execute os.clock os.time os.tmpname os.getenv os.sleep os.gettimeofday os.times os.tmpdir os.kpsepopen os.socketgettime
+    os.socketsleep os.remove os.rename os.setenv os.uname os.selfdir math.random math.randomseed lfs.chdir lfs.dir lfs.mkdir lfs.rmdir lfs.lock lfs.lock_dir lfs.touch lfs.link kpse.new
+    kpse.set_program_name zlib.version debug.debug debug.sethook debug.setmetatable debug.getregistry debug.traceback debug.setlocal debug.setupvalue debug.upvaluejoin debug.setfenv
+    debug.upvalueid coroutine.wrap coroutine.running table.move""".split())
+
+
+def library_functions(libs=LIBS):
+    text = 'for _, l in ipairs{%s} do local k = {} local t = _G for w in l:gmatch("[^.]+") do t = t[w] end for n in pairs(t) do k[#k+1] = tostring(n) end table.sort(k) for _, n in ipairs(k) do print(l .. "." .. n) end end' % ','.join('"%s"' % l for l in libs)
     got = run(RELEASE, 'luatex', {'l.lua': text, 'l.tex': INI + '\\directlua{dofile("l.lua")}\\end\n'}, ['-ini', '-interaction=batchmode', 'l.tex'])
-    names = [n for n in got['terminal'].decode().split('\n') if re.fullmatch(r'(%s)\.\w+' % '|'.join(LIBS).replace('.', r'\.'), n)]
+    names = [n for n in got['terminal'].decode().split('\n') if re.fullmatch(r'(%s)\.\w+' % '|'.join(libs).replace('.', r'\.'), n)]
     return [n for n in names if n not in SKIP]
 
 
@@ -394,6 +403,21 @@ def shells():
     return cases
 
 
+def engines():
+    """What the four engines say about themselves: options, `status`, the banner in the log and formats of another engine."""
+    ask = "for _, k in ipairs { 'banner', 'luatex_engine', 'luatex_hashtype', 'luatex_hashchars', 'luatex_version' } do print(k, status[k]) end print(_VERSION, jit and jit.version, jit and jit.status(), utf8 ~= nil, bit32 ~= nil, bit ~= nil, ffi, pcall(require, 'ffi'), package.loaded.ffi, luaharfbuzz ~= nil)"
+    files = {'a.lua': ask, 'a.tex': INI + '\\directlua{dofile("a.lua")}\\message{\\luatexbanner}\\end\n', 'f.tex': INI + '\\catcode`\\!=11 \\dump\n', 'g.tex': '\\message{!}\\end\n'}
+    options = [['--version'], ['--credits'], ['--help'], ['--luahashchars'], ['--nonsense'], ['--luac', '-v'], ['--luahashchars', '--shell-escape']]
+    if LUAJIT:
+        options += [['--jiton'], ['--jithash=luajit20'], ['--jithash=lua51'], ['--jithash=other'], ['--jithash=a-name-of-more-than-15'], ['--jithash', 'luajit20', '--jiton', '--luahashchars'], ['--jit'], ['--ji']]
+    for prog in 'luatex', 'luahbtex':
+        for o in options:
+            yield 'engine-%s-tex%s' % (prog, ''.join(o)), prog, files, [o + ['-ini', '-interaction=nonstopmode', 'a.tex']]
+            yield 'engine-%s-lua%s' % (prog, ''.join(o)), prog, files, [o + ['--luaonly', 'a.lua']]
+        for other in 'luatex', 'luahbtex':
+            yield 'engine-%s-format-of-%s' % (prog, other), prog, files, [[other, '-ini', '-interaction=nonstopmode', 'f.tex'], ['-fmt=f', '-interaction=nonstopmode', 'g.tex']]
+
+
 def make_formats(bin_dir, to):
     """The formats for DVI and PDF, made by the program itself, so that nothing but the program is tested."""
     os.makedirs(to)
@@ -464,7 +488,23 @@ def main():
         name, files, args, stdin = case
         a, b = (run(d, prog, files, args[0], formats=os.path.join(top, w) + ':', stdin=stdin, after=(args + [None])[1]) for d, w in ((RELEASE, 'release'), (new, 'new')))
         return (name, a, a, 1) if ended_by_signal(a) else (name, a, b, 0)
+    def engine(case):
+        name, prog, files, steps = case
+
+        def one(d):
+            if len(steps) == 1:
+                return run(d, prog, files, steps[0])
+            with tempfile.TemporaryDirectory() as w:
+                for n, text in files.items():
+                    with open(os.path.join(w, n), 'w') as f:
+                        f.write(text)
+                subprocess.run(command(d, steps[0][0]) + steps[0][1:], cwd=w, env=dict(os.environ, **ENV), stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                return run(d, prog, dict(files, **{'f.fmt': open(os.path.join(w, 'f.fmt'), 'rb').read()}), steps[1])
+        return name, one(RELEASE), one(new), 0
     todo = [(library, n) for n in library_functions() if o.k in 'lib-' + n] if 'lib' in o.k or not o.k else []
+    if o.k.startswith('std-'):
+        todo += [(library, n) for n in library_functions(STANDARD.split()) if o.k[4:] in n]
+    todo += [(engine, c) for c in engines() if o.k in c[0]]
     todo += [(document, c) for c in documents() if o.k in c[0]]
     todo += [(line, c) for c in lines() if o.k in c[0]]
     todo += [(made, c) for c in full_documents() if o.k in c[0]]
