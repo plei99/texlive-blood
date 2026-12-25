@@ -231,8 +231,8 @@ def clean(data, *hidden):
     return re.sub(rb"(argument #0 to [^(]*\([^()]*got )[^)]*", rb"\1?", data)
 
 
-# around programs that read damaged files, for which the original may take any amount of memory
-LIMITED = [sys.executable, os.path.join(ROOT, 'tools/limited'), '-m', '4', '-f', '0.09']
+# around programs that read damaged files, for which the original may take any amount of memory; what they say on stderr stays apart
+LIMITED = [sys.executable, os.path.join(ROOT, 'tools/limited'), '-m', '4', '-f', '0.09', '/bin/sh', '-c', 'exec "$@" 2>.errors', 'sh']
 
 
 def limit():
@@ -260,7 +260,12 @@ def run(bin_dir, prog, files, args, times=1, formats=None, stdin=b'', after=None
         for args in [args] * times + ([after] if after else []):
             try:
                 r = subprocess.run((LIMITED if limited else []) + command(bin_dir, prog) + args, cwd=d, env=e, input=stdin, capture_output=True, timeout=seconds, preexec_fn=limit)
-                got['terminal'] += r.stdout + b'\n-- status %d --\n' % r.returncode + r.stderr
+                errors = r.stderr
+                if limited and os.path.exists(os.path.join(d, '.errors')):
+                    with open(os.path.join(d, '.errors'), 'rb') as f:
+                        errors = f.read()
+                    os.remove(f.name)
+                got['terminal'] += r.stdout + b'\n-- status %d --\n' % r.returncode + errors
                 got['status'] = b'%d' % r.returncode
             except subprocess.TimeoutExpired:
                 got['terminal'] += b'timeout'

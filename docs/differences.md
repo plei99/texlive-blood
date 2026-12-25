@@ -127,12 +127,32 @@ Files that hold the same but are made in another way: formats have a layout of t
 | A fatal error in the middle of a PDF file | Leaves half of the file. |
 | `pdf.settypeonewidemode(1)`: glyph numbers beyond the font, parts of accented glyphs | Reads memory that is not its own, and stops or crashes. Ours keeps the parts and leaves out what is not there. |
 | `-recorder` without a job | Calls the list `luatexPID.fls`; ours is `luatex.fls`. |
+| `luaharfbuzz`: `set_scale` or new coordinates of a variable font that has been used for vertical text | HarfBuzz keeps the old origins of glyphs; ours are those of a new font. |
 | `luaharfbuzz`: shaping a buffer twice, adding codepoints after text | Ends with an assertion. |
 | `mplib`: endless recursion ("input stack overflow") | Ends the whole program; ours ends the instance, with status 3. |
 | `mplib`: `math_mode="binary"`, `get_string` and `get_boolean` for a command or an internal quantity, dash patterns of copied figures | Crashes, or shows unset memory. |
 | `fontloader`: damaged tables, codes and lookups that name nothing, feature files with some mistakes | Crashes, loops, or shows unset memory. |
 | `fontloader`: DecoType Nastaleeq Urdu of macOS | Has 1.4 thousand million pairs of kerns; both programs write them out until the memory is full. |
 | `mplib`: `figure:postscript()` after `finish` | Uses freed memory; ours gives nil. |
+
+## LuajitTeX and LuajitHBTeX
+
+What is said of LuaTeX holds for them too. The release has neither program: they are compared with a native build of the same source. Neither the
+original nor ours can make a format of LaTeX 2026, whose Lua files are written for Lua 5.3; `tools/parity/lua51.py` makes copies that both can read.
+
+| Input | What the original does |
+|---|---|
+| An error in the function for `show_error_hook` or `show_error_message` | Calls it for its own error until the stack is full, and ends. Ours shows the error and goes on. |
+| `pdfscanner`: operands that are not there | Reads unset memory, and often ends with "string length overflow". |
+| `pdf.getfontname` and others with a font number that does not exist | Gives what lies in memory; ours gives nil. |
+| `unicode.*.byte` with an infinite number | Lets a number overflow and gives bytes from before the text. |
+| `os.kpsepopen` in a restricted shell | Leaves a file object that LuaJIT cannot collect: "ERROR in finalizer" on the terminal. |
+| One C function under two names, as `mplib.get_number` and `get_numeric` | Two functions that are not equal; to ours they are one. |
+| `md5.sumhexa`, `lfs.isfile`, `lfs.isdir`, `lfs.readlink` with a wrong argument | The message names a line of `luatex-core.lua`; ours have these functions built in. |
+| `mplib` with `math_mode="double"` | The native build rounds the last digit in another way than the release's LuaTeX, with which ours agrees. |
+
+- The order of names in `pairs` is random in LuaJIT, from run to run; so `--jithash` can only be seen in `status.luatex_hashtype`.
+- `--jiton` and `jit.on` only change what `jit.status` says: there is no compiler to machine code. Documents still take half to two thirds of the time.
 
 ## Versions
 
@@ -149,7 +169,7 @@ Files that hold the same but are made in another way: formats have a layout of t
 - `texlua`: `ffi` is absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` does nothing until a whole collection is due, and count and line hooks may run a few times more or less.
 - `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
-  to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 4 to 27 times as long.
+  to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 1.3 to 38 times as long, and 1.5 times as long as in its interpreter.
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
   has no prompt.
 - `luatex`: Type 1 fonts with wide characters may not be multiple-master, CID-keyed or Type 3 fonts, and `/Metrics` in them is ignored; the release's tree has none of these.
