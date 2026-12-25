@@ -28,15 +28,28 @@ def main():
                 for low, name in enumerate(items(page)):
                     if name.startswith('"'):
                         codes[name.strip('"')] = high << 8 | low
+    # what FontForge calls the glyph of a character
+    chosen = {}
+    for which in ('agl_sans', 'agl'):
+        for high, page in enumerate(items(f'{which}_p0')):
+            if page in arrays:
+                for low, name in enumerate(items(page)):
+                    if name.startswith('"'):
+                        chosen[high << 8 | low] = name.strip('"')
     names = {}
     for name, code in codes.items():
         if not 0xE000 <= code <= 0xF8FF:
             names.setdefault(code, []).append(name)
+    for code, name in chosen.items():
+        assert not 0xE000 <= code <= 0xF8FF, name
+        assert codes.get(name) == code, (name, code, codes.get(name))
     words = []
     last = -1
     for code in sorted(names):
         words.append('+' if code and code == last + 1 else str(code))
-        words += sorted(names[code])
+        first = chosen.get(code)
+        words.append(first or '=')
+        words += sorted(n for n in names[code] if n != first)
         last = code
     lines = ['']
     for w in words:
@@ -48,6 +61,7 @@ def main():
 namespace fontload
 
 /// Each number is the code of a character whose names follow it; a plus sign is the number after the last one.
+/// The first is the name FontForge gives to a glyph of the character; an equals sign tells that it has none.
 const NAMES: str = "{body}"
 ''')
 

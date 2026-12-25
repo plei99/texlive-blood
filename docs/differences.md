@@ -130,6 +130,8 @@ Files that hold the same but are made in another way: formats have a layout of t
 | `luaharfbuzz`: shaping a buffer twice, adding codepoints after text | Ends with an assertion. |
 | `mplib`: endless recursion ("input stack overflow") | Ends the whole program; ours ends the instance, with status 3. |
 | `mplib`: `math_mode="binary"`, `get_string` and `get_boolean` for a command or an internal quantity, dash patterns of copied figures | Crashes, or shows unset memory. |
+| `fontloader`: damaged tables, codes and lookups that name nothing, feature files with some mistakes | Crashes, loops, or shows unset memory. |
+| `fontloader`: DecoType Nastaleeq Urdu of macOS | Has 1.4 thousand million pairs of kerns; both programs write them out until the memory is full. |
 | `mplib`: `figure:postscript()` after `finish` | Uses freed memory; ours gives nil. |
 
 ## Versions
@@ -151,6 +153,7 @@ Files that hold the same but are made in another way: formats have a layout of t
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
   has no prompt.
 - `luatex`: Type 1 fonts with wide characters may not be multiple-master, CID-keyed or Type 3 fonts, and `/Metrics` in them is ignored; the release's tree has none of these.
+- `luatex`, `luahbtex`: `fontloader` reads no Type 3 fonts, and names in East Asian byte encodings are empty. The library `ffi` is absent.
 - `luatex`, `luahbtex`: fonts cut down by `luaharfbuzzsubset` have the same characters but other bytes. Without `keep_everything` they lose `GSUB`, `GPOS`, `GDEF`
   and hinting, pinning only some axes of a variable font gives a fixed one, and fonts with `CFF2` are refused. `mplib` was not tested with the package
   `luamplib`, which the release's tree does not have.

@@ -1,0 +1,467 @@
+/// Reads the GSUB and GPOS tables: scripts, features and lookups. What the lookups do is read in other files.
+namespace fontview
+
+/// The lookups of the table that is being read.
+struct Layout {
+    positions: bool = false
+    /// Only names for glyphs are wanted.
+    naming: bool = false
+    /// Where the table ends.
+    end: i64 = 0
+    first: u32 = 0
+    count: i64 = 0
+}
+
+/// No glyph.
+const NO_GLYPH: i64 = 0xFFFF
+
+/// Tells of a fault in a layout table.
+fn Loader.odd(mut l: Loader, text: [u8]) { l.f.blame(BAD_OT, text) }
+
+/// The glyphs a table covers. Places that are not given are glyph 0.
+fn Loader.coverage(mut l: Loader, at: i64) -> Option<Vec<i64>> {
+    l.s.go(at)
+    let format = l.s.word()
+    if format == 1 {
+        let n = std.num.max(l.s.word(), 0)
+        if l.s.at + 2 * n > l.layout.end {
+            l.odd("coverage table extends beyond end of table\n")
+            if l.s.at > l.layout.end { return .None }
+            n = (l.layout.end - l.s.at) / 2
+        }
+        let out: Vec<i64> = []
+        for _ in 0..n {
+            let g = l.s.word() & 0xFFFF
+            if l.s.ended { l.odd("End of file found in coverage table.\n"); return .None }
+            if g >= l.count { l.odd("Bad coverage table. Glyph $g out of range [0,${l.count})\n"); g = 0 }
+            out.push(g)
+        }
+        return .Some(out)
+    }
+    if format != 2 { l.odd("Bad format for coverage table $format\n"); return .None }
+    let n = l.s.word()
+    if l.s.at + 6 * n > l.layout.end {
+        l.odd("coverage table extends beyond end of table\n")
+        n = (l.layout.end - l.s.at) / 6
+    }
+    let out: Vec<i64> = []
+    for _ in 0..n {
+        let from = l.s.word()
+        let to = l.s.word()
+        let place = l.s.word()
+        if l.s.ended { l.odd("End of file found in coverage table.\n"); return .None }
+        if from > to || to >= l.count {
+            l.odd("Bad coverage table. Glyph range $from-$to out of range [0,${l.count})\n")
+            from = 0
+            to = 0
+        }
+        while out.len().to_i64() < place + to - from + 1 { out.push(0) }
+        for g in from..to + 1 { out[(place + g - from).to_u64()] = if g < l.count { g } else { 0 } }
+    }
+    .Some(out)
+}
+
+/// The glyph at a place of a list, or none past its end.
+@inline fn at_place(list: [i64], i: i64) -> i64 { if i >= 0 && i < list.len.to_i64() { list[i.to_u64()] } else { NO_GLYPH } }
+
+/// The class of each glyph.
+fn Loader.classes(mut l: Loader, at: i64) -> Vec<i64> {
+    let out: Vec<i64> = [0 for _ in 0..l.count]
+    l.s.go(at)
+    let format = l.s.word()
+    if format == 1 {
+        let first = l.s.word() & 0xFFFF
+        let n = l.s.word() & 0xFFFF
+        if first + n > l.count {
+            l.odd("Bad class def table. start=$first cnt=$n, max glyph=${l.count}\n")
+            n = (l.count - first) & 0xFFFF
+        } else if l.s.at + 2 * n > l.layout.end {
+            l.odd("Class definition sub-table extends beyond end of table\n")
+            n = std.num.max((l.layout.end - l.s.at) / 2, 0)
+        }
+        for g in first..std.num.min(first + n, l.count) { out[g.to_u64()] = l.s.word() & 0xFFFF }
+    } else if format == 2 {
+        let n = l.s.word() & 0xFFFF
+        if l.s.at + 6 * n > l.layout.end {
+            l.odd("Class definition sub-table extends beyond end of table\n")
+            n = (l.layout.end - l.s.at) / 6 & 0xFFFF
+        }
+        for _ in 0..n {
+            let from = l.s.word() & 0xFFFF
+            let to = l.s.word() & 0xFFFF
+            if from > to || to >= l.count { l.odd("Bad class def table. Glyph range $from-$to out of range [0,${l.count})\n") }
+            let class = l.s.word() & 0xFFFF
+            for g in from..std.num.min(to + 1, l.count) { out[g.to_u64()] = class }
+        }
+    } else { l.odd("Unknown class table format: $format\n") }
+    let told = false
+    for g in 0..out.len() {
+        if out[g] <= l.count { continue }
+        if !told { l.odd("Nonsensical class assigned to a glyph-- class=${out[g]} is too big. Glyph=$g\n") }
+        told = true
+        out[g] = 0
+    }
+    out
+}
+
+fn class_count(classes: [i64]) -> i64 { let most = 0i64; for c in classes { most = std.num.max(most, c) }; most + 1 }
+
+/// The names of the glyphs in each class; none for class 0.
+fn Loader.class_names(mut l: Loader, count: i64, classes: [i64]) -> Vec<Option<Span>> {
+    if count <= 0 { return [] }
+    let lists: Vec<Vec<i64>> = [[] for _ in 0..count]
+    for g in 0..classes.len {
+        let c = classes[g]
+        if c == 0 || l.glyph(g.to_i64()) is .None { continue }
+        if c < count { lists[c.to_u64()].push(g.to_i64()) } else { l.odd("Class index out of range $c (must be <$count)\n") }
+    }
+    let out: Vec<Option<Span>> = [.None]
+    for c in 1..lists.len() { out.push(.Some(l.names_of(lists[c]))) }
+    out
+}
+
+/// The names of the covered glyphs that are in no class.
+fn Loader.classless(mut l: Loader, covered: [i64], classes: [i64]) -> Option<Span> {
+    let left: Vec<bool> = [false for _ in 0..classes.len]
+    for g in covered { if g < left.len().to_i64() { left[g.to_u64()] = true } }
+    let list = [ g.to_i64() for g in 0..classes.len if left[g] && classes[g] == 0]
+    if list.is_empty() { .None } else { .Some(l.names_of(list)) }
+}
+
+fn Loader.name(l: Loader, gid: i64) -> Option<Span> { if l.glyph(gid) is .Some(g) { l.f.glyphs[g.to_u64()].name } else { .None } }
+
+/// The names of glyphs with spaces between.
+fn Loader.names_of(mut l: Loader, list: [i64]) -> Span {
+    let out: Vec<u8> = []
+    for g in list {
+        if g == NO_GLYPH { break }
+        let n = l.name(g) ?? continue
+        out.push_bytes(l.f.text(n))
+        out.push(' ')
+    }
+    let _ = out.try_pop()
+    l.f.keep(out)
+}
+
+/// The names of the glyphs a table covers, each once and in order.
+fn Loader.covered_names(mut l: Loader, at: i64) -> Span {
+    let list = l.coverage(at) ?? []
+    let held: Vec<bool> = [false for _ in 0..std.num.max(l.count, 1)]
+    for g in list { held[g.to_u64()] = true }
+    let sorted = [ g.to_i64() for g in 0..held.len() if held[g]]
+    l.names_of(sorted)
+}
+
+struct ScriptPlace { tag: u32, at: i64 }
+/// What a language of a script asks for.
+struct Asked { tag: u32, at: i64, required: i64 = 0, features: Vec<i64> = [] }
+struct FoundFeature { tag: u32, lookups: Vec<i64> }
+
+fn Loader.beyond(mut l: Loader, what: str) { l.odd("Attempt to read $what data beyond end of ${l.table_name()} table") }
+fn Loader.table_name(l: Loader) -> str { if l.layout.positions { "GPOS" } else { "GSUB" } }
+
+fn Loader.read_scripts(mut l: Loader, base: i64) -> Option<Vec<(u32, Vec<Asked>)>> {
+    if base >= l.layout.end { l.beyond("script"); return .None }
+    l.s.go(base)
+    let n = l.s.word()
+    if n <= 0 { return .None }
+    if n > 1000 { l.odd("Too many scripts $n\n"); return .None }
+    let places = [{ let tag = l.s.long().to_u32(); ScriptPlace { tag, at: l.s.word() } } for _ in 0..n]
+    let out: Vec<(u32, Vec<Asked>)> = []
+    for p in places {
+        l.s.go(base + p.at)
+        let usual = l.s.word()
+        let n = l.s.word()
+        let list: Vec<Asked> = []
+        if usual != 0 { list.push(Asked { tag: DEFAULT_LANGUAGE, at: usual + p.at }) } else { n += 0 }
+        for _ in 0..n { let tag = l.s.long().to_u32(); list.push(Asked { tag, at: p.at + l.s.word() }) }
+        for k in 0..list.len() {
+            if base + list[k].at >= l.layout.end { l.beyond("script"); return .None }
+            l.s.go(base + list[k].at + 2)
+            list[k].required = l.s.word() & 0xFFFF
+            let n = l.s.word()
+            if l.s.ended { l.odd("End of file when reading scripts in ${l.table_name()} table"); return .None }
+            list[k].features = [l.s.word() & 0xFFFF for _ in 0..n]
+        }
+        out.push((p.tag, move list))
+    }
+    if l.s.ended { l.odd("End of file in ${l.table_name()} table"); return .None }
+    .Some(out)
+}
+
+const DEFAULT_LANGUAGE: u32 = 0x64666C74
+const DEFAULT_SCRIPT: u32 = 0x44464C54
+const REQUIRED: u32 = 0x20525144
+
+/// Reads the features; also tells how many the table says it has.
+fn Loader.read_features(mut l: Loader, base: i64, mut count: i64) -> Option<Vec<FoundFeature>> {
+    if base >= l.layout.end { l.beyond("feature"); return .None }
+    l.s.go(base)
+    count = l.s.word()
+    if count <= 0 { return .None }
+    if count > 1000 { l.odd("Too many features $count\n"); return .None }
+    let places = [{ let tag = l.s.long().to_u32(); ScriptPlace { tag, at: l.s.word() } } for _ in 0..count]
+    let out: Vec<FoundFeature> = []
+    for p in places {
+        if base + p.at >= l.layout.end { l.beyond("feature"); return .None }
+        l.s.go(base + p.at)
+        let more = l.s.word()
+        if p.tag == tag("size") && more != 0 && !l.s.ended { l.read_sizes(base + more, base + more + p.at) }
+        let n = l.s.word()
+        if l.s.ended { l.odd("End of file when reading features in ${l.table_name()} table"); return .None }
+        out.push(FoundFeature { tag: p.tag, lookups: [l.s.word() & 0xFFFF for _ in 0..n] })
+    }
+    .Some(out)
+}
+
+/// Reads for which sizes a font is made. Early fonts of Adobe have this at a wrong place.
+fn Loader.read_sizes(mut l: Loader, wrong: i64, right: i64) {
+    if l.sizes_at == wrong || l.sizes_at == right { return }
+    if l.sizes_at != 0 {
+        let name: [u8] = if l.f.faces[0].font_name is .Some(n) { l.f.text(n) } else { "<Untitled>" }
+        l.odd(joined(["This font, ", name, ", has multiple GPOS 'size' features. I'm not sure how to interpret that. I shall pick one arbitrarily.\n"]))
+        return
+    }
+    let back = l.s.at
+    for try_wrong in 0..2 {
+        l.sizes_at = if try_wrong == 0 { right } else { wrong }
+        l.s.go(l.sizes_at)
+        l.f.design_size = l.s.word() & 0xFFFF
+        if l.f.design_size == 0 { continue }
+        l.f.style_id = l.s.word() & 0xFFFF
+        let name = l.s.word()
+        l.f.design_low = l.s.word() & 0xFFFF
+        l.f.design_high = l.s.word() & 0xFFFF
+        let only_size = l.f.style_id == 0 && name == 0 && l.f.design_low == 0 && l.f.design_high == 0
+        if !only_size {
+            if l.f.design_size < l.f.design_low || l.f.design_size > l.f.design_high || name < 256 || name > 32767 { continue }
+            l.f.style_names = l.own_names(name)
+            if l.f.style_names.is_empty() { continue }
+        } else { l.f.style_names = [] }
+        if try_wrong == 1 { l.f.warn("The 'size' feature of this font conforms to Adobe's early misinterpretation of the otf standard.\n") }
+        l.s.go(back)
+        return
+    }
+    l.odd("The 'size' feature does not seem to follow the standard,\nnor does it conform to Adobe's early misinterpretation of\nthe standard. I cannot parse it.\n")
+    l.f.design_size = 0
+    l.f.design_low = 0
+    l.f.design_high = 0
+    l.f.style_id = 0
+    l.f.style_names = []
+    l.s.go(back)
+}
+
+/// A lookup before its subtables are read.
+struct FoundLookup { at: i64, kind: i64 = 0, places: Vec<i64> = [] }
+
+fn Loader.read_lookups(mut l: Loader, base: i64) -> Option<Vec<FoundLookup>> {
+    if base >= l.layout.end { l.beyond("lookup"); return .None }
+    l.s.go(base)
+    l.layout.count = l.s.word()
+    let n = l.layout.count
+    if n <= 0 { return .None }
+    if n > 1000 { l.odd("Too many lookups $n\n"); return .None }
+    let out = [FoundLookup { at: l.s.word() } for _ in 0..n]
+    for i in 0..out.len() {
+        let at = base + out[i].at
+        if at >= l.layout.end { l.beyond("lookup"); return .None }
+        l.s.go(at)
+        out[i].kind = l.s.word() & 0xFFFF
+        let flags = l.s.word() & 0xFFFF
+        out[i].places = [at + l.s.word() for _ in 0..l.s.word()]
+        let k = l.f.lookups.len().to_u32()
+        l.f.lookups.push(Lookup { kind: (if l.layout.positions { 0x100 } else { 0 }) | out[i].kind, flags })
+        if l.s.ended { l.odd("End of file when reading lookups in ${l.table_name()} table"); return .None }
+        for _ in out[i].places { let _ = l.f.add_subtable(k) }
+    }
+    .Some(out)
+}
+
+fn Font.add_subtable(mut f: Font, lookup: u32) -> u32 {
+    let s = f.subtables.len().to_u32()
+    f.subtables.push(Subtable { lookup })
+    f.lookups[lookup.to_u64()].subtables.push(s)
+    s
+}
+
+/// Adds a script and a language to a feature, a new script at the end.
+fn Feature.add(mut x: Feature, script: u32, language: u32) {
+    let k: u64 = 0
+    while k < x.scripts.len() && x.scripts[k].tag != script { k += 1 }
+    if k == x.scripts.len() { x.scripts.push(Script { tag: script }) }
+    for t in x.scripts[k].languages { if t == language { return } }
+    x.scripts[k].languages.push(language)
+}
+
+/// Notes for which script and language a feature uses its lookups.
+fn Loader.mark_lookups(mut l: Loader, script: u32, language: u32, name: u32, x: FoundFeature) {
+    let script = if script == DEFAULT_LANGUAGE { DEFAULT_SCRIPT } else { script }
+    for n in x.lookups {
+        if n >= l.layout.count { l.odd("Lookup out of bounds in feature table.\n"); continue }
+        let k = l.layout.first.to_u64() + n.to_u64()
+        let at: u64 = 0
+        while at < l.f.lookups[k].features.len() && l.f.lookups[k].features[at].tag != name { at += 1 }
+        if at == l.f.lookups[k].features.len() { l.f.lookups[k].features.push(Feature { tag: name }) }
+        l.f.lookups[k].features[at].add(script, language)
+    }
+}
+
+fn Loader.read_layout(mut l: Loader, positions: bool) { l.read_layout_table(positions, false) }
+fn Loader.names_from_gsub(mut l: Loader) { l.read_layout_table(false, true) }
+
+fn Loader.read_layout_table(mut l: Loader, positions: bool, naming: bool) {
+    let base = if positions { l.at.gpos } else { l.at.gsub }
+    let len = if positions { l.at.gpos_len } else { l.at.gsub_len }
+    l.layout = Layout { positions, naming, end: base + len, first: l.f.lookups.len().to_u32() }
+    let first_subtable = l.f.subtables.len()
+    l.s.go(base)
+    let _ = l.s.long()
+    let scripts_at = l.s.word()
+    let features_at = l.s.word()
+    let lookups_at = l.s.word()
+    let scripts = l.read_scripts(base + scripts_at)
+    let feature_count = 0i64
+    let features = l.read_features(base + features_at, mut feature_count)
+    if l.read_lookups(base + lookups_at) is .Some(found) {
+        if scripts is .Some(scripts) && features is .Some(features) { l.spread_features(scripts, features, feature_count) }
+        let used: u64 = 0
+        while used < found.len() && found[used].at != 0 {
+            let k = l.layout.first.to_u64() + used
+            for i in 0..found[used].places.len() {
+                l.s.go(found[used].places[i])
+                let sub = l.f.lookups[k].subtables[i]
+                l.read_subtable(found[used].kind, sub, found[used].places[i], false)
+            }
+            used += 1
+        }
+        if !naming {
+            for i in 0..found.len() {
+                let k = l.layout.first + i.to_u32()
+                if i < used { l.f.name_lookup(k, i.to_i64()) }
+                let table: u64 = if positions { 1 } else { 0 }
+                l.f.order[table].push(k)
+            }
+            return
+        }
+    }
+    l.f.lookups.truncate(l.layout.first.to_u64())
+    l.f.subtables.truncate(first_subtable)
+}
+
+fn Loader.spread_features(mut l: Loader, scripts: Vec<(u32, Vec<Asked>)>, features: Vec<FoundFeature>, count: i64) {
+    for s in scripts {
+        if s.0 == 0 { break }
+        for a in s.1 {
+            if a.required != 0xFFFF {
+                if a.required >= count { l.odd("Required feature out of bounds in script table.\n") }
+                else { l.mark_lookups(s.0, a.tag, REQUIRED, features[a.required.to_u64()]) }
+            }
+            for x in a.features {
+                if x >= count { l.odd("Feature out of bounds in script table.\n") } else { let f = features[x.to_u64()]; l.mark_lookups(s.0, a.tag, f.tag, f) }
+            }
+        }
+    }
+    // FontForge has the feature that came last first
+    for k in l.layout.first.to_u64()..l.f.lookups.len() { l.f.lookups[k].features.reverse() }
+}
+
+/// Reads one subtable; `nested` when an extension led here.
+fn Loader.read_subtable(mut l: Loader, kind: i64, sub: u32, at: i64, nested: bool) {
+    let naming = l.layout.naming
+    let table = l.table_name()
+    if l.layout.positions {
+        match if nested { kind } else { kind & 0xFFFFFEFF } {
+            1 => { l.read_single_position(at, sub) }
+            2 => { l.read_pairs(at, sub) }
+            3 => { l.read_cursive(at, sub) }
+            4 | 5 | 6 => { l.read_marks(at, sub) }
+            7 => { l.read_context(at, sub, false) }
+            8 => { l.read_context(at, sub, true) }
+            9 => {
+                if nested { l.odd("This font is erroneous: it has a GPOS extension subtable that points to\nanother extension sub-table.\n") }
+                else { l.read_extension(sub) }
+            }
+            _ => { l.odd("Unknown GPOS sub-table type: ${if nested { kind } else { kind | 0x100 }}\n") }
+        }
+    } else {
+        match kind {
+            1 => { l.read_single(at, sub) }
+            2 | 3 => { if !naming { l.read_multiple(at, sub) } }
+            4 => { l.read_ligatures(at, sub) }
+            5 => { if !naming { l.read_context(at, sub, false) } }
+            6 => { if !naming { l.read_context(at, sub, true) } }
+            7 => {
+                if nested { l.odd("This font is erroneous: it has a GSUB extension subtable that points to\nanother extension sub-table.\n") }
+                else { l.read_extension(sub) }
+            }
+            8 => { if !naming { l.read_reverse(at, sub) } }
+            _ => { l.odd("Unknown GSUB sub-table type: $kind\n") }
+        }
+    }
+    if l.s.at > l.layout.end { l.odd("Subtable extends beyond end of $table table\n") }
+}
+
+/// Goes on to a subtable that is farther away.
+fn Loader.read_extension(mut l: Loader, sub: u32) {
+    let base = l.s.at
+    let _ = l.s.word()
+    let kind = l.s.word()
+    let at = base + l.s.long()
+    l.f.lookups[l.f.subtables[sub.to_u64()].lookup.to_u64()].kind = (if l.layout.positions { 0x100 } else { 0 }) | kind
+    l.s.go(at)
+    l.read_subtable(kind, sub, at, true)
+}
+
+const LOOKUP_KINDS: [str; 2] = ["usssmsaslscsksesrk", "upspppcambmlmmcpkpep"]
+
+/// Names a lookup and its subtables after what it does and for whom, as far as they have no names.
+fn Font.name_lookup(mut f: Font, k: u32, index: i64) {
+    let k = k.to_u64()
+    if f.lookups[k].name is .None { let name = f.new_name(k, index); f.lookups[k].name = .Some(f.keep(name)) }
+    f.name_subtables(k)
+}
+
+fn Font.new_name(f: Font, k: u64, index: i64) -> Vec<u8> {
+    let kind = f.lookups[k].kind
+    let low = kind & 0xFF
+    let name = if kind >> 8 < 2 && 2 * low.to_u64() < LOOKUP_KINDS[(kind >> 8).to_u64()].len { let list = LOOKUP_KINDS[(kind >> 8).to_u64()]; list[2 * low.to_u64()..2 * low.to_u64() + 2].clone() } else { "un" }
+    let text = joined([name])
+    if f.lookups[k].features.len() > 0 && f.lookups[k].features[0].scripts.len() > 0 {
+        let usual: u64 = 0
+        let others: u64 = 0
+        for s in f.lookups[k].features[0].scripts {
+            if s.tag == DEFAULT_SCRIPT { continue }
+            let has = false
+            for t in s.languages { if t == DEFAULT_LANGUAGE { has = true } }
+            if has { usual += 1 } else { others += 1 }
+        }
+        if usual == 1 || usual == 0 && others == 1 {
+            text.push('_')
+            for c in tag_text(f.lookups[k].features[0].scripts[0].tag) { if c == 0 { break }; text.push(c) }
+        }
+    }
+    joined([text, "_l_$index"])
+}
+
+fn Font.name_subtables(mut f: Font, k: u64) {
+    let text = f.text_or(f.lookups[k].name).to_vec()
+    let kind = f.lookups[k].kind
+    let n = f.lookups[k].subtables.len()
+    for i in 0..n {
+        let s = f.lookups[k].subtables[i].to_u64()
+        if f.subtables[s].name is .Some(_) { continue }
+        let end: [u8] = if n == 1 { "_s" } else if f.subtables[s].per_glyph { "_g_$i" } else if f.subtables[s].kern_class { "_k_$i" } else if f.subtables[s].context { "_c_$i" }
+            else if f.subtables[s].anchors { "_a_$i" } else { " !!!!!!!! $i" }
+        if end[0] == ' ' { f.warn(joined(["Internal Error: Subtable status not filled in for ${i}th subtable of ", text])) }
+        f.subtables[s].name = .Some(f.keep(joined([text, end])))
+        if kind == 1 { f.subtables[s].suffix = f.suffix(k) }
+    }
+}
+
+const SUFFIXES: str = "vrt2vert onumoldstyle supssuperior subsinferior swshswash fwidfull hwidhw"
+
+/// What names of glyphs get for the feature of a lookup.
+fn Font.suffix(mut f: Font, k: u64) -> Option<Span> {
+    for x in f.lookups[k].features { for w in SUFFIXES.split(" ") { if tag(w) == x.tag { return .Some(f.keep(w[4..])) } } }
+    .None
+}

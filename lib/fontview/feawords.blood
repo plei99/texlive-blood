@@ -1,0 +1,238 @@
+/// Reads the words of OpenType feature files, and the files that they include.
+namespace fontview
+
+/// Where the text of included files comes from.
+pub service Includes { fn contents(name: Vec<u8>) -> Option<Vec<u8>>; }
+
+@derive(Copy, Eq) enum Token { Name, Class, Number, Sign, Cid, Key, End }
+
+struct Level { data: Vec<u8>, name: Vec<u8>, at: u64 = 0, line: i64 = 1 }
+
+/// How deep files may include others.
+const LEVELS: u64 = 5
+/// How long numbers and names may be.
+const DIGITS: u64 = 15
+const LETTERS: u64 = 31
+
+const FEATURE_KEYS: str = " anchor anonymous by caret cursive device enumerate excludeDFLT exclude_dflt feature from ignore IgnoreBaseGlyphs IgnoreLigatures IgnoreMarks include includeDFLT include_dflt language languagesystem lookup lookupflag mark nameid NULL parameters position required RightToLeft script substitute subtable table useExtension "
+
+struct FeatureFile {
+    f: Font
+    levels: Vec<Level>
+    kind: Token = .End
+    /// What was read, and for keywords the one that it stands for.
+    text: Vec<u8> = []
+    key: str = ""
+    value: i64 = 0
+    /// The name as a tag, when it is short enough.
+    tag: Option<u32> = .None
+    /// Whether numbers may be octal or hexadecimal.
+    any_base: bool = false
+    /// The word that was read is to be read once more.
+    again: bool = false
+    /// Characters that have no meaning are passed over.
+    skipping: bool = false
+    /// Single numbers are advances down.
+    down: bool = false
+    faults: i64 = 0
+    told_cid: bool = false
+    told_lookup: bool = false
+    /// The scripts and languages for features that name none.
+    usual: Vec<Script> = []
+    classes: std.Map<Vec<u8>, Vec<u8>>
+    items: Vec<Item> = []
+    /// The glyphs by the place that FontForge gives their names.
+    glyphs: Vec<Vec<u32>> = []
+    codes: fontload.Codes
+    chosen: Option<std.Map<u32, Vec<u8>>> = .None
+    /// New lookups.
+    made: Vec<u32> = []
+    /// How many classes of anchors the font had.
+    old_classes: u64 = 0
+}
+
+/// Letters and digits of ASCII and Latin-1.
+fn is_letter_or_digit(c: i64) -> bool { c >= '0' && c <= '9' || (c | 32) >= 'a' && (c | 32) <= 'z' || c >= 0xC0 && c != 0xD7 && c != 0xF7 || c == 0xAA || c == 0xB5 || c == 0xBA }
+fn in_name(c: i64) -> bool { is_letter_or_digit(c) || c == '_' || c == '.' }
+fn is_blank(c: i64) -> bool { c == ' ' || c >= 9 && c <= 13 || c == 0x85 || c == 0xA0 }
+fn is_figure(c: i64) -> bool { c >= '0' && c <= '9' }
+
+/// The byte after `ahead` others, -1 at the end.
+@inline fn FeatureFile.peek(r: FeatureFile, ahead: u64) -> i64 {
+    let l = r.levels[r.levels.len() - 1]
+    if l.at + ahead < l.data.len() { l.data[l.at + ahead].to_i64() } else { -1 }
+}
+
+/// Goes past a byte, if there is one.
+@inline fn FeatureFile.pass(mut r: FeatureFile) { let k = r.levels.len() - 1; if r.levels[k].at < r.levels[k].data.len() { r.levels[k].at += 1 } }
+
+/// Tells of something and where it is.
+fn FeatureFile.say(mut r: FeatureFile, text: [u8]) {
+    let l = r.levels[r.levels.len() - 1]
+    r.f.warn(joined([text, " on line ${l.line} of ", l.name]))
+}
+
+fn FeatureFile.fault(mut r: FeatureFile, text: [u8]) { r.say(text); r.faults += 1 }
+
+@inline fn FeatureFile.is_sign(r: FeatureFile, c: u8) -> bool { r.kind == .Sign && r.text[0] == c }
+@inline fn FeatureFile.is_key(r: FeatureFile, word: str) -> bool { r.kind == .Key && r.key == word }
+fn FeatureFile.is_name(r: FeatureFile, word: str) -> bool { r.kind == .Name && std.bytes.eq(r.text, word) }
+
+fn FeatureFile.skip_blanks(mut r: FeatureFile) {
+    while true {
+        let c = r.peek(0)
+        if c == '#' { while c >= 0 && c != '\n' && c != '\r' { r.pass(); c = r.peek(0) }; continue }
+        if !is_blank(c) { return }
+        r.pass()
+        if c == '\r' && r.peek(0) == '\n' { r.pass() }
+        if c == '\r' || c == '\n' { let k = r.levels.len() - 1; r.levels[k].line += 1 }
+    }
+}
+
+/// Reads the next word, number or sign.
+fn FeatureFile.token(mut r: FeatureFile) needs { Includes } {
+    if r.again { r.again = false; return }
+    r.tag = .None
+    while true {
+        r.skip_blanks()
+        let c = r.peek(0)
+        if c < 0 {
+            if r.levels.len() > 1 { let _ = r.levels.try_pop(); continue }
+            r.kind = .End
+            r.text = b"EOF".to_vec()
+            return
+        }
+        if is_figure(c) || c == '+' || (c == '-' || c == '\\') && is_figure(r.peek(1)) { r.number(); return }
+        if c == '@' || c == '_' || c == '\\' || is_letter_or_digit(c) { r.word(); return }
+        r.pass()
+        if std.bytes.find_byte(";,-='\"{}[]<>()", 0, 14, c.to_u8()) < 14 { r.kind = .Sign; r.text = [c.to_u8()]; return }
+        if !r.skipping { r.fault(joined(["Unexpected character (0x", in_hex(c, 2, true), ")"])) }
+    }
+}
+
+fn FeatureFile.number(mut r: FeatureFile) {
+    let c = r.peek(0)
+    r.kind = if c == '\\' { .Cid } else { .Number }
+    r.text = if c == '-' { b"-".to_vec() } else { [] }
+    if !is_figure(c) { r.pass() }
+    let from = r.text.len()
+    c = r.peek(0)
+    while r.text.len() < DIGITS && (is_figure(c) || r.any_base && ((c | 32) >= 'a' && (c | 32) <= 'f' || (c | 32) == 'x')) { r.text.push(c.to_u8()); r.pass(); c = r.peek(0) }
+    if is_figure(c) { r.fault("Number too long") } else if r.text.len() == from { r.fault("Missing number") }
+    let i = from
+    let v = 0i64
+    if r.any_base && byte_at(r.text, i) == '0' && byte_at(r.text, i + 1) | 32 == 'x' { i += 2; v = scan_hex(r.text, mut i, DIGITS) ?? 0 }
+    else {
+        let base: i64 = if r.any_base && byte_at(r.text, i) == '0' { 8 } else { 10 }
+        while i < r.text.len() { let d = r.text[i].to_i64() - '0'; if d < 0 || d >= base { break }; v = v * base + d; i += 1 }
+    }
+    r.value = if from > 0 { -v } else { v }
+}
+
+fn FeatureFile.word(mut r: FeatureFile) needs { Includes } {
+    let c = r.peek(0)
+    r.kind = if c == '@' { .Class } else { .Name }
+    r.text = if c == '@' { b"@".to_vec() } else { [] }
+    let plain = c != '@' && c != '\\'
+    if !plain { r.pass() }
+    let from = r.text.len()
+    c = r.peek(0)
+    while in_name(c) && r.text.len() < from + LETTERS { r.text.push(c.to_u8()); r.pass(); c = r.peek(0) }
+    if in_name(c) { r.fault("Name too long") } else if r.text.len() == from { r.fault("Missing name") }
+    if plain {
+        let word = std.text.from_utf8(r.text.clone()) catch { _ => "" }
+        let key = match word { "sub" => "substitute", "pos" => "position", "enum" => "enumerate", "anon" => "anonymous", _ => word }
+        if key.len > 0 && has_word(FEATURE_KEYS, key) { r.kind = .Key; r.key = key.clone() }
+        if r.is_key("include") { r.include(); return }
+    }
+    if r.kind == .Name && r.text.len() > 0 && r.text.len() <= 4 { r.tag = .Some(name_tag(r.text)) }
+}
+
+/// The tag for a short name.
+fn name_tag(b: [u8]) -> u32 { let t = 0u32; for i in 0..4u64 { t = t << 8 | (if i < b.len { b[i] } else { ' ' }).to_u32() }; t }
+
+/// How long the name of a file may be.
+const PATH_ROOM: u64 = 1024
+
+fn FeatureFile.include(mut r: FeatureFile) needs { Includes } {
+    r.token()
+    if !r.is_sign('(') { r.fault("Unparseable include"); return }
+    while is_blank(r.peek(0)) { r.pass() }
+    let name: Vec<u8> = []
+    while r.peek(0) >= 0 && r.peek(0) != ')' && name.len() < PATH_ROOM { name.push(r.peek(0).to_u8()); r.pass() }
+    if r.peek(0) >= 0 && r.peek(0) != ')' {
+        while r.peek(0) >= 0 && r.peek(0) != ')' { r.pass() }
+        r.fault("Include filename too long")
+    }
+    while name.len() > 0 && is_blank(name[name.len() - 1].to_i64()) { name.truncate(name.len() - 1) }
+    if r.peek(0) < 0 { r.fault("End of file in include"); return }
+    r.pass()
+    if name.is_empty() { r.fault("No filename specified in include"); return }
+    if r.levels.len() >= LEVELS { r.fault("Includes nested too deeply"); return }
+    let own = r.levels[r.levels.len() - 1].name[..]
+    let end = own.len
+    while end > 0 && own[end - 1] != '/' { end -= 1 }
+    // the slash of a file in the root is lost
+    let full = if name[0] == '/' || end <= 1 { move name } else { joined([own[..end], name]) }
+    let data = Includes.contents(full.clone()) ?? { r.fault(joined(["Could not open include file (", full, ")"])); return }
+    r.levels.push(Level { data, name: full })
+    r.token()
+}
+
+/// Reads a tag, which for one table has a slash.
+fn FeatureFile.table_tag(mut r: FeatureFile) needs { Includes } {
+    r.token()
+    if r.kind == .Name && r.tag == .Some(tag("OS  ")) && r.peek(0) == '/' {
+        r.pass()
+        if r.peek(0) == '2' { r.pass(); r.tag = .Some(tag("OS/2")) } else { r.tag = .Some(tag("OS/ ")) }
+    }
+}
+
+/// Reads a number of points as tenths of points.
+fn FeatureFile.tenths(mut r: FeatureFile) -> i64 needs { Includes } {
+    r.token()
+    if r.kind != .Number { r.fault("Expected 'integer'"); r.value = -1; return -1 }
+    if r.peek(0) == '.' {
+        r.pass()
+        r.text.push('.')
+        while is_figure(r.peek(0)) { r.text.push(r.peek(0).to_u8()); r.pass() }
+        let end: u64 = 0
+        r.value = nearest((type1.scan_real(r.text, mut end) ?? 0.0) * 10.0)
+    }
+    r.value
+}
+
+fn FeatureFile.want_sign(mut r: FeatureFile, c: u8) needs { Includes } {
+    r.token()
+    if !r.is_sign(c) { r.fault(joined(["Expected '", [c], "'"])) }
+}
+fn FeatureFile.want_number(mut r: FeatureFile) needs { Includes } { r.token(); if r.kind != .Number { r.fault("Expected 'integer'") } }
+fn FeatureFile.want_name(mut r: FeatureFile) needs { Includes } { r.token(); if r.kind != .Name { r.fault("Expected 'name'") } }
+fn FeatureFile.want_key(mut r: FeatureFile, word: str) needs { Includes } { r.token(); if !r.is_key(word) { r.fault("Expected '$word'") } }
+
+/// Goes on to the end of a statement, or to the end of the block that it is in.
+fn FeatureFile.skip_statement(mut r: FeatureFile) needs { Includes } {
+    let nest = 0i64
+    while !r.is_sign(';') || nest > 0 {
+        r.token()
+        if r.is_sign('{') { nest += 1 } else if r.is_sign('}') { nest -= 1; if nest < 0 { return } }
+        if r.kind == .End { return }
+    }
+}
+
+fn FeatureFile.skip_block(mut r: FeatureFile) needs { Includes } {
+    let nest = 0i64
+    r.skipping = true
+    while !r.is_sign('}') || nest > 0 {
+        r.token()
+        if r.is_sign('{') { nest += 1 } else if r.is_sign('}') { nest -= 1 }
+        if r.kind == .End { break }
+    }
+    r.skipping = false
+}
+
+/// The statement should end with the word that was read last.
+fn FeatureFile.ended(mut r: FeatureFile) needs { Includes } {
+    if !r.is_sign(';') { r.fault("Expected ';' at statement end"); r.skip_statement() }
+}
+fn FeatureFile.end_statement(mut r: FeatureFile) needs { Includes } { r.token(); r.ended() }

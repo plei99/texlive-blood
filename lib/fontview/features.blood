@@ -1,0 +1,834 @@
+/// Reads the statements of OpenType feature files. What they ask for is done in `apply.blood`, and only if nothing is wrong with the file.
+namespace fontview
+
+@derive(Copy, Eq) enum What { LookupStart, LookupEnd, FeatureStart, FeatureEnd, Table, Names, Classes, Carets, Fields, Sizes, Break, Script, Language, Flags, Systems, Change, PairClass, Context, Anchors, LookupRef }
+
+/// A text for the name table or for the menu of sizes.
+@derive(Copy) struct Title { id: i64, language: i64, text: Span }
+
+struct Item {
+    what: What
+    /// It is in a lookup already.
+    used: bool = false
+    /// The next item of the same lookup.
+    link: Option<u64> = .None
+    glyph: u32 = NONE
+    tag: u32 = 0
+    /// The kind of a change.
+    kind: u8 = 0
+    /// Glyphs, or the name of a lookup.
+    names: Vec<u8> = []
+    second: Vec<u8> = []
+    numbers: Vec<i64> = []
+    scripts: Vec<Script> = []
+    points: Vec<Point> = []
+    /// The marks that go to anchors.
+    marks: Option<Vec<u8>> = .None
+    titles: Vec<Title> = []
+    /// Fields of tables with their values.
+    fields: Vec<(str, [i64; 10])> = []
+    lists: Vec<Vec<u8>> = []
+    context: Option<Context> = .None
+    /// What to do at the places of a rule.
+    nested: Vec<Vec<Item>> = []
+}
+
+/// One place in a sequence of glyphs.
+struct Stand {
+    cursive: bool = false
+    on_mark: bool = false
+    /// It is one glyph and not a class.
+    single: bool = false
+    /// The number of the run of marked glyphs it is in, 0 for none.
+    run: i64 = 0
+    names: Vec<u8> = []
+    value: Option<[i64; 4]> = .None
+    points: Vec<Option<Point>> = []
+    lookup: Option<Vec<u8>> = .None
+}
+
+const MOST_FAULTS: i64 = 100
+
+fn words_of(b: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < b.len {
+        while i < b.len && b[i] == ' ' { i += 1 }
+        let from = i
+        while i < b.len && b[i] != ' ' { i += 1 }
+        if i > from { out.push(b[from..i].to_vec()) }
+    }
+    out
+}
+
+/// Names in the order of their bytes, so that equal classes are equal texts.
+fn in_order(b: [u8]) -> Vec<u8> { let w = words_of(b); w.sort(); with_blanks(w) }
+
+fn with_blanks(list: [Vec<u8>]) -> Vec<u8> { let out: Vec<u8> = []; for i in 0..list.len { if i > 0 { out.push(' ') }; out.push_bytes(list[i]) }; out }
+
+fn share_glyphs(a: [u8], b: [u8]) -> bool {
+    let list = words_of(b)
+    for w in words_of(a) { for x in list { if std.bytes.eq(w, x) { return true } } }
+    false
+}
+
+/// The glyphs of a class that go with the word that was read; none after a fault.
+fn FeatureFile.glyph_class(mut r: FeatureFile) -> Option<Vec<u8>> needs { Includes } {
+    if r.kind == .Class { return r.known_class() }
+    if !r.is_sign('[') { r.fault("Expected '[' in glyph class definition"); return .None }
+    let out: Option<Vec<u8>> = .None
+    // the last character id or name, where a range may start
+    let last_cid = 0i64
+    let last_name: Vec<u8> = []
+    while true {
+        r.token()
+        if r.is_sign(']') { break }
+        let found: Option<Vec<u8>> = .None
+        if r.kind == .Class { found = r.known_class(); last_cid = -1; last_name = [] }
+        else if r.kind == .Cid { last_cid = r.value; last_name = []; found = r.named_cid(last_cid) }
+        else if r.kind == .Name { last_cid = -1; last_name = r.text.clone(); found = r.checked_name(last_name) }
+        else if r.is_sign('-') {
+            r.token()
+            if last_cid != -1 && r.kind == .Cid {
+                let end = r.value
+                if last_cid >= end { r.fault("Invalid CID range in glyph class") }
+                for c in last_cid + 1..end { if r.named_cid(c) is .Some(n) { add_names(mut out, n) } }
+                found = r.named_cid(end)
+            } else if last_name.len() > 0 && r.kind == .Name {
+                let names = names_between(last_name, r.text)
+                if names.is_empty() { r.fault("Invalid glyph name range in glyph class") }
+                for i in 0..names.len() { found = r.checked_name(names[i]); if i + 1 < names.len() { if found is .Some(n) { add_names(mut out, n) } } }
+            } else {
+                r.fault("Unexpected token in glyph class range")
+                if r.is_sign(']') || r.kind == .End { break }
+            }
+            last_cid = -1
+            last_name = []
+        } else if r.is_key("NULL") { found = .Some(b"NULL".to_vec()) }
+        else { r.fault("Expected glyph name, cid, or class in glyph class definition"); break }
+        if found is .Some(n) { add_names(mut out, n) }
+    }
+    .Some(out ?? [])
+}
+
+fn add_names(mut out: Option<Vec<u8>>, names: [u8]) { if out is .Some(b) { out = .Some(joined([b, " ", names])) } else { out = .Some(names.to_vec()) } }
+
+fn FeatureFile.some_class(mut r: FeatureFile) -> Vec<u8> needs { Includes } { r.glyph_class() ?? [] }
+
+/// The names after the first one of a range up to the last. FontForge drops what stands before a single letter or digit that differs.
+fn names_between(first: [u8], last: [u8]) -> Vec<Vec<u8>> {
+    if first.len != last.len { return [] }
+    let at: u64 = 0
+    while at < first.len && first[at] == last[at] { at += 1 }
+    if at == first.len || first[at] > last[at] { return [] }
+    let n: u64 = 0
+    while n < 3 && at + n < first.len && is_digit(first[at + n]) && is_digit(last[at + n]) { n += 1 }
+    let end = at + std.num.max(n, 1)
+    if !std.bytes.eq(first[end..], last[end..]) { return [] }
+    if n < 2 { return [{ let w = first[at..].to_vec(); w[0] = c.to_u8(); w } for c in first[at].to_u32() + 1..last[at].to_u32() + 1] }
+    let out: Vec<Vec<u8>> = []
+    for v in whole_in(first, at) + 1..whole_in(last, at) + 1 {
+        let digits = if n == 2 { if v < 10 { "0$v" } else { "$v" } } else if v < 10 { "00$v" } else if v < 100 { "0$v" } else { "$v" }
+        out.push(joined([last[..at], digits, last[end..]]))
+    }
+    out
+}
+
+fn FeatureFile.known_class(mut r: FeatureFile) -> Option<Vec<u8>> {
+    if r.classes.lookup(r.text) is .Some(b) { return .Some(b.clone()) }
+    r.fault(joined(["Use of undefined glyph class, ", r.text, ","]))
+    .None
+}
+
+fn FeatureFile.add_class(mut r: FeatureFile) needs { Includes } {
+    let name = r.text.clone()
+    r.token()
+    if !r.is_sign('=') { r.fault("Expected '=' in glyph class definition"); r.skip_statement(); return }
+    r.token()
+    let b = r.glyph_class() ?? { r.skip_statement(); return }
+    r.classes.insert(name, b)
+    r.end_statement()
+}
+
+fn FeatureFile.lookup_flags(mut r: FeatureFile) needs { Includes } {
+    let v = 0i64
+    r.token()
+    if r.kind == .Number { v = r.value; r.end_statement() }
+    else {
+        while r.kind == .Key {
+            let bit: i64 = match r.key { "RightToLeft" => 1, "IgnoreBaseGlyphs" => 2, "IgnoreLigatures" => 4, "IgnoreMarks" => 8, _ => 0 }
+            if bit == 0 { break }
+            v |= bit
+            r.token()
+            if r.is_sign(';') { break }
+            if r.kind == .Sign && !r.is_sign(',') { r.fault("Expected ';' in lookupflags"); r.skip_statement(); break }
+            r.token()
+        }
+        if !r.is_sign(';') { r.fault("Unexpected token in lookupflags"); r.skip_statement() }
+        else if v == 0 { r.fault("No flags specified in lookupflags") }
+    }
+    r.items.push(Item { what: .Flags, numbers: [v & 0xFFFF] })
+}
+
+fn FeatureFile.language_system(mut r: FeatureFile, inside: bool) needs { Includes } {
+    let tags = [0u32; 2]
+    for i in 0..2u64 {
+        r.token()
+        tags[i] = r.tag ?? { r.fault("Expected tag in languagesystem"); r.skip_statement(); return }
+    }
+    let list = std.mem.take(mut r.usual)
+    let known = false
+    for s in mut list { if s.tag == tags[0] { known = true; s.add(tags[1]) } }
+    r.usual = if known { list } else { in_front(Script { tag: tags[0], languages: [tags[1]] }, list) }
+    r.end_statement()
+    if inside { let scripts = r.usual.clone(); r.items.push(Item { what: .Systems, scripts }) }
+}
+
+fn Script.add(mut s: Script, language: u32) { for t in s.languages { if t == language { return } }; s.languages.push(language) }
+
+/// A list with something new before it.
+fn in_front<T: Clone>(move first: T, list: [T]) -> Vec<T> { let out: Vec<T> = [first]; for x in list { out.push(x.clone()) }; out }
+
+/// Reads a table of corrections for sizes, which are not kept.
+fn FeatureFile.corrections(mut r: FeatureFile) needs { Includes } {
+    r.want_key("device")
+    if !r.is_key("device") { return }
+    let first = true
+    while true {
+        r.token()
+        if first && r.is_key("NULL") { r.want_sign('>'); return }
+        if r.is_sign('>') || r.kind == .End { return }
+        if r.kind == .Number { r.want_number() } else { r.fault("Expected integer in device table") }
+        first = false
+    }
+}
+
+/// Reads the place of the cursor in a ligature.
+fn FeatureFile.caret(mut r: FeatureFile) needs { Includes } {
+    r.want_key("caret")
+    if !r.is_key("caret") { return }
+    r.token()
+    let v = 0i64
+    if r.kind == .Number { v = r.value } else { r.fault("Expected integer in caret") }
+    r.token()
+    if !r.is_sign('>') { r.fault("Expected '>' in caret") }
+    r.value = v
+}
+
+fn FeatureFile.anchor(mut r: FeatureFile) -> Option<Point> needs { Includes } {
+    if !r.is_key("anchor") { r.fault("Expected 'anchor' keyword in anchor"); return .None }
+    r.token()
+    if r.is_key("NULL") { return .None }
+    if r.kind != .Number { r.fault("Expected integer in anchor"); return .None }
+    let x = r.value.to_f64()
+    r.want_number()
+    let p = Point { class: 0, kind: AT_MARK, x, y: r.value.to_f64() }
+    r.token()
+    if r.kind == .Number { p.index = .Some(r.value & 0xFFFF); r.want_sign('>') }
+    else if r.is_sign('<') { r.corrections(); r.want_sign('<'); r.corrections(); r.want_sign('>') }
+    else if !r.is_sign('>') { r.fault("Expected '>' in anchor") }
+    .Some(p)
+}
+
+fn FeatureFile.has_lookup(mut r: FeatureFile, name: [u8]) -> bool {
+    for x in r.items { if x.what == .LookupStart && std.bytes.eq(x.names, name) { return true } }
+    if r.f.find_lookup(name) is .None { return false }
+    if !r.told_lookup { r.f.warn(joined(["Reference to a lookup which is not in the feature file but which is in the font, ", name[..std.num.min(name.len, 50)]])) }
+    r.told_lookup = true
+    true
+}
+
+/// Reads what may be between angle brackets after a glyph: a lookup, an anchor or values.
+fn FeatureFile.bracket(mut r: FeatureFile, mut s: Stand) needs { Includes } {
+    r.token()
+    if r.is_key("lookup") {
+        r.want_name()
+        if s.run == 0 { r.fault("Lookups may only be specified after marked glyphs") }
+        let name = r.text.clone()
+        if r.has_lookup(name) { s.lookup = .Some(name) } else { r.fault("Lookups must be defined before being used") }
+        r.want_sign('>')
+    } else if r.is_key("anchor") { s.points.push(r.anchor()) }
+    else if r.is_key("NULL") { r.want_sign('>') }
+    else if r.kind == .Number {
+        let v = [signed16(r.value), 0, 0, 0]
+        r.token()
+        if r.is_sign('>') { v = r.advance(v[0]) }
+        else if r.kind != .Number { r.fault("Expected integer in value record") }
+        else {
+            v[1] = signed16(r.value)
+            r.want_number()
+            v[2] = signed16(r.value)
+            r.want_number()
+            v[3] = signed16(r.value)
+            r.token()
+            if r.is_sign('<') {
+                for i in 0..4 { if i > 0 { r.want_sign('<') }; r.corrections() }
+                r.want_sign('>')
+            } else if !r.is_sign('>') { r.fault("Expected '>' in value record") }
+        }
+        s.value = .Some(v)
+    }
+}
+
+fn FeatureFile.advance(r: FeatureFile, v: i64) -> [i64; 4] { if r.down { [0, 0, 0, signed16(v)] } else { [0, 0, signed16(v), 0] } }
+
+/// Reads glyphs and classes with marks, values, anchors and lookups at them. The word after them is read once more.
+fn FeatureFile.sequence(mut r: FeatureFile, positions: bool, marks: bool, lookups: bool) -> Vec<Stand> needs { Includes } {
+    let out: Vec<Stand> = []
+    let cursive = false
+    let on_mark = false
+    let run = 0i64
+    let last_sign = 0u8
+    let first = true
+    while true {
+        r.token()
+        let n = out.len()
+        if first && positions && r.is_key("cursive") { cursive = true }
+        else if first && positions && r.is_key("mark") { on_mark = true }
+        else if r.kind == .Name || r.kind == .Cid {
+            let name = r.text.clone()
+            let found = if r.kind == .Name { r.checked_name(name) } else { r.named_cid(r.value) }
+            if found is .Some(names) { out.push(Stand { cursive, on_mark, single: true, names }) }
+        }
+        else if r.kind == .Class || r.is_sign('[') { let names = r.some_class(); out.push(Stand { cursive, on_mark, names }) }
+        else if marks && n > 0 && (r.is_sign('\'') || r.is_sign('"')) {
+            if last_sign != r.text[0] || n > 1 && out[n - 2].run == 0 { run += 1; last_sign = r.text[0] }
+            out[n - 1].run = run
+        }
+        else if positions && n > 0 && r.kind == .Number && out[n - 1].value is .None { out[n - 1].value = .Some(r.advance(r.value)) }
+        else if positions && n > 0 && r.is_sign('<') { r.bracket(mut out[n - 1]) }
+        else if !positions && lookups && r.is_sign('<') {
+            r.want_key("lookup")
+            r.want_name()
+            out.push(Stand { lookup: .Some(r.text.clone()) })
+            r.want_sign('>')
+        }
+        else { break }
+        first = false
+    }
+    r.again = true
+    out
+}
+
+fn has_marks(list: [Stand]) -> bool { for s in list { if s.run != 0 { return true } }; false }
+
+/// The glyphs with these names.
+fn FeatureFile.glyphs_of(mut r: FeatureFile, names: [u8]) -> Vec<u32> { [g for w in words_of(names) if r.glyph_named(w) is .Some(g)] }
+
+fn FeatureFile.name_text(r: FeatureFile, g: u32) -> Vec<u8> { r.f.name_of(g).to_vec() }
+
+fn FeatureFile.position_items(mut r: FeatureFile, s: Stand) -> Vec<Item> {
+    let v = s.value ?? [0i64; 4]
+    [Item { what: .Change, glyph: g, kind: POSITION, numbers: v.to_vec() } for g in r.glyphs_of(s.names)]
+}
+
+fn FeatureFile.pair_items(mut r: FeatureFile, a: Stand, b: Stand, each: bool) -> Vec<Item> {
+    let numbers: Vec<i64> = []
+    for v in (if a.value is .Some(v) { [v, b.value ?? [0i64; 4]] } else { [b.value ?? [0i64; 4], [0i64; 4]] }) { for n in v { numbers.push(n) } }
+    if !each && !(a.single && b.single) { return [Item { what: .PairClass, kind: PAIR, names: a.names.clone(), second: b.names.clone(), numbers }] }
+    let out: Vec<Item> = []
+    for v in words_of(a.names) {
+        let glyph = r.glyph_named(v) ?? continue
+        for w in words_of(b.names) { if r.checked_name(w) is .Some(names) { out.push(Item { what: .Change, glyph, kind: PAIR, names, numbers: numbers.clone() }) } }
+    }
+    out
+}
+
+fn FeatureFile.single_items(mut r: FeatureFile, from: Stand, to: Stand) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if to.single {
+        let made = r.glyph_named(to.names) ?? return out
+        for w in words_of(from.names) { if r.glyph_named(w) is .Some(glyph) { let names = r.name_text(made); out.push(Item { what: .Change, glyph, kind: SUBSTITUTION, names }) } }
+    } else if !from.single {
+        let a = words_of(from.names)
+        let b = words_of(to.names)
+        for i in 0..std.num.min(a.len(), b.len()) {
+            let g = r.glyph_named(a[i])
+            let made = r.glyph_named(b[i]) ?? continue
+            if g is .Some(glyph) { let names = r.name_text(made); out.push(Item { what: .Change, glyph, kind: SUBSTITUTION, names }) }
+        }
+        if a.len() != b.len() { r.fault("When a single substitution is specified by glyph classes, those classes must be of the same length") }
+    } else { r.fault("When a single substitution's replacement is specified by a glyph class, the thing being replaced must also be a class") }
+    out
+}
+
+/// A ligature for every way to take one glyph from each place up to the end of the sequence.
+fn FeatureFile.ligature_items(mut r: FeatureFile, list: [Stand], to: Stand) -> Vec<Item> {
+    let glyph = r.glyph_named(to.names) ?? return []
+    let ways: Vec<Vec<u8>> = []
+    r.add_ways(list, [], mut ways)
+    [Item { what: .Change, glyph, kind: LIGATURE, names: names.clone() } for names in ways]
+}
+
+/// Adds the ways to go on after some names. A glyph can get another name between two of them, so names are asked for one by one.
+fn FeatureFile.add_ways(mut r: FeatureFile, list: [Stand], before: [u8], mut out: Vec<Vec<u8>>) {
+    for w in words_of(list[0].names) {
+        let name = r.checked_name(w) ?? continue
+        let so_far = joined([before, name])
+        if list.len == 1 { out.push(move so_far) } else { so_far.push(' '); r.add_ways(list[1..], so_far, mut out) }
+    }
+}
+
+/// Makes a rule from a sequence with marks, and tells where its marked glyphs start.
+fn FeatureFile.context_item(mut r: FeatureFile, list: [Stand], positions: bool, ignored: bool) -> (Item, u64) {
+    let before: u64 = 0
+    while before < list.len && list[before].run == 0 { before += 1 }
+    let end = before
+    let runs = 0i64
+    let single = true
+    for i in 0..list.len {
+        if !list[i].single { single = false }
+        if list[i].run != 0 { end = i + 1; runs = std.num.max(runs, list[i].run) }
+    }
+    let rule = Rule {}
+    for (k, from, to) in [(0u64, before, end), (1, 0u64, before), (2, end, list.len)] {
+        if single { rule.names[k] = [r.f.keep(with_blanks([s.names.clone() for s in list[from..to]]))] }
+        else { rule.names[k] = [r.f.keep(s.names) for s in list[from..to]] }
+    }
+    rule.lookups = [(i, .None) for i in 0..if ignored { 0i64 } else { runs }]
+    let nested: Vec<Vec<Item>> = [[] for _ in rule.lookups]
+    let c = Context { kind: if positions { CHAIN_POS } else { CHAIN_SUB }, format: if single { .Glyphs } else { .Coverage }, subtable: NONE, rules: [move rule] }
+    (Item { what: .Context, context: .Some(move c), nested }, before)
+}
+
+/// FontForge has the last one first.
+fn turned(move list: Vec<Item>) -> Vec<Item> { list.reverse(); list }
+
+fn reference(name: [u8]) -> Vec<Item> { [Item { what: .LookupRef, names: name.to_vec() }] }
+
+fn FeatureFile.add_items(mut r: FeatureFile, move list: Vec<Item>) { for x in move list { r.items.push(move x) } }
+
+fn FeatureFile.ignore(mut r: FeatureFile) needs { Includes } {
+    r.token()
+    let positions = r.is_key("position")
+    if !positions && !r.is_key("substitute") { r.fault("The ignore keyword must be followed by either position or substitute"); positions = true }
+    while true {
+        let list = r.sequence(false, true, false)
+        let (item, _) = r.context_item(list, positions, true)
+        r.items.push(move item)
+        r.token()
+        if !r.is_sign(',') { break }
+    }
+    r.ended()
+}
+
+fn FeatureFile.substitution(mut r: FeatureFile) needs { Includes } {
+    let list = r.sequence(false, true, false)
+    r.token()
+    if list.is_empty() { r.fault("Empty subsitute") }
+    else if has_marks(list) { r.marked_substitution(list) }
+    else if list.len() == 1 && list[0].single && r.is_key("from") {
+        r.token()
+        let names = r.some_class()
+        if r.glyph_named(list[0].names) is .Some(glyph) { r.items.push(Item { what: .Change, glyph, kind: ALTERNATE, names }) }
+    } else if r.is_key("by") {
+        let to = r.sequence(false, false, false)
+        if to.is_empty() { r.fault("No substitution specified") }
+        else if list.len() == 1 && to.len() == 1 { let made = r.single_items(list[0], to[0]); r.add_items(made) }
+        else if list.len() == 1 && list[0].single && to[0].single {
+            let names = with_blanks([s.names.clone() for s in to])
+            if r.glyph_named(list[0].names) is .Some(glyph) { r.items.push(Item { what: .Change, glyph, kind: MULTIPLE, names }) }
+        }
+        else if list.len() > 1 && to.len() == 1 && to[0].single { let made = r.ligature_items(list, to[0]); r.add_items(made) }
+        else { r.fault("Unparseable glyph sequence in substitution") }
+    } else { r.fault("Expected 'by' or 'from' keywords in substitution") }
+    r.end_statement()
+}
+
+fn FeatureFile.marked_substitution(mut r: FeatureFile, list: [Stand]) needs { Includes } {
+    let (item, at) = r.context_item(list, false, false)
+    if !r.is_key("by") { r.fault("Expected 'by' keyword in substitution") }
+    let to = r.sequence(false, false, true)
+    for i in 0..to.len() {
+        if at >= list.len { break }
+        let run = list[at].run
+        let made = if to[i].lookup is .Some(name) { reference(name) }
+            else if at + 1 == list.len || list[at + 1].run != run { let made = r.single_items(list[at], to[i]); turned(made) }
+            else { let made = r.ligature_items(list[at..], to[0]); turned(made) }
+        if i < item.nested.len() { item.nested[i] = made }
+        while at < list.len && list[at].run == run { at += 1 }
+        // FontForge goes past marked glyphs here, not past those without marks
+        while at < list.len && list[at].run != 0 { at += 1 }
+    }
+    r.items.push(move item)
+}
+
+fn FeatureFile.marks(mut r: FeatureFile) needs { Includes } {
+    r.token()
+    let glyph: Option<u32> = .None
+    let names: Option<Vec<u8>> = .None
+    if r.kind == .Name { let name = r.text.clone(); glyph = r.glyph_named(name) }
+    else if r.kind == .Class { names = r.known_class() }
+    else if r.is_sign('[') { names = r.glyph_class() }
+    else { r.fault("Expected glyph name or class in mark statement"); r.skip_statement(); return }
+    if glyph is .None && names is .None { r.skip_statement(); return }
+    r.want_sign('<')
+    r.want_key("anchor")
+    let p = r.anchor()
+    r.end_statement()
+    let p = p ?? return
+    let glyphs: Vec<u32> = if glyph is .Some(g) { [g] } else { let b = names ?? []; if !b.is_empty() { r.glyphs_of(b) } else if r.glyph_named(b) is .Some(g) { [g] } else { [] } }
+    for g in glyphs { r.items.push(Item { what: .Anchors, glyph: g, points: [p] }) }
+}
+
+fn FeatureFile.position(mut r: FeatureFile, each: bool) needs { Includes } {
+    let list = r.sequence(true, true, false)
+    r.token()
+    let n = list.len()
+    if n == 0 { r.fault("Empty position") }
+    else if has_marks(list) { r.marked_position(list) }
+    else if list[0].cursive {
+        if n != 1 || list[0].points.len() != 2 { r.fault("Invalid cursive position") }
+        else {
+            let points: Vec<Point> = []
+            for i in 0..2u64 { if list[0].points[i] is .Some(p) { let p = p; p.kind = if i == 0 { AT_ENTRY } else { AT_EXIT }; points.push(p) } }
+            for glyph in r.glyphs_of(list[0].names) { r.items.push(Item { what: .Anchors, glyph, points: points.clone() }) }
+        }
+    }
+    else if n == 1 && list[0].value is .Some(_) { let made = r.position_items(list[0]); r.add_items(made) }
+    else if n == 2 && (list[0].value is .Some(_) || list[1].value is .Some(_)) { let made = r.pair_items(list[0], list[1], each); r.add_items(made) }
+    else if n == 1 && list[0].points.len() > 0 && r.is_key("mark") {
+        r.token()
+        let marks = if r.kind == .Name { r.text.clone() } else { let b = r.some_class(); in_order(b) }
+        r.token()
+        let count = list[0].points.len()
+        if list[0].on_mark && count > 1 { r.fault("Mark to base anchor statements may only have one anchor") }
+        let points: Vec<Point> = []
+        for i in 0..count {
+            let p = list[0].points[i] ?? continue
+            p.kind = if count > 1 { AT_LIGATURE } else if list[0].on_mark { AT_BASEMARK } else { AT_BASE }
+            if count > 1 { p.component = i.to_i64() }
+            points.push(p)
+        }
+        for glyph in r.glyphs_of(list[0].names) { r.items.push(Item { what: .Anchors, glyph, points: points.clone(), marks: .Some(marks.clone()) }) }
+    }
+    else { r.fault("Unparseable glyph sequence in position") }
+    r.ended()
+}
+
+fn FeatureFile.marked_position(mut r: FeatureFile, list: [Stand]) {
+    let (item, at) = r.context_item(list, true, false)
+    let i: u64 = 0
+    while at < list.len {
+        let run = list[at].run
+        let end = at
+        while end < list.len && list[end].run == run { end += 1 }
+        let made: Vec<Item> = if list[at].lookup is .Some(name) { reference(name) }
+            else if end == at + 1 && list[at].value is .Some(_) { let made = r.position_items(list[at]); turned(made) }
+            else if end == at + 2 && (list[at].value is .Some(_) || list[at + 1].value is .Some(_)) { let made = r.pair_items(list[at], list[at + 1], false); turned(made) }
+            else { r.fault("Unparseable contextual sequence"); [] }
+        if i < item.nested.len() { item.nested[i] = made }
+        i += 1
+        at = end
+        while at < list.len && list[at].run == 0 { at += 1 }
+    }
+    r.items.push(move item)
+}
+
+/// The kind of lookup that an item needs, 0 when it does not tell.
+fn Item.lookup_kind(x: Item) -> i64 {
+    match x.what {
+        .Change | .PairClass => match x.kind { POSITION => 0x101, PAIR => 0x102, SUBSTITUTION => 1, MULTIPLE => 2, ALTERNATE => 3, _ => 4 }
+        .Anchors => if x.points.is_empty() { 0 } else { match x.points[0].kind { AT_ENTRY | AT_EXIT => 0x103, AT_BASE => 0x104, AT_LIGATURE => 0x105, AT_BASEMARK => 0x106, _ => 0 } }
+        .Context => if x.context is .Some(c) { if c.kind == CHAIN_POS { 0x108 } else { 6 } } else { 0 }
+        _ => 0
+    }
+}
+
+fn Item.is_mark(x: Item) -> bool { x.what == .Anchors && x.points.len() > 0 && x.points[0].kind == AT_MARK }
+
+@derive(Copy, Eq) enum Went { Done, Unknown, Closed }
+
+/// Reads a statement that lookups and features may have.
+fn FeatureFile.rule(mut r: FeatureFile) -> Went needs { Includes } {
+    if r.kind == .Class { r.add_class(); return .Done }
+    if r.is_sign('}') { return .Closed }
+    if r.kind != .Key { return .Unknown }
+    match r.key {
+        "lookupflag" => r.lookup_flags()
+        "mark" => r.marks()
+        "ignore" => r.ignore()
+        "enumerate" => { r.want_key("position"); r.position(true) }
+        "position" => r.position(false)
+        "substitute" => r.substitution()
+        "subtable" => { r.items.push(Item { what: .Break }); r.want_sign(';') }
+        _ => return .Unknown
+    }
+    .Done
+}
+
+fn FeatureFile.lookup(mut r: FeatureFile, inside: bool) needs { Includes } {
+    r.token()
+    if r.kind != .Name { r.fault("Expected name in lookup"); r.skip_statement(); return }
+    let name = r.text.clone()
+    r.token()
+    if inside && r.is_sign(';') { r.items.push(Item { what: .LookupRef, names: name }); return }
+    if r.is_key("useExtension") { r.token() }
+    if !r.is_sign('{') { r.fault("Expected '{' in feature definition"); r.skip_statement(); return }
+    r.items.push(Item { what: .LookupStart, names: name.clone() })
+    let first: Option<u64> = .None
+    while true {
+        r.token()
+        if r.faults > MOST_FAULTS { break }
+        if r.kind == .End { r.fault("Unexpected end of file in lookup definition"); return }
+        let went = r.rule()
+        if went == .Unknown {
+            r.say(joined(["Unexpected token, ", r.text, ", in lookup definition"]))
+            if r.is_name("subs") { r.f.warn(" Perhaps you meant to use the keyword 'sub' rather than 'subs'?") }
+            r.faults += 1
+            return
+        }
+        if went == .Closed { break }
+        r.compare_marks(mut first)
+    }
+    r.token()
+    if !(r.kind == .Name && std.bytes.eq(r.text, name)) { r.fault(joined(["Expected ", name, " in lookup definition"])) }
+    r.end_statement()
+    let kind = 0i64
+    let marks = false
+    for i in 0..r.items.len() {
+        let x = r.items[r.items.len() - 1 - i]
+        if x.what == .LookupStart { break }
+        if x.is_mark() { marks = true }
+        let own = x.lookup_kind()
+        if kind == 0 { kind = own } else if own != 0 && own != kind { r.fault("All entries in a lookup must have the same type"); break }
+    }
+    if kind == 0 { r.fault("This lookup has no effect, I can't figure out its type") }
+    else if marks && (kind < 0x104 || kind > 0x106) { r.fault("Mark glyphs may not be specified with this type of lookup") }
+    r.items.push(Item { what: .LookupEnd })
+}
+
+/// Classes of marks of one subtable must be the same or have no glyphs in common. `first` is where the bases after the last marks start.
+fn FeatureFile.compare_marks(mut r: FeatureFile, mut first: Option<u64>) {
+    let n = r.items.len()
+    if n == 0 { return }
+    let x = r.items[n - 1]
+    if x.what == .Break || x.is_mark() { first = .None; return }
+    if x.what != .Anchors { return }
+    let own = if x.marks is .Some(b) { b.clone() } else { return }
+    let from = first ?? { first = .Some(n - 1); return }
+    let bad: u64 = 0
+    for k in 0..n - 1 {
+        let i = n - 2 - k
+        let x = r.items[i]
+        if x.what == .LookupStart || x.what == .Break { break }
+        let other = if x.marks is .Some(b) { b } else { continue }
+        if std.bytes.eq(own, other) { continue }
+        if share_glyphs(own, other) { bad += 1 }
+        if i == from { break }
+    }
+    let l = r.levels[r.levels.len() - 1]
+    let text = joined(["Mark classes must either be exactly the same or contain no common glyphs\n But the class on line ${l.line} of ", l.name, " contains a match."])
+    for _ in 0..bad { r.f.warn(text); r.faults += 1 }
+}
+
+/// Reads a text in quotes with its language. Only texts for Windows are kept.
+fn FeatureFile.title(mut r: FeatureFile, id: i64) -> Option<Title> needs { Includes } {
+    let specific = 1i64
+    let language = 0x409i64
+    r.token()
+    if r.kind == .Number {
+        if r.value != 3 && r.value != 1 { r.fault("Invalid platform for string") } else if r.value == 1 { specific = 0; language = 0 }
+        r.token()
+        if r.kind == .Number {
+            specific = r.value
+            r.any_base = true
+            r.want_number()
+            language = r.value
+            r.any_base = false
+            r.token()
+        }
+    }
+    if !r.is_sign('"') { r.fault("Expected string"); r.skip_statement(); return .None }
+    let text: Vec<u8> = []
+    while r.peek(0) >= 0 && r.peek(0) != '"' {
+        let c = r.peek(0)
+        r.pass()
+        if c == '\n' || c == '\r' { continue }
+        if c == '\\' {
+            c = 0
+            for _ in 0..4 { let k: u64 = 0; let d = [std.num.max(r.peek(0), 0).to_u8()]; c = c * 16 + (scan_hex(d, mut k, 1) ?? break); r.pass() }
+            if c == 0 { text.push(0); continue }
+        }
+        push_utf8(mut text, c)
+    }
+    r.pass()
+    r.end_statement()
+    if specific == 1 { .Some(Title { id: id & 0xFFFF, language, text: r.f.keep(text) }) } else { .None }
+}
+
+/// The item with what the feature `size` says, a new one if there is none yet.
+fn FeatureFile.sizes(mut r: FeatureFile, mut at: Option<u64>) -> u64 {
+    if at is .Some(i) { return i }
+    r.items.push(Item { what: .Sizes })
+    at = .Some(r.items.len() - 1)
+    r.items.len() - 1
+}
+
+fn FeatureFile.feature(mut r: FeatureFile) needs { Includes } {
+    r.token()
+    let name = r.tag ?? { r.fault("Expected tag in feature"); r.skip_statement(); return }
+    r.down = name == tag("vkrn")
+    let scripts: Vec<Script> = if r.usual.is_empty() { [Script { tag: DEFAULT_SCRIPT, languages: [DEFAULT_LANGUAGE] }] } else { r.usual.clone() }
+    r.items.push(Item { what: .FeatureStart, tag: name, scripts })
+    r.token()
+    if !r.is_sign('{') { r.fault("Expected '{' in feature definition"); r.skip_statement(); return }
+    let sizes: Option<u64> = .None
+    while true {
+        r.token()
+        if r.faults > MOST_FAULTS { break }
+        if r.kind == .End { r.fault("Unexpected end of file in feature definition"); return }
+        let went = r.rule()
+        if went == .Closed { break }
+        if went == .Done { continue }
+        let word: str = if r.kind == .Key { r.key.clone() } else { "" }
+        if word == "lookup" { r.lookup(true) }
+        else if word == "languagesystem" { r.language_system(true) }
+        else if word == "feature" {
+            if name != tag("aalt") { r.fault("Features inside of other features are only permitted for 'aalt' features") }
+            r.token()
+            if r.tag is .None { r.fault("Expected tag") }
+            r.end_statement()
+        }
+        else if word == "script" || word == "language" { r.token(); r.system(word == "language") }
+        else if word == "parameters" && name == tag("size") {
+            let numbers = [0i64; 4]
+            for i in 0..4u64 { numbers[i] = r.tenths() & 0xFFFF; if r.is_sign(';') { break } }
+            r.end_statement()
+            let at = r.sizes(mut sizes)
+            r.items[at].numbers = numbers.to_vec()
+        }
+        else if r.is_name("sizemenuname") && name == tag("size") {
+            if r.title(-1) is .Some(t) { let at = r.sizes(mut sizes); r.items[at].titles.push(t) }
+        }
+        else { r.fault(joined(["Unexpected token, ", r.text, ", in feature definition"])); return }
+    }
+    r.token()
+    if r.tag != .Some(name) { r.fault(joined(["Expected '", tag_text(name), "' in lookup definition"])) }
+    r.end_statement()
+    r.items.push(Item { what: .FeatureEnd, tag: name })
+    r.down = false
+}
+
+/// Reads for which script or language the rules after it are.
+fn FeatureFile.system(mut r: FeatureFile, language: bool) needs { Includes } {
+    let name = r.tag ?? { r.fault("Expected tag"); return }
+    r.items.push(Item { what: if language { .Language } else { .Script }, tag: name })
+    if !language { r.end_statement(); return }
+    let at = r.items.len() - 1
+    while true {
+        r.token()
+        if r.is_key("exclude_dflt") { r.items[at].numbers = [1] }
+        else if r.is_sign(';') { return }
+        else if !r.is_key("include_dflt") && !r.is_key("required") { r.fault("Expected ';'"); return }
+    }
+}
+
+const HHEA_FIELDS: str = " CaretOffset Ascender Descender LineGap "
+const VHEA_FIELDS: str = " VertTypoAscender VertTypoDescender VertTypoLineGap "
+/// Fields that FontForge reads but does not keep.
+const LOST_FIELDS: str = " CaretOffset VertTypoAscender VertTypoDescender UnicodeRange CodePageRange XHeight CapHeight "
+const OS2_FIELDS: str = " FSType Panose UnicodeRange CodePageRange TypoAscender TypoDescender TypoLineGap winAscent winDescent XHeight CapHeight WeightClass WidthClass Vendor "
+
+fn FeatureFile.table_fields(mut r: FeatureFile, known: str) needs { Includes } {
+    let fields: Vec<(str, [i64; 10])> = []
+    while true {
+        r.token()
+        if r.kind != .Name { break }
+        let name = std.text.from_utf8(r.text.clone()) catch { _ => "" }
+        let good = name.len > 0 && has_word(known, name)
+        if !good { r.fault(joined(["Unknown field ", r.text])) }
+        r.token()
+        let values = [0i64; 10]
+        if good && r.is_name("Vendor") { r.fault("Expected string"); good = false; r.token() }
+        else if r.kind != .Number { r.fault("Expected integer"); good = false; r.token() }
+        else {
+            values[0] = r.value
+            r.token()
+            if name == "Panose" || name == "UnicodeRange" || name == "CodePageRange" {
+                let i: u64 = 1
+                while r.kind == .Number { if i < 10 { values[i] = r.value }; i += 1; r.token() }
+            }
+        }
+        if !r.is_sign(';') { r.fault("Expected semicolon"); r.skip_block(); break }
+        if good && !has_word(LOST_FIELDS, name) { fields.push((name, values)) }
+    }
+    if !r.is_sign('}') { r.fault("Expected '}'"); r.skip_block() }
+    if fields.len() > 0 { r.items.push(Item { what: .Fields, fields }) }
+}
+
+fn FeatureFile.name_table(mut r: FeatureFile) needs { Includes } {
+    let titles: Vec<Title> = []
+    while true {
+        r.token()
+        if !r.is_key("nameid") { break }
+        r.want_number()
+        if r.title(r.value) is .Some(t) { titles.push(t) }
+    }
+    if titles.len() > 0 { r.items.push(Item { what: .Names, titles }) }
+    if !r.is_sign('}') { r.fault("Expected closing curly brace") }
+}
+
+fn FeatureFile.definitions(mut r: FeatureFile) needs { Includes } {
+    // each statement has the carets of those before it too
+    let carets: Vec<i64> = []
+    while true {
+        r.token()
+        if r.kind != .Name { break }
+        if r.is_name("Attach") {
+            r.token()
+            if r.kind != .Class && r.kind != .Name { r.fault("Expected name or class"); r.skip_statement() }
+            else { while true { r.token(); if r.kind != .Number { break } } }
+        } else if r.is_name("LigatureCaret") {
+            r.token()
+            let name = r.text.clone()
+            let names = if r.kind == .Name { r.checked_name(name) ?? [] } else if r.kind == .Cid { r.named_cid(r.value) ?? [] } else if r.kind == .Class || r.is_sign('[') { r.some_class() }
+                else { r.fault("Expected name or class"); r.skip_statement(); continue }
+            while true {
+                r.token()
+                if r.is_sign('<') { r.caret() } else if r.kind != .Number { break }
+                carets.push(signed16(r.value))
+            }
+            if !r.is_sign(';') { r.fault("Expected semicolon"); r.skip_statement() }
+            r.items.push(Item { what: .Carets, names, numbers: carets.clone() })
+        } else if r.is_name("GlyphClassDef") {
+            let lists: Vec<Vec<u8>> = []
+            for _ in 0..4 { r.token(); lists.push(r.some_class()) }
+            r.items.push(Item { what: .Classes, lists })
+            r.token()
+        } else { r.fault("Expected Attach or LigatureCaret or GlyphClassDef"); break }
+    }
+    if !r.is_sign('}') { r.fault("Unexpected token in GDEF"); r.skip_block() }
+}
+
+fn FeatureFile.table(mut r: FeatureFile) needs { Includes } {
+    r.table_tag()
+    let name = r.tag ?? { r.fault("Expected tag in table"); r.skip_statement(); return }
+    r.items.push(Item { what: .Table, tag: name })
+    r.want_sign('{')
+    if name == tag("GDEF") { r.definitions() }
+    else if name == tag("name") { r.name_table() }
+    else if name == tag("hhea") { r.table_fields(HHEA_FIELDS) }
+    else if name == tag("vhea") { r.table_fields(VHEA_FIELDS) }
+    else if name == tag("OS/2") { r.table_fields(OS2_FIELDS) }
+    else { r.skip_block() }
+    r.table_tag()
+    if r.tag != .Some(name) { r.fault("Expected matching tag in table"); r.skip_statement(); return }
+    r.end_statement()
+}
+
+fn FeatureFile.read(mut r: FeatureFile) needs { Includes } {
+    while true {
+        r.token()
+        if r.faults > MOST_FAULTS || r.kind == .End { return }
+        if r.kind == .Class { r.add_class(); continue }
+        match if r.kind == .Key { r.key } else { "" } {
+            "lookup" => r.lookup(false)
+            "languagesystem" => r.language_system(false)
+            "feature" => r.feature()
+            "table" => r.table()
+            "anonymous" => { r.say("FontForge does not support anonymous tables"); r.skip_block() }
+            _ => { r.fault(joined(["Unexpected token, ", r.text, ","])); return }
+        }
+    }
+}
