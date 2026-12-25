@@ -1,0 +1,196 @@
+/// Reading characters in HiTeX: lines and strings are bytes, which are taken as UTF-8 a character at a
+/// time, with an error for what is none. Printing sends the bytes as they are.
+namespace engine
+
+/// The character at `s[i]` and where the next one starts. `end` is the last place of a line, or the end of
+/// a string; what has no room before it is taken as a single byte.
+@inline fn Tex.hint_char(mut t: Tex, i: u64, end: u64) -> (u64, u64) needs { Io } {
+    let a = t.buffer[i].to_u64()
+    if a < 0x80 || i + 1 >= end { return (a, i + 1) }
+    t.hint_sequence(a, i + 1, end, false)
+}
+
+/// Decodes the rest of a character that begins with byte `a`, from the buffer or from the string pool.
+@overflow(wrap) fn Tex.hint_sequence(mut t: Tex, a: u64, from: u64, end: u64, pool: bool) -> (u64, u64) needs { Io } {
+    let more: u64 = if a & 0xE0 == 0xC0 { 1 } else if a & 0xF0 == 0xE0 { 2 } else if a & 0xF8 == 0xF0 { 3 } else { 0 }
+    let i = from
+    if more == 0 {
+        t.err("Malformed UTF8 code in the input; character ignored")
+        return (MAX_CHAR, i)
+    }
+    let quiet = t.scanner_status == SKIPPING
+    let c = a
+    let d: u8 = 0
+    for k in 0..more {
+        if i < end {
+            d = if pool { t.pool[i] } else { t.buffer[i] }
+            i += 1
+            if d & 0xC0 != 0x80 && !quiet {
+                t.err("Invalid UTF8 continuation byte in the input")
+                t.int_error(d.to_i32())
+                return (c, i)
+            }
+        } else if !quiet {
+            t.err("Missing UTF8 continuation byte in the input")
+            t.error()
+            return (c, i)
+        }
+        if k == 0 { c &= 0x3F >> more }
+        c = c << 6 | (d & 0x3F).to_u64()
+    }
+    if c > MAX_CHAR && !quiet {
+        t.err("UTF8 code out of range in the input")
+        t.int_error(c.to_i32())
+        c = MAX_CHAR
+    }
+    (c, i)
+}
+
+/// What the two marks `c` before `at` and what follows them stand for, and where the line goes on; that is
+/// 0 if they are no such marks. `at` is the place of the second.
+@overflow(wrap) fn Tex.hint_code(t: Tex, c: u64, at: u64) -> (u64, u64) {
+    let limit = t.input.limit
+    if at >= limit || t.buffer[at].to_u64() != c { return (0, 0) }
+    let x = t.buffer[at + 1]
+    if x >= 128 { return (0, 0) }
+    if is_hex(x) && at + 2 <= limit && is_hex(t.buffer[at + 2]) { return (16 * hex_value(x) + hex_value(t.buffer[at + 2]), at + 3) }
+    ((x ^ 64).to_u64(), at + 2)
+}
+
+/// Takes the next token of the current line; false if the input level changed instead.
+@overflow(wrap) fn Tex.next_hint_char(mut t: Tex) -> bool needs { Io } {
+    loop {
+        if t.input.loc > t.input.limit { return t.next_input_line() }
+        let (c, next) = t.hint_char(t.input.loc, t.input.limit)
+        t.input.loc = next
+        loop {
+            t.cur_chr = c
+            t.cur_cmd = t.uni_cat(c)
+            match t.cur_cmd {
+                LETTER | OTHER_CHAR => { t.input.state = MID_LINE; return true }
+                SPACER => {
+                    if t.input.state != MID_LINE { break }
+                    t.input.state = SKIP_BLANKS
+                    t.cur_chr = ' '
+                    return true
+                }
+                0 => {
+                    if t.input.loc > t.input.limit { t.cur_cs = NULL_CS } else { t.scan_hint_name() }
+                    t.look_up()
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                CAR_RET => {
+                    let state = t.input.state
+                    t.input.loc = t.input.limit + 1
+                    if state == MID_LINE { t.cur_cmd = SPACER; t.cur_chr = ' '; return true }
+                    if state == SKIP_BLANKS { break }
+                    t.cur_cs = t.par_loc
+                    t.look_up()
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                COMMENT => { t.input.loc = t.input.limit + 1; break }
+                IGNORE => break
+                LEFT_BRACE => { t.input.state = MID_LINE; t.align_state += 1; return true }
+                RIGHT_BRACE => { t.input.state = MID_LINE; t.align_state -= 1; return true }
+                ACTIVE_CHAR => {
+                    t.cur_cs = t.char_cs(c, true)
+                    t.look_up()
+                    t.input.state = MID_LINE
+                    if t.cur_cmd >= OUTER_CALL { t.check_outer_validity() }
+                    return true
+                }
+                SUP_MARK => {
+                    let (code, after) = t.hint_code(c, t.input.loc)
+                    if after == 0 { t.input.state = MID_LINE; return true }
+                    t.input.loc = after
+                    c = code
+                    continue
+                }
+                INVALID_CHAR => {
+                    t.deletions_allowed = false
+                    t.complain("Text line contains an invalid character", ["A funny symbol that I can't read has just been input.", "Continue, and I'll forget that it ever happened."])
+                    t.deletions_allowed = true
+                    return false
+                }
+                _ => { t.input.state = MID_LINE; return true }
+            }
+        }
+    }
+}
+
+/// Reads the name after an escape character and leaves its place in `cur_cs`.
+@overflow(wrap) fn Tex.scan_hint_name(mut t: Tex) needs { Io } {
+    let from = t.input.loc
+    loop {
+        let (c, k) = t.hint_char(from, t.input.limit)
+        let cat = t.uni_cat(c)
+        t.input.state = if cat == LETTER || cat == SPACER { SKIP_BLANKS } else { MID_LINE }
+        let long = cat == LETTER && k <= t.input.limit
+        let last = from
+        while cat == LETTER && k <= t.input.limit {
+            last = k
+            let (c2, k2) = t.hint_char(k, t.input.limit)
+            c = c2
+            k = k2
+            cat = t.uni_cat(c)
+        }
+        if cat == SUP_MARK {
+            let (code, next) = t.hint_code(c, k)
+            if next != 0 { t.replace_in_line(k - 1, next, code); continue }
+        }
+        if long {
+            if cat != LETTER { k = last }
+            if k > from + 1 { t.input.loc = k; t.cur_cs = t.id_lookup(from, k - from); return }
+        }
+        let (one, end) = t.hint_char(from, t.input.limit)
+        t.input.loc = end
+        t.cur_cs = if one < 128 { SINGLE_BASE + one } else { t.id_lookup(from, end - from) }
+        return
+    }
+}
+
+/// Prints the bytes of character `c`.
+fn Tex.print_utf8(mut t: Tex, c: u64) needs { Io } {
+    if c >= 0x180000 { t.say("???"); return }
+    let bytes: [u8; 4] = [0; 4]
+    for i in 0..encode_char_into(mut bytes, c) { t.print_char(bytes[i].to_u64()) }
+}
+
+/// Prints a character of a token.
+@inline fn Tex.print_wide(mut t: Tex, c: u64) needs { Io } { if t.uni { t.uni_char(c) } else if c < 128 { t.print(c) } else { t.print_utf8(c) } }
+
+/// Turns the unfinished text from `from` on into tokens linked from `temp_head`, of category `cat` or as `\the` does if
+/// it is 0; gives the last one.
+fn Tex.hint_tokens(mut t: Tex, from: u64, cat: u64) -> u64 needs { Io } {
+    t.str_room(1)
+    let text = t.pool[from..].to_vec()
+    let base = from
+    let p = t.temp_head
+    t.set_link(p, 0)
+    let k: u64 = 0
+    while k < text.len() {
+        let c = text[k].to_u64()
+        k += 1
+        if c >= 128 && k < text.len() { let (x, next) = t.hint_sequence(c, base + k, base + text.len(), true); c = x; k = next - base }
+        let token = if c == ' ' && cat == 0 { SPACE_TOKEN } else if cat == ACTIVE_CHAR { CS_FLAG + t.char_cs(c, true) } else {
+            let kind = if cat == 0 { OTHER_CHAR } else { cat }
+            if c < 256 { kind << 8 | c } else { wide_token(kind, c) }
+        }
+        p = t.append_token(p, token)
+    }
+    t.pool.truncate(t.starts[t.str_ptr()].to_u64())
+    p
+}
+
+/// The character that the name of the current control sequence is, or one too large if it is more than one.
+fn Tex.hint_constant(mut t: Tex) -> u64 needs { Io } {
+    if t.cur_cs < HASH_BASE || t.cur_cs >= t.eqtb.len() { return MAX_CHAR + 1 }
+    let s = t.cs_name(t.cur_cs)
+    let (from, end) = (t.starts[s].to_u64(), t.starts[s + 1].to_u64())
+    if from == end { return MAX_CHAR + 1 }
+    let a = t.pool[from].to_u64()
+    let (c, next) = if a < 128 || from + 1 >= end { (a, from + 1) } else { t.hint_sequence(a, from + 1, end, true) }
+    if next == end { c } else { MAX_CHAR + 1 }
+}

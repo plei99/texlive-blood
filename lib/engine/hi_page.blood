@@ -1,0 +1,384 @@
+/// The main vertical list in HiTeX. A viewer breaks it into pages, so that it is written as it comes; what makes the
+/// pages - their templates, and streams for the insertions - is described apart.
+namespace engine
+
+const PAGE_GROUP: u64 = 17
+const STREAM_GROUP: u64 = 18
+const STREAM_BEFORE_GROUP: u64 = 19
+const STREAM_AFTER_GROUP: u64 = 20
+const OUTLINE_GROUP: u64 = 21
+
+/// The colors open on the main vertical list, in a ring.
+struct ColorStack { ring: [u8; 256] = [0; 256], at: u64 = 0, depth: u64 = 0, overflowed: bool = false }
+
+/// Page templates, newest first, and the numbers that streams have for classes of insertions.
+struct Templates { list: u64 = 0, count: u64 = 0, streams: [u8; 256] = [0; 256], last_stream: u64 = 0, streams_known: bool = false }
+
+/// Takes over the last item for `\lastskip` and its like.
+fn Tex.note_last(mut t: Tex, p: u64) {
+    if t.last_glue != EMPTY { t.delete_glue_ref(t.last_glue) }
+    t.last_penalty = 0
+    t.last_kern = 0
+    t.last_node_type = t.typ(p).to_i32() + 1
+    t.last_glue = EMPTY
+    match t.typ(p) {
+        GLUE => { t.last_glue = t.spec(p); t.add_glue_ref(t.last_glue) }
+        PENALTY => t.last_penalty = t.int(p + 1)
+        KERN_NODE => t.last_kern = t.width(p)
+        _ => ()
+    }
+}
+
+/// Tracks the colors of the main vertical list.
+fn Tex.follow_color(mut t: Tex, p: u64) needs { Io } {
+    if t.sub(p) == COLOR_NODE {
+        t.hi.colors.depth += 1
+        t.hi.colors.at = (t.hi.colors.at + 1) % 256
+        if t.hi.colors.depth >= 256 && !t.hi.colors.overflowed { t.err("Overflow of top level color stack"); t.hi.colors.overflowed = true }
+        t.hi.colors.ring[t.hi.colors.at] = t.typ(p + 1).to_u8()
+    } else if t.sub(p) == END_COLOR_NODE && t.hi.colors.depth > 0 {
+        t.hi.colors.depth -= 1
+        t.hi.colors.at = (t.hi.colors.at + 255) % 256
+        t.set_sub(p, COLOR_NODE)
+        t.set_typ(p + 1, t.hi.colors.ring[t.hi.colors.at].to_u64())
+    }
+}
+
+/// Writes out the contributions. A penalty that forces a page break calls the output routine for the `\write`s before it.
+fn Tex.build_hint(mut t: Tex) needs { Io } {
+    loop {
+        let p = t.link(t.contrib_head)
+        if p == 0 { return }
+        let eject = t.typ(p) == PENALTY && t.int(p + 1) <= EJECT_PENALTY
+        let penalty = if eject { t.int(p + 1) } else { 0 }
+        match t.typ(p) {
+            MARK_NODE => t.set_mark(BOT_MARK, t.link(p + 1))
+            WHATSIT => t.follow_color(p)
+            _ => ()
+        }
+        if t.typ(p) == PENALTY || t.typ(p) == GLUE || t.is_hint(p, BASELINE_NODE) { t.hi.may_break = true }
+        if t.hi.options.no_empty_page && (eject && penalty > 2 * EJECT_PENALTY || t.page_contents == 0 && !t.is_visible(p)) {
+            // without anything to see there is no page, only what stands before the next one
+            let prev = p
+            let r = t.link(p)
+            while r != 0 && !t.is_visible(r) && !(t.typ(r) == PENALTY && t.int(r + 1) <= EJECT_PENALTY) { prev = r; r = t.link(r) }
+            if r == 0 { return }
+            if !t.is_visible(r) {
+                t.set_link(prev, 0)
+                t.set_link(t.contrib_head, r)
+                t.flush_node_list(p)
+                t.geq_word_define(OUTPUTPENALTY, t.int(r + 1))
+                if t.end_hint_page(.None) { return }
+                continue
+            }
+        }
+        t.set_link(t.contrib_head, t.link(p))
+        t.set_link(p, 0)
+        if t.link(t.contrib_head) == 0 { if t.nest_ptr == 0 { t.cur.tail = t.contrib_head } else { t.nest[0].tail = t.contrib_head } }
+        t.note_last(p)
+        if t.page_contents < BOX_THERE && !t.starts_page(p) { t.flush_node_list(p); continue }
+        t.page_so_far[0] = MAX_DIMEN
+        // `\write`s and `\special`s are for the output routine
+        t.set_link(t.temp_head, p)
+        t.set_link(t.hold_head, 0)
+        let last = t.collect_output(t.temp_head, t.hold_head)
+        let rest = t.link(t.temp_head)
+        let writes = t.link(t.hold_head)
+        if rest != 0 {
+            t.hi.out.w.pos0 = t.hi.out.w.pos()
+            t.put_hint_node(rest)
+            if t.typ(rest) != PENALTY && t.typ(rest) != GLUE && t.typ(rest) != KERN_NODE {
+                if t.hi.colors.depth > 0 && t.hi.may_break && !(t.typ(rest) == WHATSIT && (t.sub(rest) == COLOR_NODE || t.sub(rest) == END_COLOR_NODE)) {
+                    t.hi.out.put_color(t.hi.colors.ring[t.hi.colors.at])
+                }
+                t.hi.may_break = false
+            }
+            t.flush_node_list(rest)
+        }
+        if writes == 0 && !(eject && t.page_contents >= BOX_THERE) { continue }
+        t.geq_word_define(OUTPUTPENALTY, penalty)
+        if t.end_hint_page(.Some((writes, last))) { return }
+    }
+}
+
+/// Whether `p` is written at the top of the document, where glue is dropped. Opens the file for the first that shows.
+fn Tex.starts_page(mut t: Tex, p: u64) -> bool needs { Io } {
+    match t.typ(p) {
+        WHATSIT => match t.sub(p) {
+            BASELINE_NODE => return false
+            HSET_NODE | VSET_NODE | HPACK_NODE | VPACK_NODE | PAR_NODE | FORMULA_NODE | HINT_IMAGE_NODE | ALIGN_NODE => ()
+            _ => return true
+        }
+        HLIST | VLIST | RULE => ()
+        INS => {
+            if t.page_contents == 0 { t.open_hint(); t.freeze_page_specs(INSERTS_ONLY); t.fix_defaults() }
+            return true
+        }
+        KERN_NODE | PENALTY | GLUE => return false
+        _ => return true
+    }
+    if t.page_contents == 0 { t.open_hint(); t.freeze_page_specs(BOX_THERE); t.fix_defaults() } else { t.page_contents = BOX_THERE }
+    true
+}
+
+/// Puts the `\write`s of a page in `\box255` and starts the output routine, or carries them out if there is none.
+/// Tells whether the routine is under way.
+fn Tex.end_hint_page(mut t: Tex, writes: Option<(u64, u64)>) -> bool needs { Io } {
+    let r = t.new_null_box()
+    t.set_kind(r, VLIST, 0)
+    t.set_height(r, t.hi.vsize)
+    if writes is .Some((list, last)) {
+        if list != 0 { let g = t.new_glue(FILL_GLUE); t.set_link(last, g); t.set_list(r, list) }
+    }
+    t.flush_node_list(t.box_reg(255))
+    t.replace_box(255, r)
+    if t.equiv(OUTPUT) == 0 {
+        t.ship_hint(r)
+        t.replace_box(255, 0)
+        return false
+    }
+    t.output_active = true
+    let bot = t.marks[BOT_MARK]
+    if bot != 0 { t.set_mark(TOP_MARK, bot); t.set_mark(FIRST_MARK, bot) }
+    t.push_nest()
+    t.cur.mode = 0 - VMODE
+    t.cur.prev_depth = t.ignored_depth()
+    t.cur.line = 0 - t.line
+    t.begin_token_list(t.equiv(OUTPUT), OUTPUT_TEXT)
+    t.new_save_level(OUTPUT_GROUP)
+    t.normal_paragraph()
+    t.scan_left_brace()
+    true
+}
+
+fn Tex.ship_hint(mut t: Tex, p: u64) needs { Io } { t.carry_out(p); t.flush_node_list(p) }
+
+/// The lists inside of `p`, in the order they are written; 0 for none.
+fn Tex.inner_lists(t: Tex, p: u64) -> [u64; 2] {
+    match t.typ(p) {
+        HLIST | VLIST => [t.list(p), 0]
+        INS => [t.info(p + 4), 0]
+        ADJUST => [t.link(p + 1), 0]
+        WHATSIT => match t.sub(p) {
+            PAR_NODE => [t.link(p + 4), 0]
+            FORMULA_NODE => if t.typ(p + 1) != 0 { [t.info(p + 2), t.link(p + 2)] } else { [t.link(p + 2), t.info(p + 2)] }
+            HSET_NODE | VSET_NODE | HPACK_NODE | VPACK_NODE => [t.link(p + 5), 0]
+            _ => [0, 0]
+        }
+        _ => [0, 0]
+    }
+}
+
+/// Carries out the `\write`s in `list`.
+fn Tex.carry_out(mut t: Tex, list: u64) needs { Io } {
+    let p = list
+    while p != 0 {
+        if !t.is_char(p) {
+            if t.typ(p) == WHATSIT && t.sub(p) <= LATE_SPECIAL_NODE { t.out_what(p) } else { for q in t.inner_lists(p) { if q != 0 { t.carry_out(q) } } }
+        }
+        p = t.link(p)
+    }
+}
+
+/// Moves the `\write`s and `\special`s from the list after `head` to the end of the one that ends in `last`; gives the new end.
+fn Tex.collect_output(mut t: Tex, head: u64, last: u64) -> u64 {
+    let q = last
+    let prev = head
+    loop {
+        let r = t.link(prev)
+        if r == 0 { return q }
+        if !t.is_char(r) {
+            if t.typ(r) == WHATSIT && t.sub(r) <= LATE_SPECIAL_NODE {
+                t.set_link(prev, t.link(r))
+                t.set_link(r, 0)
+                t.set_link(q, r)
+                q = r
+                // the node after it stays where it is, as in upstream
+                if t.link(prev) == 0 { return q }
+                r = t.link(prev)
+            } else {
+                // where each inner list begins: the word, and whether in its first half
+                let places: [(u64, bool); 2] = match t.typ(r) {
+                    HLIST | VLIST => [(r + 5, false), (0, false)]
+                    INS => [(r + 4, true), (0, false)]
+                    ADJUST => [(r + 1, false), (0, false)]
+                    WHATSIT => match t.sub(r) {
+                        PAR_NODE => [(r + 4, false), (0, false)]
+                        FORMULA_NODE => if t.typ(r + 1) != 0 { [(r + 2, true), (r + 2, false)] } else { [(r + 2, false), (r + 2, true)] }
+                        HSET_NODE | VSET_NODE | HPACK_NODE | VPACK_NODE => [(r + 5, false), (0, false)]
+                        _ => [(0, false), (0, false)]
+                    }
+                    _ => [(0, false), (0, false)]
+                }
+                for (at, first) in places {
+                    if at == 0 { continue }
+                    let list = if first { t.info(at) } else { t.link(at) }
+                    if list == 0 { continue }
+                    let start = t.backup_head
+                    let kept = t.link(start)
+                    t.set_link(start, list)
+                    q = t.collect_output(start, q)
+                    let left = t.link(start)
+                    t.set_link(start, kept)
+                    if left != list { if first { t.set_info(at, left) } else { t.set_link(at, left) } }
+                }
+            }
+        }
+        prev = r
+    }
+}
+
+/// The number of the stream for insertions of class `n`.
+fn Tex.stream_number(mut t: Tex, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if t.hi.pages.streams[n] == 0 && !t.hi.pages.streams_known {
+        let p = t.hi.pages.list
+        while p != 0 {
+            let s = t.link(p + 5)
+            while s != 0 { t.hi.pages.streams[t.sub(s + 1)] = t.typ(s + 1).to_u8(); s = t.link(s) }
+            p = t.link(p)
+        }
+        t.hi.out.w.max_ref[hint.KIND_STREAM.to_u64()] = t.hi.pages.last_stream.to_i32()
+        t.hi.pages.streams_known = true
+    }
+    if t.hi.pages.streams[n] == 0 {
+        t.hi.pages.last_stream += 1
+        t.hi.pages.streams[n] = t.hi.pages.last_stream.to_u8()
+        t.hi.out.w.max_ref[hint.KIND_STREAM.to_u64()] = t.hi.pages.last_stream.to_i32()
+    }
+    t.hi.pages.streams[n].to_u64()
+}
+
+/// Starts a list for a page template or a part of it.
+fn Tex.begin_template(mut t: Tex, group: u64) needs { Io } {
+    t.new_save_level(group)
+    t.scan_left_brace()
+    t.normal_paragraph()
+    t.push_nest()
+    t.cur.mode = 0 - VMODE
+    t.cur.prev_depth = t.ignored_depth()
+}
+
+/// `\HINTsetpage`: a page template, new or to be changed.
+fn Tex.set_page(mut t: Tex) needs { Io } {
+    t.scan_eight_bit()
+    let n = t.val()
+    if n == 0 { t.err("Illegal redefinition of page template 0"); t.num(0); t.error(); return }
+    t.scan_optional_equals()
+    t.scan_file_name()
+    let p = t.template(n, t.cur_name)
+    loop {
+        if t.scan_keyword("priority") { t.scan_eight_bit(); t.set_info(p + 2, t.val()) }
+        else if t.scan_keyword("width") { t.scan_normal_dimen(); t.drop_extent(t.link(p + 4)); let f = t.hi.factor; let x = t.new_xdimen(t.cur_val, f); t.set_link(p + 4, x) }
+        else if t.scan_keyword("height") { t.scan_normal_dimen(); t.drop_extent(t.info(p + 4)); let f = t.hi.factor; let x = t.new_xdimen(t.cur_val, f); t.set_info(p + 4, x) }
+        else { break }
+    }
+    t.begin_template(PAGE_GROUP)
+}
+
+/// The template with this id, which becomes the first.
+fn Tex.template(mut t: Tex, id: u64, name: u64) -> u64 needs { Io } {
+    let prev: u64 = 0
+    let p = t.hi.pages.list
+    while p != 0 && t.sub(p + 1) != id { prev = p; p = t.link(p) }
+    if p == 0 {
+        p = t.new_hint(SETPAGE_NODE)
+        t.hi.pages.count += 1
+        t.hi.out.w.max_ref[hint.KIND_PAGE.to_u64()] = t.hi.pages.count.to_i32()
+        t.set_kind(p + 1, t.hi.pages.count, id)
+        t.set_link(p + 1, name)
+        t.set_info(p + 2, 1)
+        t.set_link(p + 2, ZERO_GLUE)
+        t.add_glue_ref(ZERO_GLUE)
+        let height = t.new_xdimen(0, Factor { v: 65536 })
+        let width = t.new_xdimen(0, Factor { h: 65536 })
+        t.mem[p + 4] = Word { a: height.to_u32(), b: width.to_u32() }
+        t.set_int(p + 3, t.par(MAXDEPTH))
+    } else if prev == 0 { t.hi.pages.list = t.link(p) } else { t.set_link(prev, t.link(p)) }
+    t.set_link(p, t.hi.pages.list)
+    t.hi.pages.list = p
+    p
+}
+
+/// `\HINTsetstream`: a stream of the current page template.
+fn Tex.set_stream(mut t: Tex) needs { Io } {
+    t.scan_eight_bit()
+    let n = t.val()
+    t.scan_optional_equals()
+    let page = t.hi.pages.list
+    if page == 0 { t.err("\\setstream without \\setpage"); t.error(); return }
+    let s = t.new_hint(SETSTREAM_NODE)
+    t.set_kind(s + 1, t.stream_number(n), n)
+    t.set_int(s + 1, 1000)
+    t.set_kind(s + 2, 255, 255)
+    let tall = t.new_xdimen(0, Factor { v: 65536 })
+    let wide = t.new_xdimen(0, Factor { h: 65536 })
+    t.mem[s + 3] = Word { a: tall.to_u32(), b: wide.to_u32() }
+    t.mem[s + 4] = Word { a: ZERO_GLUE.to_u32(), b: ZERO_GLUE.to_u32() }
+    t.add_glue_ref(ZERO_GLUE)
+    t.add_glue_ref(ZERO_GLUE)
+    t.set_link(s, t.link(page + 5))
+    t.set_link(page + 5, s)
+    loop {
+        if t.scan_keyword("preferred") { t.scan_eight_bit(); if t.cur_val != 255 { t.set_typ(s + 2, t.stream_number(t.val())) } }
+        else if t.scan_keyword("next") { t.scan_eight_bit(); if t.cur_val != 255 { t.set_sub(s + 2, t.stream_number(t.val())) } }
+        else if t.scan_keyword("ratio") { t.scan_int(); t.set_int(s + 2, t.cur_val) }
+        else { break }
+    }
+    t.begin_template(STREAM_GROUP)
+}
+
+/// The template or, if `stream`, its stream that is being described.
+fn Tex.open_template(mut t: Tex, stream: bool) -> u64 needs { Io } {
+    let p = t.hi.pages.list
+    if p == 0 { t.err("end of output group without setpage node"); return 0 }
+    if !stream { return p }
+    let s = t.link(p + 5)
+    if s == 0 { t.err("end of setstream group without setstream node") }
+    s
+}
+
+/// Ends a group of `\HINToutline` or of a page template, and puts its list where it belongs.
+fn Tex.finish_hint_group(mut t: Tex) needs { Io } {
+    let group = t.cur_group
+    if group == OUTLINE_GROUP {
+        let list = t.link(t.cur.head)
+        t.unsave()
+        t.pop_nest()
+        t.set_link(t.cur.tail + 2, list)
+        return
+    }
+    t.end_graf()
+    let p = t.open_template(group != PAGE_GROUP)
+    let list = t.link(t.cur.head)
+    if p != 0 {
+        match group {
+            PAGE_GROUP => {
+                t.delete_glue_ref(t.link(p + 2))
+                t.set_link(p + 2, t.equiv(TOPSKIP))
+                t.add_glue_ref(t.equiv(TOPSKIP))
+                t.set_int(p + 3, t.par(MAXDEPTH))
+                t.flush_node_list(t.info(p + 5))
+                t.set_info(p + 5, list)
+            }
+            STREAM_GROUP => {
+                // its size is what the group set the insertion's registers to
+                let n = t.sub(p + 1)
+                t.set_int(p + 1, t.par(COUNT_BASE + n))
+                let wide = t.page_extent()
+                t.set_link(p + 3, wide)
+                let height = t.equiv(SKIP_BASE + n)
+                t.add_glue_ref(height)
+                t.delete_glue_ref(t.link(p + 4))
+                t.set_link(p + 4, height)
+                let tall = t.new_xdimen(t.par(SCALED_BASE + n), t.factor_at(SCALED_BASE + n))
+                t.set_info(p + 3, tall)
+            }
+            STREAM_BEFORE_GROUP => t.set_info(p + 5, list)
+            _ => t.set_link(p + 5, list)
+        }
+    }
+    t.unsave()
+    if group == STREAM_GROUP { t.flush_node_list(list) }
+    t.pop_nest()
+}

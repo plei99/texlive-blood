@@ -74,6 +74,21 @@ These differ:
 | An accented letter set from a font of size 0 | Never ends. |
 | Damaged PDF pictures | Are read by another library, so some files are refused by one and not by the other. |
 
+## HiTeX (`hitex`, `hinitex`, `hilatex`)
+
+There is no release binary; the reference is a native build. HINT files are equal in every byte with `-no-subset`. These differ:
+
+| Input | What the original does |
+|---|---|
+| Fonts cut down by `-subset`, which is on by default | HarfBuzz cuts them. Ours have the same characters but not the same bytes, and are cut even if a font is used at several sizes, where the original may keep the whole file. |
+| Words with characters beyond U+00FF that are hyphenated in OpenType fonts | Writes another character: `Œuvre` becomes `Ruvre`. |
+| File names with characters beyond ASCII | Don't work after `\input` or `\font`. |
+| Formats with active characters beyond U+007F | Lose them, as reading adds up positions that are not relative. |
+| More than 128 different lists of parameters or 256 different sizes | Leaves out parameters that the file refers to, so that no viewer can open it. |
+| A parameter list that hashes to 0 | Is taken for an empty place in the table and written again. |
+
+`hitex` cannot make a format of the LaTeX of TeX Live 2026, the original neither, so there `hilatex` was not compared.
+
 ## Versions
 
 - `upmendex` and `bibtexu` sort with the system's ICU, so their logs name another version of ICU. The output is the same.
