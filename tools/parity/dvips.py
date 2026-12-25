@@ -584,6 +584,8 @@ def cases():
     yield 'config-printer', {'doc.dvi': docs['tex-counts'], 'config.mine': 'o x.out\nt a3\n'}, ['doc'], {**EPOCH, 'PRINTER': 'mine'}
     yield 'config-printer-none', {'doc.dvi': docs['tex-counts']}, ['doc'], {**EPOCH, 'PRINTER': 'mine'}
     yield 'config-debug', {'doc.dvi': docs['tex-counts']}, ['doc'], {**EPOCH, 'DVIPSDEBUG': '1'}
+    yield 'config-nul-line', {'doc.dvi': docs['tex-counts'], '.dvipsrc': b'\x00:2\n'}, ['doc'], {**EPOCH, 'HOME': '.', 'DVIPSRC': './.dvipsrc'}
+    yield 'special-kpath-raw-warn', {'doc.dvi': specials(b'$.\xb3:</a>')}, ['-R0', '-q', 'doc'], EPOCH
 
     yield from upstream()
 
