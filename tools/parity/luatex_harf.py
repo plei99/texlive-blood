@@ -66,7 +66,7 @@ for _,x in ipairs{"hasc","hdsc","hlgp","hcla","hcld","vasc","vdsc","vlgp","hcrs"
 
 TEXT = '''for _,s in ipairs(T) do shape(s) shape(s,{level=1}) end
 for _,s in ipairs(T) do shape(s,{dir="ttb"}) end
-for i=1,4 do shape(T[i],{dir="btt",level=2}) shape(T[i],{dir="rtl"}) shape(T[i],{shapers={"fallback"}}) shape(T[i],{shapers={"fallback"},dir="ttb"}) shape(T[i],{shapers={"nothing","ot"},lang="tr"}) end
+for i=1,4 do shape(T[i],{dir="btt",level=2}) shape(T[i],{dir="rtl"}) shape(T[i],{shapers={"fallback"}}) shape(T[i],{shapers={"fallback"},dir="ttb"}) shape(T[i],{shapers={"graphite2"}}) shape(T[i],{shapers={"nothing","ot"},lang="tr"}) end
 for f=0,63 do shape(T[1],{flags=f}) end
 '''
 SIZE = '''for _,z in ipairs{{655360,655360},{1234,-567},{1048576,300000},{0,0},{-1000,1000},{face:get_upem(),7}} do font:set_scale(z[1],z[2]) print(font:get_scale()) for _,s in ipairs(T) do shape(s) end for i=1,10 do shape(T[i],{dir="ttb"}) end end
@@ -117,7 +117,9 @@ def font_files(which):
     web = sorted(glob.glob(os.path.join(fonts.WEB, 'luatexdir/luaharfbuzz/fonts/*')))
     dist = sorted(glob.glob(os.path.join(fonts.DIST, 'opentype/**/*.otf'), recursive=True) + glob.glob(os.path.join(fonts.DIST, 'truetype/**/*.tt[fc]'), recursive=True))
     mac = sorted(glob.glob('/System/Library/Fonts/*.[to]t[fc]') + glob.glob('/System/Library/Fonts/Supplemental/*.[to]t[fc]'))
-    lists = {'web': web, 'dist': dist[::5], 'mac': [f for f in mac if os.path.getsize(f) < 30000000][::3], 'dist+': dist, 'mac+': mac}
+    gr_dir = os.environ.get('GRAPHITE_FONTS', '')
+    gr = sorted(glob.glob(os.path.join(gr_dir, '**/*.[to]tf'), recursive=True)) if gr_dir and os.path.isdir(gr_dir) else []
+    lists = {'web': web, 'dist': dist[::5], 'mac': [f for f in mac if os.path.getsize(f) < 30000000][::3], 'dist+': dist, 'mac+': mac, 'gr': gr}
     return [f for w in (which.split(',')) for f in lists[w]]
 
 
