@@ -37,6 +37,8 @@ def cases():
         'm.w': 'a\nb\n',
         'c.ch': '@x\na\n@y\nA\n',
     }, ['-m', 'out.w', 'm.w', 'c.ch'], {}
+    yield 'eof-after-x-nl', {'m.w': 'a\n', 'c.ch': '@x\n'}, ['-m', 'out.w', 'm.w', 'c.ch'], {}
+    yield 'eof-after-x-nonl', {'m.w': 'a\n', 'c.ch': '@x'}, ['-m', 'out.w', 'm.w', 'c.ch'], {}
     yield 'trailing-ws', {
         'm.w': 'hello   \t\r\nworld\n',
         'c.ch': '@x\nhello\n@y\nHELLO\n@z\n',

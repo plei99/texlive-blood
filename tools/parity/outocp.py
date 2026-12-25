@@ -17,6 +17,8 @@ def cases():
     words = [14, 2, 2, 1, 2, 1, 3, 2, 65, 1000, 3, (23 << 24) | 0, (2 << 24) | 65, (36 << 24) | 0]
     syn = b''.join(struct.pack('>I', w) for w in words)
     yield 'syn-table-state', {'syn.ocp': syn}, ['syn.ocp'], {}
+    words0 = [12, 2, 2, 1, 0, 1, 1, 1, 0, 0, 1, 0]
+    yield 'syn-op0', {'syn0.ocp': b''.join(struct.pack('>I', w) for w in words0)}, ['syn0.ocp'], {}
     yield 'err-trunc', {'bad.ocp': b'\x00\x00\x00'}, ['bad.ocp'], {}
     yield 'err-hi-bit', {'bad.ocp': b'\x80\x00\x00\x01'}, ['bad.ocp'], {}
     yield 'err-many-tables', {'bad.ocp': struct.pack('>IIIIIII', 7, 2, 2, 100, 0, 0, 0)}, ['bad.ocp'], {}

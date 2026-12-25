@@ -61,6 +61,9 @@ def cases():
     yield 'syn-custom-lig', {'t.afm': SYN_AFM, 'c.lig': SYN_LIG}, ['-n', '-l', 'c.lig', 't.afm', 'tlig.pl'], {}
     yield 'syn-letterspace', {'t.afm': SYN_AFM, 'pre.lig': 'space {} * ;\n', 'post.lig': 'A {} V ;\n'}, ['-n', '-m', '50', '-l', 'pre.lig', '-L', 'post.lig', 't.afm', 'tls.pl'], {}
     yield 'syn-letterspace-keepligs', {'t.afm': SYN_AFM, 'pre.lig': 'space {} * ;\n', 'post.lig': 'A {} V ;\n'}, ['-n', '-m', '50', '-k', '-l', 'pre.lig', '-L', 'post.lig', 't.afm', 'tlsk.pl'], {}
+    yield 'err-bad-line', {'t.afm': 'StartFontMetrics 2.0\nStartCharMetrics 1\nC 65 ; WX bad ; N A ;\n'}, ['-l', '0', 't.afm', 't.pl'], {}
+    yield 'err-no-count', {'t.afm': 'StartFontMetrics 2.0\nC 65 ; WX 500 ; N A ; B 0 0 1 1 ;\n'}, ['-l', '0', 't.afm', 't.pl'], {}
+    yield 'err-nul-line', {'t.afm': b'StartFontMetrics 2.0\nStartCharMetrics 1\nC 65 ; WX 500 ;\x00 N A ; B 0 0 1 1 ;\n'}, ['-l', '0', 't.afm', 't.pl'], {}
     # Real font from texlive-release if present
     ptmr = os.path.join(DIST, 'fonts/afm/urw/times/utmr8a.afm')
     if os.path.exists(ptmr):

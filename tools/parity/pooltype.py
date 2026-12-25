@@ -20,6 +20,7 @@ def cases():
     yield 'err-no-xsum', {'e.pool': '03abc\n'}, ['e.pool'], {}
     yield 'err-bad-digits', {'e.pool': 'ab123\n*1\n'}, ['e.pool'], {}
     yield 'err-too-short', {'e.pool': '10abc\n*1\n'}, ['e.pool'], {}
+    yield 'err-cr-eol', {'e.pool': b'05hello\n10\rabc\n*1\n'}, ['e.pool'], {}
     yield 'err-junk-after', {'e.pool': '02hi\n*123\nextra\n'}, ['e.pool'], {}
     for a in ([], ['a', 'b'], ['--help'], ['--version'], ['-bogus', 'a'], ['nosuch']):
         yield 'args-' + '_'.join(a), {}, a, {}

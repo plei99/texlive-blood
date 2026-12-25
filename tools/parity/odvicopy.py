@@ -37,5 +37,6 @@ def cases():
         yield 'pagenum-sel', {'pagenum.dvi': pn}, ['--p=*.*.2', '--max=1', 'pagenum.dvi', 'out.dvi'], env_no_vf
 
     yield 'err-bad-dvi', {'bad.dvi': b'\x00\x01\x02'}, ['bad.dvi', 'out.dvi'], env_no_vf
+    yield 'err-bad-dvi-stdout', {'bad.dvi': b'\x00\x01\x02'}, ['bad.dvi'], env_no_vf
     for a in (['--help'], ['--version'], ['a', 'b', 'c'], ['-bogus'], ['nosuch', 'out.dvi']):
         yield 'args-' + '_'.join(a), {}, a, env_no_vf

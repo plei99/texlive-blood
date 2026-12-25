@@ -22,7 +22,7 @@ these groups.
 | `bibtexu` | `change.case$` loses or repeats the end of a string when a letter's other case has another number of bytes, and prints `Error in icu_toUChars` for an accented letter after a colon. Bytes that are not UTF-8 make it print debugging lines. |
 | `upbibtex` | `is.kanji.str$` steps backwards through `str_pool` on an invalid UTF-8 lead byte (`multibytelen < 0`). |
 | `tangle` | Bytes above 127 inside strings or verbatim text are misinterpreted as two-byte tokens in `tok_mem`, reading arbitrary entries of `ilk`/`equiv` or corrupting module numbers. |
-| `weave` | When an unmatched change-file entry is reported at EOF, `buffer[change_limit]` is not reset, so a stale `\|` from formatting section names may be echoed on the context line. |
+| `weave`, `twill` | When an unmatched change-file entry is reported at EOF, `buffer[change_limit]` is not reset, so a stale `\|` from formatting section names may be echoed on the context line. |
 | `tex4ht` | On damaged DVI files, indexing `font_tbl[-1]` or corrupting font/span tables triggers `SIGSEGV` (`Illegal storage address`) or reads memory before `font_tbl`; a missing `.tfm` name is passed unquoted to `system("kpsewhich ... > tex4ht.tmp")`, leaving an empty `tex4ht.tmp` or shell syntax errors. |
 | `t4ht` | A `<tag>` longer than 90 bytes in `tex4ht.env` overflows the stack buffer `cur_block[90]` and triggers `SIGSEGV` (`Illegal storage address`). |
 | `makeindex` | An unclosed string in a style file prints uninitialised stack bytes in `No closing delimiter`; a page number with more than 10 fields writes past `type_guess[10]`. |
@@ -46,6 +46,9 @@ these groups.
 | `dvipos` | Damaged TFM files or incomplete `\pospxyplus` specials read uninitialised stack/heap values (`hafter`). |
 | `ps2pk` | Uses our Type 1 parser rather than X11 `type1`, so damaged `.pfb`/`.afm` files produce different error codes (`Type1OpenScalable error`). |
 | `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
+| `ctwill-twinx` | On a short `\I` line (`len < 5`), `buf[4]` reads stale bytes left from the previous line past the NUL terminator. |
+| `outocp` | Invalid opcodes (`> 36`) index past `otp_names[]` and print unrelated process memory; ours prints `(null)`. |
+| `otp2ocp` | Hand-written lexer reports out-of-range integer literals (`value too large`) before parsing, whereas Flex/Bison may fail earlier with `syntax error`. |
 | `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. With `-numbersystem=interval`, `uniformdeviate` gives back something that was never computed. For troff, calls the macro for lines `D` though it defines `_D`, takes the absolute value where it means to round down (so arcs with negative angles come out wrong), and crashes on characters made by a macro of `charlib`. In PNG files, a flat pen, a singular text matrix or an invalid dash pattern drops everything drawn after it, and text in a font that cannot be read leaves its transformation in force. |
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. The release's `mf-nowin` crashes when a trap test shows the screen before there is a log. |
 | `mf` with a window | Draws rectangles one pixel too wide, and shows nothing new after the window was covered. Ours paints exactly the pixels asked for and draws them again. |

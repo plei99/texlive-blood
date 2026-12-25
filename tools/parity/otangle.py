@@ -36,5 +36,7 @@ def cases():
     yield 'with-pool', {'t.web': POOL_WEB}, ['t'], {}
     yield 'patgen-web', {'patgen.web': read(os.path.join(W2C, 'patgen.web'))}, ['patgen'], {}
     yield 'err-undef-mod', {'b.web': '@* Bad.\n@p begin @<Missing@> end.\n'}, ['b'], {}
+    yield 'err-unbal-paren', {'b.web': '@* Bad.\n@p begin x := (1; end.\n'}, ['b'], {}
+    yield 'err-recursive-mod', {'r.web': '@* Rec.\n@p begin @<H@>; end.\n@ @<H@>=\n@<H@>;\n'}, ['r'], {}
     for a in ([], ['a', 'b', 'c'], ['--help'], ['--version'], ['-bogus', 'a'], ['nosuch']):
         yield 'args-' + '_'.join(a), {}, a, {}

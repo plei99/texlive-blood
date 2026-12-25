@@ -21,5 +21,7 @@ def cases():
     ]:
         yield 'file-' + name, {name: read(name)}, ['-verbose', name, 'out.ofm'], {}
     yield 'default-out', {'sample0-h.opl': read('sample0-h.opl')}, ['sample0-h'], {}
+    yield 'err-bad-radix', {'bad.opl': '(CHECKSUM X 1)\n'}, ['bad.opl', 'out.ofm'], {}
+    yield 'tfm-char-over-255', {'over.opl': '(CHARACTER H 41 (CHARWD R 0.5))\n(CHARACTER H 243 (CHARWD R 0.5))\n'}, ['over.opl', 'out.ofm'], {}
     for a in ([], ['a', 'b', 'c'], ['--help'], ['--version'], ['-bogus'], ['nosuch']):
         yield 'args-' + '_'.join(a), {}, a, {}
