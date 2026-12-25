@@ -36,7 +36,7 @@ NAMES = {
     'lua': 'texlua texluac'.split(),
     'luajit': '''texluajit texluajitc mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit'''.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
-                 uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex'''.split(),
+                 uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # binaries whose Lua machine also speaks LuaJIT's dialect
@@ -67,6 +67,9 @@ RUNS = {'engine': [
     ('xelatex', ['-no-pdf', 'report']),
     ('xelatex', ['-no-pdf', 'unicode']),
     ('xelatex', ['-no-pdf', 'unicode']),
+    ('aleph', ['-ini', '-etex', '-jobname=alplain', 'plain.tex', '\\dump']),
+    ('aleph', ['-fmt=alplain', 'prose']),
+    ('aleph', ['-fmt=alplain', 'omega']),
 ], 'metafont': [
     ('mf-nowin', ['-ini', r'\input mf; dump']),
     *[('mf-nowin', ['-base=mf', '-progname=mf', r'\mode=%s; mag=%s; batchmode; input %s' % x]) for x in
