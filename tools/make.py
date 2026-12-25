@@ -42,13 +42,14 @@ PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # binaries whose Lua machine also speaks LuaJIT's dialect
 JIT = {'luajit'}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'metafont': '2', 'dvipic': '2'}
+LEVEL = {'engine': '2', 'metafont': '2', 'dvipic': '2'}
 # program, arguments, whether the run makes a format
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
     ('pdftex', ['-ini', '-etex', '-progname=latex', '-jobname=latex', 'latex.ini']),
     ('tex', ['-fmt=plain', 'words']),
     ('tex', ['-fmt=plain', 'prose']),
+    ('tex', ['-fmt=plain', 'program']),
     ('pdftex', ['-progname=latex', '-fmt=latex', '-output-format=dvi', 'article']),
     ('pdftex', ['-progname=latex', '-fmt=latex', '-output-format=dvi', 'report']),
     ('pdftex', ['-ini', '-etex', '-jobname=pdfplain', 'plain.tex', '\\dump']),
@@ -162,7 +163,7 @@ def train(name, ws, tmp):
     work = os.path.join(tmp, 'work')
     shutil.copytree(TRAIN, work)
     shutil.copy(os.path.join(RELEASE, 'texmf-dist/tex/plain/base/plain.tex'), work)
-    for doc, kind in (('prose', 'plain'), ('report', 'latex'), ('japanese', 'japanese')):
+    for doc, kind in (('prose', 'plain'), ('report', 'latex'), ('japanese', 'japanese'), ('program', 'program')):
         with open(os.path.join(work, doc + '.tex'), 'w') as f:
             subprocess.run([sys.executable, os.path.join(TRAIN, 'prose.py'), kind], stdout=f, check=True)
     for part in 'code', 'data':

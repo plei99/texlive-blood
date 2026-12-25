@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""prose.py KIND: prints a long training document of made-up prose, `plain`, `latex` or `japanese`, always the same."""
+"""prose.py KIND: prints a long training document of made-up prose, `plain`, `latex` or `japanese`, or of made-up
+programs in the style of WEAVE, `program`, always the same."""
 import random, sys
 
 SYLLABLES = 'ba be bri ca cor da del dis ef el fa fi fla for gra ha in ka lan le lo ma men mi na no off or pa per ' \
@@ -82,11 +83,64 @@ def japanese(r, known):
     print('\\end{document}')
 
 
+def expression(r, known, depth=0):
+    """Code as WEAVE prints it: identifiers, operators, calls and constants."""
+    k = r.random()
+    if depth > 2 or k < .4:
+        return name(r, known) if k < .33 else str(r.randint(0, 9999)) if k < .37 else '\\O{\\H%d%d}' % (r.randint(1, 7), r.randint(0, 7))
+    if k < .6:
+        return '%s(%s)' % (name(r, known), ','.join(expression(r, known, depth + 1) for _ in range(r.randint(1, 3))))
+    if k < .7:
+        return '%s[%s]' % (name(r, known), expression(r, known, depth + 1))
+    return expression(r, known, depth + 1) + r.choice(['+', '-', '\\ast', '\\L', '\\G', '=', '\\I', '>', '\\mathbin{\\&{div}}', '\\mathrel{\\W}']) + expression(r, known, depth + 1)
+
+
+def name(r, known):
+    k = r.random()
+    if k < .25:
+        return '\\|' + r.choice('abcfhjkmnpqrstw')
+    return '\\\\{%s}' % '\\_'.join(r.choice(known) for _ in range(r.choice((1, 1, 2, 2, 3))))
+
+
+def statement(r, known, depth=0):
+    k = r.random()
+    if k < .45 or depth > 2:
+        out = '$%s\\K%s$' % (name(r, known), expression(r, known)) if k < .25 else '$%s(%s)$' % (name(r, known), expression(r, known))
+    elif k < .75:
+        out = '\\&{if} $%s$ \\1\\&{then}\\5\n%s\\2' % (expression(r, known), statement(r, known, depth + 1))
+    elif k < .85:
+        out = '\\&{while} $%s$ \\1\\&{do}\\6\n%s\\2' % (expression(r, known), statement(r, known, depth + 1))
+    else:
+        out = '\\&{begin} \\37%s;\\6\n\\&{end}' % (';' + r.choice(['\\5', '\\6']) + '\n').join(statement(r, known, depth + 1) for _ in range(r.randint(2, 5)))
+    return out + ('\\C{%s}' % ' '.join(r.choice(known) for _ in range(r.randint(2, 9))) if k > .3 and k < .36 else '')
+
+
+def program(r, known):
+    print('\\input webmac\n\\def\\title{PROGRAM}')
+    index = []
+    for i in range(1, 420):
+        title = ' '.join(r.choice(known) for _ in range(r.randint(3, 8))).capitalize()
+        print('\n\\%s%d.%s' % (('N', i, '  %s.' % title) if i % 40 == 1 else ('M', i, '')))
+        text = paragraph(r, known, False)
+        print(' '.join(name(r, known) if r.random() < .06 and w.isalpha() else w for w in text.split(' ')) if '$' not in text else text)
+        if i % 9 == 0:
+            print('\n\\yskip\\hang\\\\{%s} %s' % (r.choice(known), sentence(r, known, False)))
+        print('\n\\Y\\P$\\4\\X%d:%s\\X\\S$\\6' % (i, title))
+        print(';\\6\n'.join(statement(r, known) for _ in range(r.randint(2, 7))) + ';\\par')
+        if i % 3 == 0:
+            print('\\U%d.' % r.randint(1, 400))
+        print('\\fi')
+        index += ['\\:%s, %s.' % (name(r, known), ', '.join('%d' % r.randint(1, 400) for _ in range(r.randint(1, 9)))) for _ in range(3)]
+    print('\n\\inx\n%s\n\\fin\n\\con' % '\n'.join(sorted(index)))
+
+
 def main(kind):
     r, latex = random.Random(20260301), kind == 'latex'
     known = words(r)
     if kind == 'japanese':
         return japanese(r, known)
+    if kind == 'program':
+        return program(r, known)
     print('\\documentclass{article}\n\\begin{document}' if latex else '\\hsize=5.5in \\vsize=8in')
     for i in range(260):
         k = r.random()
