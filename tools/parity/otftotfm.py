@@ -142,3 +142,44 @@ def cases():
         ['-e', '-', '--glyphlist=' + GL, '-p', '--no-type1', '-fkern', ANT],
         BASE_ENV,
     )
+
+    yield ('slant_only', {}, ['-e', ENC_TEX] + _g() + ['-p', '--no-type1', '-S', '0.2', '-fkern', TG_BONUM, 'BonumS'], BASE_ENV)
+
+    # what it says about its work, and about options and files that are not good
+    ant = ['-e', ENC_TEX, '--glyphlist=' + GL]
+    yield ('verbose', {'x.map': 'AntV old line\nOther x\n'}, ant + ['-p', '-V', '-fkern', '-L', '10', '--no-type1', '--map-file=x.map', '--no-updmap', ANT, 'AntV'], BASE_ENV)
+    yield ('no_create', {}, ant + ['-p', '-t', '--no-create', '-V', '-fkern', '-L', '10', ANT, 'AntN'], BASE_ENV)
+    yield ('bad_char', {}, ['--boundary-char=xx', 'a', 'b'], BASE_ENV)
+    yield ('quiet_bad_char', {}, ['-q', '--boundary-char=1000', 'a'], BASE_ENV)
+    yield ('two_directories', {}, ['--tfm-directory=a', '--tfm-directory=b'], BASE_ENV)
+    yield ('bad_filter', {}, ant + ['--subs-filter=<Foo>', '-fkern', ANT, 'AntF'], BASE_ENV)
+    yield ('no_such_encoding', {}, ['-e', 'nosuch', '--glyphlist=' + GL, ANT, 'AntE'], BASE_ENV)
+    yield ('pl_directory_missing', {}, ant + ['-p', '--pl-directory=no/such', ANT, 'AntP'], BASE_ENV)
+    yield ('base_encodings', {'base.txt': 'AntB ' + ENC_TEX + '\nFoo\nAntC nosuch.enc\nAntD x dotlessj % c\n'},
+           ant + ['-p', '--no-type1', '--base-encodings=base.txt', ANT, 'AntQ'], BASE_ENV)
+    yield ('bad_ligkern', {}, ant + ['-p', '--no-type1', '--ligkern=a b', '--ligkern=a |=:| b c', '--position=q', ANT, 'AntK'], BASE_ENV)
+
+    # damaged tables: (table, offset, bytes)
+    for font, args, label, table, at, data in (
+        (ANT, ['-fkern', '-fliga'], 'gsub_version', b'GSUB', 0, b'\xff'),
+        (ANT, ['-fkern', '-fliga'], 'gsub_scripts', b'GSUB', 4, b'\xff\xff'),
+        (ANT, ['-fkern', '-fliga'], 'gsub_lookups', b'GSUB', 8, b'\x00\x0b'),
+        (ANT, ['-fkern', '-fliga'], 'gpos_lookups', b'GPOS', 8, b'\x7f'),
+        (ANT, ['-fkern', '-fliga'], 'cmap_format', b'cmap', 4, b'\x00\x07'),
+        (ANT, ['-fkern', '-fliga'], 'family_name', b'CFF ', 60, b'\xe9\x00\xff'),
+        (ANT, ['-fkern'], 'units_per_em', b'head', 18, b'\x00\x01'),
+        (FON, ['-fkern', '--no-truetype'], 'loca', b'loca', 80, b'\xff\xff\x00'),
+        (FON, ['-fkern', '--no-truetype'], 'post', b'post', 34, b'\xff\xff'),
+        (FON, ['-fkern', '--no-truetype'], 'name', b'name', 4, b'\xff'),
+    ):
+        yield ('damaged_' + label, {'bad.otf': damaged(font, table, at, data)}, ant + ['-p', '--no-type1'] + args + ['bad.otf', 'Bad'], BASE_ENV)
+
+
+def damaged(font, table, at, data):
+    """A font with other bytes from `at` in a table."""
+    with open(font, 'rb') as f:
+        b = bytearray(f.read())
+    entry = next(p for p in range(12, 12 + 16 * b[5], 16) if b[p:p + 4] == table)
+    at += int.from_bytes(b[entry + 8:entry + 12], 'big')
+    b[at:at + len(data)] = data
+    return bytes(b)

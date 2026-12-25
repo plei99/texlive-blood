@@ -1,5 +1,7 @@
 import os
 
+from otftotfm import damaged
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LTEST = os.path.join(ROOT, 'vendor/texlive-20260301-source/texk/lcdf-typetools/tests')
 OTFS = os.path.join(ROOT, 'texlive-release/texmf-dist/fonts/opentype')
@@ -54,3 +56,9 @@ def cases():
     # Broken/corrupt inputs
     yield ('corrupt_small', {'bad.otf': b'1234'}, ['-i', 'bad.otf'], {})
     yield ('bad_magic', {'bad.otf': b'1234567890123456'}, ['-i', 'bad.otf'], {})
+    for flag, font, table, at, data in (
+        ('-s', ant, b'GSUB', 11, b'\x01'), ('-f', ant, b'GSUB', 12, b'\x40'),
+        ('-u', ant, b'cmap', 4, b'\x00\x07'), ('-u', ant, b'cmap', 2, b'\xff'), ('-g', fon, b'post', 34, b'\xff\xff'),
+        ('-i', fon, b'name', 4, b'\xff'), ('-i', fon, b'OS/2', 0, b'\x07'), ('-p', ant, b'name', 0, b'\x01'), ('-z', ant, b'OS/2', 0, b'\x00\x05'),
+    ):
+        yield (f'damaged{flag}_{table.decode()[:4].replace("/", "")}_{at}', {'bad.otf': damaged(font, table, at, data)}, [flag, 'bad.otf'], {})

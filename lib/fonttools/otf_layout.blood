@@ -1,5 +1,7 @@
-/// OpenType GSUB, GPOS, TTF `kern`, and `OS/2` layout readers for `otftotfm`
+/// OpenType GSUB, GPOS, TTF `kern` and `OS/2` layout readers for `otftotfm` and `otfinfo`
 /// (matching `libefont/{otfgsub,otfgpos,ttfkern,otfos2,otf}.cc`).
+///
+/// All offsets count from the start of the table `t` that goes with them.
 namespace fonttools
 
 fn u16_be(d: [u8], off: u64) -> u16 {
@@ -14,142 +16,385 @@ fn u32_be(d: [u8], off: u64) -> u32 {
     (d[off].to_u32() << 24) | (d[off + 1].to_u32() << 16) | (d[off + 2].to_u32() << 8) | d[off + 3].to_u32()
 }
 
+@inline
+fn need(t: [u8], at: u64, n: u64) fails { sfnt.Error } { if at + n > t.len { fail .UnexpectedEof } }
+
+@inline
+fn word(t: [u8], at: u64) -> u64 fails { sfnt.Error } {
+    need(t, at, 2)?
+    (t[at].to_u64() << 8) | t[at + 1].to_u64()
+}
+
+/// The place that the offset at `base + off` names; it counts from `base`.
+@inline
+fn sub_at(t: [u8], base: u64, off: u64) -> u64 fails { sfnt.Error } {
+    let at = base + word(t, base + off)?
+    if at > t.len { fail .UnexpectedEof }
+    at
+}
+
+fn format_error(what: str) -> sfnt.Error { .InvalidData { msg: "$what format error" } }
+
+pub fn otf_error_text(e: sfnt.Error) -> str {
+    match e {
+        .UnexpectedEof => "bounds error",
+        .MissingTable { tag } => "$tag blank table format error",
+        .InvalidData { msg } => msg.clone(),
+    }
+}
+
 // ============================================================
 // Coverage & ClassDef
 // ============================================================
 
-pub struct OtfCoverage {
-    pub glyphs: Vec<u16>
+/// A coverage or class table from `at` to `end`; both are the same if it is not a good one.
+@derive(Copy)
+struct OtfRange {
+    at: u64
+    end: u64
 }
 
-pub fn parse_coverage(d: [u8], base: u64) -> OtfCoverage {
-    let out: Vec<u16> = []
-    if base + 4 > d.len { return OtfCoverage { glyphs: out } }
-    let fmt = u16_be(d, base)
-    let cnt = u16_be(d, base + 2).to_u64()
-    if fmt == 1 {
-        let i: u64 = 0
-        while i < cnt && base + 4 + i * 2 + 2 <= d.len {
-            out.push(u16_be(d, base + 4 + i * 2))
-            i += 1
-        }
-    } else if fmt == 2 {
-        let i: u64 = 0
-        while i < cnt && base + 4 + i * 6 + 6 <= d.len {
-            let start = u16_be(d, base + 4 + i * 6).to_u64()
-            let end = u16_be(d, base + 4 + i * 6 + 2).to_u64()
-            let g = start
-            while g <= end && g < 65536 {
-                out.push(g.to_u16())
-                g += 1
-            }
-            i += 1
-        }
-    }
-    OtfCoverage { glyphs: out }
+fn OtfRange.ok(r: OtfRange) -> bool { r.end > r.at }
+
+/// Glyphs of a coverage in the order of the table, which need not be sorted.
+@derive(Copy)
+struct CovIter {
+    end: u64
+    pos: u64
+    value: u64
+    ranges: bool
 }
 
-pub fn OtfCoverage.index_of(c: OtfCoverage, g: u16) -> i64 {
-    let lo: u64 = 0
-    let hi = c.glyphs.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if c.glyphs[mid] < g { lo = mid + 1 }
-        else if c.glyphs[mid] > g { hi = mid }
-        else { return mid.to_i64() }
-    }
-    -1
+fn coverage(t: [u8], at: u64) -> OtfRange {
+    let len: u64 = match u16_be(t, at) { 1 => 2, 2 => 6, _ => 0 }
+    len = 4 + len * u16_be(t, at + 2).to_u64()
+    if len == 4 && u16_be(t, at) != 1 && u16_be(t, at) != 2 { return OtfRange { at, end: at } }
+    OtfRange { at, end: if at + len <= t.len { at + len } else { at } }
 }
 
-fn cov_intersect_bitmap(c: OtfCoverage, used: [u8]) -> Vec<u16> {
-    let out: Vec<u16> = []
-    for g in c.glyphs {
-        if g.to_u64() < used.len && used[g.to_u64()] != 0 { out.push(g) }
-    }
-    out
+fn OtfRange.iter(c: OtfRange, t: [u8]) -> CovIter {
+    if !c.ok() { return CovIter { end: 0, pos: 0, value: 0, ranges: false } }
+    let i = CovIter { end: c.end, pos: c.at + 4, value: 0, ranges: t[c.at + 1] == 2 }
+    i.load(t)
+    i
 }
 
-fn classdef_glyphs(d: [u8], base: u64, want_class: u16, cov_opt: Option<OtfCoverage>, max_gid: u64) -> Vec<u16> {
-    let out: Vec<u16> = []
-    if base + 4 > d.len { return out }
-    let fmt = u16_be(d, base)
-    if want_class == 0 {
-        // Class 0 is all glyphs NOT explicitly assigned a nonzero class (restricted to cov_opt if given)
-        if cov_opt is .Some(cov) {
-            for g in cov.glyphs {
-                if classdef_lookup(d, base, g) == 0 { out.push(g) }
-            }
-        } else {
-            let g: u64 = 0
-            while g < max_gid {
-                if classdef_lookup(d, base, g.to_u16()) == 0 { out.push(g.to_u16()) }
-                g += 1
-            }
-        }
-        return out
+@inline
+fn CovIter.ok(i: CovIter) -> bool { i.pos < i.end }
+
+@inline
+fn CovIter.load(mut i: CovIter, t: [u8]) { i.value = if i.pos < i.end { u16_be(t, i.pos).to_u64() } else { 0 } }
+
+@inline
+fn CovIter.next(mut i: CovIter, t: [u8]) {
+    if i.pos >= i.end { return }
+    if i.ranges {
+        i.value += 1
+        if i.value <= u16_be(t, i.pos + 2).to_u64() { return }
     }
-    if fmt == 1 {
-        if base + 6 > d.len { return out }
-        let start = u16_be(d, base + 2).to_u64()
-        let cnt = u16_be(d, base + 4).to_u64()
-        let i: u64 = 0
-        while i < cnt && base + 6 + i * 2 + 2 <= d.len {
-            if u16_be(d, base + 6 + i * 2) == want_class {
-                let g = (start + i).to_u16()
-                let ok = match cov_opt { .Some(cov) => cov.index_of(g) >= 0, .None => true }
-                if ok { out.push(g) }
-            }
-            i += 1
-        }
-    } else if fmt == 2 {
-        let cnt = u16_be(d, base + 2).to_u64()
-        let i: u64 = 0
-        while i < cnt && base + 4 + i * 6 + 6 <= d.len {
-            if u16_be(d, base + 4 + i * 6 + 4) == want_class {
-                let st = u16_be(d, base + 4 + i * 6).to_u64()
-                let en = u16_be(d, base + 4 + i * 6 + 2).to_u64()
-                let g = st
-                while g <= en && g < 65536 {
-                    let gu = g.to_u16()
-                    let ok = match cov_opt { .Some(cov) => cov.index_of(gu) >= 0, .None => true }
-                    if ok { out.push(gu) }
-                    g += 1
-                }
-            }
-            i += 1
-        }
-    }
-    out
+    i.pos += if i.ranges { 6 } else { 2 }
+    i.load(t)
 }
 
-fn classdef_lookup(d: [u8], base: u64, g: u16) -> u16 {
-    if base + 4 > d.len { return 0 }
-    let fmt = u16_be(d, base)
-    if fmt == 1 {
-        if base + 6 > d.len { return 0 }
-        let st = u16_be(d, base + 2)
-        let cnt = u16_be(d, base + 4)
-        if g < st || g >= st + cnt { return 0 }
-        return u16_be(d, base + 6 + (g - st).to_u64() * 2)
-    } else if fmt == 2 {
-        let cnt = u16_be(d, base + 2).to_u64()
-        let lo: u64 = 0; let hi = cnt
+/// The number of the glyph in coverage `c`, whose iterator this is.
+@inline
+fn CovIter.index(i: CovIter, t: [u8], c: OtfRange) -> u64 {
+    if i.ranges { (u16_be(t, i.pos + 4).to_u64() + i.value) - u16_be(t, i.pos).to_u64() } else { (i.pos - c.at - 4) / 2 }
+}
+
+/// Goes on to `find` or what comes after it.
+fn CovIter.forward_to(mut i: CovIter, t: [u8], c: OtfRange, find: u64) {
+    if find <= i.value || i.pos >= i.end { return }
+    let first = c.at + 4
+    if i.ranges {
+        if find <= u16_be(t, i.pos + 2).to_u64() { i.value = find; return }
+        i.pos += 6
+        if i.pos >= i.end { return }
+        if find <= u16_be(t, i.pos + 2).to_u64() {
+            i.value = std.num.max(find, u16_be(t, i.pos).to_u64())
+            return
+        }
+        let lo = (i.pos - first) / 6 + 1
+        let hi = (i.end - first) / 6
         while lo < hi {
-            let mid = (lo + hi) / 2
-            let rec = base + 4 + mid * 6
-            let st = u16_be(d, rec)
-            let en = u16_be(d, rec + 2)
-            if g < st { hi = mid }
-            else if g > en { lo = mid + 1 }
-            else { return u16_be(d, rec + 4) }
+            let m = lo + (hi - lo) / 2
+            if find < u16_be(t, first + m * 6).to_u64() { hi = m }
+            else if find <= u16_be(t, first + m * 6 + 2).to_u64() {
+                i.pos = first + m * 6
+                i.value = find
+                return
+            } else { lo = m + 1 }
+        }
+        i.pos = first + lo * 2 // not 6
+    } else {
+        i.pos += 2
+        if i.pos >= i.end { return }
+        if find > u16_be(t, i.pos).to_u64() {
+            let lo = (i.pos - first) / 2 + 1
+            let hi = (i.end - first) / 2
+            while lo < hi {
+                let m = lo + (hi - lo) / 2
+                let g = u16_be(t, first + m * 2).to_u64()
+                if find < g { hi = m } else if find == g { lo = m; hi = m } else { lo = m + 1 }
+            }
+            i.pos = first + lo * 2
         }
     }
-    0
+    i.load(t)
+}
+
+/// How many glyphs a coverage says it has.
+fn OtfRange.size(c: OtfRange, t: [u8]) -> i64 {
+    if !c.ok() { return -1 }
+    if t[c.at + 1] == 1 { return u16_be(t, c.at + 2).to_i64() }
+    let rec = c.end - 6
+    u16_be(t, rec + 4).to_i64() + u16_be(t, rec + 2).to_i64() - u16_be(t, rec).to_i64() + 1
+}
+
+fn OtfRange.index_of(c: OtfRange, t: [u8], g: u64) -> Option<u64> {
+    let first = c.at + 4
+    let list = t[c.at + 1] == 1
+    let lo: u64 = 0
+    let hi = u16_be(t, c.at + 2).to_u64()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        let rec = first + m * (if list { 2 } else { 6 })
+        let start = u16_be(t, rec).to_u64()
+        let end = if list { start } else { u16_be(t, rec + 2).to_u64() }
+        if g < start { hi = m }
+        else if g <= end { return .Some(if list { m } else { u16_be(t, rec + 4).to_u64() + g - start }) }
+        else { lo = m + 1 }
+    }
+    .None
+}
+
+fn is_used(used: [u8], g: u64) -> bool { g < used.len && used[g] != 0 }
+
+fn OtfRange.used_glyphs(c: OtfRange, t: [u8], used: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i = c.iter(t)
+    while i.ok() {
+        if is_used(used, i.value) { out.push(i.value.to_u16()) }
+        i.next(t)
+    }
+    out
+}
+
+fn class_def(t: [u8], at: u64) -> OtfRange {
+    let len: u64 = match u16_be(t, at) {
+        1 => 6 + 2 * u16_be(t, at + 4).to_u64(),
+        2 => 4 + 6 * u16_be(t, at + 2).to_u64(),
+        _ => 0,
+    }
+    OtfRange { at, end: if at + 6 <= t.len && at + len <= t.len { at + len } else { at } }
+}
+
+const CLASS_STEPS: u64 = 1 << 20 // unsorted tables may lead back to where the walk was
+
+/// The glyphs of class `cls` among those of a coverage (`ClassDef::class_iterator`). Without one, the first to the last
+/// glyph of the class table are looked at.
+fn class_glyphs(t: [u8], cd: OtfRange, cls: u64, cover: Option<OtfRange>) -> Vec<u16> fails { sfnt.Error } {
+    let out: Vec<u16> = []
+    let c = cover ?? OtfRange { at: 0, end: 0 }
+    let i = c.iter(t)
+    if cls == 0 && !i.ok() { fail .InvalidData { msg: "cannot iterate over ClassDef class 0" } }
+    if !cd.ok() { return out }
+    let list = t[cd.at + 1] == 1
+    let head: u64 = if list { 6 } else { 4 }
+    let start = u16_be(t, cd.at + (if list { 2 } else { 4 })).to_u64()
+
+    let d = t
+    let own: Vec<u8> = []
+    if !i.ok() {
+        let last = if list { start + u16_be(t, cd.at + 4).to_u64() } else { u16_be(t, cd.end - 4).to_u64() + 1 }
+        if start < last {
+            own = [0, 2, 0, 1, (start >> 8).to_u8(), start.to_u8(), ((last - 1) >> 8).to_u8(), (last - 1).to_u8(), 0, 0]
+        }
+        d = own
+        c = coverage(d, 0)
+        i = c.iter(d)
+    }
+    if cls != 0 { i.forward_to(d, c, start) }
+
+    let pos = cd.at + head
+    if pos >= cd.end { return out }
+    let below = cls == 0 // glyphs before the first one of the class table
+    for step in 0..CLASS_STEPS {
+        // Find the next glyph, then step over it.
+        if !i.ok() { break }
+        let g = i.value
+        if below && g < start { out.push(g.to_u16()); i.next(d); continue }
+        below = false
+        if list {
+            // A glyph before the first one reads what is in front of the classes.
+            let at = pos + 2 * g
+            if at < 2 * start { break }
+            at -= 2 * start
+            if at >= cd.end { break }
+            if u16_be(t, at).to_u64() == cls { out.push(g.to_u16()) }
+            i.next(d)
+        } else if cls == 0 {
+            if pos >= cd.end { break }
+            let end = u16_be(t, pos + 2).to_u64()
+            if g < u16_be(t, pos).to_u64() { out.push(g.to_u16()); i.next(d) }
+            else if g > end { pos += 6 }
+            else if u16_be(t, pos + 4) == 0 { out.push(g.to_u16()); i.next(d) }
+            else { i.forward_to(d, c, end + 1) }
+        } else {
+            while pos < cd.end && (g > u16_be(t, pos + 2).to_u64() || u16_be(t, pos + 4).to_u64() != cls) { pos += 6 }
+            if pos >= cd.end { break }
+            let from = u16_be(t, pos).to_u64()
+            if g >= from { out.push(g.to_u16()); i.next(d) } else { i.forward_to(d, c, from) }
+        }
+    }
+    out
 }
 
 // ============================================================
-// Feature/Script lookup resolution (shared by GSUB and GPOS)
+// Scripts, features and lookups (shared by GSUB and GPOS)
 // ============================================================
+
+pub struct OtfLayout {
+    name: str
+    ext: u64 // the type of extension lookups
+    scripts: u64
+    features: u64
+    lookups: u64
+}
+
+/// `name` is GSUB or GPOS.
+pub fn OtfLayout.new(t: [u8], name: str, mut log: glyphs.Messages) -> OtfLayout fails { sfnt.Error } {
+    if t.len == 0 { fail .MissingTable { tag: name.clone() } }
+    if word(t, 0)? != 1 { fail format_error(name) }
+    let scripts = sub_at(t, 0, 4)?
+    if scripts + 2 > t.len || scripts + 2 + u16_be(t, scripts).to_u64() * 6 > t.len {
+        log.error("OTF ScriptList too short")
+        fail format_error("$name script list")
+    }
+    let features = sub_at(t, 0, 6)?
+    if features + 2 > t.len || features + 2 + u16_be(t, features).to_u64() * 6 > t.len {
+        log.error("OTF FeatureList too short")
+        fail format_error("$name feature list")
+    }
+    OtfLayout { name: name.clone(), ext: if name == "GSUB" { 7 } else { 9 }, scripts, features, lookups: sub_at(t, 0, 8)? }
+}
+
+/// The offset in the entry for `tag` of a table of tags and offsets with its count in front, or none.
+fn tag_offset(t: [u8], at: u64, tag: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = u16_be(t, at).to_u64()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        let found = u32_be(t, at + 2 + m * 6)
+        if tag < found { hi = m } else if tag == found { return .Some(u16_be(t, at + 6 + m * 6).to_u64()) } else { lo = m + 1 }
+    }
+    .None
+}
+
+fn OtfLayout.script_ok(l: OtfLayout, t: [u8], script: u64) -> bool {
+    let at = l.scripts + script
+    at + 4 <= t.len && at + 4 + u16_be(t, at + 2).to_u64() * 6 <= t.len
+}
+
+/// Appends the features for a script and language to `fids` and returns the required one.
+pub fn OtfLayout.script_features(l: OtfLayout, t: [u8], script: u32, lang: u32, mut fids: Vec<u64>, mut log: glyphs.Messages) -> Option<u64> {
+    let used = script
+    let off = tag_offset(t, l.scripts, used) ?? 0
+    if off == 0 {
+        used = 0x44464C54 // DFLT
+        off = tag_offset(t, l.scripts, used) ?? 0
+    }
+    if off == 0 || !l.script_ok(t, off) { return .None }
+    if tag_offset(t, l.scripts + off + 2, lang) is .Some(o) { off += o } else {
+        let default = u16_be(t, l.scripts + off).to_u64()
+        if default == 0 { return .None }
+        off += default
+    }
+    let at = l.scripts + off
+    let n = u16_be(t, at + 4).to_u64()
+    if at + 6 + n * 2 > t.len {
+        log.error("OTF LangSys table for '${otf_tag_text(used)}/${otf_tag_text(lang)}' out of range")
+        return .None
+    }
+    for i in 0..n { fids.push(u16_be(t, at + 6 + i * 2).to_u64()) }
+    let required = u16_be(t, at + 2).to_u64()
+    if required == 0xFFFF { .None } else { .Some(required) }
+}
+
+/// All scripts with their languages; the language is 0 for the default.
+pub fn OtfLayout.language_systems(l: OtfLayout, t: [u8], mut log: glyphs.Messages) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..u16_be(t, l.scripts).to_u64() {
+        let script = u32_be(t, l.scripts + 2 + i * 6)
+        let off = u16_be(t, l.scripts + 6 + i * 6).to_u64()
+        if !l.script_ok(t, off) { log.error("OTF Script table for '${otf_tag_text(script)}' out of range"); break }
+        let at = l.scripts + off
+        if u16_be(t, at) != 0 { out.push((script, 0)) }
+        for k in 0..u16_be(t, at + 2).to_u64() { out.push((script, u32_be(t, at + 4 + k * 6))) }
+    }
+    out
+}
+
+fn OtfLayout.nfeatures(l: OtfLayout, t: [u8]) -> u64 { u16_be(t, l.features).to_u64() }
+
+/// The tag of a feature, 0 if there is none with this number.
+pub fn OtfLayout.feature_tag(l: OtfLayout, t: [u8], fid: u64) -> u32 {
+    if fid < l.nfeatures(t) { u32_be(t, l.features + 2 + fid * 6) } else { 0 }
+}
+
+/// Keeps the features with one of the sorted `tags`, taking the list of features as sorted too.
+fn OtfLayout.filter(l: OtfLayout, t: [u8], mut fids: Vec<u64>, tags: [u32]) {
+    fids.sort()
+    let out: Vec<u64> = []
+    let j: u64 = 0
+    for fid in fids {
+        if fid >= l.nfeatures(t) { break }
+        let tag = l.feature_tag(t, fid)
+        while j < tags.len && tags[j] < tag { j += 1 }
+        if j == tags.len { break }
+        if tag == tags[j] { out.push(fid) }
+    }
+    fids = out
+}
+
+fn OtfLayout.feature_lookups(l: OtfLayout, t: [u8], fid: u64, mut log: glyphs.Messages) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if fid >= l.nfeatures(t) { log.error("OTF feature ID '$fid' out of range"); return out }
+    let at = l.features + u16_be(t, l.features + 6 + fid * 6).to_u64()
+    let n = u16_be(t, at + 2).to_u64()
+    if at + 4 + n * 2 > t.len { log.error("OTF LookupList for feature ID '$fid' too short"); return out }
+    for i in 0..n { out.push(u16_be(t, at + 4 + i * 2).to_u64()) }
+    out
+}
+
+/// Where the parameters of the `size` feature `fid` are, which old fonts give an offset from the list of features.
+pub fn OtfLayout.size_params(l: OtfLayout, t: [u8], fid: u64, name: OtfName, mut log: glyphs.Messages) -> Option<u64> {
+    for old in [false, true] {
+        let at = l.features + u16_be(t, l.features + 6 + fid * 6).to_u64()
+        if fid >= l.nfeatures(t) { log.error("OTF feature ID '$fid' out of range"); continue }
+        if at + 4 > t.len { log.error("OTF LookupList for feature ID '$fid' too short"); continue }
+        let off = u16_be(t, at).to_u64()
+        if off == 0 { continue }
+        at = (if old { l.features } else { at }) + off
+        if at + 10 > t.len { log.error("OTF feature parameters for feature ID '$fid' out of range"); continue }
+
+        let size = u16_be(t, at).to_u64()
+        let family = u16_be(t, at + 2)
+        let menu = u16_be(t, at + 4)
+        let from = u16_be(t, at + 6).to_u64()
+        let to = u16_be(t, at + 8).to_u64()
+        if size == 0 { continue }
+        if family == 0 && from == 0 && to == 0 && menu == 0 { return .Some(at) }
+        if from >= to || menu < 256 || menu > 32767 || name.english_name(menu).is_empty() { continue }
+        if size + 1 >= from && size <= to + 1 { return .Some(at) }
+        if old && to <= 1440 && size <= 1440 {
+            log.warn("invalid 'size' feature: design size not in range")
+            return .Some(at)
+        }
+    }
+    log.error("no valid 'size' feature data in the 'size' feature")
+    .None
+}
 
 pub struct LookupSelection {
     pub used: bool
@@ -157,123 +402,78 @@ pub struct LookupSelection {
     pub features: Vec<u32>
 }
 
-pub fn otf_script_lang_features(table: [u8], script_tag: u32, lang_tag: u32) -> (i64, Vec<u64>) {
-    let fids: Vec<u64> = []
-    if table.len < 10 { return (-1, fids) }
-    let sl_off = u16_be(table, 4).to_u64()
-    if sl_off + 2 > table.len { return (-1, fids) }
-    let nscripts = u16_be(table, sl_off).to_u64()
-    let sc_off: i64 = -1
-    let dflt_off: i64 = -1
-    let i: u64 = 0
-    while i < nscripts && sl_off + 2 + i * 6 + 6 <= table.len {
-        let tag = u32_be(table, sl_off + 2 + i * 6)
-        let off = sl_off + u16_be(table, sl_off + 2 + i * 6 + 4).to_u64()
-        if tag == script_tag { sc_off = off.to_i64() }
-        if tag == 0x44464C54 { dflt_off = off.to_i64() } // 'DFLT'
-        i += 1
-    }
-    let use_sc = if sc_off >= 0 { sc_off } else { dflt_off }
-    if use_sc < 0 { return (-1, fids) }
-    let so = use_sc.to_u64()
-    if so + 4 > table.len { return (-1, fids) }
-    let def_ls = u16_be(table, so).to_u64()
-    let nls = u16_be(table, so + 2).to_u64()
-    let ls_off: i64 = -1
-    if lang_tag != 0 {
-        let j: u64 = 0
-        while j < nls && so + 4 + j * 6 + 6 <= table.len {
-            let ltag = u32_be(table, so + 4 + j * 6)
-            if ltag == lang_tag {
-                ls_off = (so + u16_be(table, so + 4 + j * 6 + 4).to_u64()).to_i64()
-                break
-            }
-            j += 1
-        }
-    }
-    if ls_off < 0 && def_ls != 0 { ls_off = (so + def_ls).to_i64() }
-    if ls_off < 0 { return (-1, fids) }
-    let lo = ls_off.to_u64()
-    if lo + 6 > table.len { return (-1, fids) }
-    let req_raw = u16_be(table, lo + 2)
-    let req: i64 = if req_raw == 0xFFFF { -1 } else { req_raw.to_i64() }
-    let nf = u16_be(table, lo + 4).to_u64()
-    let k: u64 = 0
-    while k < nf && lo + 6 + k * 2 + 2 <= table.len {
-        fids.push(u16_be(table, lo + 6 + k * 2).to_u64())
-        k += 1
-    }
-    (req, fids)
-}
+pub fn OtfLayout.nlookups(l: OtfLayout, t: [u8]) -> u64 fails { sfnt.Error } { word(t, l.lookups)? }
 
-pub fn otf_table_nlookups(table: [u8]) -> u64 {
-    if table.len < 10 { return 0 }
-    let ll_off = u16_be(table, 8).to_u64()
-    if ll_off + 2 > table.len { return 0 }
-    u16_be(table, ll_off).to_u64()
-}
-
-pub fn otf_feature_lookups(table: [u8], fid: u64) -> (u32, Vec<u64>) {
-    let out: Vec<u64> = []
-    if table.len < 10 { return (0, out) }
-    let fl_off = u16_be(table, 6).to_u64()
-    if fl_off + 2 > table.len { return (0, out) }
-    let nf = u16_be(table, fl_off).to_u64()
-    if fid >= nf { return (0, out) }
-    let rec = fl_off + 2 + fid * 6
-    if rec + 6 > table.len { return (0, out) }
-    let ftag = u32_be(table, rec)
-    let foff = fl_off + u16_be(table, rec + 4).to_u64()
-    if foff + 4 > table.len { return (ftag, out) }
-    let cnt = u16_be(table, foff + 2).to_u64()
-    let i: u64 = 0
-    while i < cnt && foff + 4 + i * 2 + 2 <= table.len {
-        out.push(u16_be(table, foff + 4 + i * 2).to_u64())
-        i += 1
-    }
-    (ftag, out)
-}
-
-pub fn otf_find_lookups(table: [u8], scripts: [u32], features: [u32]) -> Vec<LookupSelection> {
-    let nlook = otf_table_nlookups(table)
-    let sels: Vec<LookupSelection> = Vec.with_capacity(nlook)
-    let z: u64 = 0
-    while z < nlook { sels.push(LookupSelection { used: false, required: false, features: [] }); z += 1 }
-    if table.len < 10 || nlook == 0 { return sels }
-
+/// Which lookups the features (sorted) load for the scripts, which are pairs of a script and a language.
+pub fn OtfLayout.find_lookups(l: OtfLayout, t: [u8], scripts: [u32], features: [u32], mut log: glyphs.Messages) -> Vec<LookupSelection> fails { sfnt.Error } {
+    let sels: Vec<LookupSelection> = []
+    for i in 0..l.nlookups(t)? { sels.push(LookupSelection { used: false, required: false, features: [] }) }
     let si: u64 = 0
     while si + 1 < scripts.len {
-        let (req, fids) = otf_script_lang_features(table, scripts[si], scripts[si + 1])
-        // Filter fids to requested features
-        let filtered: Vec<u64> = []
-        for fid in fids {
-            let (ftag, _) = otf_feature_lookups(table, fid)
-            let want = false
-            for wf in features { if wf == ftag { want = true; break } }
-            if want { filtered.push(fid) }
-        }
-        if req >= 0 {
-            let (ftag, lids) = otf_feature_lookups(table, req.to_u64())
-            for l in lids {
-                if l < nlook {
-                    sels[l].used = true
-                    sels[l].required = true
-                    sels[l].features.push(ftag)
+        let fids: Vec<u64> = []
+        let required = l.script_features(t, scripts[si], scripts[si + 1], mut fids, mut log)
+        l.filter(t, mut fids, features)
+        if required is .Some(fid) { fids.insert(0, fid) catch { _ => {} } }
+        for i in 0..fids.len() {
+            for k in l.feature_lookups(t, fids[i], mut log) {
+                if k >= sels.len() {
+                    let lang = if scripts[si + 1] == 0 { "" } else { ".${otf_tag_text(scripts[si + 1])}" }
+                    log.error("lookup for '${otf_tag_text(scripts[si])}$lang' feature out of range")
+                    continue
                 }
-            }
-        }
-        for fid in filtered {
-            let (ftag, lids) = otf_feature_lookups(table, fid)
-            for l in lids {
-                if l < nlook {
-                    sels[l].used = true
-                    sels[l].features.push(ftag)
-                }
+                sels[k].used = true
+                sels[k].features.push(l.feature_tag(t, fids[i]))
+                if i == 0 && required is .Some(_) { sels[k].required = true }
             }
         }
         si += 2
     }
     sels
+}
+
+@derive(Copy)
+struct OtfLookup {
+    at: u64
+    kind: u64
+    n: u64 // of subtables
+    ext: bool
+}
+
+fn OtfLayout.lookup(l: OtfLayout, t: [u8], i: u64) -> OtfLookup fails { sfnt.Error } {
+    if i >= l.nlookups(t)? { fail .InvalidData { msg: "${l.name} lookup out of range" } }
+    let at = sub_at(t, l.lookups, 2 + i * 2)?
+    if at + 6 > t.len { fail format_error("${l.name} Lookup table") }
+    let kind = word(t, at)?
+    let n = word(t, at + 4)?
+    let ext = kind == l.ext
+    if ext && n != 0 {
+        let first = sub_at(t, at, 6)?
+        if first + 8 > t.len || u16_be(t, first) != 1 { fail format_error("${l.name} Extension Lookup table") }
+        kind = word(t, first + 2)?
+    }
+    OtfLookup { at, kind, n, ext }
+}
+
+/// A subtable of another kind than the first is empty.
+fn OtfLookup.subtable(k: OtfLookup, t: [u8], i: u64) -> u64 fails { sfnt.Error } {
+    let at = sub_at(t, k.at, 6 + i * 2)?
+    if !k.ext { return at }
+    if at + 8 > t.len || u16_be(t, at) != 1 || u16_be(t, at + 2).to_u64() != k.kind { return t.len }
+    at += u32_be(t, at + 4).to_u64()
+    if at > t.len { fail .UnexpectedEof }
+    at
+}
+
+/// The coverage of a subtable with a format up to `formats`. Where the format is at least `counted`, the number at
+/// `count` bounds the glyphs.
+fn checked_coverage(t: [u8], at: u64, what: str, formats: u64, counted: u64, count: u64) -> OtfRange fails { sfnt.Error } {
+    need(t, at, 1)?
+    if t[at] != 0 { fail format_error(what) }
+    let format = word(t, at)?
+    if format < 1 || format > formats { fail format_error(what) }
+    let c = coverage(t, sub_at(t, at, 2)?)
+    if !c.ok() || (format == counted && c.size(t) > word(t, at + count)?.to_i64()) { fail format_error("$what coverage") }
+    c
 }
 
 // ============================================================
@@ -285,20 +485,18 @@ pub struct OtfSub {
     pub inp: Vec<u16>
     pub out: Vec<u16>
     pub right: Vec<u16>
-    pub is_alternate: bool
+    pub alternate: bool
 }
 
-pub fn OtfSub.is_single(s: OtfSub) -> bool {
-    s.left.len() == 0 && s.right.len() == 0 && s.inp.len() == 1 && s.out.len() == 1 && !s.is_alternate
-}
+pub fn OtfSub.no_context(s: OtfSub) -> bool { s.left.len() == 0 && s.right.len() == 0 }
 
-pub fn OtfSub.is_ligature(s: OtfSub) -> bool {
-    s.left.len() == 0 && s.right.len() == 0 && s.inp.len() > 1 && s.out.len() == 1
-}
+pub fn OtfSub.is_single(s: OtfSub) -> bool { s.no_context() && s.inp.len() == 1 && s.out.len() == 1 }
 
-pub fn OtfSub.is_multiple(s: OtfSub) -> bool {
-    s.left.len() == 0 && s.right.len() == 0 && s.inp.len() == 1 && s.out.len() > 1 && !s.is_alternate
-}
+pub fn OtfSub.is_ligature(s: OtfSub) -> bool { s.no_context() && s.inp.len() > 1 && s.out.len() == 1 }
+
+pub fn OtfSub.is_multiple(s: OtfSub) -> bool { s.no_context() && s.inp.len() == 1 && s.out.len() > 1 && !s.alternate }
+
+pub fn OtfSub.is_alternate(s: OtfSub) -> bool { s.no_context() && s.inp.len() == 1 && s.out.len() > 1 && s.alternate }
 
 pub fn OtfSub.is_simple_context(s: OtfSub) -> bool {
     s.inp.len() > 0 && s.out.len() > 0
@@ -320,717 +518,435 @@ pub fn OtfSub.all_out(s: OtfSub) -> Vec<u16> {
     v
 }
 
-fn gsub_lookup_header(table: [u8], lid: u64) -> Option<(u16, u64, Vec<u64>)> {
-    let ll_off = u16_be(table, 8).to_u64()
-    let nlook = u16_be(table, ll_off).to_u64()
-    if lid >= nlook { return .None }
-    let lo = ll_off + u16_be(table, ll_off + 2 + lid * 2).to_u64()
-    if lo + 6 > table.len { return .None }
-    let ltype = u16_be(table, lo)
-    let nsub = u16_be(table, lo + 4).to_u64()
-    let subs: Vec<u64> = Vec.with_capacity(nsub)
-    let real_type = ltype
-    let i: u64 = 0
-    while i < nsub && lo + 6 + i * 2 + 2 <= table.len {
-        let so = lo + u16_be(table, lo + 6 + i * 2).to_u64()
-        if ltype == 7 {
-            if so + 8 <= table.len && u16_be(table, so) == 1 {
-                if i == 0 { real_type = u16_be(table, so + 2) }
-                if u16_be(table, so + 2) == real_type {
-                    subs.push(so + u32_be(table, so + 4).to_u64())
-                }
-            }
-        } else {
-            subs.push(so)
-        }
-        i += 1
-    }
-    .Some((real_type, lo, subs))
+fn plain_sub(move inp: Vec<u16>, move out: Vec<u16>, alternate: bool = false) -> OtfSub {
+    OtfSub { left: [], inp, out, right: [], alternate }
 }
 
-pub fn gsub_mark_out_glyphs(table: [u8], lid: u64, mut used: Vec<u8>, depth: u64 = 0) {
-    if depth > 4 { return }
-    let .Some((ltype, _, subs)) = gsub_lookup_header(table, lid) else { return }
-    for so in subs {
-        if so + 6 > table.len { continue }
-        let fmt = u16_be(table, so)
-        if ltype == 1 {
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            if fmt == 1 {
-                let delta = s16_be(table, so + 4).to_i64()
-                for g in cov.glyphs {
-                    let og = (g.to_i64() + delta) & 0xFFFF
-                    if og >= 0 && og.to_u64() < used.len() { used[og.to_u64()] = 1 }
+const SUB_CUTOFF: u64 = 1000000 // more substitutions than this from one subtable are too complex
+
+fn gsub_coverage(t: [u8], at: u64, kind: u64) -> OtfRange fails { sfnt.Error } {
+    if kind == 1 { checked_coverage(t, at, "GSUB Single Substitution", 2, 2, 4)? }
+    else if kind == 4 { checked_coverage(t, at, "GSUB Ligature Substitution", 1, 1, 4)? }
+    else { checked_coverage(t, at, "GSUB Multiple Substitution", 1, 1, 4)? }
+}
+
+/// The glyph that a single substitution puts for `g`, which has number `i` in the coverage.
+@inline
+fn single_out(t: [u8], at: u64, g: u64, i: u64) -> u16 fails { sfnt.Error } {
+    if t[at + 1] == 1 { (g + word(t, at + 4)?).to_u16() } else { word(t, at + 6 + i * 2)?.to_u16() }
+}
+
+/// The glyphs of the sequence at `at`.
+fn sequence(t: [u8], at: u64) -> Vec<u16> fails { sfnt.Error } {
+    let n = word(t, at)?
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { out.push(word(t, at + 2 + i * 2)?.to_u16()) }
+    out
+}
+
+/// The parts of a rule with context: numbers of glyphs or coverages, and where the lists of them begin.
+@derive(Copy)
+struct OtfRule {
+    nleft: u64
+    left: u64
+    ninput: u64
+    input: u64
+    nright: u64
+    right: u64
+    nsub: u64
+    subs: u64
+}
+
+/// The rule of a chaining context at `at`; `named` counts the input glyphs that the list does not have.
+fn chain_rule(t: [u8], at: u64, named: u64) -> OtfRule fails { sfnt.Error } {
+    let nleft = word(t, at)?
+    let input = at + 2 + nleft * 2
+    let ninput = word(t, input)?
+    let right = input + 2 + ninput * 2 - named * 2
+    let nright = word(t, right)?
+    let subs = right + 2 + nright * 2
+    OtfRule { nleft, left: at + 2, ninput, input: input + 2, nright, right: right + 2, nsub: word(t, subs)?, subs: subs + 2 }
+}
+
+/// Checks a context (type 5) or chaining context (type 6) subtable and returns its format.
+fn context_format(t: [u8], at: u64, chain: bool) -> u64 fails { sfnt.Error } {
+    let what = if chain { "GSUB ChainContext Substitution" } else { "GSUB Context Substitution" }
+    let format = word(t, at)?
+    if format == 1 && chain {
+        let c = coverage(t, sub_at(t, at, 2)?)
+        if !c.ok() || c.size(t) != word(t, at + 4)?.to_i64() { fail format_error("ChainContext Substitution coverage") }
+    } else if format == 3 {
+        let from: u64 = if chain { 4 + word(t, at + 2)? * 2 } else { 2 }
+        if word(t, at + from)? < 1 { fail format_error("$what input sequence") }
+        if !coverage(t, sub_at(t, at, from + (if chain { 2 } else { 4 }))?).ok() { fail format_error("$what coverage") }
+    } else if format < 1 || format > 3 { fail format_error(what) }
+    format
+}
+
+/// The rule of a context subtable in format 3.
+fn context_rule(t: [u8], at: u64, chain: bool) -> OtfRule fails { sfnt.Error } {
+    if chain { return chain_rule(t, at + 2, 0)? }
+    let ninput = word(t, at + 2)?
+    OtfRule { nleft: 0, left: at, ninput, input: at + 6, nright: 0, right: at, nsub: word(t, at + 4)?, subs: at + 6 + ninput * 2 }
+}
+
+/// Marks in `used` what lookup `lid` may put in; `done` tells which lookups had their turn.
+pub fn gsub_mark_out_glyphs(l: OtfLayout, t: [u8], lid: u64, mut used: Vec<u8>, mut done: Vec<bool>) fails { sfnt.Error } {
+    let k = l.lookup(t, lid)?
+    if done[lid] { return }
+    done[lid] = true
+    for si in 0..k.n {
+        if k.kind < 1 || k.kind > 6 { return }
+        let at = k.subtable(t, si)?
+        if k.kind <= 4 {
+            let c = gsub_coverage(t, at, k.kind)?
+            let i = c.iter(t)
+            while i.ok() {
+                let ci = i.index(t, c)
+                if k.kind == 1 { mark_used(mut used, single_out(t, at, i.value, ci)?) }
+                else if k.kind == 4 {
+                    let set = sub_at(t, at, 6 + ci * 2)?
+                    for j in 0..word(t, set)? { mark_used(mut used, word(t, sub_at(t, set, 2 + j * 2)?)?.to_u16()) }
+                } else {
+                    for g in sequence(t, sub_at(t, at, 6 + ci * 2)?)? { mark_used(mut used, g) }
                 }
-            } else if fmt == 2 {
-                let i: u64 = 0
-                while i < cov.glyphs.len() && so + 6 + i * 2 + 2 <= table.len {
-                    let og = u16_be(table, so + 6 + i * 2).to_u64()
-                    if og < used.len() { used[og] = 1 }
-                    i += 1
-                }
+                i.next(t)
             }
-        } else if ltype == 2 || ltype == 3 {
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            let i: u64 = 0
-            while i < cov.glyphs.len() && so + 6 + i * 2 + 2 <= table.len {
-                let seq = so + u16_be(table, so + 6 + i * 2).to_u64()
-                let cnt = u16_be(table, seq).to_u64()
-                let j: u64 = 0
-                while j < cnt && seq + 2 + j * 2 + 2 <= table.len {
-                    let og = u16_be(table, seq + 2 + j * 2).to_u64()
-                    if og < used.len() { used[og] = 1 }
-                    j += 1
-                }
-                i += 1
-            }
-        } else if ltype == 4 {
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            let i: u64 = 0
-            while i < cov.glyphs.len() && so + 6 + i * 2 + 2 <= table.len {
-                let lset = so + u16_be(table, so + 6 + i * 2).to_u64()
-                let nl = u16_be(table, lset).to_u64()
-                let j: u64 = 0
-                while j < nl && lset + 2 + j * 2 + 2 <= table.len {
-                    let lig = lset + u16_be(table, lset + 2 + j * 2).to_u64()
-                    let og = u16_be(table, lig).to_u64()
-                    if og < used.len() { used[og] = 1 }
-                    j += 1
-                }
-                i += 1
-            }
-        } else if ltype == 5 && fmt == 3 {
-            let ng = u16_be(table, so + 2).to_u64()
-            let ns = u16_be(table, so + 4).to_u64()
-            let stab = so + 6 + ng * 2
-            let j: u64 = 0
-            while j < ns && stab + j * 4 + 4 <= table.len {
-                let sub_lid = u16_be(table, stab + j * 4 + 2).to_u64()
-                gsub_mark_out_glyphs(table, sub_lid, mut used, depth + 1)
-                j += 1
-            }
-        } else if ltype == 6 && fmt == 1 {
-            let nrs = u16_be(table, so + 4).to_u64()
-            let i: u64 = 0
-            while i < nrs && so + 6 + i * 2 + 2 <= table.len {
-                let srs = so + u16_be(table, so + 6 + i * 2).to_u64()
-                let nr = u16_be(table, srs).to_u64()
-                let j: u64 = 0
-                while j < nr && srs + 2 + j * 2 + 2 <= table.len {
-                    let sr = srs + u16_be(table, srs + 2 + j * 2).to_u64()
-                    let nb = u16_be(table, sr).to_u64()
-                    let ioff = sr + 2 + nb * 2
-                    let ni = u16_be(table, ioff).to_u64()
-                    let loff = ioff + 2 + (if ni > 0 { (ni - 1) * 2 } else { 0 })
-                    let nl = u16_be(table, loff).to_u64()
-                    let soff = loff + 2 + nl * 2
-                    let ns = u16_be(table, soff).to_u64()
-                    let k: u64 = 0
-                    while k < ns && soff + 2 + k * 4 + 4 <= table.len {
-                        let sub_lid = u16_be(table, soff + 2 + k * 4 + 2).to_u64()
-                        gsub_mark_out_glyphs(table, sub_lid, mut used, depth + 1)
-                        k += 1
-                    }
-                    j += 1
-                }
-                i += 1
-            }
-        } else if ltype == 6 && fmt == 3 {
-            let nb = u16_be(table, so + 2).to_u64()
-            let ioff = so + 4 + nb * 2
-            let ni = u16_be(table, ioff).to_u64()
-            let loff = ioff + 2 + ni * 2
-            let nl = u16_be(table, loff).to_u64()
-            let soff = loff + 2 + nl * 2
-            let ns = u16_be(table, soff).to_u64()
-            let k: u64 = 0
-            while k < ns && soff + 2 + k * 4 + 4 <= table.len {
-                let sub_lid = u16_be(table, soff + 2 + k * 4 + 2).to_u64()
-                gsub_mark_out_glyphs(table, sub_lid, mut used, depth + 1)
-                k += 1
+            continue
+        }
+        let chain = k.kind == 6
+        let format = context_format(t, at, chain)?
+        if format == 3 { mark_rule(l, t, context_rule(t, at, chain)?, mut used, mut done)? }
+        else if format == 1 && chain {
+            for i in 0..word(t, at + 4)? {
+                let set = at + word(t, at + 6 + i * 2)?
+                for j in 0..word(t, set)? { mark_rule(l, t, chain_rule(t, set + word(t, set + 2 + j * 2)?, 1)?, mut used, mut done)? }
             }
         }
     }
 }
 
-fn gsub_apply_at(table: [u8], lid: u64, seq: [u16], pos: u64) -> Option<(u64, Vec<u16>)> {
-    if pos >= seq.len { return .None }
-    let .Some((ltype, _, subs)) = gsub_lookup_header(table, lid) else { return .None }
-    let g = seq[pos]
-    for so in subs {
-        if so + 6 > table.len { continue }
-        let fmt = u16_be(table, so)
-        let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-        let ci = cov.index_of(g)
-        if ci < 0 { continue }
-        let cu = ci.to_u64()
-        if ltype == 1 {
-            let og = if fmt == 1 { ((g.to_i64() + s16_be(table, so + 4).to_i64()) & 0xFFFF).to_u16() }
-                else { u16_be(table, so + 6 + cu * 2) }
-            return .Some((1, [og]))
-        } else if ltype == 2 || ltype == 3 {
-            let sq = so + u16_be(table, so + 6 + cu * 2).to_u64()
-            let cnt = u16_be(table, sq).to_u64()
-            let res: Vec<u16> = Vec.with_capacity(cnt)
-            let j: u64 = 0
-            while j < cnt { res.push(u16_be(table, sq + 2 + j * 2)); j += 1 }
-            return .Some((1, res))
-        } else if ltype == 4 {
-            let lset = so + u16_be(table, so + 6 + cu * 2).to_u64()
-            let nl = u16_be(table, lset).to_u64()
-            let j: u64 = 0
-            while j < nl {
-                let lig = lset + u16_be(table, lset + 2 + j * 2).to_u64()
-                let og = u16_be(table, lig)
-                let ncomp = u16_be(table, lig + 2).to_u64()
-                if pos + ncomp <= seq.len {
-                    let ok = true
-                    let k: u64 = 1
-                    while k < ncomp {
-                        if u16_be(table, lig + 4 + (k - 1) * 2) != seq[pos + k] { ok = false; break }
-                        k += 1
-                    }
-                    if ok { return .Some((ncomp, [og])) }
-                }
-                j += 1
-            }
+fn mark_used(mut used: Vec<u8>, g: u16) { if g.to_u64() < used.len() { used[g.to_u64()] = 1 } }
+
+fn mark_rule(l: OtfLayout, t: [u8], r: OtfRule, mut used: Vec<u8>, mut done: Vec<bool>) fails { sfnt.Error } {
+    for j in 0..r.nsub { gsub_mark_out_glyphs(l, t, word(t, r.subs + 4 * j + 2)?, mut used, mut done)? }
+}
+
+/// What lookup `lid` puts for how many of the glyphs `seq[pos..]`.
+fn gsub_apply_at(l: OtfLayout, t: [u8], lid: u64, seq: [u16], pos: u64) -> Option<(u64, Vec<u16>)> fails { sfnt.Error } {
+    let k = l.lookup(t, lid)?
+    if k.kind < 1 || k.kind > 4 { return .None }
+    for si in 0..k.n {
+        let at = k.subtable(t, si)?
+        let c = gsub_coverage(t, at, k.kind)?
+        if pos >= seq.len { continue }
+        let g = seq[pos].to_u64()
+        let .Some(ci) = c.index_of(t, g) else { continue }
+        if k.kind == 1 { return .Some((1, [single_out(t, at, g, ci)?])) }
+        let set = sub_at(t, at, 6 + ci * 2)?
+        if k.kind != 4 {
+            let out = sequence(t, set)?
+            return if out.len() == 0 { .None } else { .Some((1, out)) }
+        }
+        for j in 0..word(t, set)? {
+            let lig = sub_at(t, set, 2 + j * 2)?
+            let n = word(t, lig + 2)?
+            if n == 0 || pos + n > seq.len { continue }
+            let same = true
+            for i in 1..n { if word(t, lig + 2 + i * 2)? != seq[pos + i].to_u64() { same = false; break } }
+            if same { return .Some((n, [word(t, lig)?.to_u16()])) }
         }
     }
     .None
 }
 
-fn sub_out_alter(mut s: OtfSub, pos: u64, consumed: u64, repl: [u16]) {
-    if pos + consumed > s.out.len() || repl.len == 0 { return }
-    let ng: Vec<u16> = Vec.with_capacity(s.out.len() - consumed + repl.len)
-    let i: u64 = 0
-    while i < pos { ng.push(s.out[i]); i += 1 }
-    for g in repl { ng.push(g) }
-    let j = pos + consumed
-    while j < s.out.len() { ng.push(s.out[j]); j += 1 }
-    s.out = ng
-}
-
-fn gsub_apply_subrecs(table: [u8], stab: u64, nsub: u64, mut s: OtfSub) {
-    let j: u64 = 0
-    while j < nsub && stab + j * 4 + 4 <= table.len {
-        let seq_idx = u16_be(table, stab + j * 4).to_u64()
-        let sub_lid = u16_be(table, stab + j * 4 + 2).to_u64()
-        if gsub_apply_at(table, sub_lid, s.out, seq_idx) is .Some(pair) {
-            let (cons, repl) = pair
-            sub_out_alter(mut s, seq_idx, cons, repl)
+/// Applies the lookups that a rule names to the output of `s`.
+fn apply_rule(l: OtfLayout, t: [u8], r: OtfRule, mut s: OtfSub) fails { sfnt.Error } {
+    for j in 0..r.nsub {
+        let pos = word(t, r.subs + 4 * j)?
+        if gsub_apply_at(l, t, word(t, r.subs + 4 * j + 2)?, s.out, pos)? is .Some((n, new)) {
+            for g in s.out[pos + n..] { new.push(g) }
+            s.out.truncate(pos)
+            for g in new { s.out.push(g) }
         }
-        j += 1
     }
 }
 
-pub fn gsub_unparse_lookup(table: [u8], lid: u64, used: [u8], reverse_bt: bool, mut out: Vec<OtfSub>) -> bool {
-    let .Some((ltype, _, subs)) = gsub_lookup_header(table, lid) else { return false }
-    if ltype == 1 {
-        for so in subs {
-            if so + 6 > table.len { continue }
-            let fmt = u16_be(table, so)
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            if fmt == 1 {
-                let delta = s16_be(table, so + 4).to_i64()
-                for g in cov.glyphs {
-                    if g.to_u64() < used.len && used[g.to_u64()] != 0 {
-                        let og = ((g.to_i64() + delta) & 0xFFFF).to_u16()
-                        out.push(OtfSub { left: [], inp: [g], out: [og], right: [], is_alternate: false })
-                    }
-                }
-            } else if fmt == 2 {
-                let i: u64 = 0
-                while i < cov.glyphs.len() && so + 6 + i * 2 + 2 <= table.len {
-                    let g = cov.glyphs[i]
-                    if g.to_u64() < used.len && used[g.to_u64()] != 0 {
-                        let og = u16_be(table, so + 6 + i * 2)
-                        out.push(OtfSub { left: [], inp: [g], out: [og], right: [], is_alternate: false })
-                    }
-                    i += 1
-                }
-            }
-        }
-        return true
-    } else if ltype == 2 || ltype == 3 {
-        let is_alt = ltype == 3
-        for so in subs {
-            if so + 6 > table.len { continue }
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            let i: u64 = 0
-            while i < cov.glyphs.len() && so + 6 + i * 2 + 2 <= table.len {
-                let seq = so + u16_be(table, so + 6 + i * 2).to_u64()
-                let cnt = u16_be(table, seq).to_u64()
-                let res: Vec<u16> = Vec.with_capacity(cnt)
-                let j: u64 = 0
-                while j < cnt && seq + 2 + j * 2 + 2 <= table.len {
-                    res.push(u16_be(table, seq + 2 + j * 2))
-                    j += 1
-                }
-                if res.len() > 0 {
-                    out.push(OtfSub { left: [], inp: [cov.glyphs[i]], out: res, right: [], is_alternate: is_alt })
-                }
-                i += 1
-            }
-        }
-        return true
-    } else if ltype == 4 {
-        for so in subs {
-            if so + 6 > table.len { continue }
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            let i: u64 = 0
-            while i < cov.glyphs.len() && so + 6 + i * 2 + 2 <= table.len {
-                let lset = so + u16_be(table, so + 6 + i * 2).to_u64()
-                let nl = u16_be(table, lset).to_u64()
-                let j: u64 = 0
-                while j < nl && lset + 2 + j * 2 + 2 <= table.len {
-                    let lig = lset + u16_be(table, lset + 2 + j * 2).to_u64()
-                    let og = u16_be(table, lig)
-                    let ncomp = u16_be(table, lig + 2).to_u64()
-                    let comps: Vec<u16> = Vec.with_capacity(ncomp)
-                    comps.push(cov.glyphs[i])
-                    let k: u64 = 1
-                    while k < ncomp && lig + 4 + (k - 1) * 2 + 2 <= table.len {
-                        comps.push(u16_be(table, lig + 4 + (k - 1) * 2))
-                        k += 1
-                    }
-                    out.push(OtfSub { left: [], inp: comps, out: [og], right: [], is_alternate: false })
-                    j += 1
-                }
-                i += 1
-            }
-        }
-        return true
-    } else if ltype == 5 {
-        let understood = true
-        for so in subs {
-            if so + 6 > table.len { continue }
-            let fmt = u16_be(table, so)
-            if fmt != 3 { understood = false; continue }
-            let ng = u16_be(table, so + 2).to_u64()
-            let ns = u16_be(table, so + 4).to_u64()
-            let work: Vec<OtfSub> = [OtfSub { left: [], inp: [], out: [], right: [], is_alternate: false }]
-            let i: u64 = 0
-            while i < ng {
-                let c = cov_intersect_bitmap(parse_coverage(table, so + u16_be(table, so + 6 + i * 2).to_u64()), used)
-                let next_w: Vec<OtfSub> = []
-                for g in c {
-                    for s in work {
-                        let ns_item = s.clone()
-                        ns_item.inp.push(g); ns_item.out.push(g)
-                        next_w.push(ns_item)
-                    }
-                }
-                work = next_w
-                i += 1
-            }
-            let stab = so + 6 + ng * 2
-            for s in work {
-                let sc = s.clone()
-                gsub_apply_subrecs(table, stab, ns, mut sc)
-                out.push(sc)
-            }
-        }
-        return understood
-    } else if ltype == 6 {
-        let understood = true
-        for so in subs {
-            if so + 6 > table.len { continue }
-            let fmt = u16_be(table, so)
-            if fmt == 1 {
-                let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-                let i: u64 = 0
-                while i < cov.glyphs.len() && so + 6 + i * 2 + 2 <= table.len {
-                    let srs = so + u16_be(table, so + 6 + i * 2).to_u64()
-                    let nr = u16_be(table, srs).to_u64()
-                    let j: u64 = 0
-                    while j < nr && srs + 2 + j * 2 + 2 <= table.len {
-                        let sr = srs + u16_be(table, srs + 2 + j * 2).to_u64()
-                        let nb = u16_be(table, sr).to_u64()
-                        let ioff = sr + 2 + nb * 2
-                        let ni = u16_be(table, ioff).to_u64()
-                        let loff = ioff + 2 + (if ni > 0 { (ni - 1) * 2 } else { 0 })
-                        let nl = u16_be(table, loff).to_u64()
-                        let soff = loff + 2 + nl * 2
-                        let ns = u16_be(table, soff).to_u64()
-                        let left: Vec<u16> = []
-                        if reverse_bt {
-                            let k: u64 = 0
-                            while k < nb { left.push(u16_be(table, sr + 2 + k * 2)); k += 1 }
-                        } else {
-                            let k = nb
-                            while k > 0 { k -= 1; left.push(u16_be(table, sr + 2 + k * 2)) }
-                        }
-                        let inp: Vec<u16> = [cov.glyphs[i]]
-                        let k2: u64 = 1
-                        while k2 < ni { inp.push(u16_be(table, ioff + 2 + (k2 - 1) * 2)); k2 += 1 }
-                        let in_ok = true
-                        for g in inp { if g.to_u64() >= used.len || used[g.to_u64()] == 0 { in_ok = false; break } }
-                        if in_ok {
-                            let right: Vec<u16> = []
-                            let k3: u64 = 0
-                            while k3 < nl { right.push(u16_be(table, loff + 2 + k3 * 2)); k3 += 1 }
-                            let s = OtfSub { left, inp: inp.clone(), out: inp, right, is_alternate: false }
-                            gsub_apply_subrecs(table, soff + 2, ns, mut s)
-                            out.push(s)
-                        }
-                        j += 1
-                    }
-                    i += 1
-                }
-            } else if fmt == 3 {
-                let nb = u16_be(table, so + 2).to_u64()
-                let ioff = so + 4 + nb * 2
-                let ni = u16_be(table, ioff).to_u64()
-                let loff = ioff + 2 + ni * 2
-                let nl = u16_be(table, loff).to_u64()
-                let soff = loff + 2 + nl * 2
-                let ns = u16_be(table, soff).to_u64()
-                let bt_lists: Vec<Vec<u16>> = []
-                if reverse_bt {
-                    let k: u64 = 0
-                    while k < nb { bt_lists.push(cov_intersect_bitmap(parse_coverage(table, so + u16_be(table, so + 4 + k * 2).to_u64()), used)); k += 1 }
-                } else {
-                    let k = nb
-                    while k > 0 { k -= 1; bt_lists.push(cov_intersect_bitmap(parse_coverage(table, so + u16_be(table, so + 4 + k * 2).to_u64()), used)) }
-                }
-                let in_lists: Vec<Vec<u16>> = []
-                let k2: u64 = 0
-                while k2 < ni { in_lists.push(cov_intersect_bitmap(parse_coverage(table, so + u16_be(table, ioff + 2 + k2 * 2).to_u64()), used)); k2 += 1 }
-                let la_lists: Vec<Vec<u16>> = []
-                let k3: u64 = 0
-                while k3 < nl { la_lists.push(cov_intersect_bitmap(parse_coverage(table, so + u16_be(table, loff + 2 + k3 * 2).to_u64()), used)); k3 += 1 }
+/// The used glyphs of each of `n` coverages, whose offsets from `at` begin at `list`.
+fn used_lists(t: [u8], at: u64, list: u64, n: u64, used: [u8], reversed: bool = false) -> Vec<Vec<u16>> fails { sfnt.Error } {
+    let out: Vec<Vec<u16>> = []
+    for i in 0..n {
+        let k = if reversed { n - 1 - i } else { i }
+        out.push(coverage(t, sub_at(t, at, list - at + k * 2)?).used_glyphs(t, used))
+    }
+    out
+}
 
-                let prod: f64 = 1.0
-                for l in bt_lists { prod = prod * l.len().to_f64() }
-                for l in in_lists { prod = prod * l.len().to_f64() }
-                for l in la_lists { prod = prod * l.len().to_f64() }
-                if prod > 1000000.0 || prod == 0.0 {
-                    if prod > 1000000.0 { understood = false }
-                    continue
-                }
-                // Cartesian product over bt, in, la
-                let cur: Vec<OtfSub> = [OtfSub { left: [], inp: [], out: [], right: [], is_alternate: false }]
-                for bl in bt_lists {
-                    let nxt: Vec<OtfSub> = []
-                    for g in bl { for s in cur { let c = s.clone(); c.left.push(g); nxt.push(c) } }
-                    cur = nxt
-                }
-                for il in in_lists {
-                    let nxt: Vec<OtfSub> = []
-                    for g in il { for s in cur { let c = s.clone(); c.inp.push(g); c.out.push(g); nxt.push(c) } }
-                    cur = nxt
-                }
-                for ll in la_lists {
-                    let nxt: Vec<OtfSub> = []
-                    for g in ll { for s in cur { let c = s.clone(); c.right.push(g); nxt.push(c) } }
-                    cur = nxt
-                }
-                for s in cur {
-                    let sc = s.clone()
-                    gsub_apply_subrecs(table, soff + 2, ns, mut sc)
-                    out.push(sc)
+/// All ways to take one glyph of each list, the last list changing fastest. An empty list gives glyph 0.
+fn combinations(lists: [Vec<u16>]) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = [[]]
+    for list in lists {
+        let next: Vec<Vec<u16>> = Vec.with_capacity(out.len() * list.len())
+        for v in out {
+            if list.len() == 0 { let w = v.clone(); w.push(0); next.push(w) }
+            for g in list { let w = v.clone(); w.push(g); next.push(w) }
+        }
+        out = next
+    }
+    out
+}
+
+/// Substitutions of a context in format 3; false if there would be too many.
+fn unparse_context(l: OtfLayout, t: [u8], at: u64, chain: bool, used: [u8], forward: bool, mut out: Vec<OtfSub>) -> bool fails { sfnt.Error } {
+    let r = context_rule(t, at, chain)?
+    let left = used_lists(t, at, r.left, r.nleft, used, !forward)?
+    let right = used_lists(t, at, r.right, r.nright, used)?
+    let input = used_lists(t, at, r.input, r.ninput, used)?
+    let around: f64 = 1.0 // an empty coverage counts as one glyph around the input
+    let total: f64 = 1.0
+    for i in 0..left.len() + right.len() {
+        let n = if i < left.len() { left[i].len() } else { right[i - left.len()].len() }
+        around *= std.num.max(n, 1).to_f64()
+        total *= n.to_f64()
+    }
+    let inputs: f64 = 1.0
+    for v in input { inputs *= v.len().to_f64() }
+    if total * inputs > SUB_CUTOFF.to_f64() || around * inputs > SUB_CUTOFF.to_f64() { return false }
+    if inputs == 0.0 { return true }
+
+    // The first glyph of the input changes fastest.
+    let ins: Vec<Vec<u16>> = [[]]
+    for v in input {
+        let next: Vec<Vec<u16>> = Vec.with_capacity(ins.len() * v.len())
+        for g in v { for s in ins { let w = s.clone(); w.push(g); next.push(w) } }
+        ins = next
+    }
+    let rights = combinations(right)
+    for lv in combinations(left) {
+        for rv in rights {
+            for iv in ins {
+                let s = OtfSub { left: lv.clone(), inp: iv.clone(), out: iv.clone(), right: rv.clone(), alternate: false }
+                apply_rule(l, t, r, mut s)?
+                out.push(s)
+            }
+        }
+    }
+    true
+}
+
+/// Substitutions of a chaining context in format 1.
+fn unparse_chain_rules(l: OtfLayout, t: [u8], at: u64, used: [u8], forward: bool, mut out: Vec<OtfSub>) fails { sfnt.Error } {
+    let c = coverage(t, sub_at(t, at, 2)?)
+    let i = c.iter(t)
+    for ci in 0..std.num.max(c.size(t), 0).to_u64() {
+        let set = at + word(t, at + 6 + ci * 2)?
+        for j in 0..word(t, set)? {
+            let r = chain_rule(t, set + word(t, set + 2 + j * 2)?, 1)?
+            let s = plain_sub([], [])
+            for b in 0..r.nleft { s.left.push(word(t, r.left + (if forward { b } else { r.nleft - 1 - b }) * 2)?.to_u16()) }
+            if r.ninput == 0 { continue }
+            let first = i.value.to_u16()
+            s.inp.push(first)
+            for b in 1..r.ninput { s.inp.push(word(t, r.input + (b - 1) * 2)?.to_u16()) }
+            let all = true
+            for g in s.inp { if !is_used(used, g.to_u64()) { all = false; break } }
+            if !all { continue }
+            for b in 0..r.nright { s.right.push(word(t, r.right + b * 2)?.to_u16()) }
+            s.out = s.inp.clone()
+            apply_rule(l, t, r, mut s)?
+            out.push(s)
+        }
+        i.next(t)
+    }
+}
+
+/// Appends what lookup `lid` does to the used glyphs; false if not all of it is understood. `forward`: chaining contexts
+/// have their backtrack in the order of the text.
+pub fn gsub_unparse_lookup(l: OtfLayout, t: [u8], lid: u64, used: [u8], forward: bool, mut out: Vec<OtfSub>) -> bool fails { sfnt.Error } {
+    let k = l.lookup(t, lid)?
+    if k.kind < 1 || k.kind > 6 { return false }
+    let understood = true
+    for si in 0..k.n {
+        let at = k.subtable(t, si)?
+        if k.kind > 4 {
+            let chain = k.kind == 6
+            let format = context_format(t, at, chain)?
+            if format == 3 { if !unparse_context(l, t, at, chain, used, forward, mut out)? { understood = false } }
+            else if format == 1 && chain { unparse_chain_rules(l, t, at, used, forward, mut out)? }
+            else { understood = false }
+            continue
+        }
+        let c = gsub_coverage(t, at, k.kind)?
+        let i = c.iter(t)
+        while i.ok() {
+            let ci = i.index(t, c)
+            let g = i.value.to_u16()
+            if k.kind == 1 {
+                if is_used(used, i.value) { out.push(plain_sub([g], [single_out(t, at, i.value, ci)?])) }
+            } else if k.kind == 4 {
+                let set = sub_at(t, at, 6 + ci * 2)?
+                for j in 0..word(t, set)? {
+                    let lig = sub_at(t, set, 2 + j * 2)?
+                    let inp: Vec<u16> = [g]
+                    for b in 1..word(t, lig + 2)? { inp.push(word(t, lig + 2 + b * 2)?.to_u16()) }
+                    out.push(plain_sub(move inp, [word(t, lig)?.to_u16()]))
                 }
             } else {
-                understood = false
+                let seq = sequence(t, sub_at(t, at, 6 + ci * 2)?)?
+                if seq.len() > 0 { out.push(plain_sub([g], move seq, k.kind == 3)) }
             }
+            i.next(t)
         }
-        return understood
     }
-    false
+    understood
 }
 
 // ============================================================
 // GPOS Positionings + TTF `kern` table
 // ============================================================
 
+/// How glyphs are moved and their advances changed.
+@derive(Copy)
+pub struct OtfValue {
+    pub pdx: i16 = 0
+    pub pdy: i16 = 0
+    pub adx: i16 = 0
+    pub ady: i16 = 0
+}
+
+@inline
+fn OtfValue.is_zero(v: OtfValue) -> bool { (v.pdx | v.pdy | v.adx | v.ady) == 0 }
+
+/// A pair, or a single glyph if `g2` is 0.
 @derive(Copy)
 pub struct OtfPos {
     pub g1: u16
-    pub g2: u16       // 0 if single positioning
-    pub is_pair: bool
-    pub pdx1: i16
-    pub pdy1: i16
-    pub adx1: i16
-    pub ady1: i16
-    pub pdx2: i16
-    pub pdy2: i16
-    pub adx2: i16
-    pub ady2: i16
+    pub g2: u16
+    pub left: OtfValue
+    pub right: OtfValue
 }
+
+pub fn OtfPos.is_single(p: OtfPos) -> bool { p.g1 != 0 && p.g2 == 0 }
 
 pub fn OtfPos.is_pairkern(p: OtfPos) -> bool {
-    p.is_pair && p.pdx1 == 0 && p.pdy1 == 0 && p.ady1 == 0
-        && p.pdx2 == 0 && p.pdy2 == 0 && p.adx2 == 0 && p.ady2 == 0
+    p.g1 != 0 && p.g2 != 0 && p.left.pdx == 0 && p.left.pdy == 0 && p.right.pdx == 0 && p.right.pdy == 0 && p.right.adx == 0
 }
 
-fn gpos_val_size(vf: u16) -> u64 {
-    let bits: u64 = 0
-    let m = vf & 0xFF
-    let k: u64 = 0
-    while k < 8 { if ((m >> k.to_u16()) & 1) != 0 { bits += 2 }; k += 1 }
-    bits
+fn value_size(format: u64) -> u64 { (format & 0xFF).popcount() * 2 }
+
+@inline
+fn read_value(t: [u8], at: u64, format: u64) -> OtfValue fails { sfnt.Error } {
+    need(t, at, value_size(format & 15))?
+    let v = OtfValue {}
+    let p = at
+    if (format & 1) != 0 { v.pdx = s16_be(t, p); p += 2 }
+    if (format & 2) != 0 { v.pdy = s16_be(t, p); p += 2 }
+    if (format & 4) != 0 { v.adx = s16_be(t, p); p += 2 }
+    if (format & 8) != 0 { v.ady = s16_be(t, p) }
+    v
 }
 
-fn read_gpos_val(d: [u8], off: u64, vf: u16) -> (i16, i16, i16, i16) {
-    let p = off
-    let pdx: i16 = 0; let pdy: i16 = 0; let adx: i16 = 0; let ady: i16 = 0
-    if (vf & 1) != 0 { pdx = s16_be(d, p); p += 2 }
-    if (vf & 2) != 0 { pdy = s16_be(d, p); p += 2 }
-    if (vf & 4) != 0 { adx = s16_be(d, p); p += 2 }
-    if (vf & 8) != 0 { ady = s16_be(d, p); p += 2 }
-    (pdx, pdy, adx, ady)
-}
-
-fn gpos_lookup_header(table: [u8], lid: u64) -> Option<(u16, Vec<u64>)> {
-    let ll_off = u16_be(table, 8).to_u64()
-    let nlook = u16_be(table, ll_off).to_u64()
-    if lid >= nlook { return .None }
-    let lo = ll_off + u16_be(table, ll_off + 2 + lid * 2).to_u64()
-    if lo + 6 > table.len { return .None }
-    let ltype = u16_be(table, lo)
-    let nsub = u16_be(table, lo + 4).to_u64()
-    let subs: Vec<u64> = Vec.with_capacity(nsub)
-    let real_type = ltype
-    let i: u64 = 0
-    while i < nsub && lo + 6 + i * 2 + 2 <= table.len {
-        let so = lo + u16_be(table, lo + 6 + i * 2).to_u64()
-        if ltype == 9 {
-            if so + 8 <= table.len && u16_be(table, so) == 1 {
-                if i == 0 { real_type = u16_be(table, so + 2) }
-                if u16_be(table, so + 2) == real_type {
-                    subs.push(so + u32_be(table, so + 4).to_u64())
-                }
-            }
-        } else {
-            subs.push(so)
-        }
-        i += 1
+fn unparse_gpos_single(t: [u8], at: u64, mut out: Vec<OtfPos>) fails { sfnt.Error } {
+    let c = checked_coverage(t, at, "GPOS Single Positioning", 2, 2, 6)?
+    let format = word(t, at + 4)?
+    let each = t[at + 1] == 2
+    if !each && at + 6 > t.len { fail .UnexpectedEof }
+    let i = c.iter(t)
+    while i.ok() {
+        let left = read_value(t, if each { at + 8 + value_size(format) * i.index(t, c) } else { at + 6 }, format)?
+        out.push(OtfPos { g1: i.value.to_u16(), g2: 0, left, right: OtfValue {} })
+        i.next(t)
     }
-    .Some((real_type, subs))
 }
 
-pub fn gpos_unparse_lookup(table: [u8], lid: u64, max_gid: u64, mut out: Vec<OtfPos>) -> bool {
-    let .Some((ltype, subs)) = gpos_lookup_header(table, lid) else { return false }
-    if ltype == 1 {
-        let ok_cnt: u64 = 0
-        for so in subs {
-            if so + 6 > table.len { continue }
-            let fmt = u16_be(table, so)
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            let vf = u16_be(table, so + 4)
-            if fmt == 1 {
-                let (pdx, pdy, adx, ady) = read_gpos_val(table, so + 6, vf)
-                for g in cov.glyphs {
-                    out.push(OtfPos { g1: g, g2: 0, is_pair: false, pdx1: pdx, pdy1: pdy, adx1: adx, ady1: ady, pdx2: 0, pdy2: 0, adx2: 0, ady2: 0 })
-                }
-                ok_cnt += 1
-            } else if fmt == 2 {
-                let vsz = gpos_val_size(vf)
-                let i: u64 = 0
-                while i < cov.glyphs.len() {
-                    let (pdx, pdy, adx, ady) = read_gpos_val(table, so + 8 + i * vsz, vf)
-                    out.push(OtfPos { g1: cov.glyphs[i], g2: 0, is_pair: false, pdx1: pdx, pdy1: pdy, adx1: adx, ady1: ady, pdx2: 0, pdy2: 0, adx2: 0, ady2: 0 })
-                    i += 1
-                }
-                ok_cnt += 1
+fn unparse_gpos_pair(t: [u8], at: u64, mut out: Vec<OtfPos>) fails { sfnt.Error } {
+    let c = checked_coverage(t, at, "GPOS Pair Positioning", 2, 1, 8)?
+    let format1 = word(t, at + 4)?
+    let format2 = word(t, at + 6)?
+    let size1 = value_size(format1)
+    let size = size1 + value_size(format2)
+    if t[at + 1] == 1 {
+        let i = c.iter(t)
+        while i.ok() {
+            let set = sub_at(t, at, 10 + i.index(t, c) * 2)?
+            for j in 0..word(t, set)? {
+                let p = set + 2 + j * (size + 2)
+                let left = read_value(t, p + 2, format1)?
+                out.push(OtfPos { g1: i.value.to_u16(), g2: word(t, p)?.to_u16(), left, right: read_value(t, p + 2 + size1, format2)? })
             }
+            i.next(t)
         }
-        return ok_cnt > 0
-    } else if ltype == 2 {
-        let ok_cnt: u64 = 0
-        for so in subs {
-            if so + 10 > table.len { continue }
-            let fmt = u16_be(table, so)
-            let cov = parse_coverage(table, so + u16_be(table, so + 2).to_u64())
-            let vf1 = u16_be(table, so + 4)
-            let vf2 = u16_be(table, so + 6)
-            let vs1 = gpos_val_size(vf1)
-            let vs2 = gpos_val_size(vf2)
-            if fmt == 1 {
-                let recsz = 2 + vs1 + vs2
-                let i: u64 = 0
-                while i < cov.glyphs.len() && so + 10 + i * 2 + 2 <= table.len {
-                    let ps = so + u16_be(table, so + 10 + i * 2).to_u64()
-                    let np = u16_be(table, ps).to_u64()
-                    let j: u64 = 0
-                    while j < np && ps + 2 + (j + 1) * recsz <= table.len {
-                        let po = ps + 2 + j * recsz
-                        let g2 = u16_be(table, po)
-                        let (p1x, p1y, a1x, a1y) = read_gpos_val(table, po + 2, vf1)
-                        let (p2x, p2y, a2x, a2y) = read_gpos_val(table, po + 2 + vs1, vf2)
-                        out.push(OtfPos { g1: cov.glyphs[i], g2, is_pair: true, pdx1: p1x, pdy1: p1y, adx1: a1x, ady1: a1y, pdx2: p2x, pdy2: p2y, adx2: a2x, ady2: a2y })
-                        j += 1
-                    }
-                    i += 1
-                }
-                ok_cnt += 1
-            } else if fmt == 2 && so + 16 <= table.len {
-                let cd1 = so + u16_be(table, so + 8).to_u64()
-                let cd2 = so + u16_be(table, so + 10).to_u64()
-                let nc1 = u16_be(table, so + 12).to_u64()
-                let nc2 = u16_be(table, so + 14).to_u64()
-                let recsz = vs1 + vs2
-                // Single-pass class bucketing for cd1 (restricted to cov) and cd2 (classes >= 1)
-                let c1_glyphs: Vec<Vec<u16>> = Vec.with_capacity(nc1)
-                let ci: u64 = 0
-                while ci < nc1 { c1_glyphs.push([]); ci += 1 }
-                for g in cov.glyphs {
-                    let cls = classdef_lookup(table, cd1, g).to_u64()
-                    if cls < nc1 { c1_glyphs[cls].push(g) }
-                }
-                let c2_glyphs: Vec<Vec<u16>> = Vec.with_capacity(nc2)
-                let cj: u64 = 0
-                while cj < nc2 { c2_glyphs.push([]); cj += 1 }
-                if cd2 + 4 <= table.len {
-                    let fmt2 = u16_be(table, cd2)
-                    if fmt2 == 1 && cd2 + 6 <= table.len {
-                        let st = u16_be(table, cd2 + 2).to_u64()
-                        let cnt = u16_be(table, cd2 + 4).to_u64()
-                        let i: u64 = 0
-                        while i < cnt && cd2 + 6 + i * 2 + 2 <= table.len {
-                            let cls = u16_be(table, cd2 + 6 + i * 2).to_u64()
-                            if cls > 0 && cls < nc2 { c2_glyphs[cls].push((st + i).to_u16()) }
-                            i += 1
-                        }
-                    } else if fmt2 == 2 {
-                        let cnt = u16_be(table, cd2 + 2).to_u64()
-                        let i: u64 = 0
-                        while i < cnt && cd2 + 4 + i * 6 + 6 <= table.len {
-                            let st = u16_be(table, cd2 + 4 + i * 6).to_u64()
-                            let en = u16_be(table, cd2 + 4 + i * 6 + 2).to_u64()
-                            let cls = u16_be(table, cd2 + 4 + i * 6 + 4).to_u64()
-                            if cls > 0 && cls < nc2 {
-                                let g = st
-                                while g <= en && g < 65536 { c2_glyphs[cls].push(g.to_u16()); g += 1 }
-                            }
-                            i += 1
-                        }
-                    }
-                }
-                let built_c2_zero = false
-                let off = so + 16
-                let c1: u64 = 0
-                while c1 < nc1 {
-                    let g1s = c1_glyphs[c1]
-                    if g1s.len() == 0 {
-                        off += nc2 * recsz
-                        c1 += 1
-                        continue
-                    }
-                    let c2: u64 = 0
-                    while c2 < nc2 {
-                        let (p1x, p1y, a1x, a1y) = read_gpos_val(table, off, vf1)
-                        let (p2x, p2y, a2x, a2y) = read_gpos_val(table, off + vs1, vf2)
-                        if p1x != 0 || p1y != 0 || a1x != 0 || a1y != 0 || p2x != 0 || p2y != 0 || a2x != 0 || a2y != 0 {
-                            if c2 == 0 && !built_c2_zero {
-                                c2_glyphs[0] = classdef_glyphs(table, cd2, 0, .None, max_gid)
-                                built_c2_zero = true
-                            }
-                            let g2s = c2_glyphs[c2]
-                            for g1 in g1s {
-                                for g2 in g2s {
-                                    out.push(OtfPos { g1, g2, is_pair: true, pdx1: p1x, pdy1: p1y, adx1: a1x, ady1: a1y, pdx2: p2x, pdy2: p2y, adx2: a2x, ady2: a2y })
-                                }
-                            }
-                        }
-                        off += recsz
-                        c2 += 1
-                    }
-                    c1 += 1
-                }
-                ok_cnt += 1
-            }
-        }
-        return ok_cnt > 0
+        return
     }
-    false
-}
-
-pub fn otf_kern_unparse(kern: [u8], mut out: Vec<OtfPos>) -> bool {
-    if kern.len < 4 { return false }
-    let ver = u16_be(kern, 0)
-    let ntables: u64 = if ver == 0 { u16_be(kern, 2).to_u64() } else if ver == 1 && kern.len >= 8 { u32_be(kern, 4).to_u64() } else { return false }
-    let off: u64 = if ver == 0 { 4 } else { 8 }
-    let success: u64 = 0
-    let i: u64 = 0
-    while i < ntables {
-        let slen: u64 = if ver == 0 {
-            if off + 6 > kern.len { break }
-            u16_be(kern, off + 2).to_u64()
-        } else {
-            if off + 8 > kern.len { break }
-            u32_be(kern, off).to_u64()
+    let class1 = class_def(t, sub_at(t, at, 8)?)
+    let class2 = class_def(t, sub_at(t, at, 10)?)
+    let n1 = word(t, at + 12)?
+    let n2 = word(t, at + 14)?
+    let seconds: Vec<Option<Vec<u16>>> = Vec.with_capacity(n2)
+    for i in 0..n2 { seconds.push(.None) }
+    let p = at + 16
+    for c1 in 0..n1 {
+        let firsts: Option<Vec<u16>> = .None
+        for c2 in 0..n2 {
+            let left = read_value(t, p, format1)?
+            let right = read_value(t, p + size1, format2)?
+            p += size
+            if left.is_zero() && right.is_zero() { continue }
+            if firsts is .None { firsts = .Some(class_glyphs(t, class1, c1, .Some(c))?) }
+            let .Some(g1s) = firsts else { continue }
+            if g1s.len() == 0 { continue }
+            if seconds[c2] is .None { seconds[c2] = .Some(class_glyphs(t, class2, c2, .None)?) }
+            let .Some(g2s) = seconds[c2] else { continue }
+            for g1 in g1s { for g2 in g2s { out.push(OtfPos { g1, g2, left, right }) } }
         }
-        if slen < 6 || off + slen > kern.len { break }
-        let cov = u16_be(kern, off + 4)
-        let ok_cov = if ver == 0 {
-            (cov & 1) != 0 && (cov & 0x0E) == 0 && (cov & 0xFF00) == 0
-        } else {
-            (cov & 0xE000) == 0 && (cov & 0xFF) == 0
-        }
-        if ok_cov {
-            let hdr_off: u64 = if ver == 0 { 14 } else { 16 }
-            if hdr_off <= slen {
-                let npairs = u16_be(kern, off + hdr_off - 8).to_u64()
-                let po = off + hdr_off
-                let j: u64 = 0
-                while j < npairs && po + 6 <= off + slen {
-                    let g1 = u16_be(kern, po)
-                    let g2 = u16_be(kern, po + 2)
-                    let val = s16_be(kern, po + 4)
-                    out.push(OtfPos { g1, g2, is_pair: true, pdx1: 0, pdy1: 0, adx1: val, ady1: 0, pdx2: 0, pdy2: 0, adx2: 0, ady2: 0 })
-                    success += 1
-                    po += 6
-                    j += 1
-                }
-            }
-        }
-        off += slen
-        i += 1
     }
-    success > 0
 }
 
-pub fn gpos_design_size(gpos: [u8], scripts: [u32]) -> f64 {
-    if gpos.len < 10 { return 10.0 }
-    let fl_off = u16_be(gpos, 6).to_u64()
-    if fl_off + 2 > gpos.len { return 10.0 }
-    let size_tag: u32 = 0x73697A65 // 'size'
-    let si: u64 = 0
-    while si + 1 < scripts.len {
-        let (_, fids) = otf_script_lang_features(gpos, scripts[si], scripts[si + 1])
-        for fid in fids {
-            let rec = fl_off + 2 + fid * 6
-            if rec + 6 <= gpos.len && u32_be(gpos, rec) == size_tag {
-                let foff = fl_off + u16_be(gpos, rec + 4).to_u64()
-                if foff + 2 <= gpos.len {
-                    let fparams = u16_be(gpos, foff).to_u64()
-                    if fparams != 0 && foff + fparams + 2 <= gpos.len {
-                        let ds = u16_be(gpos, foff + fparams).to_f64() / 10.0
-                        if ds >= 1.0 && ds <= 1000.0 { return ds * 72.27 / 72.0 }
-                    }
-                }
-            }
-        }
-        si += 2
+/// Appends what lookup `lid` does; false if nothing of it is understood.
+pub fn gpos_unparse_lookup(l: OtfLayout, t: [u8], lid: u64, mut out: Vec<OtfPos>, mut log: glyphs.Messages) -> bool fails { sfnt.Error } {
+    let k = l.lookup(t, lid)?
+    if k.kind != 1 && k.kind != 2 { return false }
+    let some = false
+    for si in 0..k.n {
+        try {
+            let at = k.subtable(t, si)?
+            if k.kind == 1 { unparse_gpos_single(t, at, mut out)? } else { unparse_gpos_pair(t, at, mut out)? }
+            some = true
+        } catch { e => log.warn("${otf_error_text(e)}, continuing") }
     }
-    10.0
+    some
 }
 
-pub fn otf_os2_x_height(otf: OtfFont) -> Option<i16> {
-    let os2 = otf.table_bytes("OS/2")?
-    if os2.len() < 88 { return .None }
-    .Some(s16_be(os2, 86))
-}
+/// Pairs of the `kern` table. The original reads the first subtable again for each of the others.
+pub fn otf_kern_unparse(t: [u8], mut out: Vec<OtfPos>, mut log: glyphs.Messages) -> bool fails { sfnt.Error } {
+    if t.len == 0 { fail .MissingTable { tag: "kern" } }
+    let version = word(t, 0)?
+    if version > 1 { fail format_error("kern") }
+    let old = version == 0
+    let first: u64 = if old { 4 } else { 8 }
+    let n: u64 = if old { word(t, 2)? } else { need(t, 4, 4)?; u32_be(t, 4).to_u64() }
+    let at = first
+    for i in 0..n {
+        need(t, at, 4)?
+        if old && u16_be(t, at) != 0 { fail format_error("kern subtable") }
+        let len: u64 = if old { word(t, at + 2)? } else { u32_be(t, at).to_u64() }
+        if len < 6 || at + len > t.len { fail .UnexpectedEof }
+        at += len
+    }
 
-pub fn otf_os2_cap_height(otf: OtfFont) -> Option<i16> {
-    let os2 = otf.table_bytes("OS/2")?
-    if os2.len() < 90 { return .None }
-    .Some(s16_be(os2, 88))
-}
-
-pub fn otf_os2_typo_ascender(otf: OtfFont) -> Option<i16> {
-    let os2 = otf.table_bytes("OS/2")?
-    if os2.len() < 70 { return .None }
-    .Some(s16_be(os2, 68))
+    let some = false
+    for i in 0..n {
+        let cover = word(t, first + 4)?
+        if old { if (cover & 0xFF0F) != 1 { continue } } else if (cover & 0xE0FF) != 0 { continue }
+        try {
+            let p = first + (if old { 14 } else { 16 })
+            for j in 0..word(t, p - 8)? {
+                let left = OtfValue { adx: word(t, p + 4)?.to_i16() }
+                if i == 0 { out.push(OtfPos { g1: u16_be(t, p), g2: u16_be(t, p + 2), left, right: OtfValue {} }) }
+                some = true
+                p += 6
+            }
+        } catch { e => log.warn("${otf_error_text(e)}, continuing") }
+    }
+    some
 }
