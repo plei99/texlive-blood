@@ -39,6 +39,8 @@ NAMES = {
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex'''.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
+# binaries whose Lua machine also speaks LuaJIT's dialect
+JIT = {'luajit'}
 # programs that gain more from speed than from size; the others are built for size
 LEVEL = {'metafont': '2', 'dvipic': '2'}
 # program, arguments, whether the run makes a format
@@ -114,6 +116,12 @@ def stage(name):
             shutil.rmtree(os.path.join(ws, x))
     for x, d in want.items():
         shutil.copytree(os.path.join(SOURCE, d), os.path.join(ws, x))
+    if name in JIT:
+        p = os.path.join(ws, 'lua', 'variant.blood')
+        with open(p) as f:
+            text = f.read().replace('WITH_JIT: bool = false', 'WITH_JIT: bool = true')
+        with open(p, 'w') as f:
+            f.write(text)
     with open(os.path.join(ws, 'workspace.blood'), 'w') as f:
         f.write('Workspace { members: [%s] }\n' % ', '.join('"%s"' % x for x in sorted(want)))
     return ws
