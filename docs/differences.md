@@ -151,6 +151,6 @@ Files that hold the same but are made in another way: formats have a layout of t
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
   has no prompt.
 - `luatex`: Type 1 fonts with wide characters may not be multiple-master, CID-keyed or Type 3 fonts, and `/Metrics` in them is ignored; the release's tree has none of these.
-- `luatex`, `luahbtex`: `luaharfbuzzsubset.subset` raises an error, and `luaharfbuzz` reads no `dfont` files. `mplib` was not tested with the package `luamplib`,
-  which the release's tree does not have.
-- Text shaping (`lib/shape`): the boxes of glyphs with colour gradients (`COLR` version 1) that have no clip box.
+- `luatex`, `luahbtex`: fonts cut down by `luaharfbuzzsubset` have the same characters but other bytes. Without `keep_everything` they lose `GSUB`, `GPOS`, `GDEF`
+  and hinting, pinning only some axes of a variable font gives a fixed one, and fonts with `CFF2` are refused. `mplib` was not tested with the package
+  `luamplib`, which the release's tree does not have.
