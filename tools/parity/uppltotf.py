@@ -25,3 +25,5 @@ def cases(program='uppltotf'):
             yield 'env-%s-%s' % (c, n), {'f.pl': u}, ['f'], {'PTEX_KANJI_ENC': c}
             for i, b in enumerate(damaged(u, i, 20)):
                 yield 'broken-%s-%s-%d' % (c, n, i), {'f.pl': b}, ['-kanji=' + c, 'f'], {}
+    yield 'crlf-line-number', {'f.pl': b'(FAMILY TEST)\r\n(DESIGNSIZE R 10.0)\r\n)R\r\n'}, ['f'], {}
+    yield 'kanji-then-character', {'f.pl': b'(DIRECTION TATE)\n(FAMILY MINCHO)\n(CHARACTER O 306\n(CODINGSCHEME JIS X0208)\n(DESIGNSIZE R 10.0)\n'}, ['f'], {}

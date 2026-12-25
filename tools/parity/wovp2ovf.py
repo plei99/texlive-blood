@@ -90,6 +90,8 @@ def cases():
     yield 'syn-empty', {'e.ovp': b''}, ['e'], {}
     yield 'syn-ligcycle', {'lc.ovp': b'(LIGTABLE (LABEL C a)(LIG C b C a)(STOP))(CHARACTER C a (CHARWD R 0.5))(CHARACTER C b (CHARWD R 0.5))\n'}, ['lc'], {}
     yield 'syn-nextlarger-cycle', {'nl.ovp': b'(CHARACTER C a (CHARWD R 0.5)(NEXTLARGER C b))(CHARACTER C b (CHARWD R 0.5)(NEXTLARGER C a))\n'}, ['nl'], {}
+    yield 'syn-level1-empty-tables', {'l1e.ovp': b'(OFMLEVEL D 1)(CHARACTER C A (CHARWD R 0.5))\n'}, ['l1e'], {}
+    yield 'syn-bad-fontdir-eof', {'bf.ovp': b'(OFMLEVEL D 0)(FONTDIR% TL)\n(FAMILY UNSPECIFIED)\n'}, ['bf'], {}
 
     # CLI args and missing files.
     for a in ([], ['a', 'b', 'c', 'd'], ['--help'], ['--version'], ['--bogus'], ['nosuch']):

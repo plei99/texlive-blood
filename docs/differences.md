@@ -24,6 +24,7 @@ these groups.
 | `tangle` | Bytes above 127 inside strings or verbatim text are misinterpreted as two-byte tokens in `tok_mem`, reading arbitrary entries of `ilk`/`equiv` or corrupting module numbers. |
 | `makeindex` | An unclosed string in a style file prints uninitialised stack bytes in `No closing delimiter`; a page number with more than 10 fields writes past `type_guess[10]`. |
 | `mendex` | A truncated multibyte UTF-8 sequence at the end of a line or before NUL reads past the line's NUL terminator in `copy_multibyte_char` and `convline`. |
+| `tftopl`, `ptftopl`, `uptftopl` | When the stated word count `lf` is smaller than the header table (`4 * lf < 24` for TFM or `< 28` for JFM/VFM), subfile sizes are read from uninitialised `xmalloc_array` memory. |
 | `kpsewhich -path=a:b` | Loses its place in the path when it reads `texmf.cnf`, which is during the first search: the first file is only looked for in `a`. |
 | `ttf2pk` | The release's arm64 binary leaves glyphs blank (`%` and `&` of Gentium at 100 dpi). The same source built locally draws them, and so does ours. |
 | `ttf2pk` | Prints glyph numbers from uninitialised memory for fonts without glyph names. |

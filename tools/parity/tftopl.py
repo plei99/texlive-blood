@@ -17,5 +17,9 @@ def cases(japanese=False):
     for i in range(8):
         yield 'tiny-%d' % i, {'f.tfm': bytes([0, 11, 0, 1, 0, 9, 9, 9][:i])}, ['f', 'o'], {}
     yield 'zero', {'f.tfm': bytes(40)}, ['f'], {}
+    # TFM with nl=1 and bchar_label word [255, 0, 0, 5] (>= nl) to test boundarychar warning line format.
+    import struct
+    tfm_bchar = struct.pack('>12H', 14, 2, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0) + struct.pack('>2I', 0, 10 << 20) + bytes(20) + bytes([255, 0, 0, 5])
+    yield 'bad-bchar-label', {'f.tfm': tfm_bchar}, ['f'], {}
     for a in ([], ['a', 'b', 'c'], ['--help'], ['--version'], ['-foo', 'x'], ['-verb', 'nosuch'], ['-charcode-format=x', 'cmr10'], ['-charcode-format']):
         yield 'args-' + '_'.join(a), {}, a, {}
