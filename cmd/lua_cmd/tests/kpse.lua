@@ -14,3 +14,13 @@ local k=kpse.new("texlua","latex") p(k) p(k:find_file("article.cls")) p(pcall(k.
 kpse.set_program_name("texlua","lualatex") p(kpse.var_value("progname"),kpse.var_value("TEXINPUTS"),kpse.find_file("article.cls")) p(kpse.record_input_file("x")) p(kpse.init_prog("DVIPS",600,"mode"))
 os.setenv("FOOBAR","/a//b") p(kpse.expand_var("$FOOBAR"),kpse.var_value("FOOBAR"))
 p(require("lualibs")~=nil or 1) p(pcall(require,"luaotfload-nosuch")) p(package.searchers[2]==package.searchers[3]) p(pcall(package.searchers[2])) p(pcall(package.searchers[3],"nosuch")) p(package.searchers[2]("lualibs"))
+
+-- directories come as the disk has them, and the first file wins
+for _, d in ipairs { "tree", "tree/one", "tree/two", "tree/three", "tree/four", "tree/four/five", "tree/four/six", "tree/.dot" } do lfs.mkdir(d) end
+for _, d in ipairs { "one", "two", "three", "four", "four/five", "four/six", ".dot" } do local f = io.open("tree/" .. d .. "/same.tex", "w") f:write(d) f:close() end
+lfs.link("two", "tree/link", true)
+print(kpse.expand_path("tree//"))
+print(kpse.expand_path("tree//six:tree/four//"))
+local names = {} for name in lfs.dir("tree") do names[#names + 1] = name end print(table.concat(names, " "))
+os.setenv("TEXINPUTS", "tree//")
+print(kpse.new("luatex", "luatex"):find_file("same.tex"), kpse.lookup("same.tex", { all = true })) os.remove("tree/link")

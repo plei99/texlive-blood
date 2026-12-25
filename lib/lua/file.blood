@@ -18,7 +18,10 @@ struct File {
     writes: bool = false
     input: Vec<u8> = []
     at: u64 = 0
-    eof: bool = false
+    /// How far the descriptor is in the file, which is the end of `input`; -1 if that is not known.
+    place: i64 = -1
+    /// How much to read at once: little after a jump, more and more when reading goes on.
+    step: u64 = 4096
     out: Vec<u8> = []
     /// So much of `out` C would have written already.
     due: u64 = 0
@@ -56,6 +59,7 @@ fn write_fully(fd: i32, bytes: [u8]) -> i32 needs { C } {
 fn File.flush(mut f: File) -> i32 needs { C } {
     if f.out.is_empty() { return 0 }
     let e = write_fully(f.fd, f.out)
+    f.place = -1
     f.out.clear()
     f.due = 0
     e
@@ -64,7 +68,7 @@ fn File.flush(mut f: File) -> i32 needs { C } {
 /// Writes what C would have written by now, before something else may look at the files.
 fn State.sync(mut l: State) needs { C } {
     for i in 0..l.files.len() {
-        let n = l.files[i].due
+        let n = std.num.min(l.files[i].due, l.files[i].out.len())
         if n == 0 { continue }
         let _ = write_fully(l.files[i].fd, l.files[i].out[0..n])
         let left = l.files[i].out[n..l.files[i].out.len()].to_vec()
@@ -83,6 +87,7 @@ fn State.write_file(mut l: State, i: u64, bytes: [u8]) -> i32 needs { C } {
         l.sync()
         return write_fully(l.files[i].fd, bytes)
     }
+    l.files[i].place = -1
     if l.files[i].at < l.files[i].input.len() {
         // forget what was read ahead
         let _ = C.seek(l.files[i].fd, l.files[i].at.to_i64() - l.files[i].input.len().to_i64(), 1) catch { std.os.Errno { .. } => 0 }
@@ -108,18 +113,70 @@ fn State.fill(mut l: State, i: u64, mut failed: i32) -> bool needs { C } {
         l.files[i].input.clear()
         l.files[i].at = 0
     }
-    let block = Vec.zeroed_u8(FILE_BUFFER)
+    if l.block.is_empty() { l.block = Vec.zeroed_u8(FILE_BUFFER) }
+    let step = l.files[i].step
+    if step < FILE_BUFFER { l.files[i].step = step * 4 }
     let n: i64 = 0
     loop {
         let e: i32 = 0
-        n = C.read(l.files[i].fd, mut block) catch { std.os.Errno { code } => { e = code; 0 } }
+        n = C.read(l.files[i].fd, mut l.block[..step]) catch { std.os.Errno { code } => { e = code; 0 } }
         if e == 4 { continue }
         failed = e
         break
     }
     if n == 0 { return false }
-    l.files[i].input.push_bytes(block[0..n.to_u64()])
+    l.files[i].input.push_bytes(l.block[0..n.to_u64()])
+    if l.files[i].place >= 0 { l.files[i].place += n }
     true
+}
+
+/// What is left of a file, or its next `most` bytes, read right into place; nothing if that is better done by `fill`.
+fn State.read_large(mut l: State, i: u64, most: u64, mut failed: i32) -> Option<Vec<u8>> needs { C } {
+    let place = l.files[i].place
+    if place < 0 || !l.files[i].reads || !l.files[i].out.is_empty() || most <= FILE_BUFFER { return .None }
+    let end = C.seek(l.files[i].fd, 0, 2) catch { std.os.Errno { .. } => return .None }
+    let _ = C.seek(l.files[i].fd, place, 0) catch { std.os.Errno { .. } => return .None }
+    if end - place <= FILE_BUFFER.to_i64() { return .None }
+    let have = l.files[i].input.len() - l.files[i].at
+    let n = std.num.min(have + (end - place).to_u64(), most)
+    if n <= have { return .None }
+    let b = Vec.zeroed_u8(n)
+    for j in 0..have { b[j] = l.files[i].input[l.files[i].at + j] }
+    let got = have
+    while got < n {
+        let e: i32 = 0
+        let more = C.read(l.files[i].fd, mut b[got..n]) catch { std.os.Errno { code } => { e = code; 0 } }
+        if e == 4 { continue }
+        failed = e
+        if more <= 0 { break }
+        got += more.to_u64()
+        l.files[i].place += more
+    }
+    b.truncate(got)
+    l.files[i].input.clear()
+    l.files[i].at = 0
+    .Some(move b)
+}
+
+/// Goes to a place in a file: within the buffer if it is there.
+fn State.jump(mut l: State, i: u64, to: i64) -> i32 needs { C } {
+    let _ = l.files[i].flush()
+    let n = l.files[i].input.len().to_i64()
+    let back = l.files[i].place - to
+    if to >= 0 && l.files[i].place >= 0 && back >= 0 && back <= n { l.files[i].at = (n - back).to_u64(); return 0 }
+    let _ = C.seek(l.files[i].fd, to, 0) catch { std.os.Errno { code } => return code }
+    l.files[i].input.clear()
+    l.files[i].at = 0
+    l.files[i].place = to
+    l.files[i].step = 4096
+    0
+}
+
+/// Where in a file the next byte is read or written, or an error's number.
+fn State.where(mut l: State, i: u64) -> i64 needs { C } fails { std.os.Errno } {
+    let _ = l.files[i].flush()
+    if l.files[i].place < 0 { l.files[i].place = C.seek(l.files[i].fd, 0, 1)? }
+    l.files[i].place - (l.files[i].input.len() - l.files[i].at).to_i64()
 }
 
 /// Everything left of standard input.
