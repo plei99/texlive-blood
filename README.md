@@ -16,7 +16,7 @@ There are two versions here:
 
 Without a hand-written version yet: XeTeX, LuaTeX, LuaHBTeX, LuaJITTeX, Aleph, HiTeX, mflua,
 `dvipng`, `dvisvgm` and `texprof`. Written, but with something missing
-([docs/differences.md](docs/differences.md)): MetaPost, `mf` with a window, `xdvipsk`, `ttf2pk`.
+([docs/differences.md](docs/differences.md)): `mf` with a window, `xdvipsk`, `ttf2pk`.
 
 It runs on macOS on Apple silicon only.
 

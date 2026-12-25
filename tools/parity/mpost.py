@@ -78,6 +78,32 @@ randomseed := 7; show uniformdeviate 5, uniformdeviate 100, normaldeviate, unifo
 newinternal string t; t := "abc"; show t; t := 3; newinternal u; u := "x"; show u; newinternal numeric v; show v; tracingstats := 1; show textual 3; show stroked "a"; show clipped (1,2); runscript "x"; maketext "y"; btex a etex; show 1 withcolor red; draw 3; fill (0,0); shipout 3; addto 3 also p; addto x also nullpicture; clip y to unitsquare; clip currentpicture to (0,0); setbounds currentpicture to 3;
 '''
 
+# Figures for the pixels of PNG files.
+PIXELS = r'''
+beginfig(1) fill fullcircle scaled 50; endfig;
+beginfig(2) draw (0,0)..(20,30)..(50,5) withpen pencircle scaled 3 withcolor red; endfig;
+beginfig(3) draw (0,0)--(20,30)--(50,5)--cycle withpen pencircle scaled 3 withcolor red; endfig;
+beginfig(4) fill unitsquare scaled 13.3 withcolor .3; endfig;
+beginfig(5) linejoin := mitered; linecap := butt; draw unitsquare scaled 13.3; draw (20,3)--(30,3)--(30,17.2); endfig;
+beginfig(6) draw (0,0)--(20,30)--(50,5)--cycle; linecap:=squared; draw (3,3)--(50,3)..(60,40); linejoin:=beveled; draw (0,10)--(20,40)--(50,15); endfig;
+beginfig(7) draw (0,0)--(50,0) dashed evenly; draw (0,5)..(50,15)..(70,2) dashed withdots scaled .5; draw (0,10)--(50,10) dashed evenly scaled 2 shifted (3,0) withpen pencircle scaled 2; endfig;
+beginfig(8) linecap:=butt; linejoin:=mitered; draw (0,0)--(50,0)--(50,30)--cycle dashed evenly; draw unitsquare scaled 40 dashed evenly scaled 1.7; linecap:=squared; draw unitsquare scaled 30 dashed evenly scaled 1.7; endfig;
+beginfig(9) fill fullcircle scaled 30; clip currentpicture to unitsquare scaled 20 rotated 10; draw (0,0)--(20,20) withcolor (.1,.5,.7); endfig;
+beginfig(10) draw "Text" infont "cmr10" scaled 2; draw "more" infont "cmmi10" rotated 30; draw "xy" infont "ptmr8r" slanted .3; endfig;
+beginfig(11) draw fullcircle scaled 30 withpen pencircle xscaled 3 yscaled .4 rotated 30; fill fullcircle xscaled 30 yscaled 10 withpen pencircle scaled 3 withcolor blue; endfig;
+beginfig(12) for i=0 upto 9: draw (0,i*4)..(20,i*4+uniformdeviate 9)..(50+i,i*3)..(70,20) withpen pencircle scaled (i/3) withcolor (i/9)[red,blue]; endfor; endfig;
+beginfig(13) linejoin:=mitered; miterlimit:=10; linecap:=butt; draw for i=0 upto 30: (uniformdeviate 90,uniformdeviate 80)-- endfor (0,0) withpen pencircle scaled 1.3; endfig;
+beginfig(14) linejoin:=rounded; linecap:=rounded; draw for i=0 upto 30: (uniformdeviate 90,uniformdeviate 80).. endfor (0,0) withpen pencircle scaled 1.3 dashed evenly; endfig;
+beginfig(15) fill for i=0 upto 30: (uniformdeviate 90,uniformdeviate 80).. endfor cycle; endfig;
+beginfig(16) fill for i=0 upto 30: (uniformdeviate 90,uniformdeviate 80)-- endfor cycle withcolor green; clip currentpicture to fullcircle scaled 60 shifted (40,40); clip currentpicture to unitsquare scaled 50 shifted (10.3,10.4); fill fullcircle scaled 9; endfig;
+beginfig(17) for i=0 upto 20: draw (uniformdeviate 90,uniformdeviate 80)--(uniformdeviate 90,uniformdeviate 80) withpen pencircle xscaled 4 yscaled uniformdeviate 2 rotated uniformdeviate 90; endfor clip currentpicture to (0,0)--(50,0)--(50,30)--(20,30)--(20,60)--(0,60)--cycle; endfig;
+beginfig(18) linejoin:=beveled; linecap:=squared; for i=0 upto 20: draw (uniformdeviate 90,uniformdeviate 80)--(uniformdeviate 90,uniformdeviate 80)..(uniformdeviate 90,uniformdeviate 80) dashed evenly scaled uniformdeviate 3; endfor endfig;
+beginfig(19) fill unitsquare scaled 30; for i=0 upto 20: draw (uniformdeviate 90,floor uniformdeviate 80) withpen pencircle scaled uniformdeviate 7; endfor setbounds currentpicture to unitsquare scaled 50 shifted (20.3,20.7); endfig;
+beginfig(20) linejoin:=mitered; linecap:=butt; for i=0 upto 5: draw unitsquare scaled (i*7.7) shifted (i,i/3) withpen pencircle scaled .7; draw (i*8,0)--(i*8,40)--(i*8+4,40) dashed evenly scaled .8; endfor setbounds currentpicture to unitsquare scaled 33.3 shifted (2,3); endfig;
+beginfig(21) endfig; beginfig(22) draw (0,0)..(20,20) dashed evenly scaled .01; draw (0,0)--(0,30) dashed evenly scaled .01 withpen pencircle scaled 3; linecap:=rounded; draw (10,0)--(10,30) dashed evenly scaled .02 withpen pencircle scaled 3; draw (20,0)--(30,30) dashed withdots scaled .01 withpen pencircle scaled 3; draw (33,3) withpen pencircle scaled 0; endfig;
+beginfig(23) draw "Rotated Text" infont "cmr10" scaled .7 rotated 30; draw "abc" infont "cmti10" xscaled -2 yscaled 3; draw "clip" infont "cmr17" scaled 3; clip currentpicture to fullcircle scaled 50; draw "x" infont "cmr10" xscaled 3 withcolor (.1,.2,.3,.4); endfig;
+'''
+
 PENS = r'''
 beginfig(1) for p = pencircle, pencircle scaled 1.6, pencircle xscaled 3 yscaled .2, pencircle xscaled .2 yscaled 3 rotated 30, pencircle scaled 0, pensquare scaled 2, pencircle shifted (1,2):
 draw (0,0)..(30,20)..(60,0) withpen p; draw (0,10)--(40,10) withpen p dashed evenly; draw (3,4) withpen p; draw fullcircle scaled 20 withpen p; fill fullcircle scaled 20 withpen p withcolor .5white; endfor endfig;
@@ -154,6 +180,18 @@ def cases():
         yield run('svg pens %d' % p, svg + PENS + 'end\n')
         for f in ('cmr10', 'ptmr8r', 'ptmri8r', 'ecrm1000', 'pplri8t', 'nofont'):
             yield run('svg font %s %d' % (f, p), svg + 'beginfig(1) for i = %s: draw char i infont "%s" shifted (10i,0); endfor endfig; end\n' % ('33 upto 126' if p == 3 and f[:3] == 'ptm' else '0 upto 255', f))      # a glyph that is not there ends the release
+    for i, (f, a) in enumerate((f, a) for f in ('rgba', 'rgb', 'graya', 'gray') for a in ('none', 'fast', 'good', 'best')):
+        for scale in (4, .7):
+            yield run('png %s %s %s' % (f, a, scale), 'outputformat := "png"; outputformatoptions := "format=%s antialias=%s"; outputtemplate := "%%j-%%c.png"; hppp := vppp := 1/%s; randomseed := %d;\n' % (f, a, scale, i) + PIXELS + 'end\n')
+    drawing = DRAWING.replace('yscaled 0 scaled 3', 'yscaled .1 scaled 3')      # a flat pen ends the drawing in the release
+    png = 'outputformat := "png"; outputtemplate := "%j-%c.png"; '
+    yield run('png drawing', png + 'beginfig(1)' + drawing + 'endfig; hppp := .3; vppp := .8; beginfig(2)' + drawing.replace('picture pp;', '') + 'endfig; end\n')
+    yield run('png figures', png + FIGURES % (0, 0, '%j-%c.png', 0, 0) + 'end\n')
+    yield run('png pens', png + PENS + 'end\n')
+    for o in ('', 'format=foo', 'antialias=foo', 'format=gray', 'antialias=none format=rgb', 'format = gray', 'foo=1 format=graya', 'format=rgb,antialias=fast'):
+        yield run('png options ' + o, png + 'outputformatoptions := "%s"; beginfig(1) draw fullcircle scaled 20 withcolor red; endfig; end\n' % o)
+    for f in ('cmr10', 'ptmr8r', 'pplri8t', 'nofont'):
+        yield run('png font ' + f, png + 'beginfig(1) for i = 33 upto 126: draw char i infont "%s" shifted (10i,0); endfor endfig; end\n' % f)
     yield run('interval ends', INTERVALS + 'end\n', ['-numbersystem=interval', '-interaction=scrollmode'])
     for system in SYSTEMS:
         for name, body in (('errors', mf.ERRORS), ('equations', mf.EQUATIONS), ('paths', mf.PATHS), ('transforms', mf.TRANSFORMS), ('drawing', DRAWING), ('parts', PARTS), ('numbers', NUMBERS)):
