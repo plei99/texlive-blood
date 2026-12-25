@@ -75,6 +75,8 @@ These differ:
 | `\XeTeXinterwordspaceshaping` | Reads the end of the list as a word when it is none; with 2, loses all but the first special or penalty inside a run that it joins. |
 | Hyphenation of characters beyond U+FFFF | Counts each twice. |
 | An accented letter set from a font of size 0 | Never ends. |
+| `\XeTeXisdefaultselector` of a Graphite font without a language | Crashes. |
+| Some damaged Graphite fonts | Crashes. |
 | Damaged PDF pictures | Are read by another library, so some files are refused by one and not by the other. |
 
 ## Aleph (`aleph`, `lamed`)
@@ -120,13 +122,13 @@ There is no release binary; the reference is a native build. HINT files are equa
 - `mpost`: in PNG files, a line cut by a clip path with corners may differ in a single pixel (seen in 1 of about 1,000 figures).
 - `mf`, `mflua`: the X11 window was tested against a server made for the tests, not a real one. `XDM-AUTHORIZATION-1` is absent.
 - `mflua`, `mfluajit`: `otfcc` does not share subroutines (`-O2`, `-O3`), so its CFF fonts are larger.
-- `xetex`: Graphite fonts, Type 1 fonts loaded as native ones (`\font\x="[x.pfb]"`), fonts in `.dfont` files, symbol fonts without a Unicode table.
-- `dvipng`: `-d` with 1024 and more, which traces file searches, and the FreeType version with `-d 32`.
-- `xdvipdfmx`: `--kpathsea-debug` does nothing.
+- `dvipng`: the FreeType version with `-d 32`.
+- Traces of file searches (`KPATHSEA_DEBUG`, `--kpathsea-debug`, `-d` of the DVI programs) have the text of the original for each step, but often fewer steps, as
+  search paths and settings are looked up only when they are needed. `kpsewhich -debug=8` shows the paths used and not all of them. The size of the hash tables is our own.
 - `texlua`: `ffi`, UDP sockets and `package.loadlib` are absent; the `tex`, `pdf` and `node` libraries come with the
   LuaTeX engine. `collectgarbage("step")` does nothing until a whole collection is due, and count and line hooks may run a few times more or less.
 - `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
   to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 4 to 27 times as long.
   `ffi` calls only 42 common C functions, `ffi.load` finds no other libraries, Lua functions cannot become C callbacks, and `-i`
   has no prompt.
-- Text shaping (`lib/shape`): Graphite fonts, dictionary-based line breaks for Thai, Lao, Khmer and Burmese, extents of colour glyphs.
+- Text shaping (`lib/shape`): dictionary-based line breaks for Thai, Lao, Khmer and Burmese, extents of colour glyphs.
