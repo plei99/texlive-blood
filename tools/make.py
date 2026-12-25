@@ -111,9 +111,14 @@ OLD_LUA = {'table.unpack': 'unpack', '(bits*31~i)&0xffffff': 'bit.band(bit.bxor(
            'bits|0x10': 'bit.bor(bits,0x10)', 'seed//65536%n': 'math.floor(seed/65536)%n'}
 
 
-def stage(name):
+def suffix(where):
+    """Builds for different directories may run at the same time."""
+    return '' if where == 'new' else '-' + where
+
+
+def stage(name, where='new'):
     """A workspace with one program and the libraries it needs, so that nothing else has to be in order."""
-    ws = os.path.join(ROOT, 'build/ws', 'make-' + name)
+    ws = os.path.join(ROOT, 'build/ws', 'make-' + name + suffix(where))
     want, todo = {}, ['cmd/' + PACKAGE[name]]
     while todo:
         d = todo.pop()
@@ -160,12 +165,12 @@ def install(out, where, names):
     return d
 
 
-def train(name, ws, tmp):
+def train(name, where, ws, tmp):
     """Runs an instrumented build on the training documents; gives the merged profile."""
     raw = os.path.join(tmp, 'raw')
     out = os.path.join(tmp, name)
     compile(ws, name, out, '--opt', LEVEL.get(name, 's'), '--pgo', 'generate=' + raw)       # at the level the profile is used with
-    bins = install(out, 'gen', NAMES[name])
+    bins = install(out, 'gen' + suffix(where), NAMES[name])
     work = os.path.join(tmp, 'work')
     shutil.copytree(TRAIN, work)
     shutil.copy(os.path.join(RELEASE, 'texmf-dist/tex/plain/base/plain.tex'), work)
@@ -187,10 +192,12 @@ def train(name, ws, tmp):
         if p.returncode:
             sys.exit('training run failed: %s %s\n%s' % (prog, ' '.join(args), p.stdout[-2000:]))
     tool = subprocess.run(['xcrun', '-f', 'llvm-profdata'], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
-    merged = os.path.join(ROOT, 'build/%s.profdata' % name)
+    merged = os.path.join(ROOT, 'build/%s%s.profdata' % (name, suffix(where)))
     # most documents are not Japanese: their runs count four times
     subprocess.run([tool, 'merge', '-o', merged] + ['-weighted-input=%d,%s' % (1 if 'platex' in prog else 4, os.path.join(raw, '%d.profraw' % i))
                                                     for i, (prog, _) in enumerate(RUNS[name])], check=True)
+    if os.path.getsize(merged) < 100000:
+        sys.exit('%s: the profile is empty; does the program end without the functions of atexit?' % name)
     return merged
 
 
@@ -209,11 +216,11 @@ def main(argv):
         argv = argv[:i] + argv[i + 2:]
     names = [a for a in argv if not a.startswith('-')] or list(NAMES)
     for name in names:
-        ws = stage(name)
+        ws = stage(name, where)
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as tmp:
             options = ['--opt', LEVEL.get(name, 's')]
             if name in RUNS:
-                options += ([] if '--quick' in argv else ['--pgo', 'use=' + train(name, ws, tmp)])
+                options += ([] if '--quick' in argv else ['--pgo', 'use=' + train(name, where, ws, tmp)])
             out = os.path.join(tmp, name)
             compile(ws, name, out, *options)
             d = install(out, where, NAMES[name])
