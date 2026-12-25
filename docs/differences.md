@@ -36,6 +36,7 @@ these groups.
 | `texprofile` | Compares only 32 bits of the times, so commands and lines that took more than 4.29 seconds come at the wrong place. |
 | `xsqueeze`, `squeeze` | Never end if the last line is a comment without a line end. |
 | `histretch` | One case reads uninitialised memory. |
+| `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. |
 
 ## Japanese TeXs (`ptex`, `eptex`, `uptex`, `euptex`, `platex`, `uplatex`)
@@ -82,7 +83,6 @@ These differ:
 - `mpost`: in PNG files, a line cut by a clip path with corners may differ in a single pixel (seen in 1 of about 1,000 figures).
 - `mf`: the window that shows characters on the screen (`mf-nowin` is complete).
 - `xetex`: Graphite fonts, Type 1 fonts loaded as native ones (`\font\x="[x.pfb]"`), fonts in `.dfont` files, symbol fonts without a Unicode table.
-- `xdvipsk`: Lua callbacks, OpenType and CID fonts, PNG, JPEG and TIFF images.
 - `dvipng`: the text that `-d` prints, OpenType and TrueType fonts.
 - `dvisvgm`: variable fonts are drawn in their default shape, and fonts in WOFF files are not read.
 - `xdvipdfmx`: `--kpathsea-debug` does nothing.

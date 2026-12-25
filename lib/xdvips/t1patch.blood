@@ -60,7 +60,7 @@ fn standard_encoding() -> Vec<str> {
 }
 
 /// Parses the font's built-in `/Encoding` vector from the cleartext header `head`.
-fn parse_builtin_encoding(head: [u8]) -> Vec<str> {
+pub fn parse_builtin_encoding(head: [u8]) -> Vec<str> {
     let enc: Vec<str> = Vec.filled(256, "")
     let pos: u64 = 0
     while pos < head.len {
@@ -97,9 +97,12 @@ fn parse_builtin_encoding(head: [u8]) -> Vec<str> {
 fn append_glyph_entry(mut g: GlyphMap, pfb_stem: str, gname: str, mut seen: Map<str, bool>, mut out: Vec<u8>) -> bool {
     if gname.is_empty() || gname == ".notdef" { return false }
     if seen.get_cloned(gname) is .Some(_) { return false }
+    let pkey = "$pfb_stem/$gname"
+    if g.processed.get_cloned(pkey) is .Some(_) { return false }
     let codes = g.resolve_tounicode(gname, pfb_stem)
     if codes.len() == 0 { return false }
     seen.insert(gname.clone(), true)
+    g.processed.insert(pkey, true)
     let emitted = g.substitute_name(gname, pfb_stem) ?? gname
     out.push_str("  /")
     out.push_str(emitted)
@@ -248,18 +251,22 @@ fn is_ascii_alnum(c: u8) -> bool {
     (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
-/// Renames overridden glyph names in a Type 1 `.enc` vector file (matching `rename_enc_glname` in `output.c`).
+/// Renames overridden glyph names and optional encoding vector alias in a Type 1 `.enc` file
+/// (matching `rename_enc_glname` in `output.c`).
 pub fn patch_enc_file(
     mut g: GlyphMap,
     pfb_file: str,
     g2u_file_bytes: [u8],
+    enc_from: str,
+    enc_to: str,
     enc_data: [u8]
 ) -> Vec<u8> {
     let stem_opt = pfb_stem_of(pfb_file)
     let stem = stem_opt ?? ""
-    if stem.is_empty() { return enc_data.to_vec() }
-    g.parse_g2u_bytes(stem, g2u_file_bytes)
-    if !g.may_rename(stem) { return enc_data.to_vec() }
+    if !stem.is_empty() { g.parse_g2u_bytes(stem, g2u_file_bytes) }
+    let has_alias = !enc_from.is_empty() && !enc_to.is_empty()
+    let has_ren = !stem.is_empty() && g.may_rename(stem)
+    if !has_alias && !has_ren { return enc_data.to_vec() }
 
     let out: Vec<u8> = []
     out.reserve(enc_data.len + 64)
@@ -267,7 +274,6 @@ pub fn patch_enc_file(
     while i < enc_data.len {
         let c = enc_data[i]
         if c == '%' {
-            // Copy comment to end of line untouched.
             let nl = std.bytes.find_byte(enc_data, i, enc_data.len, '\n')
             let end = std.num.min(nl + 1, enc_data.len)
             out.push_bytes(enc_data[i..end])
@@ -281,8 +287,10 @@ pub fn patch_enc_file(
             while i < enc_data.len && is_ascii_alnum(enc_data[i]) { i += 1 }
             if i > ns {
                 let gname = str_of(enc_data[ns..i])
-                if g.substitute_name(gname, stem) is .Some(subst) {
+                if has_ren && g.substitute_name(gname, stem) is .Some(subst) {
                     out.push_str(subst)
+                } else if has_alias && gname == enc_from {
+                    out.push_str(enc_to)
                 } else {
                     out.push_bytes(enc_data[ns..i])
                 }
@@ -402,20 +410,53 @@ fn patch_eexec_charstrings(mut g: GlyphMap, stem: str, tail: [u8], mut out: Vec<
     out.push_bytes(tail[trailer_at..])
 }
 
-/// Unpacks a raw PFB font file (for `-j0` full download), strips `%!`/`%%` header lines,
-/// injects `/GlyphNames2Unicode` for every glyph in `/CharStrings`, and formats eexec as
-/// 64 uppercase hex chars per line (matching `writet1.c` when `!t1_partialdownload`).
+/// Extracts all `/CharStrings` glyph names from decrypted eexec bytes `pb`.
+fn collect_charstring_names(pb: [u8]) -> Vec<str> {
+    let gnames: Vec<str> = []
+    if pb.len <= 16 { return gnames }
+    let cs_pos = std.bytes.find(pb, 4, pb.len, "/CharStrings")
+    if cs_pos >= pb.len { return gnames }
+    let pos = std.bytes.find_byte(pb, cs_pos, pb.len, '\n')
+    if pos >= pb.len { return gnames }
+    pos += 1
+    while pos < pb.len {
+        let line_start = pos
+        if pb[pos] == '/' {
+            let ns = pos + 1
+            let p = ns
+            while p < pb.len && pb[p] != ' ' && pb[p] != '\n' { p += 1 }
+            let ne = p
+            while p < pb.len && pb[p] == ' ' { p += 1 }
+            let nlen: u64 = 0
+            let had_len = false
+            while p < pb.len && pb[p] >= '0' && pb[p] <= '9' {
+                nlen = nlen * 10 + (pb[p] - '0').to_u64()
+                p += 1
+                had_len = true
+            }
+            if had_len && p + 4 <= pb.len && (pb[p..p + 4].starts_with(" RD ") || pb[p..p + 4].starts_with(" -| ")) {
+                let after_bin = std.num.min(p + 4 + nlen, pb.len)
+                let nl = std.bytes.find_byte(pb, after_bin, pb.len, '\n')
+                let rec_end = if nl < pb.len { nl + 1 } else { pb.len }
+                gnames.push(str_of(pb[ns..ne]))
+                pos = rec_end
+                continue
+            }
+        }
+        let nl = std.bytes.find_byte(pb, pos, pb.len, '\n')
+        let rec_end = if nl < pb.len { nl + 1 } else { pb.len }
+        let line = pb[line_start..if nl < pb.len { nl } else { pb.len }]
+        if line.starts_with("end") { break }
+        pos = rec_end
+    }
+    gnames
+}
+
+/// Extracts all `/CharStrings` glyph names from a raw PFB file so `-j0` can run `type1.subset`
+/// with every glyph marked used (matching `t1_write_full` in `writet1.c:2661`).
 @overflow(wrap)
-pub fn patch_t1_full_pfb(
-    mut g: GlyphMap,
-    pfb_file: str,
-    g2u_file_bytes: [u8],
-    raw: [u8]
-) -> Vec<u8> {
-    let head: Vec<u8> = []
+pub fn pfb_all_glyph_names(raw: [u8]) -> Vec<Vec<u8>> {
     let eexec_bin: Vec<u8> = []
-    let trailer: Vec<u8> = []
-    let seen_bin = false
     let at: u64 = 0
     while at < raw.len && raw[at] == 0x80 {
         if at + 1 >= raw.len { break }
@@ -428,28 +469,9 @@ pub fn patch_t1_full_pfb(
             | (raw[at + 5].to_u64() << 24)
         at += 6
         let end = std.num.min(at + seg_len, raw.len)
-        if kind == 1 {
-            let dst_is_head = !seen_bin
-            for i in at..end {
-                let c = raw[i]
-                if c == '\r' {
-                    if dst_is_head { head.push('\n') } else { trailer.push('\n') }
-                } else if c != '\n' || i == at || raw[i - 1] != '\r' {
-                    if dst_is_head { head.push(c) } else { trailer.push(c) }
-                }
-            }
-        } else if kind == 2 {
-            seen_bin = true
-            eexec_bin.push_bytes(raw[at..end])
-        }
+        if kind == 2 { eexec_bin.push_bytes(raw[at..end]) }
         at += seg_len
     }
-
-    let stem_opt = pfb_stem_of(pfb_file)
-    let stem = stem_opt ?? ""
-    if !stem.is_empty() { g.parse_g2u_bytes(stem, g2u_file_bytes) }
-
-    // Decrypt binary eexec stream to collect `/CharStrings` glyph names in PFB order.
     let plain: Vec<u8> = []
     plain.reserve(eexec_bin.len())
     let r: u16 = 55665
@@ -458,51 +480,55 @@ pub fn patch_t1_full_pfb(
         r = (cipher.to_u16() + r) * 52845u16 + 22719u16
         plain.push(p)
     }
+    let out: Vec<Vec<u8>> = []
+    for nm in collect_charstring_names(plain) {
+        out.push(std.bytes.of_str(nm))
+    }
+    out
+}
 
+/// Post-processes a full-download (`-j0`) `type1.subset` output: strips `%!`/`%%` header lines,
+/// injects `/GlyphNames2Unicode` for every glyph in `/CharStrings` (FreeType order), and renames glyphs.
+@overflow(wrap)
+pub fn patch_t1_full_subset(
+    mut g: GlyphMap,
+    pfb_file: str,
+    g2u_file_bytes: [u8],
+    subset: [u8]
+) -> Vec<u8> {
+    let eexec_at = std.bytes.find(subset, 0, subset.len, "currentfile eexec")
+    let head = subset[..eexec_at]
+    let tail = subset[eexec_at..]
+
+    let stem_opt = pfb_stem_of(pfb_file)
+    let stem = stem_opt ?? ""
+    if !stem.is_empty() { g.parse_g2u_bytes(stem, g2u_file_bytes) }
+
+    // Decrypt ASCII hex eexec to get all `/CharStrings` glyph names in order.
     let gnames: Vec<str> = []
-    let pb: [u8] = plain
-    if pb.len > 16 {
-        let cs_pos = std.bytes.find(pb, 4, pb.len, "/CharStrings")
-        if cs_pos < pb.len {
-            let pos = std.bytes.find_byte(pb, cs_pos, pb.len, '\n')
-            if pos < pb.len {
-                pos += 1
-                while pos < pb.len {
-                    let line_start = pos
-                    if pb[pos] == '/' {
-                        let ns = pos + 1
-                        let p = ns
-                        while p < pb.len && pb[p] != ' ' && pb[p] != '\n' { p += 1 }
-                        let ne = p
-                        while p < pb.len && pb[p] == ' ' { p += 1 }
-                        let nlen: u64 = 0
-                        let had_len = false
-                        while p < pb.len && pb[p] >= '0' && pb[p] <= '9' {
-                            nlen = nlen * 10 + (pb[p] - '0').to_u64()
-                            p += 1
-                            had_len = true
-                        }
-                        if had_len && p + 4 <= pb.len && (pb[p..p + 4].starts_with(" RD ") || pb[p..p + 4].starts_with(" -| ")) {
-                            let after_bin = std.num.min(p + 4 + nlen, pb.len)
-                            let nl = std.bytes.find_byte(pb, after_bin, pb.len, '\n')
-                            let rec_end = if nl < pb.len { nl + 1 } else { pb.len }
-                            gnames.push(str_of(pb[ns..ne]))
-                            pos = rec_end
-                            continue
-                        }
-                    }
-                    let nl = std.bytes.find_byte(pb, pos, pb.len, '\n')
-                    let rec_end = if nl < pb.len { nl + 1 } else { pb.len }
-                    let line = pb[line_start..if nl < pb.len { nl } else { pb.len }]
-                    if line.starts_with("end") { break }
-                    pos = rec_end
+    let hdr_end = std.bytes.find_byte(tail, 0, tail.len, '\n')
+    if hdr_end < tail.len {
+        let hex_start = hdr_end + 1
+        let trailer_at = std.bytes.find(tail, hex_start, tail.len, "0000000000000000000000000000000000000000000000000000000000000000")
+        if trailer_at < tail.len {
+            let plain: Vec<u8> = []
+            plain.reserve((trailer_at - hex_start) / 2)
+            let r: u16 = 55665
+            let hi: i32 = -1
+            for i in hex_start..trailer_at {
+                let .Some(d) = hex_val(tail[i]) else { continue }
+                if hi < 0 { hi = d.to_i32() } else {
+                    let cipher = ((hi << 4) | d.to_i32()).to_u8()
+                    let p = cipher ^ (r >> 8).to_u8()
+                    r = (cipher.to_u16() + r) * 52845u16 + 22719u16
+                    plain.push(p)
+                    hi = -1
                 }
             }
+            gnames = collect_charstring_names(plain)
         }
     }
 
-    // Build `/GlyphNames2Unicode` from all `/CharStrings` glyph names.
-    // FreeType swaps `.notdef` into gid 0, moving the original first glyph to the end.
     let g2u_block: Vec<u8> = []
     if !stem.is_empty() && gnames.len() > 0 {
         let body: Vec<u8> = []
@@ -521,43 +547,35 @@ pub fn patch_t1_full_pfb(
         }
     }
 
-    // Emit header (stripping %!/%% and injecting /GlyphNames2Unicode).
     let out: Vec<u8> = []
-    out.reserve(head.len() + g2u_block.len() + eexec_bin.len() * 2 + trailer.len() + 256)
-    let hb: [u8] = head
+    out.reserve(subset.len + g2u_block.len() + 64)
     let pending_g2u: Vec<u8> = []
     let pos: u64 = 0
-    while pos < hb.len {
+    while pos < head.len {
         let from = pos
-        let to = std.bytes.next_line(hb, mut pos)
-        let line = hb[from..to]
+        let to = std.bytes.next_line(head, mut pos)
+        let line = head[from..to]
         if line.len >= 2 && line[0] == '%' && (line[1] == '!' || line[1] == '%') { continue }
-        if line.starts_with("/UniqueID ") { continue }
         if g2u_block.len() > 0 && line.starts_with("/FontInfo ") {
             pending_g2u = std.mem.take(mut g2u_block)
             bump_fontinfo_line(line, mut out)
-            out.push_bytes(hb[to..pos])
+            out.push_bytes(head[to..pos])
             continue
         } else if pending_g2u.len() > 0 && line.starts_with("end ") && std.bytes.find(line, 0, line.len, " def") < line.len {
             out.push_bytes(pending_g2u)
             pending_g2u.clear()
         } else if !stem.is_empty() && line.starts_with("dup ") {
             emit_dup_line(mut g, stem, line, mut out)
-            out.push_bytes(hb[to..pos])
+            out.push_bytes(head[to..pos])
             continue
         }
-        out.push_bytes(hb[from..pos])
+        out.push_bytes(head[from..pos])
     }
 
-    // Emit hex eexec (64 uppercase hex chars per line) + trailer.
-    let col: u64 = 0
-    for c in eexec_bin {
-        out.push(HEX_UP[(c >> 4).to_u64()])
-        out.push(HEX_UP[(c & 0xF).to_u64()])
-        col += 2
-        if col == 64 { out.push('\n'); col = 0 }
+    if !stem.is_empty() && g.may_rename(stem) && tail.len > 17 {
+        patch_eexec_charstrings(mut g, stem, tail, mut out)
+    } else {
+        out.push_bytes(tail)
     }
-    if col != 0 { out.push('\n') }
-    out.push_bytes(trailer)
     out
 }

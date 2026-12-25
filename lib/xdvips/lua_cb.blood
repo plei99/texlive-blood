@@ -1,0 +1,319 @@
+/// Embedded Lua 5.3 callback engine for `xdvipsk`, reusing `lib/lua`.
+///
+/// Supports all seven `xdvipsk` callbacks:
+/// - `prescan_specials_callback`
+/// - `scan_specials_callback`
+/// - `after_prescan_callback`
+/// - `after_drawchar_callback`
+/// - `after_drawrule_callback`
+/// - `process_stack_callback`
+/// - `dvips_exit_callback`
+///
+/// The Lua VM is created lazily only when a script file is actually found,
+/// keeping startup overhead at zero when no Lua script is used.
+namespace xdvips
+
+pub struct LuaHost {
+    active: bool = false
+    state: lua.State = lua.State.hollow()
+    pub has_prescan_specials: bool = false
+    pub has_scan_specials: bool = false
+    pub has_after_prescan: bool = false
+    pub has_after_drawchar: bool = false
+    pub has_after_drawrule: bool = false
+    pub has_process_stack: bool = false
+    pub has_dvips_exit: bool = false
+}
+
+pub fn LuaHost.new() -> LuaHost { LuaHost {} }
+
+fn no_host_fn(mut l: lua.State, id: u32, c: lua.Call) -> u64 needs { lua.C } {
+    let _ = l; let _ = id; let _ = c
+    0
+}
+
+fn is_lua_func(v: lua.Value) -> bool {
+    match v {
+        .Func(_) | .Native(_) => true
+        _ => false
+    }
+}
+
+fn lua_err_text(mut l: lua.State) -> str {
+    let v = l.text_or_number(l.error) ?? return ""
+    std.text.from_utf8_lossy(l.text(v))
+}
+
+fn err_write(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(msg) catch { _ => {} }
+}
+
+fn out_write(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(msg) catch { _ => {} }
+}
+
+/// Loads and runs a Lua script file, probing which of the 7 callbacks are defined.
+/// Mirrors `load_lua_scripts` in `xdvips.c`.
+pub fn LuaHost.load_script(mut h: LuaHost, path: str) needs { lua.C, std.sys.Stdio } {
+    out_write("Loading Lua script: $path\n")
+    let l = lua.State.new()
+    l.open_standard()
+    let name = l.text_id(path)
+    let ok = true
+    let f = l.load_file(name, lua.NO_TEXT) catch {
+        lua.Raise { } => {
+            let msg = lua_err_text(mut l)
+            err_write("Failed to load Lua script file $path:\n\tLua syntax error: $msg.\n")
+            ok = false
+            .Nil
+        }
+    }
+    if ok {
+        let slot = l.push_call(f, [])
+        let ran = l.call_protected(slot, 0, 0, .Nil) { mut st, id, c => no_host_fn(mut st, id, c) }
+        if !ran {
+            let msg = lua_err_text(mut l)
+            err_write("Failed to load Lua script file $path: $msg")
+            ok = false
+        }
+    }
+    l.flush_all()
+    if ok {
+        h.has_prescan_specials = is_lua_func(l.get_name(l.globals, "prescan_specials_callback"))
+        h.has_scan_specials = is_lua_func(l.get_name(l.globals, "scan_specials_callback"))
+        h.has_after_prescan = is_lua_func(l.get_name(l.globals, "after_prescan_callback"))
+        h.has_after_drawchar = is_lua_func(l.get_name(l.globals, "after_drawchar_callback"))
+        h.has_after_drawrule = is_lua_func(l.get_name(l.globals, "after_drawrule_callback"))
+        h.has_process_stack = is_lua_func(l.get_name(l.globals, "process_stack_callback"))
+        h.has_dvips_exit = is_lua_func(l.get_name(l.globals, "dvips_exit_callback"))
+        h.state = move l
+        h.active = true
+    } else {
+        l.close() { mut st, id, c => no_host_fn(mut st, id, c) }
+    }
+}
+
+/// Runs `prescan_specials_callback` or `scan_specials_callback`.
+/// Returns `.None` to skip the special, or `.Some(bytes)` to continue with (possibly rewritten) text.
+pub fn LuaHost.run_special(
+    mut h: LuaHost,
+    func_name: str,
+    s: [u8],
+    hh: i64,
+    vv: i64,
+    pagenum: i64
+) -> Option<Vec<u8>> needs { lua.C, std.sys.Stdio } {
+    if !h.active { return .Some(s.to_vec()) }
+    let f = h.state.get_name(h.state.globals, func_name)
+    if !is_lua_func(f) { return .Some(s.to_vec()) }
+
+    let sval = h.state.text_value(s)
+    let tbl = h.state.new_table(0, 3)
+    h.state.set_name(tbl, "hh", .Int(hh))
+    h.state.set_name(tbl, "vv", .Int(vv))
+    h.state.set_name(tbl, "pagenum", .Int(pagenum))
+
+    let slot = h.state.push_call(f, [sval, .Table(tbl)])
+    let ran = h.state.call_protected(slot, 2, 1, .Nil) { mut st, id, c => no_host_fn(mut st, id, c) }
+    if !ran {
+        let msg = lua_err_text(mut h.state)
+        let stxt = std.text.from_utf8_lossy(s)
+        err_write("error running function 'special' $func_name $stxt: $msg")
+        h.state.flush_all()
+        return .Some(s.to_vec())
+    }
+    let res = h.state.at(slot)
+    h.state.flush_all()
+    match res {
+        .Str(_) => {
+            let out = h.state.text(res).to_vec()
+            if out.len() == 0 { .None } else { .Some(move out) }
+        }
+        .True => .Some(s.to_vec())
+        .False => .None
+        _ => .None
+    }
+}
+
+/// Runs `after_prescan_callback(info)`.
+pub fn LuaHost.run_after_prescan(
+    mut h: LuaHost,
+    hpapersize: i64,
+    vpapersize: i64,
+    hoff: i64,
+    voff: i64,
+    actualdpi: i64,
+    vactualdpi: i64,
+    num: i64,
+    den: i64,
+    mag: f64,
+    totalpages: i64,
+    dvifile: str
+) needs { lua.C, std.sys.Stdio } {
+    if !h.active || !h.has_after_prescan { return }
+    let f = h.state.get_name(h.state.globals, "after_prescan_callback")
+    let tbl = h.state.new_table(0, 11)
+    h.state.set_name(tbl, "hpapersize", .Int(hpapersize))
+    h.state.set_name(tbl, "vpapersize", .Int(vpapersize))
+    h.state.set_name(tbl, "hoff", .Int(hoff))
+    h.state.set_name(tbl, "voff", .Int(voff))
+    h.state.set_name(tbl, "actualdpi", .Int(actualdpi))
+    h.state.set_name(tbl, "vactualdpi", .Int(vactualdpi))
+    h.state.set_name(tbl, "num", .Int(num))
+    h.state.set_name(tbl, "den", .Int(den))
+    h.state.set_name(tbl, "mag", .Float(mag))
+    h.state.set_name(tbl, "totalpages", .Int(totalpages))
+    let dv = h.state.text_value(dvifile)
+    h.state.set_name(tbl, "dvifile", dv)
+
+    let slot = h.state.push_call(f, [.Table(tbl)])
+    let ran = h.state.call_protected(slot, 1, 0, .Nil) { mut st, id, c => no_host_fn(mut st, id, c) }
+    if !ran {
+        let msg = lua_err_text(mut h.state)
+        err_write("error running function 'after_prescan_callback': $msg")
+    }
+    h.state.flush_all()
+}
+
+/// Runs `after_drawchar_callback(info)`.
+pub fn LuaHost.run_after_drawchar(
+    mut h: LuaHost,
+    pagenum: i64,
+    charcode: i64,
+    cid: i64,
+    glyphname: str,
+    pixelwidth: i64,
+    rhh: i64,
+    rvv: i64,
+    dir: i64,
+    lastfont: i64,
+    tounicode: [u16],
+    bpos: i64,
+    epos: i64,
+    tfmname: str,
+    fntfile: str,
+    psname: str
+) needs { lua.C, std.sys.Stdio } {
+    if !h.active || !h.has_after_drawchar { return }
+    let f = h.state.get_name(h.state.globals, "after_drawchar_callback")
+    let tbl = h.state.new_table(0, 15)
+    h.state.set_name(tbl, "pagenum", .Int(pagenum))
+    h.state.set_name(tbl, "charcode", .Int(charcode))
+    h.state.set_name(tbl, "cid", .Int(cid))
+    if !glyphname.is_empty() {
+        let gv = h.state.text_value(glyphname)
+        h.state.set_name(tbl, "glyphname", gv)
+    }
+    h.state.set_name(tbl, "pixelwidth", .Int(pixelwidth))
+    h.state.set_name(tbl, "rhh", .Int(rhh))
+    h.state.set_name(tbl, "rvv", .Int(rvv))
+    h.state.set_name(tbl, "dir", .Int(dir))
+    h.state.set_name(tbl, "lastfont", .Int(lastfont))
+    if tounicode.len > 0 {
+        let tu = h.state.new_table(tounicode.len, 0)
+        for i in 0..tounicode.len {
+            h.state.set_item(tu, i.to_i64() + 1, .Int(tounicode[i].to_i64()))
+        }
+        h.state.set_name(tbl, "tounicode", .Table(tu))
+    } else {
+        h.state.set_name(tbl, "tounicode", .Nil)
+    }
+    h.state.set_name(tbl, "bpos", .Int(bpos))
+    h.state.set_name(tbl, "epos", .Int(epos))
+    let tv = h.state.text_value(tfmname)
+    h.state.set_name(tbl, "tfmname", tv)
+    let fv = h.state.text_value(fntfile)
+    h.state.set_name(tbl, "fntfile", fv)
+    let pv = h.state.text_value(psname)
+    h.state.set_name(tbl, "psname", pv)
+
+    let slot = h.state.push_call(f, [.Table(tbl)])
+    let ran = h.state.call_protected(slot, 1, 0, .Nil) { mut st, id, c => no_host_fn(mut st, id, c) }
+    if !ran {
+        let msg = lua_err_text(mut h.state)
+        err_write("error running function 'after_drawchar_callback': $msg")
+    }
+    h.state.flush_all()
+}
+
+/// Runs `after_drawrule_callback(info)`.
+pub fn LuaHost.run_after_drawrule(
+    mut h: LuaHost,
+    pagenum: i64,
+    hh: i64,
+    vv: i64,
+    dir: i64,
+    rw: i64,
+    rh: i64,
+    bpos: i64,
+    epos: i64
+) needs { lua.C, std.sys.Stdio } {
+    if !h.active || !h.has_after_drawrule { return }
+    let f = h.state.get_name(h.state.globals, "after_drawrule_callback")
+    let tbl = h.state.new_table(0, 8)
+    h.state.set_name(tbl, "pagenum", .Int(pagenum))
+    h.state.set_name(tbl, "hh", .Int(hh))
+    h.state.set_name(tbl, "vv", .Int(vv))
+    h.state.set_name(tbl, "dir", .Int(dir))
+    h.state.set_name(tbl, "rw", .Int(rw))
+    h.state.set_name(tbl, "rh", .Int(rh))
+    h.state.set_name(tbl, "bpos", .Int(bpos))
+    h.state.set_name(tbl, "epos", .Int(epos))
+
+    let slot = h.state.push_call(f, [.Table(tbl)])
+    let ran = h.state.call_protected(slot, 1, 0, .Nil) { mut st, id, c => no_host_fn(mut st, id, c) }
+    if !ran {
+        let msg = lua_err_text(mut h.state)
+        err_write("error running function 'after_drawrule_callback': $msg")
+    }
+    h.state.flush_all()
+}
+
+/// Runs `process_stack_callback(info)`.
+pub fn LuaHost.run_process_stack(
+    mut h: LuaHost,
+    pagenum: i64,
+    cmd: str,
+    hh: i64,
+    vv: i64,
+    dir: i64
+) needs { lua.C, std.sys.Stdio } {
+    if !h.active || !h.has_process_stack { return }
+    let f = h.state.get_name(h.state.globals, "process_stack_callback")
+    let tbl = h.state.new_table(0, 5)
+    h.state.set_name(tbl, "pagenum", .Int(pagenum))
+    let cv = h.state.text_value(cmd)
+    h.state.set_name(tbl, "cmd", cv)
+    h.state.set_name(tbl, "hh", .Int(hh))
+    h.state.set_name(tbl, "vv", .Int(vv))
+    h.state.set_name(tbl, "dir", .Int(dir))
+
+    let slot = h.state.push_call(f, [.Table(tbl)])
+    let ran = h.state.call_protected(slot, 1, 0, .Nil) { mut st, id, c => no_host_fn(mut st, id, c) }
+    if !ran {
+        let msg = lua_err_text(mut h.state)
+        err_write("error running function 'process_stack_callback': $msg")
+    }
+    h.state.flush_all()
+}
+
+/// Runs `dvips_exit_callback(info)` and shuts down the Lua VM cleanly.
+pub fn LuaHost.run_exit_and_close(mut h: LuaHost, exitcode: i64, log_record_count: i64) needs { lua.C, std.sys.Stdio } {
+    if !h.active { return }
+    if h.has_dvips_exit {
+        let f = h.state.get_name(h.state.globals, "dvips_exit_callback")
+        let tbl = h.state.new_table(0, 2)
+        h.state.set_name(tbl, "exitcode", .Int(exitcode))
+        h.state.set_name(tbl, "log_record_count", .Int(log_record_count))
+        let slot = h.state.push_call(f, [.Table(tbl)])
+        let ran = h.state.call_protected(slot, 1, 0, .Nil) { mut st, id, c => no_host_fn(mut st, id, c) }
+        if !ran {
+            let msg = lua_err_text(mut h.state)
+            err_write("error running function 'dvips_exit_callback': $msg")
+        }
+    }
+    h.state.flush_all()
+    h.state.close() { mut st, id, c => no_host_fn(mut st, id, c) }
+    h.state = lua.State.hollow()
+    h.active = false
+}

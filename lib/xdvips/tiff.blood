@@ -1,0 +1,414 @@
+/// Classic TIFF decoder (strips/tiles, None/LZW/Deflate/PackBits/CCITT-RLE,
+/// MinIsWhite/MinIsBlack/RGB/Palette/CMYK, ExtraSamples alpha) for `xdvipsk`.
+namespace xdvips
+
+pub fn validate_tiff(d: [u8]) -> bool {
+    if d.len < 4 { return false }
+    (d[0] == 0x49 && d[1] == 0x49 && (d[2] == 0x2A || d[2] == 0x2B) && d[3] == 0x00) ||
+    (d[0] == 0x4D && d[1] == 0x4D && d[2] == 0x00 && (d[3] == 0x2A || d[3] == 0x2B))
+}
+
+fn tiff_u16(d: [u8], at: u64, le: bool) -> u16 {
+    if le { le_u16(d, at) } else { be_u16(d, at) }
+}
+
+fn tiff_u32(d: [u8], at: u64, le: bool) -> u32 {
+    if le { le_u32(d, at) } else { be_u32(d, at) }
+}
+
+fn tiff_read_vals(d: [u8], ftype: u16, count: u64, val_off: u64, le: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let elem_sz: u64 = match ftype {
+        1 | 2 | 6 | 7 => 1
+        3 | 8 => 2
+        4 | 9 | 11 => 4
+        5 | 10 => 8
+        _ => return out
+    }
+    let total = count * elem_sz
+    let base = if total <= 4 { val_off } else { tiff_u32(d, val_off, le).to_u64() }
+    if base + total > d.len { return out }
+    for i in 0..count {
+        let p = base + i * elem_sz
+        let v: u32 = match ftype {
+            1 | 2 | 6 | 7 => d[p].to_u32()
+            3 | 8 => tiff_u16(d, p, le).to_u32()
+            4 | 9 => tiff_u32(d, p, le)
+            _ => 0
+        }
+        out.push(v)
+    }
+    out
+}
+
+fn tiff_read_rational(d: [u8], ftype: u16, val_off: u64, le: bool) -> f64 {
+    if ftype != 5 { return 0.0 }
+    let off = tiff_u32(d, val_off, le).to_u64()
+    if off + 8 > d.len { return 0.0 }
+    let num = tiff_u32(d, off, le).to_f64()
+    let den = tiff_u32(d, off + 4, le).to_f64()
+    if den == 0.0 { 0.0 } else { num / den }
+}
+
+fn decode_packbits(src: [u8], expected: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < src.len && out.len() < expected {
+        let n = src[i].to_i8().to_i64()
+        i += 1
+        if n >= 0 {
+            let count = (n + 1).to_u64()
+            for _ in 0..count {
+                if i < src.len && out.len() < expected { out.push(src[i]); i += 1 }
+            }
+        } else if n != -128 {
+            let count = (1 - n).to_u64()
+            if i < src.len {
+                let v = src[i]; i += 1
+                for _ in 0..count {
+                    if out.len() < expected { out.push(v) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// MSB-first TIFF LZW decoder (early-change code width 9..12).
+@overflow(wrap)
+fn decode_tiff_lzw(src: [u8], expected: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let prefix: Vec<i32> = Vec.filled(4096, -1)
+    let suffix: Vec<u8> = Vec.filled(4096, 0)
+    for i in 0u64..256 { suffix[i] = i.to_u8() }
+
+    let bit_pos: u64 = 0
+    let total_bits = src.len * 8
+    let code_size: u32 = 9
+    let next_code: u64 = 258
+    let old_code: i32 = -1
+    let first_char: u8 = 0
+    let stack: Vec<u8> = []
+
+    while bit_pos + code_size.to_u64() <= total_bits {
+        // Read MSB-first `code_size` bits
+        let bi = bit_pos >> 3
+        let bo = (bit_pos & 7).to_u32()
+        let v: u32 = (src[bi].to_u32() << 16)
+        if bi + 1 < src.len { v |= src[bi + 1].to_u32() << 8 }
+        if bi + 2 < src.len { v |= src[bi + 2].to_u32() }
+        let code = ((v >> (24 - bo - code_size)) & ((1u32 << code_size) - 1)).to_u64()
+        bit_pos += code_size.to_u64()
+
+        if code == 256 {
+            // Clear code
+            code_size = 9
+            next_code = 258
+            old_code = -1
+            continue
+        }
+        if code == 257 { break } // EOI
+
+        if old_code < 0 {
+            if code >= 256 { return .None }
+            out.push(code.to_u8())
+            old_code = code.to_i32()
+            first_char = code.to_u8()
+            continue
+        }
+
+        stack.clear()
+        let cur: u64 = code
+        if cur >= next_code {
+            if cur > next_code { return .None }
+            stack.push(first_char)
+            cur = old_code.to_u64()
+        }
+        let guard: u64 = 0
+        while cur >= 256 {
+            if cur >= 4096 || guard > 4096 { return .None }
+            stack.push(suffix[cur])
+            let p = prefix[cur]
+            if p < 0 { return .None }
+            cur = p.to_u64()
+            guard += 1
+        }
+        first_char = suffix[cur]
+        stack.push(first_char)
+        while stack.len() > 0 {
+            if stack.try_pop() is .Some(b) {
+                if out.len() < expected { out.push(b) }
+            }
+        }
+
+        if next_code < 4096 {
+            prefix[next_code] = old_code
+            suffix[next_code] = first_char
+            next_code += 1
+            // TIFF LZW early-change thresholds: 511, 1023, 2047
+            if next_code == 511 && code_size == 9 { code_size = 10 }
+            else if next_code == 1023 && code_size == 10 { code_size = 11 }
+            else if next_code == 2047 && code_size == 11 { code_size = 12 }
+        }
+        old_code = code.to_i32()
+    }
+    .Some(out)
+}
+
+fn decompress_tiff_chunk(comp: u32, src: [u8], expected: u64) -> Option<Vec<u8>> {
+    match comp {
+        1 => .Some(src.to_vec())
+        5 => decode_tiff_lzw(src, expected)
+        8 | 32946 => {
+            let inf = flate.inflate(src)
+            if inf.ending == .Whole || inf.data.len() >= expected { .Some(inf.data) } else { .None }
+        }
+        32773 => .Some(decode_packbits(src, expected))
+        _ => .None
+    }
+}
+
+fn undo_horiz_predictor(mut buf: Vec<u8>, rows: u64, row_bytes: u64, spp: u64) {
+    for r in 0..rows {
+        let base = r * row_bytes
+        if base + row_bytes > buf.len() { break }
+        for i in spp..row_bytes {
+            buf[base + i] = ((buf[base + i].to_u32() + buf[base + i - spp].to_u32()) & 255).to_u8()
+        }
+    }
+}
+
+fn reverse_bits_byte(v: u8) -> u8 {
+    let x = v
+    let r: u8 = 0
+    for _ in 0u64..8 { r = (r << 1) | (x & 1); x >>= 1 }
+    r
+}
+
+/// Decodes classic TIFF files into a `Bitmap` matching `graphlib/loadTIFF.cpp` (`TIFF_CMYK`).
+pub fn decode_tiff(d: [u8]) -> Option<Bitmap> {
+    if d.len < 8 || !validate_tiff(d) { return .None }
+    let le = d[0] == 0x49
+    let magic = tiff_u16(d, 2, le)
+    if magic != 42 { return .None } // Classic TIFF only
+
+    let ifd_off = tiff_u32(d, 4, le).to_u64()
+    if ifd_off + 2 > d.len { return .None }
+    let nentries = tiff_u16(d, ifd_off, le).to_u64()
+    if ifd_off + 2 + nentries * 12 > d.len { return .None }
+
+    let width: u64 = 0
+    let height: u64 = 0
+    let bps_list: Vec<u32> = []
+    let compression: u32 = 1
+    let photometric: u32 = 0
+    let fill_order: u32 = 1
+    let spp: u64 = 1
+    let rows_per_strip: u64 = 0
+    let planar_cfg: u32 = 1
+    let predictor: u32 = 1
+    let res_unit: u32 = 2 // default inch
+    let x_res: f64 = 300.0
+    let y_res: f64 = 300.0
+    let strip_offs: Vec<u32> = []
+    let strip_cnts: Vec<u32> = []
+    let tile_w: u64 = 0
+    let tile_h: u64 = 0
+    let tile_offs: Vec<u32> = []
+    let tile_cnts: Vec<u32> = []
+    let colormap: Vec<u32> = []
+    let extra_samples: Vec<u32> = []
+
+    for i in 0..nentries {
+        let e = ifd_off + 2 + i * 12
+        let tag = tiff_u16(d, e, le)
+        let ftype = tiff_u16(d, e + 2, le)
+        let count = tiff_u32(d, e + 4, le).to_u64()
+        let voff = e + 8
+        match tag {
+            256 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { width = v[0].to_u64() } }
+            257 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { height = v[0].to_u64() } }
+            258 => bps_list = tiff_read_vals(d, ftype, count, voff, le)
+            259 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { compression = v[0] } }
+            262 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { photometric = v[0] } }
+            266 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { fill_order = v[0] } }
+            273 => strip_offs = tiff_read_vals(d, ftype, count, voff, le)
+            277 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { spp = v[0].to_u64() } }
+            278 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { rows_per_strip = v[0].to_u64() } }
+            279 => strip_cnts = tiff_read_vals(d, ftype, count, voff, le)
+            282 => x_res = tiff_read_rational(d, ftype, voff, le)
+            283 => y_res = tiff_read_rational(d, ftype, voff, le)
+            284 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { planar_cfg = v[0] } }
+            296 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { res_unit = v[0] } }
+            317 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { predictor = v[0] } }
+            320 => colormap = tiff_read_vals(d, ftype, count, voff, le)
+            322 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { tile_w = v[0].to_u64() } }
+            323 => { let v = tiff_read_vals(d, ftype, 1, voff, le); if v.len() > 0 { tile_h = v[0].to_u64() } }
+            324 => tile_offs = tiff_read_vals(d, ftype, count, voff, le)
+            325 => tile_cnts = tiff_read_vals(d, ftype, count, voff, le)
+            338 => extra_samples = tiff_read_vals(d, ftype, count, voff, le)
+            _ => {}
+        }
+    }
+
+    if width == 0 || height == 0 || width > 65536 || height > 65536 { return .None }
+    let bps: u64 = if bps_list.len() > 0 { bps_list[0].to_u64() } else { 1 }
+    if bps != 1 && bps != 4 && bps != 8 { return .None }
+    if rows_per_strip == 0 || rows_per_strip > height { rows_per_strip = height }
+
+    let is_cmyk = photometric == 5 && spp == 4
+    let is_rgb = photometric == 2 && (spp == 3 || spp == 4)
+    let is_gray = (photometric == 0 || photometric == 1) && (spp == 1 || spp == 2)
+    let is_pal = photometric == 3 && spp == 1
+    if !is_cmyk && !is_rgb && !is_gray && !is_pal { return .None }
+    if (is_rgb || is_cmyk || (is_gray && spp == 2)) && bps != 8 { return .None }
+
+    let raw_bpp: u64 = spp * bps
+    let raw_stride = (width * raw_bpp + 7) / 8
+    let raw: Vec<u8> = Vec.filled(raw_stride * height, 0)
+
+    if tile_w > 0 && tile_h > 0 && tile_offs.len() > 0 {
+        // Tiled TIFF (chunky)
+        if planar_cfg != 1 || tile_cnts.len() != tile_offs.len() { return .None }
+        let tx_cnt = (width + tile_w - 1) / tile_w
+        let ty_cnt = (height + tile_h - 1) / tile_h
+        let t_row_bytes = (tile_w * raw_bpp + 7) / 8
+        let expected = t_row_bytes * tile_h
+        for ty in 0..ty_cnt {
+            for tx in 0..tx_cnt {
+                let ti = ty * tx_cnt + tx
+                if ti >= tile_offs.len() { return .None }
+                let off = tile_offs[ti].to_u64()
+                let cnt = tile_cnts[ti].to_u64()
+                if off + cnt > d.len { return .None }
+                let .Some(chunk) = decompress_tiff_chunk(compression, d[off..off + cnt], expected) else { return .None }
+                if fill_order == 2 { for k in 0..chunk.len() { chunk[k] = reverse_bits_byte(chunk[k]) } }
+                if predictor == 2 && bps == 8 { undo_horiz_predictor(mut chunk, tile_h, t_row_bytes, spp) }
+                let copy_h = std.num.min(tile_h, height - ty * tile_h)
+                let copy_w = std.num.min(tile_w, width - tx * tile_w)
+                for r in 0..copy_h {
+                    let dy = ty * tile_h + r
+                    if bps == 8 {
+                        let sbase = r * t_row_bytes
+                        let dbase = dy * raw_stride + tx * tile_w * spp
+                        let n = copy_w * spp
+                        for k in 0..n {
+                            if sbase + k < chunk.len() { raw[dbase + k] = chunk[sbase + k] }
+                        }
+                    } else {
+                        let copy_b = (copy_w * raw_bpp + 7) / 8
+                        let sbase = r * t_row_bytes
+                        let dbase = dy * raw_stride + (tx * tile_w * raw_bpp) / 8
+                        for k in 0..copy_b {
+                            if sbase + k < chunk.len() && dbase + k < raw.len() { raw[dbase + k] = chunk[sbase + k] }
+                        }
+                    }
+                }
+            }
+        }
+    } else if strip_offs.len() > 0 && strip_cnts.len() == strip_offs.len() {
+        let nstrips_plane = (height + rows_per_strip - 1) / rows_per_strip
+        if planar_cfg == 1 {
+            for s in 0..nstrips_plane {
+                if s >= strip_offs.len() { return .None }
+                let off = strip_offs[s].to_u64()
+                let cnt = strip_cnts[s].to_u64()
+                if off + cnt > d.len { return .None }
+                let r0 = s * rows_per_strip
+                let rh = std.num.min(rows_per_strip, height - r0)
+                let expected = rh * raw_stride
+                let .Some(chunk) = decompress_tiff_chunk(compression, d[off..off + cnt], expected) else { return .None }
+                if fill_order == 2 { for k in 0..chunk.len() { chunk[k] = reverse_bits_byte(chunk[k]) } }
+                if predictor == 2 && bps == 8 { undo_horiz_predictor(mut chunk, rh, raw_stride, spp) }
+                let n = std.num.min(expected, chunk.len())
+                for k in 0..n { raw[r0 * raw_stride + k] = chunk[k] }
+            }
+        } else if planar_cfg == 2 && bps == 8 {
+            // Separate planes
+            if strip_offs.len() < nstrips_plane * spp { return .None }
+            for p in 0..spp {
+                for s in 0..nstrips_plane {
+                    let si = p * nstrips_plane + s
+                    let off = strip_offs[si].to_u64()
+                    let cnt = strip_cnts[si].to_u64()
+                    if off + cnt > d.len { return .None }
+                    let r0 = s * rows_per_strip
+                    let rh = std.num.min(rows_per_strip, height - r0)
+                    let expected = rh * width
+                    let .Some(chunk) = decompress_tiff_chunk(compression, d[off..off + cnt], expected) else { return .None }
+                    if predictor == 2 { undo_horiz_predictor(mut chunk, rh, width, 1) }
+                    for r in 0..rh {
+                        for x in 0..width {
+                            let ci = r * width + x
+                            if ci < chunk.len() { raw[(r0 + r) * raw_stride + x * spp + p] = chunk[ci] }
+                        }
+                    }
+                }
+            }
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+
+    let out_bpp: u8 = if is_gray && spp == 2 { 32 } else { raw_bpp.to_u8() }
+    let bm = Bitmap.new(width.to_i64(), height.to_i64(), out_bpp)
+    bm.is_cmyk = is_cmyk
+
+    // Resolution handling matching loadTIFF.cpp:294-304
+    let ru = if res_unit == 1 && x_res > 0.0 && y_res > 0.0 { 2u32 } else { res_unit }
+    if ru == 2 && x_res > 0.0 {
+        bm.dpi_x = (x_res / 0.0254 + 0.5).to_u32()
+        bm.dpi_y = (if y_res > 0.0 { y_res } else { x_res } / 0.0254 + 0.5).to_u32()
+    } else if ru == 3 && x_res > 0.0 {
+        bm.dpi_x = (x_res * 100.0 + 0.5).to_u32()
+        bm.dpi_y = (if y_res > 0.0 { y_res } else { x_res } * 100.0 + 0.5).to_u32()
+    }
+
+    // Palette setup matching loadTIFF.cpp:310-370
+    if is_gray && spp == 1 {
+        bm.set_gray_palette(photometric == 0)
+    } else if is_pal {
+        let n = 1u64 << bps.to_u32()
+        if colormap.len() >= n * 3 {
+            let is16 = false
+            for i in 0..n * 3 { if colormap[i] >= 256 { is16 = true; break } }
+            for i in 0..n {
+                let r = colormap[i]
+                let g = colormap[n + i]
+                let b = colormap[n * 2 + i]
+                bm.palette[i * 3] = if is16 { (r * 255 / 65535).to_u8() } else { r.to_u8() }
+                bm.palette[i * 3 + 1] = if is16 { (g * 255 / 65535).to_u8() } else { g.to_u8() }
+                bm.palette[i * 3 + 2] = if is16 { (b * 255 / 65535).to_u8() } else { b.to_u8() }
+            }
+        }
+    }
+
+    // Copy top-down raw rows into bottom-up Bitmap
+    let dstride = bm.stride()
+    let assoc_alpha = extra_samples.len() > 0 && extra_samples[0] == 1
+    for y in 0..height {
+        let src = y * raw_stride
+        let dst = (height - 1 - y) * dstride
+        if is_gray && spp == 2 {
+            // Gray + Alpha -> 32-bit RGBA
+            for x in 0..width {
+                let g = if photometric == 0 { 255 - raw[src + x * 2] } else { raw[src + x * 2] }
+                let a = raw[src + x * 2 + 1]
+                bm.rows[dst + x * 4] = g
+                bm.rows[dst + x * 4 + 1] = g
+                bm.rows[dst + x * 4 + 2] = g
+                bm.rows[dst + x * 4 + 3] = a
+            }
+        } else if is_rgb && spp == 4 && assoc_alpha {
+            // Un-premultiply associated alpha to match TIFFReadRGBAImage / libtiff behavior?
+            // Note: libtiff's TIFFReadRGBAImage returns premultiplied or unassociated as-is in loadTIFF;
+            // FreeImage loadTIFF LoadAsGeneric copies raw 4 channels directly when 8-bit RGBA.
+            for i in 0..dstride { bm.rows[dst + i] = raw[src + i] }
+        } else {
+            for i in 0..dstride { bm.rows[dst + i] = raw[src + i] }
+        }
+    }
+    .Some(bm)
+}

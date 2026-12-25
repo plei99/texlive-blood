@@ -1,0 +1,710 @@
+/// `xdvipsk`-only driver routines behind `postscript.XdvipsHook`.
+/// Keeping this code in `lib/xdvips` makes it unreachable from `cmd/tl` (`dvips`).
+namespace xdvips
+
+/// Per-`MapEntry` OpenType/CID metadata (kept out of `postscript.MapEntry`).
+pub struct OtfEntryMeta {
+    pub index: i64 = 0
+    pub vect: str = ""
+    pub embolden: i64 = 0
+    pub cmap_fmt: i64 = 0
+    pub has_luamap: bool = false
+}
+
+/// Mutable per-run state for `LiveHook`.
+pub struct Runtime {
+    pub g2u: GlyphMap = GlyphMap.new()
+    pub lua_host: LuaHost = LuaHost.new()
+    pub builtin_encs: Map<str, Vec<str>> = Map.new()
+    pub otf: OtfRuntime = OtfRuntime.new()
+    pub otf_meta: Map<u64, OtfEntryMeta> = Map.new()
+    pub used_cids: Map<u64, Vec<u16>> = Map.new()
+    pub font_embolden: Map<u64, i64> = Map.new()
+    pub otf_cmaps: Vec<(str, str)> = []
+    pub all_uses: Vec<postscript.Use> = []
+    pub enc_aliases: Map<str, (str, str)> = Map.new()
+}
+
+fn Runtime.add_otf_row(mut r: Runtime, mut j: postscript.Job, row: OtfMapRow) {
+    let idx = j.map.entries.len()
+    let e = postscript.MapEntry {
+        tex: row.tex.clone(),
+        ps: if row.ps.is_empty() { row.tex.clone() } else { row.ps.clone() },
+        file: .Some(row.file.clone()),
+        change: row.specials.clone(),
+        otf_type: row.otf_type
+    }
+    j.map.extras.push(idx)
+    j.map.entries.push(e)
+    j.map.found.clear()
+    r.otf_meta.insert(idx, OtfEntryMeta {
+        index: row.index,
+        vect: row.vect.clone(),
+        embolden: row.embolden
+    })
+}
+
+fn prescan_fontmap_lines(mut g: GlyphMap, map_bytes: [u8]) {
+    let at: u64 = 0
+    while at < map_bytes.len {
+        let from = at
+        let to = std.bytes.next_line(map_bytes, mut at)
+        let line = map_bytes[from..to]
+        if line.len == 0 || line[0] <= ' ' || line[0] == '%' || line[0] == '#' || line[0] == '*' || line[0] == ';' { continue }
+        if std.bytes.find(line, 0, line.len, ".pfb") >= line.len { continue }
+        if std.bytes.find(line, 0, line.len, ".enc") >= line.len { continue }
+        let pfb = ""
+        let enc = ""
+        let i: u64 = 0
+        while i < line.len {
+            while i < line.len && line[i] <= ' ' { i += 1 }
+            if i >= line.len { break }
+            if line[i] == '"' {
+                let e = std.bytes.find_byte(line, i + 1, line.len, '"')
+                i = std.num.min(e + 1, line.len)
+                continue
+            }
+            let hdr = line[i] == '<'
+            if hdr {
+                i += 1
+                if i < line.len && (line[i] == '<' || line[i] == '[') { i += 1 }
+                while i < line.len && line[i] <= ' ' { i += 1 }
+            }
+            let ws = i
+            while i < line.len && line[i] > ' ' { i += 1 }
+            if hdr && i > ws {
+                let w = str_of(line[ws..i])
+                let lw = kpath.ascii_lower(w)
+                if lw.ends_with(".pfb") { pfb = w }
+                else if lw.ends_with(".enc") { enc = w }
+            }
+        }
+        if !pfb.is_empty() && !enc.is_empty() {
+            if pfb_stem_of(pfb) is .Some(stem) {
+                let _ = g.get_enc_alias(stem, enc)
+            }
+        }
+    }
+}
+
+fn strip_kv_sep(s: [u8], prefix_len: u64) -> [u8] {
+    let i = prefix_len
+    if i < s.len && (s[i] == ':' || s[i] == '=') { i += 1 }
+    if i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    s[i..]
+}
+
+fn handle_map_special(mut r: Runtime, mut j: postscript.Job, s: [u8]) needs { postscript.Io } fails { postscript.Quit } {
+    if s.starts_with("vtex:settings.xdvipsk.opentype=") {
+        let txt = postscript.text_of(s[31..])
+        if txt.contains("enc=gid") {
+            j.o.otf_enc_gid = true
+            j.o.no_tounicode = true
+        }
+        return
+    }
+    if s.starts_with("mapline") {
+        let rest = strip_kv_sep(s, 7)
+        if rest.len > 0 && rest[0] == '+' { rest = rest[1..] }
+        if parse_otf_map_line(postscript.text_of(rest)) is .Some(e) {
+            r.add_otf_row(mut j, OtfMapRow {
+                tex: e.tex_name, ps: e.ps_name, vect: e.vect_file, file: e.font_file,
+                otf_type: e.otf_type, index: e.index, specials: e.specials, embolden: e.embolden
+            })
+        } else {
+            j.map.add_line(rest)
+        }
+    } else if s.starts_with("mapfile") {
+        let rest = strip_kv_sep(s, 7)
+        if rest.len > 0 && rest[0] == '+' { rest = rest[1..] }
+        let name = postscript.text_of(rest)
+        if !name.is_empty() { j.load_extra_map(name)? }
+    } else if s.starts_with("g2umapline") {
+        let rest = strip_kv_sep(s, 10)
+        r.g2u.add_g2u_line(postscript.text_of(rest))
+    } else if s.starts_with("g2umapfile") {
+        let rest = strip_kv_sep(s, 10)
+        let pfb = ""
+        let fname = postscript.text_of(rest)
+        if rest.starts_with("pfb:") {
+            let sl = std.bytes.find_byte(rest, 4, rest.len, '/')
+            if sl < rest.len {
+                pfb = postscript.text_of(rest[4..sl])
+                fname = postscript.text_of(rest[sl + 1..])
+            }
+        }
+        if !fname.is_empty() {
+            let saved_last = j.files.last.clone()
+            let data = j.files.open(mut j.tell, .TexPsHeader, fname)?
+            if data is .None { data = j.files.open(mut j.tell, .Fontmap, fname)? }
+            if data is .Some(b) {
+                j.show_path(j.files.last.clone())
+                j.files.last = saved_last
+                r.g2u.add_g2u_lua_bytes(b, true, pfb)
+            } else {
+                j.files.last = saved_last
+                if postscript.read_file(fname) is .Some(b) { r.g2u.add_g2u_lua_bytes(b, true, pfb) }
+            }
+        }
+    } else if !(j.o.vtex_skip && postscript.is_vtex_private(s)) {
+        // Mirror dospecial.c:1042: non-map specials on the parse_maps pass set usesspecial = 1.
+        j.uses.special = true
+    }
+}
+
+pub fn run_before_scan(mut r: Runtime, mut j: postscript.Job) needs { postscript.Io } fails { postscript.Quit } {
+    prescan_fontmap_lines(mut r.g2u, j.map.text)
+    let otf_rows = r.otf.load_opentype_map(j.print.input.clone())
+    for row in otf_rows { r.add_otf_row(mut j, row) }
+
+    // Mirror pprescanpages(TRUE) in prescan.c / dospecial.c
+    j.r.seek(0)
+    if j.r.byte() != 247 || j.r.byte() != 2 { return }
+    j.r.skip(12)
+    let clen = j.r.byte()
+    j.r.skip(clen)
+    if j.r.cut { return }
+    let saw_page = false
+    loop {
+        let c = j.r.byte()
+        if j.r.cut { break }
+        if c == 248 {
+            if !saw_page { fail j.tell.fatal("End of document before first specified page") }
+            break
+        }
+        if c == 138 { continue }
+        if c >= 243 && c <= 246 { j.r.skip(c - 230); let a = j.r.byte(); let b = j.r.byte(); j.r.skip(a + b); continue }
+        if c >= 239 && c <= 242 { let n = j.r.whole(c - 238); j.r.skip(n); continue }
+        if c != 139 { break }
+        saw_page = true
+        j.r.skip(44)
+        loop {
+            let p = j.r.byte()
+            if j.r.cut || p == postscript.END { break }
+            if p < 128 || p >= 171 && p < 235 { continue }
+            if p >= 143 && p <= 170 { j.r.skip(postscript.MOVES[(p - 143).to_u64()]) }
+            else if p <= 131 { j.r.skip(p - 127) }
+            else if p == 132 || p == 137 { j.r.skip(8) }
+            else if p <= 136 { j.r.skip(p - 132) }
+            else if p >= 235 && p <= 238 { j.r.skip(p - 234) }
+            else if p >= 239 && p <= 242 {
+                let n = j.special_size(p)?
+                let whole = j.special_text(n)?
+                handle_map_special(mut r, mut j, whole)?
+            }
+            else if p >= 243 && p <= 246 { j.r.skip(p - 230); let a = j.r.byte(); let b = j.r.byte(); j.r.skip(a + b) }
+            else if p == 255 && !j.o.no_ptex { j.r.skip(1) }
+            else if p == 139 || p >= 247 { fail j.tell.fatal("DVI file contains unexpected command ($p)") }
+        }
+    }
+}
+
+fn open_otf_file(mut j: postscript.Job, fpath: str) -> Option<Vec<u8>> needs { postscript.Io } fails { postscript.Quit } {
+    let exp = if fpath.starts_with("./") { "${host.current_dir()}/${fpath[2..]}" } else { fpath.clone() }
+    if postscript.read_file(exp) is .Some(b) { j.files.last = exp; return .Some(b) }
+    if j.files.open(mut j.tell, .Opentype, exp)? is .Some(b) { return .Some(b) }
+    if j.files.open(mut j.tell, .Truetype, exp)? is .Some(b) { return .Some(b) }
+    if j.files.open(mut j.tell, .Miscfonts, exp)? is .Some(b) { return .Some(b) }
+    if std.bytes.rfind_byte(exp, '/') is .Some(sl) {
+        let base = exp[sl + 1..].clone()
+        if j.files.open(mut j.tell, .Opentype, base)? is .Some(b) { return .Some(b) }
+        if j.files.open(mut j.tell, .Truetype, base)? is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+pub fn run_load_otf_font(mut r: Runtime, mut j: postscript.Job, i: u64, entry: u64) needs { postscript.Io } fails { postscript.Quit } {
+    let ps = j.map.entries[entry].ps.clone()
+    let ffile = j.map.entries[entry].file ?? ""
+    let meta = r.otf_meta.get_cloned(entry) ?? OtfEntryMeta {}
+    let .Some(font_data) = open_otf_file(mut j, ffile)? else {
+        fail j.tell.fatal("Cannot proceed without the font: $ffile")
+    }
+    let loaded = r.otf.load_otf_font(
+        j.print.input.clone(), font_data, meta.index, meta.vect.clone(), ps,
+        j.fonts[i].size, j.units.across, j.o.otf_enc_gid
+    )
+    if !loaded.ok { fail j.tell.fatal(loaded.err) }
+    j.fonts[i].entry = .Some(entry)
+    j.fonts[i].glyphs = Vec.filled(256, postscript.Glyph {})
+    j.fonts[i].usual = .Some(postscript.Glyph {})
+    j.fonts[i].special.clear()
+    j.fonts[i].limit = 0x110000
+    j.fonts[i].is_otf = true
+    j.fonts[i].wide = true
+    j.fonts[i].load = .Real
+    if meta.embolden != 0 { r.font_embolden.insert(i, meta.embolden) }
+    meta.cmap_fmt = loaded.cmap_fmt
+    meta.has_luamap = loaded.has_luamap
+    r.otf_meta.insert(entry, meta)
+    if loaded.is_cff { j.map.entries[entry].otf_type = 2 }
+    for g in loaded.glyphs {
+        let gl = postscript.Glyph { width: g.1, pixels: g.2, known: true, cid: g.3 }
+        if g.0 >= 0 && g.0 < 256 {
+            j.fonts[i].glyphs[g.0.to_u64()] = gl
+        } else if g.0 >= 256 {
+            j.fonts[i].special.insert(g.0.to_u32(), gl)
+        }
+    }
+    j.use_ps_font(ps)
+    j.uses_otf = true
+    let _ = j.add_header("xdvipsk-cid.pro")?
+}
+
+pub fn run_alias_enc(mut r: Runtime, mut j: postscript.Job, entry: u64) {
+    let pfb_opt = j.map.entries[entry].file.clone()
+    let enc_opt = j.map.entries[entry].encoding.clone()
+    let .Some(pfb) = pfb_opt else { return }
+    let .Some(enc) = enc_opt else { return }
+    if enc.contains("|") { return }
+    let .Some(stem) = pfb_stem_of(pfb) else { return }
+    let aid = r.g2u.get_enc_alias(stem, enc.clone())
+    if aid <= 0 { return }
+    let aliased = "$enc|$aid"
+    j.map.entries[entry].encoding = .Some(aliased.clone())
+    let ch = j.map.entries[entry].change.clone()
+    let re_pos = std.bytes.find(ch, 0, ch.len(), " ReEncodeFont")
+    if re_pos < ch.len() {
+        let e_end = re_pos
+        while e_end > 0 && ch.byte(e_end - 1) == ' ' { e_end -= 1 }
+        let e_start = e_end
+        while e_start > 0 {
+            let c = ch.byte(e_start - 1)
+            let alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            if !alnum { break }
+            e_start -= 1
+        }
+        if e_end > e_start {
+            let enc_from = ch[e_start..e_end].clone()
+            let enc_to = "$enc_from$aid"
+            j.map.entries[entry].change = "${ch[..e_end]}$aid${ch[e_end..]}"
+            r.enc_aliases.insert(aliased.clone(), (enc_from, enc_to))
+        }
+    }
+    let new_hdrs: Vec<str> = []
+    for h in j.map.entries[entry].headers.clone().split(" ") {
+        if h == enc { new_hdrs.push(aliased.clone()) } else { new_hdrs.push(h.clone()) }
+    }
+    j.map.entries[entry].headers = std.text.join(new_hdrs, " ")
+}
+
+pub fn run_patch_header(mut r: Runtime, mut j: postscript.Job, idx: u64, h: [u8]) -> Option<Vec<u8>> needs { postscript.Io } {
+    let raw_name = j.headers.list[idx].name.clone()
+    let name = postscript.strip_alias_suffix(raw_name.clone())
+    let .Some(ps) = j.headers.list[idx].font.clone() else { return .None }
+    if !name.contains(".enc") { return .None }
+    let .Some(entry_idx) = j.map.lookup_ps(ps) else { return .None }
+    let .Some(pfb_file) = j.map.entries[entry_idx].file.clone() else { return .None }
+    let low_f = kpath.ascii_lower(pfb_file)
+    if !low_f.ends_with(".pfb") { return .None }
+    let s_start = match std.bytes.rfind_byte(low_f, '/') { .Some(ix) => ix + 1, .None => 0 }
+    let g2u_name = "${low_f[s_start..low_f.len() - 4]}.g2u"
+    let saved_last = j.files.last.clone()
+    let found_g2u: Option<Vec<u8>> = j.files.open(mut j.tell, .TexPsHeader, g2u_name) catch { _ => .None }
+    if found_g2u is .None { found_g2u = j.files.open(mut j.tell, .Fontmap, g2u_name) catch { _ => .None } }
+    j.files.last = saved_last
+    let g2u_bytes: Vec<u8> = found_g2u ?? []
+    let (enc_from, enc_to) = r.enc_aliases.get_cloned(raw_name) ?? ("", "")
+    .Some(patch_enc_file(mut r.g2u, pfb_file, g2u_bytes, enc_from, enc_to, h))
+}
+
+fn load_pfb_g2u(mut j: postscript.Job, file: str) -> Vec<u8> needs { postscript.Io } fails { postscript.Quit } {
+    let g2u_bytes: Vec<u8> = []
+    let low_f = kpath.ascii_lower(file)
+    if low_f.ends_with(".pfb") {
+        let s_start = match std.bytes.rfind_byte(low_f, '/') { .Some(idx) => idx + 1, .None => 0 }
+        let g2u_name = "${low_f[s_start..low_f.len() - 4]}.g2u"
+        let saved_last = j.files.last.clone()
+        let found_g2u = j.files.open(mut j.tell, .TexPsHeader, g2u_name)?
+        if found_g2u is .None { found_g2u = j.files.open(mut j.tell, .Fontmap, g2u_name)? }
+        if found_g2u is .Some(gb) {
+            j.show_path(j.files.last.clone())
+            g2u_bytes = gb
+        }
+        j.files.last = saved_last
+    }
+    g2u_bytes
+}
+
+pub fn run_send_otf_font(mut r: Runtime, mut j: postscript.Job, uses: Vec<postscript.Use>, i: u64, e: u64, file: str, ps: str) needs { postscript.Io } fails { postscript.Quit } {
+    let all_cids: Vec<u16> = []
+    for k in i..uses.len() {
+        let uf = uses[k].font
+        if j.fonts[uf].entry is .Some(o) && j.map.entries[o].otf_type != 0 && j.map.entries[o].ps == ps {
+            if r.used_cids.get_cloned(uf) is .Some(cids) {
+                for cid in cids {
+                    if !all_cids.contains(cid) { all_cids.push(cid) }
+                }
+            }
+        }
+    }
+    let .Some(font_data) = open_otf_file(mut j, file)? else {
+        fail j.tell.fatal("Cannot proceed without the font: $file")
+    }
+    let font_path = j.files.last.clone()
+    let meta = r.otf_meta.get_cloned(e) ?? OtfEntryMeta {}
+    let emitted = r.otf.emit_cid_font(
+        j.print.input.clone(), j.map.entries[e].tex.clone(), ps.clone(),
+        font_data, meta.index, j.map.entries[e].otf_type,
+        meta.vect.clone(), i + 1, all_cids,
+        j.o.cid_partial, j.o.no_tounicode, j.o.otf_enc_gid,
+        meta.cmap_fmt, meta.has_luamap
+    )
+    for w in emitted.warnings {
+        if w.starts_with("\nError:") { j.tell.note(w) }
+        else { j.tell.error(if w.ends_with("\n") { w[..w.len() - 1].clone() } else { w }) }
+    }
+    if !emitted.ok { fail j.tell.fatal(emitted.err) }
+    j.ink.newline()
+    if !j.o.no_comments { j.ink.raw("%%BeginFont: $ps\n") }
+    j.ink.out.push_bytes(emitted.ps_bytes)
+    j.show_path(font_path)
+    if !j.o.no_comments { j.ink.raw("%%EndFont \n") }
+    j.ink.column = 0
+    j.sent_fonts.push(ps.clone())
+    if !emitted.cmap_file.is_empty() {
+        r.otf_cmaps.push((ps.clone(), emitted.cmap_file))
+    }
+}
+
+pub fn run_send_whole_pfb(mut r: Runtime, mut j: postscript.Job, file: str, ps: str) needs { postscript.Io } fails { postscript.Quit } {
+    let .Some(data) = j.files.open(mut j.tell, .Type1, file)? else { fail j.tell.fatal("Couldn't find font file $file") }
+    let font_path = j.files.last.clone()
+    let g2u_bytes = load_pfb_g2u(mut j, file)?
+    j.files.last = font_path.clone()
+    j.ink.newline()
+    if !j.o.no_comments { j.ink.raw("%%BeginFont: $ps\n") }
+    let want = type1.Wanted { codes: [false; 256], names: pfb_all_glyph_names(data) }
+    let said = type1.Remarks {}
+    let sub: Vec<u8> = []
+    let done = type1.subset(file, data, want, mut sub, mut said)
+    j.tell.err.push_bytes(said.text)
+    if !done { fail postscript.Quit { code: 255 } }
+    let out = patch_t1_full_subset(mut r.g2u, file.clone(), g2u_bytes, sub)
+    if r.lua_host.has_after_drawchar && r.builtin_encs.get_cloned(file) is .None {
+        let eexec_at = std.bytes.find(out, 0, out.len(), "currentfile eexec")
+        r.builtin_encs.insert(file.clone(), parse_builtin_encoding(out[..eexec_at]))
+    }
+    j.ink.out.push_bytes(out)
+    j.show_path(font_path)
+    if !j.o.no_comments { j.ink.raw("%%EndFont \n") }
+}
+
+pub fn run_patch_t1_subset(mut r: Runtime, mut j: postscript.Job, uses: Vec<postscript.Use>, file: str, ps: str, sub: [u8]) needs { postscript.Io } fails { postscript.Quit } {
+    let font_path = j.files.last.clone()
+    let ext_encs: Vec<Vec<str>> = []
+    let ext_used: Vec<Vec<u8>> = []
+    let src_uses = if r.all_uses.len() > 0 { r.all_uses.clone() } else { uses.clone() }
+    for u in src_uses {
+        let .Some(o) = j.fonts[u.font].entry else { continue }
+        if j.map.entries[o].ps != ps { continue }
+        if u.chars.count() == 0 { continue }
+        let glyphs: Option<u64> = .None
+        if j.map.entries[o].encoding is .Some(name) { glyphs = .Some(j.encoding_named(name.clone())?) }
+        let enc_vec: Vec<str> = []
+        if glyphs is .Some(g) {
+            for nm in j.encoding_files[g].1.of { enc_vec.push(postscript.text_of(nm)) }
+        }
+        let used_vec: Vec<u8> = []
+        for cc in 0u64..256 { if u.chars.has(cc) { used_vec.push(cc.to_u8()) } }
+        ext_encs.push(enc_vec)
+        ext_used.push(used_vec)
+    }
+    let g2u_bytes = load_pfb_g2u(mut j, file)?
+    j.files.last = font_path.clone()
+    let eexec_at = std.bytes.find(sub, 0, sub.len, "currentfile eexec")
+    if r.lua_host.has_after_drawchar && r.builtin_encs.get_cloned(file) is .None {
+        r.builtin_encs.insert(file.clone(), parse_builtin_encoding(sub[..eexec_at]))
+    }
+    let patched = patch_t1_subset(mut r.g2u, file.clone(), g2u_bytes, ext_encs, ext_used, sub)
+    j.ink.out.push_bytes(patched)
+    j.show_path(font_path)
+}
+
+pub fn run_send_otf_widths(mut j: postscript.Job, u: postscript.Use, name: str, e: u64) {
+    j.ink.word(name)
+    let ch = j.map.entries[e].change.clone()
+    let brace = std.bytes.find_byte(ch, 0, ch.len(), '{')
+    if brace < ch.len() { j.ink.word(ch[brace..]) } else { j.ink.word("{}") }
+    j.ink.real(j.fonts[u.font].size.to_f64() * j.units.across)
+    j.ink.word("/CID+${j.map.entries[e].ps}")
+    j.ink.word("ct_cid")
+    j.map.entries[e].sent = true
+}
+
+pub fn run_em_graph(mut j: postscript.Job, name: str, width: f32, height: f32) needs { postscript.Io, Libm } fails { postscript.Quit } {
+    let fname = name.clone()
+    let data = j.files.open(mut j.tell, .Pict, fname)?
+    if data is .None && j.o.em_search {
+        let stem = match std.bytes.rfind_byte(name, '.') {
+            .Some(dot) => name[..dot].clone()
+            .None => name.clone()
+        }
+        for ext in [".pcx", ".bmp", ".tif", ".jpg", ".png"] {
+            let cand = "$stem$ext"
+            if j.files.open(mut j.tell, .Pict, cand)? is .Some(b) {
+                fname = cand
+                data = .Some(b)
+                break
+            }
+        }
+    }
+    let .Some(raw) = data else {
+        j.tell.error("em:graph: $name: File not found")
+        return
+    }
+
+    let img = process_em_image(
+        raw, fname, width, height, j.o.dpi, j.o.v_dpi,
+        j.o.resize_mode, j.o.resize_bw, j.o.resize_gray, j.o.resize_rgb, j.o.resize_cmyk
+    )
+    if !img.ok {
+        if img.is_fatal { j.tell.error(img.err) } else { j.special_error(img.err) }
+        return
+    }
+
+    let path = j.files.last.clone()
+    if !j.tell.quiet { j.tell.progress("<$path", path.len(), path.len() + 2) }
+    j.ink.go_here()
+    j.ink.own_line("@beginspecial @setspecial")
+    if !j.o.no_comments {
+        j.ink.word("%%BeginDocument: em:graph")
+        j.ink.word(fname)
+        j.ink.newline()
+    }
+    j.ink.word("gsave")
+    j.ink.newline()
+    let dpi_f = img.dpi.to_f32()
+    let emw = if width <= 0.0 { img.width.to_f32() / dpi_f * j.o.dpi.to_f32() } else { width }
+    let emh = if height <= 0.0 { img.height.to_f32() / dpi_f * j.o.v_dpi.to_f32() } else { height }
+    j.ink.fixed((emw * 72.0 / j.o.dpi.to_f32()).to_f64())
+    j.ink.fixed((emh * 72.0 / j.o.v_dpi.to_f32()).to_f64())
+    j.ink.newline()
+    j.ink.word("scale")
+    if j.tell.shows(postscript.SHOW_SPECIALS) {
+        j.tell.note("\nem:graph: $fname width  ${img.width} pixels scaled to ${postscript.one_decimal(emw)} pixels\n")
+        j.tell.note("em:graph: $fname height ${img.height} pixels scaled to ${postscript.one_decimal(emh)} pixels\n")
+    }
+
+    let w = img.width
+    let h = img.height
+    match img.bpp {
+        1 => {
+            let ewidth = ((w + 7) / 8).to_u64()
+            j.ink.word("/picstr")
+            j.ink.num(ewidth.to_i32())
+            j.ink.word("string def")
+            j.ink.num(w.to_i32())
+            j.ink.num(h.to_i32())
+            j.ink.word("false")
+            j.ink.word("[")
+            for n in [w, 0, 0, h, 0, h] { j.ink.num(n.to_i32()) }
+            j.ink.word("]")
+            j.ink.own_line("{currentfile picstr readhexstring pop} imagemask")
+            let emask: u8 = if w % 8 != 0 { ((1u32 << (8 - (w % 8)).to_u32()) - 1).to_u8() } else { 0 }
+            let buf: Vec<u8> = Vec.filled(ewidth, 255)
+            for row in 0..h.to_u64() {
+                let base = row * ewidth
+                if img.is_black0 {
+                    for k in 0..ewidth { buf[k] = img.rows[base + k] }
+                } else {
+                    for k in 0..ewidth { buf[k] = ~img.rows[base + k] }
+                }
+                if ewidth > 0 { buf[ewidth - 1] |= emask }
+                j.put_row(buf)
+            }
+        }
+        8 => {
+            if img.is_palette {
+                j.ink.word("/picstr")
+                j.ink.num(w.to_i32())
+                j.ink.word("string def")
+                j.ink.word("/rgbstr")
+                j.ink.num((w * 3).to_i32())
+                j.ink.word("string def")
+                j.ink.own_line("/read8{currentfile picstr readhexstring pop /rgb_ind 0 def")
+                j.ink.own_line("       {3 mul pal exch 3 getinterval rgbstr exch rgb_ind exch putinterval")
+                j.ink.own_line("       /rgb_ind rgb_ind 3 add def}forall rgbstr}bind def")
+                j.ink.own_line("/pal <")
+                j.ink.hex(img.palette)
+                j.ink.own_line("> def")
+                for n in [w, h, 8] { j.ink.num(n.to_i32()) }
+                j.ink.word("[")
+                for n in [w, 0, 0, h, 0, h] { j.ink.num(n.to_i32()) }
+                j.ink.word("]")
+                j.ink.own_line("{read8} false 3 colorimage")
+            } else {
+                j.ink.word("/picstr")
+                j.ink.num(w.to_i32())
+                j.ink.word("string def")
+                for n in [w, h, 8] { j.ink.num(n.to_i32()) }
+                j.ink.word("[")
+                for n in [w, 0, 0, h, 0, h] { j.ink.num(n.to_i32()) }
+                j.ink.word("]")
+                j.ink.own_line("{currentfile picstr readhexstring pop} image")
+            }
+            let wu = w.to_u64()
+            for row in 0..h.to_u64() {
+                j.put_row(img.rows[row * wu..(row + 1) * wu])
+            }
+        }
+        24 => {
+            let stride = (w * 3).to_u64()
+            j.ink.word("/picstr")
+            j.ink.num(stride.to_i32())
+            j.ink.word("string def")
+            for n in [w, h, 8] { j.ink.num(n.to_i32()) }
+            j.ink.word("[")
+            for n in [w, 0, 0, h, 0, h] { j.ink.num(n.to_i32()) }
+            j.ink.word("]")
+            j.ink.own_line("{currentfile picstr readhexstring pop} false 3 colorimage")
+            for row in 0..h.to_u64() {
+                j.put_row(img.rows[row * stride..(row + 1) * stride])
+            }
+        }
+        32 => {
+            let stride = (w * 4).to_u64()
+            j.ink.word("/picstr")
+            j.ink.num(stride.to_i32())
+            j.ink.word("string def")
+            for n in [w, h, 8] { j.ink.num(n.to_i32()) }
+            j.ink.word("[")
+            for n in [w, 0, 0, h, 0, h] { j.ink.num(n.to_i32()) }
+            j.ink.word("]")
+            j.ink.own_line("{currentfile picstr readhexstring pop} false 4 colorimage")
+            for row in 0..h.to_u64() {
+                j.put_row(img.rows[row * stride..(row + 1) * stride])
+            }
+        }
+        _ => {}
+    }
+
+    j.ink.own_line("grestore")
+    j.end_picture()
+}
+
+/// Adds a 16-bit CID as two octal/escaped bytes (`scout2Octal` in `xdvipsk/output.c`).
+fn ink_otf_char(mut k: postscript.Ink, cid: i64) {
+    k.kanji = false
+    if k.text.len() > postscript.LINE - 10 { k.end_text(); k.letter('p') }
+    let a = ((cid >> 8) & 255).to_u8()
+    let b = (cid & 255).to_u8()
+    for ch in [a, b] {
+        if ch < 32 || ch >= 127 || ch == '%' {
+            k.text.push('\\')
+            k.text.push('0' + ((ch >> 6) & 3))
+            k.text.push('0' + ((ch >> 3) & 7))
+            k.text.push('0' + (ch & 7))
+        } else {
+            if ch == '(' || ch == ')' || ch == '\\' { k.text.push('\\') }
+            k.text.push(ch)
+        }
+    }
+}
+
+pub fn run_draw_otf_char(r: Runtime, mut j: postscript.Job, i: u64, g: postscript.Glyph) {
+    let f = j.fonts[i]
+    if j.ink.kanji { j.ink.place(); j.ink.letter('a'); j.ink.pen_x = j.ink.x; j.ink.pen_y = j.ink.y } else { j.ink.go(false) }
+    if j.ink.font != f.number {
+        let emb = r.font_embolden.get_cloned(i) ?? 0
+        if emb != 0 {
+            let b: Vec<u8> = []
+            type1.push_general(mut b, (f.size.to_f64() * j.units.across * emb.to_f64()) / 100.0)
+            j.ink.stroke_cmd = "${postscript.text_of(b)} ct_st"
+        } else {
+            j.ink.stroke_cmd = ""
+        }
+        j.ink.select(f.number)
+    }
+    ink_otf_char(mut j.ink, g.cid)
+}
+
+pub fn run_on_draw(mut r: Runtime, mut j: postscript.Job, kind: u8, i: u64, g: postscript.Glyph, a: i64, b: i64) needs { lua.C, std.sys.Stdio } {
+    if kind == 0 {
+        run_draw_otf_char(r, mut j, i, g)
+        return
+    }
+    if kind == 5 {
+        if g.known && g.cid > 0 && g.cid < 65536 {
+            let cid = g.cid.to_u16()
+            let cids = r.used_cids.get_cloned(i) ?? []
+            if !cids.contains(cid) {
+                cids.push(cid)
+                r.used_cids.insert(i, cids)
+            }
+        }
+        return
+    }
+    if kind == 1 {
+        if !r.lua_host.has_after_drawchar { return }
+        let code = a
+        let f = j.fonts[i]
+        let tfm = f.name.clone()
+        let fntfile = ""
+        let psname = ""
+        let gname = ""
+        if f.entry is .Some(e) {
+            fntfile = j.map.entries[e].file ?? ""
+            psname = j.map.entries[e].ps.clone()
+            if !f.is_otf && code >= 0 && code < 256 {
+                if j.map.entries[e].encoding is .Some(ename) {
+                    let clean_enc = postscript.strip_alias_suffix(ename)
+                    for ef in j.encoding_files {
+                        if ef.0 == clean_enc && code.to_u64() < ef.1.of.len() {
+                            gname = postscript.text_of(ef.1.of[code.to_u64()])
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if gname.is_empty() && code >= 0 && code < 256 {
+            if r.builtin_encs.get_cloned(fntfile) is .Some(benc) && code.to_u64() < benc.len() {
+                gname = benc[code.to_u64()].clone()
+            }
+        }
+        let tu: Vec<u16> = []
+        if !gname.is_empty() {
+            let stem = pfb_stem_of(fntfile) ?? ""
+            tu = r.g2u.resolve_tounicode(gname, stem)
+        } else if g.cid > 0 {
+            tu = r.otf.tounicode_for_cid(psname, g.cid)
+        }
+        r.lua_host.run_after_drawchar(
+            j.page, code, g.cid, gname, g.pixels.to_i64(),
+            j.ink.pen_x.to_i64(), j.ink.pen_y.to_i64(), j.ink.way,
+            j.ink.font.to_i64(), tu, j.dvi_pos.to_i64(), j.r.at.to_i64(),
+            tfm, fntfile, psname
+        )
+        return
+    }
+    if kind == 2 || kind == 3 {
+        if !r.lua_host.has_process_stack { return }
+        r.lua_host.run_process_stack(j.page, if kind == 2 { "push" } else { "pop" }, j.ink.x.to_i64(), j.ink.y.to_i64(), j.ink.way)
+        return
+    }
+    if kind == 4 {
+        if !r.lua_host.has_after_drawrule { return }
+        r.lua_host.run_after_drawrule(j.page, j.ink.x.to_i64(), j.ink.y.to_i64(), j.ink.way, a, b, j.dvi_pos.to_i64(), j.r.at.to_i64())
+    }
+}
+
+pub fn run_finish_output(r: Runtime, mut j: postscript.Job) {
+    if !j.uses_otf || r.otf_cmaps.len() == 0 { return }
+    let base = match std.bytes.rfind_byte(j.print.input, '/') {
+        .Some(sl) => j.print.input[sl + 1..].clone()
+        .None => j.print.input.clone()
+    }
+    let stem = match std.bytes.rfind_byte(base, '.') {
+        .Some(dot) => base[..dot].clone()
+        .None => base
+    }
+    let dname = "tounc_$stem"
+    j.ink.raw("\n[ /_objdef {tounc_array} /type /array /OBJ pdfmark\n")
+    j.ink.raw("[ /_objdef {$dname} /type /dict /OBJ pdfmark\n")
+    for cm in r.otf_cmaps {
+        j.ink.raw("[ {$dname} <</${cm.0} (${cm.1}) >> /PUT pdfmark\n")
+    }
+    j.ink.raw("[ {tounc_array} {$dname} /APPEND pdfmark\n")
+    j.ink.raw("[ {Catalog} << /LuaTexCmaps {tounc_array} >> /PUT pdfmark\n")
+}

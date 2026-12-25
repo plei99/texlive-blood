@@ -1,0 +1,519 @@
+/// PNG decoder for `xdvipsk` `em:graph`, matching `graphlib/loadPNG.cpp` and reusing `lib/flate`.
+namespace xdvips
+
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+pub fn validate_png(d: [u8]) -> bool {
+    if d.len < 8 { return false }
+    for i in 0u64..8 { if d[i] != PNG_SIG[i] { return false } }
+    true
+}
+
+fn be_u32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+fn be_u16(d: [u8], at: u64) -> u16 {
+    (d[at].to_u16() << 8) | d[at + 1].to_u16()
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+fn unfilter_row(ftype: u8, cur: [u8], has_prev: bool, bpp: u64, mut out: Vec<u8>, dst: u64) -> bool {
+    let n = cur.len
+    match ftype {
+        0 => { for i in 0..n { out[dst + i] = cur[i] }; true }
+        1 => {
+            for i in 0..n {
+                let left = if i >= bpp { out[dst + i - bpp] } else { 0 }
+                out[dst + i] = ((cur[i].to_u32() + left.to_u32()) & 255).to_u8()
+            }
+            true
+        }
+        2 => {
+            for i in 0..n {
+                let up = if has_prev { out[dst - n + i] } else { 0 }
+                out[dst + i] = ((cur[i].to_u32() + up.to_u32()) & 255).to_u8()
+            }
+            true
+        }
+        3 => {
+            for i in 0..n {
+                let left = if i >= bpp { out[dst + i - bpp].to_u32() } else { 0 }
+                let up = if has_prev { out[dst - n + i].to_u32() } else { 0 }
+                out[dst + i] = ((cur[i].to_u32() + ((left + up) >> 1)) & 255).to_u8()
+            }
+            true
+        }
+        4 => {
+            for i in 0..n {
+                let left = if i >= bpp { out[dst + i - bpp] } else { 0 }
+                let up = if has_prev { out[dst - n + i] } else { 0 }
+                let ul = if i >= bpp && has_prev { out[dst - n + i - bpp] } else { 0 }
+                out[dst + i] = ((cur[i].to_u32() + paeth(left, up, ul).to_u32()) & 255).to_u8()
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+fn crc32_png(a: [u8], b: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    for byte in a {
+        crc ^= byte.to_u32()
+        for _ in 0u64..8 { crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB88320 } else { crc >> 1 } }
+    }
+    for byte in b {
+        crc ^= byte.to_u32()
+        for _ in 0u64..8 { crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB88320 } else { crc >> 1 } }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+const DF_LEN_EX: [u8; 29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+const DF_DST_BASE: [u16; 30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+const DF_DST_EX: [u8; 30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+const DF_CL_ORD: [u64; 19] = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+
+struct DfBits { at: u64 = 0, buf: u32 = 0, cnt: u32 = 0 }
+
+fn DfBits.read(mut b: DfBits, d: [u8], n: u32) -> Option<u32> {
+    while b.cnt < n {
+        if b.at >= d.len { return .None }
+        b.buf |= d[b.at].to_u32() << b.cnt
+        b.at += 1; b.cnt += 8
+    }
+    let v = b.buf & ((1u32 << n) - 1)
+    b.buf >>= n; b.cnt -= n
+    .Some(v)
+}
+
+struct DfHuff { counts: [u16; 16] = [0; 16], syms: Vec<u16> = [] }
+
+fn df_build_huff(lens: [u8]) -> DfHuff {
+    let counts: [u16; 16] = [0; 16]
+    for l in lens { if l > 0 && l < 16 { counts[l.to_u64()] += 1 } }
+    let offs: [u16; 16] = [0; 16]
+    let total: u16 = 0
+    for i in 1u64..16 { offs[i] = total; total += counts[i] }
+    let syms: Vec<u16> = Vec.filled(total.to_u64(), 0)
+    for s in 0..lens.len {
+        let l = lens[s].to_u64()
+        if l > 0 && l < 16 { syms[offs[l].to_u64()] = s.to_u16(); offs[l] += 1 }
+    }
+    DfHuff { counts, syms }
+}
+
+fn DfBits.dec(mut b: DfBits, d: [u8], h: DfHuff) -> Option<u16> {
+    let code: i32 = 0; let first: i32 = 0; let idx: i32 = 0
+    for len in 1u64..16 {
+        let bit = b.read(d, 1)?.to_i32()
+        code |= bit
+        let c = h.counts[len].to_i32()
+        if code - c < first { return .Some(h.syms[(idx + (code - first)).to_u64()]) }
+        idx += c; first = (first + c) << 1; code <<= 1
+    }
+    .None
+}
+
+/// Validates that no deflate LZ77 back-reference in zlib stream `z` exceeds `1 << (CINFO + 8)`.
+fn zlib_window_ok(z: [u8]) -> bool {
+    if z.len < 6 { return false }
+    let cinfo = (z[0] >> 4).to_u32()
+    if cinfo > 7 { return false }
+    if cinfo == 7 { return true }
+    let max_dist: u32 = 1u32 << (cinfo + 8)
+    let body = z[2..z.len - 4]
+    let b = DfBits {}
+    loop {
+        let .Some(bfinal) = b.read(body, 1) else { return false }
+        let .Some(btype) = b.read(body, 2) else { return false }
+        if btype == 0 {
+            let rem = b.cnt & 7
+            if rem > 0 { let _ = b.read(body, rem) }
+            let .Some(ln) = b.read(body, 16) else { return false }
+            let .Some(nln) = b.read(body, 16) else { return false }
+            if ((ln ^ 0xFFFF) & 0xFFFF) != nln { return false }
+            if b.at + ln.to_u64() > body.len { return false }
+            b.at += ln.to_u64()
+        } else if btype == 1 || btype == 2 {
+            let ll = DfHuff {}; let dt = DfHuff {}
+            if btype == 1 {
+                let ll_l: Vec<u8> = Vec.filled(288, 8)
+                for i in 144u64..256 { ll_l[i] = 9 }
+                for i in 256u64..280 { ll_l[i] = 7 }
+                ll = df_build_huff(ll_l)
+                let dt_l: Vec<u8> = Vec.filled(32, 5)
+                dt = df_build_huff(dt_l)
+            } else {
+                let .Some(hlit) = b.read(body, 5) else { return false }
+                let .Some(hdist) = b.read(body, 5) else { return false }
+                let .Some(hclen) = b.read(body, 4) else { return false }
+                let cl_l: [u8; 19] = [0; 19]
+                for i in 0..(hclen + 4).to_u64() {
+                    let .Some(v) = b.read(body, 3) else { return false }
+                    cl_l[DF_CL_ORD[i]] = v.to_u8()
+                }
+                let clh = df_build_huff(cl_l[..])
+                let total = (hlit + 257 + hdist + 1).to_u64()
+                let both: Vec<u8> = []
+                while both.len() < total {
+                    let .Some(sym) = b.dec(body, clh) else { return false }
+                    if sym < 16 { both.push(sym.to_u8()) }
+                    else if sym == 16 {
+                        if both.len() == 0 { return false }
+                        let .Some(ex) = b.read(body, 2) else { return false }
+                        let prev = both[both.len() - 1]
+                        for _ in 0..(ex + 3) { both.push(prev) }
+                    } else if sym == 17 {
+                        let .Some(ex) = b.read(body, 3) else { return false }
+                        for _ in 0..(ex + 3) { both.push(0) }
+                    } else if sym == 18 {
+                        let .Some(ex) = b.read(body, 7) else { return false }
+                        for _ in 0..(ex + 11) { both.push(0) }
+                    } else { return false }
+                }
+                if both.len() != total { return false }
+                let nl = (hlit + 257).to_u64()
+                ll = df_build_huff(both[..nl])
+                dt = df_build_huff(both[nl..])
+            }
+            loop {
+                let .Some(sym) = b.dec(body, ll) else { return false }
+                if sym < 256 { continue }
+                if sym == 256 { break }
+                if sym > 285 { return false }
+                let lex = DF_LEN_EX[(sym - 257).to_u64()].to_u32()
+                if lex > 0 && b.read(body, lex) is .None { return false }
+                let .Some(dsym) = b.dec(body, dt) else { return false }
+                if dsym >= 30 { return false }
+                let dex = DF_DST_EX[dsym.to_u64()].to_u32()
+                let exv: u32 = if dex > 0 { b.read(body, dex) ?? return false } else { 0 }
+                let dist = DF_DST_BASE[dsym.to_u64()].to_u32() + exv
+                if dist > max_dist { return false }
+            }
+        } else { return false }
+        if bfinal != 0 { break }
+    }
+    true
+}
+
+/// Decodes a PNG into a `Bitmap` matching `graphlib/loadPNG.cpp` (`PNG_DEFAULT`).
+pub fn decode_png(d: [u8]) -> Option<Bitmap> {
+    if !validate_png(d) { return .None }
+    let at: u64 = 8
+    let have_ihdr = false
+    let width: u64 = 0
+    let height: u64 = 0
+    let bit_depth: u8 = 0
+    let color_type: u8 = 0
+    let interlace: u8 = 0
+    let plte: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+    let phys_x: u32 = 2835
+    let phys_y: u32 = 2835
+    let gamma_raw: u32 = 0
+    let seen_iend = false
+
+    while at + 12 <= d.len {
+        let len = be_u32(d, at).to_u64()
+        let tag = be_u32(d, at + 4)
+        let body = at + 8
+        if body + len + 4 > d.len { return .None }
+        let want_crc = be_u32(d, body + len)
+        if crc32_png(d[at + 4..at + 8], d[body..body + len]) != want_crc { return .None }
+        match tag {
+            0x49484452 => {
+                // IHDR
+                if len != 13 { return .None }
+                width = be_u32(d, body).to_u64()
+                height = be_u32(d, body + 4).to_u64()
+                bit_depth = d[body + 8]
+                color_type = d[body + 9]
+                if d[body + 10] != 0 || d[body + 11] != 0 { return .None }
+                interlace = d[body + 12]
+                if width == 0 || height == 0 || width > 65536 || height > 65536 { return .None }
+                if interlace != 0 && interlace != 1 { return .None }
+                have_ihdr = true
+            }
+            0x504C5445 => {
+                // PLTE
+                if len % 3 != 0 { return .None }
+                plte = d[body..body + len].to_vec()
+            }
+            0x74524E53 => {
+                // tRNS
+                trns = d[body..body + len].to_vec()
+            }
+            0x70485973 => {
+                // pHYs
+                if len == 9 && d[body + 8] == 1 {
+                    phys_x = be_u32(d, body)
+                    phys_y = be_u32(d, body + 4)
+                }
+            }
+            0x67414D41 => {
+                // gAMA
+                if len == 4 { gamma_raw = be_u32(d, body) }
+            }
+            0x49444154 => {
+                // IDAT
+                idat.push_bytes(d[body..body + len])
+            }
+            0x49454E44 => {
+                seen_iend = true
+                break
+            }
+            _ => {}
+        }
+        at = body + len + 4
+    }
+    if !have_ihdr || !seen_iend || idat.len() == 0 { return .None }
+
+    // Reject 16-bit and unsupported combinations (matches ConfigureDecoder -> FIT_UNKNOWN)
+    if bit_depth == 16 { return .None }
+    let channels: u64 = match color_type {
+        0 => {
+            if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 { return .None }
+            1
+        }
+        2 => { if bit_depth != 8 { return .None }; 3 }
+        3 => {
+            if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 { return .None }
+            if plte.len() == 0 { return .None }
+            1
+        }
+        4 => { if bit_depth != 8 { return .None }; 2 }
+        6 => { if bit_depth != 8 { return .None }; 4 }
+        _ => return .None
+    }
+
+    if !zlib_window_ok(idat) { return .None }
+    let inf = flate.inflate(idat)
+    if inf.ending != .Whole { return .None }
+    let raw = inf.data
+
+    let src_bpp_bits = channels * bit_depth.to_u64()
+    let filter_bpp = std.num.max(1u64, src_bpp_bits / 8)
+    let raw_stride = (width * src_bpp_bits + 7) / 8
+    let img: Vec<u8> = Vec.filled(raw_stride * height, 0)
+
+    if interlace == 0 {
+        if raw.len() < height * (raw_stride + 1) { return .None }
+        for y in 0..height {
+            let roff = y * (raw_stride + 1)
+            if !unfilter_row(raw[roff], raw[roff + 1..roff + 1 + raw_stride], y > 0, filter_bpp, mut img, y * raw_stride) {
+                return .None
+            }
+        }
+    } else {
+        // Adam7 interlacing
+        let x0s: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+        let y0s: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+        let dxs: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+        let dys: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+        let rpos: u64 = 0
+        for pass in 0u64..7 {
+            let x0 = x0s[pass]; let y0 = y0s[pass]; let dx = dxs[pass]; let dy = dys[pass]
+            if x0 >= width || y0 >= height { continue }
+            let pw = (width - x0 + dx - 1) / dx
+            let ph = (height - y0 + dy - 1) / dy
+            let pstride = (pw * src_bpp_bits + 7) / 8
+            if rpos + ph * (pstride + 1) > raw.len() { return .None }
+            let pbuf: Vec<u8> = Vec.filled(pstride * ph, 0)
+            for py in 0..ph {
+                if !unfilter_row(raw[rpos], raw[rpos + 1..rpos + 1 + pstride], py > 0, filter_bpp, mut pbuf, py * pstride) {
+                    return .None
+                }
+                rpos += pstride + 1
+                let dy_row = (y0 + py * dy) * raw_stride
+                if src_bpp_bits >= 8 {
+                    let bp = src_bpp_bits / 8
+                    for px in 0..pw {
+                        let dst_x = x0 + px * dx
+                        for k in 0..bp { img[dy_row + dst_x * bp + k] = pbuf[py * pstride + px * bp + k] }
+                    }
+                } else {
+                    let mask: u8 = ((1u32 << bit_depth.to_u32()) - 1).to_u8()
+                    let ppb = 8u64 / bit_depth.to_u64()
+                    for px in 0..pw {
+                        let shift_s = ((ppb - 1 - (px % ppb)) * bit_depth.to_u64()).to_u8()
+                        let v = (pbuf[py * pstride + px / ppb] >> shift_s) & mask
+                        let dst_x = x0 + px * dx
+                        let shift_d = ((ppb - 1 - (dst_x % ppb)) * bit_depth.to_u64()).to_u8()
+                        let idx = dy_row + dst_x / ppb
+                        img[idx] = (img[idx] & ~(mask << shift_d)) | (v << shift_d)
+                    }
+                }
+            }
+        }
+    }
+
+    let has_trns = trns.len() > 0
+    // Determine destination bitmap format matching loadPNG.cpp ConfigureDecoder
+    let out_bpp: u8 = match color_type {
+        0 => if bit_depth == 2 || (has_trns && bit_depth < 8) { 8 } else { bit_depth }
+        2 => if has_trns { 32 } else { 24 }
+        3 => if bit_depth == 2 || (has_trns && bit_depth < 8) { 8 } else { bit_depth }
+        4 => 32
+        6 => 32
+        _ => return .None
+    }
+
+    let bm = Bitmap.new(width.to_i64(), height.to_i64(), out_bpp)
+    bm.dpi_x = phys_x
+    bm.dpi_y = phys_y
+
+    if color_type == 3 {
+        let n = std.num.min(plte.len() / 3, bm.colors_used())
+        for i in 0..n {
+            bm.palette[i * 3] = plte[i * 3]
+            bm.palette[i * 3 + 1] = plte[i * 3 + 1]
+            bm.palette[i * 3 + 2] = plte[i * 3 + 2]
+        }
+        if has_trns { bm.trans = trns.clone() }
+    } else if color_type == 0 {
+        bm.set_gray_palette(false)
+        if has_trns && trns.len() >= 2 {
+            let gval = be_u16(trns, 0)
+            if gval < 256 {
+                bm.trans = Vec.filled(256, 255)
+                let scaled = if bit_depth < 8 {
+                    let maxv = (1u32 << bit_depth.to_u32()) - 1
+                    (gval.to_u32() * 255 / maxv).to_u64()
+                } else { gval.to_u64() }
+                if scaled < 256 { bm.trans[scaled] = 0 }
+            }
+        }
+    }
+
+    let dstride = bm.stride()
+    let tr_r: u8 = if color_type == 2 && trns.len() >= 6 { be_u16(trns, 0).to_u8() } else { 0 }
+    let tr_g: u8 = if color_type == 2 && trns.len() >= 6 { be_u16(trns, 2).to_u8() } else { 0 }
+    let tr_b: u8 = if color_type == 2 && trns.len() >= 6 { be_u16(trns, 4).to_u8() } else { 0 }
+
+    for y in 0..height {
+        let src = y * raw_stride
+        // Bottom-up in Bitmap
+        let dst = (height - 1 - y) * dstride
+        match color_type {
+            0 => {
+                if out_bpp == bit_depth {
+                    for i in 0..dstride { bm.rows[dst + i] = img[src + i] }
+                } else {
+                    // Expand 1/2/4-bit gray to 8-bit linear gray
+                    let mask: u8 = ((1u32 << bit_depth.to_u32()) - 1).to_u8()
+                    let ppb = 8u64 / bit_depth.to_u64()
+                    let maxv = mask.to_u32()
+                    for x in 0..width {
+                        let sh = ((ppb - 1 - (x % ppb)) * bit_depth.to_u64()).to_u8()
+                        let v = ((img[src + x / ppb] >> sh) & mask).to_u32()
+                        bm.rows[dst + x] = (v * 255 / maxv).to_u8()
+                    }
+                }
+            }
+            3 => {
+                if out_bpp == bit_depth {
+                    for i in 0..dstride { bm.rows[dst + i] = img[src + i] }
+                } else {
+                    // Unpack 1/2/4-bit palette index to 8-bit
+                    let mask: u8 = ((1u32 << bit_depth.to_u32()) - 1).to_u8()
+                    let ppb = 8u64 / bit_depth.to_u64()
+                    for x in 0..width {
+                        let sh = ((ppb - 1 - (x % ppb)) * bit_depth.to_u64()).to_u8()
+                        bm.rows[dst + x] = (img[src + x / ppb] >> sh) & mask
+                    }
+                }
+            }
+            2 => {
+                if has_trns {
+                    for x in 0..width {
+                        let r = img[src + x * 3]
+                        let g = img[src + x * 3 + 1]
+                        let b = img[src + x * 3 + 2]
+                        bm.rows[dst + x * 4] = r
+                        bm.rows[dst + x * 4 + 1] = g
+                        bm.rows[dst + x * 4 + 2] = b
+                        bm.rows[dst + x * 4 + 3] = if r == tr_r && g == tr_g && b == tr_b { 0 } else { 255 }
+                    }
+                } else {
+                    for i in 0..dstride { bm.rows[dst + i] = img[src + i] }
+                }
+            }
+            4 => {
+                // Gray+Alpha -> RGBA
+                for x in 0..width {
+                    let g = img[src + x * 2]
+                    let a = img[src + x * 2 + 1]
+                    bm.rows[dst + x * 4] = g
+                    bm.rows[dst + x * 4 + 1] = g
+                    bm.rows[dst + x * 4 + 2] = g
+                    bm.rows[dst + x * 4 + 3] = a
+                }
+            }
+            6 => {
+                for i in 0..dstride { bm.rows[dst + i] = img[src + i] }
+            }
+            _ => {}
+        }
+    }
+
+    // Apply PNG gAMA correction matching libpng (screen_gamma = 2.2) in graphlib/loadPNG.cpp
+    if gamma_raw > 0 {
+        let prod = (gamma_raw.to_f64() / 100000.0) * 2.2
+        if std.f64.abs(prod - 1.0) >= 0.05 {
+            let exp = 1.0 / prod
+            let gtab: [u8; 256] = [0; 256]
+            for v in 0u64..256 {
+                let f = std.f64.pow(v.to_f64() / 255.0, exp) * 255.0 + 0.5
+                gtab[v] = if f <= 0.0 { 0 } else if f >= 255.0 { 255 } else { f.to_u8() }
+            }
+            if color_type == 3 {
+                let n = std.num.min(plte.len() / 3, 256)
+                for i in 0..n * 3 { bm.palette[i] = gtab[bm.palette[i].to_u64()] }
+            } else if color_type == 0 && out_bpp == 4 {
+                // Match libpng pngrtran.c:4214-4226: 4-bit gray gamma transforms each 4-bit nibble
+                for y in 0..height {
+                    let row = y * dstride
+                    for i in 0..dstride {
+                        let b = bm.rows[row + i]
+                        let hi = gtab[((b >> 4) * 17).to_u64()] >> 4
+                        let lo = gtab[((b & 15) * 17).to_u64()] >> 4
+                        bm.rows[row + i] = (hi << 4) | lo
+                    }
+                }
+            } else if color_type == 0 && out_bpp == 8 {
+                for y in 0..height {
+                    let row = y * dstride
+                    for x in 0..width { bm.rows[row + x] = gtab[bm.rows[row + x].to_u64()] }
+                }
+            } else if color_type == 2 && !has_trns {
+                for y in 0..height {
+                    let row = y * dstride
+                    for x in 0..width * 3 { bm.rows[row + x] = gtab[bm.rows[row + x].to_u64()] }
+                }
+            } else if color_type == 4 || color_type == 6 || (color_type == 2 && has_trns) {
+                for y in 0..height {
+                    let row = y * dstride
+                    for x in 0..width {
+                        bm.rows[row + x * 4] = gtab[bm.rows[row + x * 4].to_u64()]
+                        bm.rows[row + x * 4 + 1] = gtab[bm.rows[row + x * 4 + 1].to_u64()]
+                        bm.rows[row + x * 4 + 2] = gtab[bm.rows[row + x * 4 + 2].to_u64()]
+                    }
+                }
+            }
+        }
+    }
+    .Some(bm)
+}

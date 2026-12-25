@@ -1,0 +1,378 @@
+/// OpenType & CID font runtime for `xdvipsk`: `.opentype.map` discovery,
+/// `.encodings.map` (LuaMap) caching, `sfntload` metrics loading,
+/// `writecid` (CIDFontType 0 / Type 2), and `.tounicode` CMap generation.
+namespace xdvips
+
+/// Exact BSD/macOS libc `random()` default state (TYPE_3, seed=1) so `rand_string` matches `ref/xdvipsk`.
+const BSD_RAND_INIT: [u32; 31] = [
+    0x991539b1, 0x16a5bce3, 0x6774a4cd, 0x3e01511e, 0x4e508aaa,
+    0x61048c05, 0xf5500617, 0x846b7115, 0x6a19892c, 0x896a97af,
+    0xdb48f936, 0x14898454, 0x37ffd106, 0xb58bff9c, 0x59e17104,
+    0xcf918a49, 0x09378c83, 0x52c7a471, 0x8d293ea9, 0x1f4fc301,
+    0xc3db71be, 0x39b44e1c, 0xf8a44ef9, 0x4c8b80b1, 0x19edc328,
+    0x87bf4bdd, 0xc9b240e5, 0xe9ee4b1b, 0x4382aee7, 0x535b6b41,
+    0xf3bec5da
+]
+
+pub struct OtfRuntime {
+    luamaps: Map<str, Vec<LuaMapEntry>> = Map.new()
+    rand_tbl: [u32; 31] = BSD_RAND_INIT
+    rand_f: u64 = 3
+    rand_r: u64 = 0
+}
+
+pub fn OtfRuntime.new() -> OtfRuntime { OtfRuntime {} }
+
+@overflow(wrap)
+fn OtfRuntime.next_bsd_rand(mut o: OtfRuntime) -> u32 {
+    o.rand_tbl[o.rand_f] += o.rand_tbl[o.rand_r]
+    let res = o.rand_tbl[o.rand_f] >> 1
+    o.rand_f = (o.rand_f + 1) % 31
+    o.rand_r = (o.rand_r + 1) % 31
+    res
+}
+
+fn OtfRuntime.rand_tag_8(mut o: OtfRuntime) -> str {
+    let chars: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out: Vec<u8> = []
+    for _ in 0u64..8 {
+        let k = (o.next_bsd_rand() % 26).to_u64()
+        out.push(chars[k])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn split_dir_stem(path: str) -> (str, str) {
+    let dir = ""
+    let base = path.clone()
+    if std.bytes.rfind_byte(path, '/') is .Some(sl) {
+        dir = path[..sl + 1].clone()
+        base = path[sl + 1..].clone()
+    }
+    let stem = match std.bytes.rfind_byte(base, '.') {
+        .Some(dot) => base[..dot].clone()
+        .None => base
+    }
+    (dir, stem)
+}
+
+/// Parsed entry from `<stem>.opentype.map`.
+pub struct OtfMapRow {
+    pub tex: str = ""
+    pub ps: str = ""
+    pub vect: str = ""
+    pub file: str = ""
+    pub otf_type: u8 = 0
+    pub index: i64 = 0
+    pub specials: str = "{}"
+    pub embolden: i64 = 0
+}
+
+/// Metrics & CID table returned by `OtfRuntime.load_otf_font`.
+pub struct OtfFontLoad {
+    pub ok: bool = false
+    pub err: str = ""
+    pub is_cff: bool = false
+    pub cmap_fmt: i64 = 0
+    pub has_luamap: bool = false
+    pub glyphs: Vec<(i64, i32, i16, i64)> = []
+}
+
+/// CID resource bytes + optional `.tounicode` filename returned by `OtfRuntime.emit_cid_font`.
+pub struct CidEmitResult {
+    pub ok: bool = false
+    pub err: str = ""
+    pub ps_bytes: Vec<u8> = []
+    pub cmap_file: str = ""
+    pub warnings: Vec<str> = []
+}
+
+/// Loads `<dvi_dir>/.xdvipsk/<stem>.opentype.map` if present.
+pub fn OtfRuntime.load_opentype_map(o: OtfRuntime, dvi_path: str) -> Vec<OtfMapRow> needs { std.sys.Fs } {
+    let _ = o
+    let out: Vec<OtfMapRow> = []
+    if dvi_path.is_empty() { return out }
+    let (dir, stem) = split_dir_stem(dvi_path)
+    let map_path = "$dir.xdvipsk/$stem.opentype.map"
+    let bytes = std.sys.Fs.read(map_path) catch { _ => return out }
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.split("\n") {
+        if parse_otf_map_line(line) is .Some(e) {
+            out.push(OtfMapRow {
+                tex: e.tex_name,
+                ps: e.ps_name,
+                vect: e.vect_file,
+                file: e.font_file,
+                otf_type: e.otf_type,
+                index: e.index,
+                specials: e.specials,
+                embolden: e.embolden
+            })
+        }
+    }
+    out
+}
+
+/// Looks up or loads `<dvi_dir>/.xdvipsk/<vect_or_ps>.encodings.map`, plus Unicode cmap entries when `enc_gid`.
+fn OtfRuntime.get_or_load_luamap(
+    mut o: OtfRuntime,
+    dvi_path: str,
+    key: str,
+    sf: Sfnt,
+    enc_gid: bool
+) -> Option<Vec<LuaMapEntry>> needs { std.sys.Fs } {
+    if o.luamaps.get_cloned(key) is .Some(existing) { return .Some(existing) }
+
+    let entries: Vec<LuaMapEntry> = []
+    let loaded = false
+    if !enc_gid && !dvi_path.is_empty() && !key.is_empty() {
+        let (dir, _) = split_dir_stem(dvi_path)
+        let enc_path = "$dir.xdvipsk/$key.encodings.map"
+        let raw = std.sys.Fs.read(enc_path) catch { _ => [] }
+        if raw.len() > 0 {
+            entries = parse_luamap(raw)
+            loaded = true
+        }
+    }
+
+    if enc_gid {
+        // Mirror LuaMap_ftget: map gid -> gid with Unicode cmap for tounicode (including gid 0 -> 0000)
+        if sf.read_unicode_cmap() is .Some(cm) {
+            let seen: Map<u16, bool> = Map.new()
+            for pair in cm.pairs {
+                if pair.1 > 0 && seen.get_cloned(pair.1) is .None {
+                    seen.insert(pair.1, true)
+                    entries.push(LuaMapEntry {
+                        charcode: pair.1.to_i64(),
+                        gid: pair.1,
+                        tounicode: encode_utf16(pair.0)
+                    })
+                }
+            }
+            entries.push(LuaMapEntry { charcode: 0, gid: 0, tounicode: [0] })
+            loaded = true
+        }
+    } else if loaded {
+        // Mirror luamap.c:456 (charcode_otf_g2u): overlay Unicode cmap values onto existing LuaMap GIDs
+        if sf.read_unicode_cmap() is .Some(cm) {
+            let uni_by_gid: Map<u16, Vec<u16>> = Map.new()
+            for pair in cm.pairs {
+                if uni_by_gid.get_cloned(pair.1) is .None {
+                    uni_by_gid.insert(pair.1, encode_utf16(pair.0))
+                }
+            }
+            for i in 0..entries.len() {
+                if uni_by_gid.get_cloned(entries[i].gid) is .Some(u) {
+                    entries[i].tounicode = u
+                }
+            }
+        }
+    }
+
+    if loaded {
+        o.luamaps.insert(key.clone(), entries.clone())
+        .Some(entries)
+    } else {
+        .None
+    }
+}
+
+/// Loads glyph widths and CID mappings for an OpenType/TrueType font, mirroring `sfntload.c`.
+pub fn OtfRuntime.load_otf_font(
+    mut o: OtfRuntime,
+    dvi_path: str,
+    font_data: [u8],
+    index: i64,
+    vect_name: str,
+    ps_name: str,
+    scaled_size: i64,
+    conv: f64,
+    enc_gid: bool
+) -> OtfFontLoad needs { std.sys.Fs } {
+    let .Some(sf) = Sfnt.open(font_data.to_vec(), if index < 0 { 0 } else { index.to_u64() }) else {
+        return OtfFontLoad { err: "Could not read OpenType/TrueType table directory for font $ps_name" }
+    }
+    let .Some(num_glyphs) = sf.read_num_glyphs() else {
+        return OtfFontLoad { err: "Unable to read maxp table for font $ps_name" }
+    }
+    let .Some(head) = sf.read_head() else {
+        return OtfFontLoad { err: "Unable to read head table for font $ps_name" }
+    }
+    let .Some(hhea) = sf.read_hhea() else {
+        return OtfFontLoad { err: "Unable to read hhea table for font $ps_name" }
+    }
+    let .Some(hmtx) = sf.read_hmtx(num_glyphs.to_u64(), hhea.num_hmetrics.to_u64()) else {
+        return OtfFontLoad { err: "Unable to read hmtx table for font $ps_name" }
+    }
+
+    let key = if !vect_name.is_empty() { vect_name.clone() } else { ps_name.clone() }
+    let lmap = o.get_or_load_luamap(dvi_path, key, sf, enc_gid)
+    let glyphs: Vec<(i64, i32, i16, i64)> = []
+    let cmap_fmt: i64 = 0
+    let has_luamap = false
+
+    if enc_gid {
+        // Every GID in the font is directly addressable by GID
+        has_luamap = lmap is .Some(_)
+        for gid in 0..num_glyphs.to_u64() {
+            let tfm_w = tex_scale_width(sfnt_scale_width(hmtx[gid].advance, head.units_per_em), scaled_size)
+            let px = (conv * tfm_w.to_f64() + 0.5).to_i32().to_i16()
+            glyphs.push((gid.to_i64(), tfm_w.to_i32(), px, gid.to_i64()))
+        }
+    } else if lmap is .Some(entries) {
+        has_luamap = true
+        for e in entries {
+            let gid = e.gid.to_u64()
+            if gid > 0 && gid < hmtx.len() {
+                let tfm_w = tex_scale_width(sfnt_scale_width(hmtx[gid].advance, head.units_per_em), scaled_size)
+                let px = (conv * tfm_w.to_f64() + 0.5).to_i32().to_i16()
+                glyphs.push((e.charcode, tfm_w.to_i32(), px, gid.to_i64()))
+            }
+        }
+    } else {
+        let .Some(cm) = sf.read_cmap() else {
+            return OtfFontLoad { err: "Unable to read cmap table for font $ps_name" }
+        }
+        cmap_fmt = cm.format.to_i64()
+        let cff_cids: Option<Vec<u16>> = if sf.is_cff { cff_gid_to_cid(sf) } else { .None }
+        for pair in cm.pairs {
+            let code = pair.0.to_i64()
+            let gid = pair.1.to_u64()
+            if code > 0 && gid > 0 && gid < hmtx.len() {
+                let cid: i64 = match cff_cids {
+                    .Some(tbl) if gid < tbl.len() => tbl[gid].to_i64()
+                    _ => gid.to_i64()
+                }
+                let tfm_w = tex_scale_width(sfnt_scale_width(hmtx[gid].advance, head.units_per_em), scaled_size)
+                let px = (conv * tfm_w.to_f64() + 0.5).to_i32().to_i16()
+                glyphs.push((code, tfm_w.to_i32(), px, cid))
+            }
+        }
+    }
+
+    OtfFontLoad {
+        ok: true,
+        is_cff: sf.is_cff,
+        cmap_fmt,
+        has_luamap,
+        glyphs
+    }
+}
+
+/// Looks up ToUnicode code units for a CID (for `after_drawchar_callback` on OTF fonts).
+pub fn OtfRuntime.tounicode_for_cid(o: OtfRuntime, key: str, cid: i64) -> Vec<u16> {
+    if cid <= 0 { return [] }
+    if o.luamaps.get_cloned(key) is .Some(entries) {
+        for e in entries {
+            if e.gid.to_i64() == cid { return e.tounicode.clone() }
+        }
+    }
+    []
+}
+
+fn pad3(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+/// Emits a CIDFontType 0 or CIDFontType 2 PostScript resource and optionally writes `.tounicode`.
+pub fn OtfRuntime.emit_cid_font(
+    mut o: OtfRuntime,
+    dvi_path: str,
+    tex_name: str,
+    ps_name: str,
+    font_data: [u8],
+    index: i64,
+    otf_type: u8,
+    vect_name: str,
+    ps_num: u64,
+    used_cids_in: [u16],
+    partial: bool,
+    no_tounicode: bool,
+    enc_gid: bool,
+    cmap_fmt: i64,
+    has_luamap: bool
+) -> CidEmitResult needs { std.sys.Fs } {
+    let .Some(sf) = Sfnt.open(font_data.to_vec(), if index < 0 { 0 } else { index.to_u64() }) else {
+        return CidEmitResult { err: "Could not read OpenType/TrueType table directory for font $ps_name" }
+    }
+    let xname = o.rand_tag_8()
+
+    // Deduplicate and sort used CIDs
+    let used: Vec<u16> = used_cids_in.to_vec()
+    if !partial {
+        let ng = sf.read_num_glyphs() ?? 0
+        used.clear()
+        for g in 1..ng.to_u64() { used.push(g.to_u16()) }
+    } else {
+        for i in 1..used.len() {
+            let j = i
+            while j > 0 && used[j - 1] > used[j] {
+                let t = used[j - 1]; used[j - 1] = used[j]; used[j] = t
+                j -= 1
+            }
+        }
+    }
+
+    let key = if !vect_name.is_empty() { vect_name.clone() } else { ps_name.clone() }
+    let lmap = o.luamaps.get_cloned(key)
+    let warnings: Vec<str> = []
+    let g2u_entries: Vec<(u16, Vec<u16>)> = []
+    if lmap is .Some(entries) {
+        let used_set: Map<u16, bool> = Map.new()
+        used_set.insert(0, true)
+        for c in used { used_set.insert(c, true) }
+        let done_g: Map<u16, bool> = Map.new()
+        for e in entries {
+            if used_set.get_cloned(e.gid) is .Some(_) && done_g.get_cloned(e.gid) is .None {
+                done_g.insert(e.gid, true)
+                if e.tounicode.len() > 0 {
+                    g2u_entries.push((e.gid, e.tounicode.clone()))
+                } else {
+                    warnings.push("Warning: Unicode value for the glyph ${e.gid} not found; font: $ps_name.\n")
+                }
+            }
+        }
+    } else {
+        warnings.push("\nError: No font encoding for $tex_name")
+    }
+
+    let ps_res: Option<Vec<u8>> = if otf_type == 2 || sf.is_cff {
+        build_cid_type0(sf, ps_name, used, partial, g2u_entries)
+    } else {
+        build_cid_type2(sf, ps_name, used, partial, g2u_entries)
+    }
+    let .Some(ps_bytes) = ps_res else {
+        return CidEmitResult { err: "Could not build CID resource for font $ps_name" }
+    }
+
+    let cmap_file = ""
+    if !no_tounicode && (cmap_fmt == 4 || cmap_fmt == 12 || has_luamap) {
+        let (dir, stem) = split_dir_stem(dvi_path)
+        let expath = if dir.is_empty() { "./.xdvipsk" } else { "$dir.xdvipsk" }
+        std.sys.Fs.make_dir_all(expath) catch { _ => {} }
+        let cmap_name = "$stem-cid${pad3(ps_num)}"
+        let ordering = "$xname+${pad3(ps_num)}"
+
+        // Mirrors writecid.c:1109 (`p->bitmap[0] &= 0xFF7F;`): CFF (Type 0) keeps CID 0 set
+        // from CIDFont_type0_t1cdofont, while TrueType (Type 2) does not set CID 0; bit 8 is cleared.
+        let used_tu: Vec<u16> = if otf_type == 2 || sf.is_cff { [0] } else { [] }
+        for cid in used {
+            if cid != 0 && cid != 8 { used_tu.push(cid) }
+        }
+        let tu_list = build_gid_to_unicode(sf, used_tu, lmap.clone())
+        if tu_list is .Some(entries) && entries.len() > 0 {
+            let cmap_bytes = format_tounicode_cmap(cmap_name, ordering, entries)
+            host.write_file("$expath/$cmap_name.tounicode", cmap_bytes) catch { _ => {} }
+        } else {
+            warnings.push("Warning: Unable to read OpenType/TrueType Unicode cmap table.\n")
+        }
+        cmap_file = "$cmap_name.tounicode"
+    }
+
+    CidEmitResult {
+        ok: true,
+        ps_bytes,
+        cmap_file,
+        warnings
+    }
+}

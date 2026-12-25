@@ -1,0 +1,435 @@
+/// CIDFontType 2 (TrueType / TTC / DFONT) subsetter and PostScript resource emitter.
+/// Mirrors `otflib/cidtype2.c`, `otflib/tt_glyf.c`, and `writecidtype2()` in `writecid.c`.
+namespace xdvips
+
+const REQUIRED_TT_TABLES: [str; 13] = [
+    "OS/2", "head", "hhea", "loca", "maxp",
+    "name", "glyf", "hmtx", "fpgm", "cvt ",
+    "prep", "vhea", "vmtx"
+]
+
+fn fmt_f4(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 10000.0 + 0.5).to_i64()
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let fs = "$frac"
+    while fs.len() < 4 { fs = "0$fs" }
+    if neg { "-$whole.$fs" } else { "$whole.$fs" }
+}
+
+fn push_ps_escaped_notice(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    for c in b {
+        if c < 32 || c >= 0x7F || c == '\\' || c == '(' || c == ')' {
+            out.push('\\')
+            out.push('0' + ((c >> 6) & 3))
+            out.push('0' + ((c >> 3) & 7))
+            out.push('0' + (c & 7))
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+fn dump_sfnt_chunk(mut out: Vec<u8>, data: [u8]) {
+    let off: u64 = 0
+    while off + 65534 < data.len {
+        dump_sfnt_chunk(mut out, data[off..off + 65534])
+        off += 65534
+    }
+    let slice = data[off..]
+    out.push_str(" <\n  ")
+    let bytesout: u64 = 0
+    let hex: [u8] = "0123456789ABCDEF"
+    for b in slice {
+        if bytesout >= 31 {
+            out.push_str("\n  ")
+            bytesout = 0
+        }
+        out.push(hex[(b >> 4).to_u64()])
+        out.push(hex[(b & 15).to_u64()])
+        bytesout += 1
+    }
+    out.push_str("\n  00\n >\n")
+}
+
+fn max2floor(n: u64) -> u64 {
+    let v: u64 = 1
+    let m = n
+    while m > 1 { m /= 2; v *= 2 }
+    v
+}
+
+fn log2floor(n: u64) -> u64 {
+    let v: u64 = 0
+    let m = n
+    while m > 1 { m /= 2; v += 1 }
+    v
+}
+
+struct SubGlyph {
+    gid: u16
+    ogid: u16
+    advw: u16
+    lsb: i16
+    data: Vec<u8>
+}
+
+fn find_sub_glyph(glyphs: [SubGlyph], ogid: u16) -> u16 {
+    for g in glyphs {
+        if g.ogid == ogid { return g.gid }
+    }
+    0
+}
+
+fn find_empty_slot(used_slots: [bool], start_from: u64) -> u16 {
+    let i: u64 = 1
+    while i < used_slots.len {
+        if !used_slots[i] { return i.to_u16() }
+        i += 1
+    }
+    start_from.to_u16()
+}
+
+/// Builds a TrueType CIDFontType 2 PostScript resource (both `-J1` subset and `-J0` full).
+/// `used_gids` is a sorted list of used GIDs (always includes 0 if non-empty).
+/// `g2u_entries` is a sorted list of `(gid, utf16_units)` for `/GlyphNames2Unicode`.
+pub fn build_cid_type2(
+    sf: Sfnt,
+    ps_name: str,
+    used_gids: [u16],
+    partial: bool,
+    g2u_entries: [(u16, Vec<u16>)]
+) -> Option<Vec<u8>> {
+    let num_glyphs = sf.read_num_glyphs() ?? return .None
+    if num_glyphs == 0 { return .None }
+    let head = sf.read_head() ?? return .None
+    let hhea = sf.read_hhea() ?? return .None
+    let post = sf.read_post() ?? return .None
+    let hmtx_orig = sf.read_hmtx(num_glyphs.to_u64(), hhea.num_hmetrics.to_u64()) ?? return .None
+    let loca_raw = sf.table_slice("loca") ?? return .None
+    let glyf_raw = sf.table_slice("glyf") ?? return .None
+
+    // Read original glyph offsets
+    let orig_loca: Vec<u64> = []
+    if head.index_to_loc_format == 0 {
+        if loca_raw.len < (num_glyphs.to_u64() + 1) * 2 { return .None }
+        for i in 0..num_glyphs.to_u64() + 1 { orig_loca.push(s_be16(loca_raw, i * 2).to_u64() * 2) }
+    } else {
+        if loca_raw.len < (num_glyphs.to_u64() + 1) * 4 { return .None }
+        for i in 0..num_glyphs.to_u64() + 1 { orig_loca.push(s_be32(loca_raw, i * 4).to_u64()) }
+    }
+
+    // Track table overrides (for subsetting)
+    let over_glyf: Option<Vec<u8>> = .None
+    let over_loca: Option<Vec<u8>> = .None
+    let over_hmtx: Option<Vec<u8>> = .None
+    let over_maxp: Option<Vec<u8>> = .None
+    let over_hhea: Option<Vec<u8>> = .None
+    let over_head: Option<Vec<u8>> = .None
+    let maxcid: u64 = (num_glyphs - 1).to_u64()
+    let final_loc_fmt: i16 = head.index_to_loc_format
+
+    if partial {
+        // Mirror CIDFont_type2_dofont + tt_build_tables
+        let glyphs: Vec<SubGlyph> = []
+        let used_slots: Vec<bool> = Vec.filled(num_glyphs.to_u64() + 1, false)
+        // Always include GID 0 (.notdef)
+        glyphs.push(SubGlyph { gid: 0, ogid: 0, advw: 0, lsb: 0, data: [] })
+        used_slots[0] = true
+        let last_gid: u64 = 0
+
+        for g in used_gids {
+            let gu = g.to_u64()
+            if gu == 0 || gu >= num_glyphs.to_u64() || used_slots[gu] { continue }
+            glyphs.push(SubGlyph { gid: g, ogid: g, advw: 0, lsb: 0, data: [] })
+            used_slots[gu] = true
+            if gu > last_gid { last_gid = gu }
+        }
+
+        // Load glyph data and expand composite components (matching tt_glyf.c:291-392)
+        let gi: u64 = 0
+        while gi < glyphs.len() {
+            let og = glyphs[gi].ogid.to_u64()
+            glyphs[gi].advw = hmtx_orig[og].advance
+            glyphs[gi].lsb = hmtx_orig[og].lsb
+            let loc = orig_loca[og]
+            let len = if orig_loca[og + 1] > loc { orig_loca[og + 1] - loc } else { 0 }
+            if len >= 10 && loc + len <= glyf_raw.len {
+                let gdata = glyf_raw[loc..loc + len].to_vec()
+                let ncontours = s_be16i(gdata, 0)
+                if ncontours < 0 {
+                    // Composite glyph: rewrite component GIDs and queue missing components
+                    let p: u64 = 10
+                    while p + 4 <= gdata.len() {
+                        let flags = s_be16(gdata, p)
+                        let cgid = s_be16(gdata, p + 2)
+                        if cgid.to_u64() < num_glyphs.to_u64() {
+                            let ngid = find_sub_glyph(glyphs, cgid)
+                            if ngid == 0 && cgid != 0 {
+                                let slot = find_empty_slot(used_slots, last_gid + 1)
+                                let su = slot.to_u64()
+                                while used_slots.len() <= su { used_slots.push(false) }
+                                used_slots[su] = true
+                                if su > last_gid { last_gid = su }
+                                glyphs.push(SubGlyph { gid: slot, ogid: cgid, advw: 0, lsb: 0, data: [] })
+                                ngid = slot
+                            }
+                            gdata[p + 2] = (ngid >> 8).to_u8()
+                            gdata[p + 3] = (ngid & 255).to_u8()
+                        }
+                        p += 4
+                        p += if (flags & 0x0001) != 0 { 4 } else { 2 }
+                        if (flags & 0x0008) != 0 { p += 2 }
+                        else if (flags & 0x0040) != 0 { p += 4 }
+                        else if (flags & 0x0080) != 0 { p += 8 }
+                        if (flags & 0x0020) == 0 { break }
+                    }
+                }
+                glyphs[gi].data = move gdata
+            }
+            gi += 1
+        }
+
+        // Sort glyphs by new gid ascending (insertion sort - fast & tiny)
+        for i in 1..glyphs.len() {
+            let j = i
+            while j > 0 && glyphs[j - 1].gid > glyphs[j].gid {
+                let tmp = std.mem.replace(mut glyphs[j - 1], SubGlyph { gid: 0, ogid: 0, advw: 0, lsb: 0, data: [] })
+                glyphs[j - 1] = std.mem.replace(mut glyphs[j], move tmp)
+                j -= 1
+            }
+        }
+
+        // Compute numOfLongHorMetrics (matching tt_glyf.c:418-432)
+        let last_advw = glyphs[glyphs.len() - 1].advw
+        let num_hm: u64 = 1
+        let k_i = glyphs.len().to_i64() - 1
+        while k_i >= 0 {
+            let ku = k_i.to_u64()
+            if glyphs[ku].advw != last_advw {
+                num_hm = glyphs[ku].gid.to_u64() + 2
+                break
+            }
+            k_i -= 1
+        }
+
+        let new_hmtx: Vec<u8> = []
+        let new_loca: Vec<u8> = []
+        let new_glyf: Vec<u8> = []
+        let prev_gid: i64 = -1
+        for i in 0..glyphs.len() {
+            let cur_gid = glyphs[i].gid.to_i64()
+            let gap = cur_gid - prev_gid - 1
+            for g in 1..gap + 1 {
+                let slot = (prev_gid + g).to_u64()
+                if slot == num_hm - 1 { push_be16(mut new_hmtx, last_advw) }
+                else if slot < num_hm { push_be16(mut new_hmtx, 0) }
+                push_be16(mut new_hmtx, 0)
+                push_be32(mut new_loca, new_glyf.len().to_u32())
+            }
+            if cur_gid.to_u64() < num_hm { push_be16(mut new_hmtx, glyphs[i].advw) }
+            push_be16(mut new_hmtx, glyphs[i].lsb.to_u16())
+            push_be32(mut new_loca, new_glyf.len().to_u32())
+            new_glyf.push_bytes(glyphs[i].data)
+            let rem = glyphs[i].data.len() % 4
+            if rem != 0 {
+                for _ in 0..4 - rem { new_glyf.push(0) }
+            }
+            prev_gid = cur_gid
+        }
+        push_be32(mut new_loca, new_glyf.len().to_u32())
+
+        // Pack updated maxp, hhea, head
+        let new_maxp = (sf.table_slice("maxp") ?? return .None).to_vec()
+        let ng16 = (last_gid + 1).to_u16()
+        new_maxp[4] = (ng16 >> 8).to_u8()
+        new_maxp[5] = (ng16 & 255).to_u8()
+
+        let new_hhea = hhea.raw.clone()
+        let hm16 = num_hm.to_u16()
+        new_hhea[34] = (hm16 >> 8).to_u8()
+        new_hhea[35] = (hm16 & 255).to_u8()
+
+        let new_head = head.raw.clone()
+        // checkSumAdjustment = 0 (bytes 8..12), indexToLocFormat = 1 (bytes 50..52)
+        new_head[8] = 0; new_head[9] = 0; new_head[10] = 0; new_head[11] = 0
+        new_head[50] = 0; new_head[51] = 1
+
+        over_glyf = .Some(move new_glyf)
+        over_loca = .Some(move new_loca)
+        over_hmtx = .Some(move new_hmtx)
+        over_maxp = .Some(move new_maxp)
+        over_hhea = .Some(move new_hhea)
+        over_head = .Some(move new_head)
+        maxcid = last_gid
+        final_loc_fmt = 1
+    }
+
+    // Collect kept tables in original table directory order (matching CIDFont_type2_checktables)
+    let kept: Vec<([u8; 4], Vec<u8>, u32)> = []
+    for t in sf.tables {
+        let want = false
+        for req in REQUIRED_TT_TABLES {
+            if tag_eq(t.tag, req) { want = true; break }
+        }
+        if !want { continue }
+        let bytes: Vec<u8> = if tag_eq(t.tag, "glyf") && over_glyf is .Some(g) { g.clone() }
+            else if tag_eq(t.tag, "loca") && over_loca is .Some(l) { l.clone() }
+            else if tag_eq(t.tag, "hmtx") && over_hmtx is .Some(m) { m.clone() }
+            else if tag_eq(t.tag, "maxp") && over_maxp is .Some(mp) { mp.clone() }
+            else if tag_eq(t.tag, "hhea") && over_hhea is .Some(hh) { hh.clone() }
+            else if tag_eq(t.tag, "head") && over_head is .Some(hd) { hd.clone() }
+            else if t.offset + t.length <= sf.data.len() { sf.data[t.offset..t.offset + t.length].to_vec() }
+            else { continue }
+        let csum = if (tag_eq(t.tag, "glyf") && over_glyf is .Some(_)) ||
+                      (tag_eq(t.tag, "loca") && over_loca is .Some(_)) ||
+                      (tag_eq(t.tag, "hmtx") && over_hmtx is .Some(_)) ||
+                      (tag_eq(t.tag, "maxp") && over_maxp is .Some(_)) ||
+                      (tag_eq(t.tag, "hhea") && over_hhea is .Some(_)) ||
+                      (tag_eq(t.tag, "head") && over_head is .Some(_)) {
+            sfnt_checksum(bytes)
+        } else { t.checksum }
+        kept.push((t.tag, move bytes, csum))
+    }
+
+    // Emit exact writecidtype2 PostScript resource
+    let out: Vec<u8> = []
+    out.push_str("%%BeginResource: font ($ps_name)\n")
+    out.push_str("%%Title: ($ps_name)\n")
+    out.push_str("%%Version: 1 0\n\n")
+    out.push_str("/CIDInit /ProcSet findresource begin\n")
+    out.push_str("16 dict begin\n")
+    out.push_str("/CIDFontName /$ps_name def\n")
+    out.push_str("/CIDFontType 2 def\n")
+    out.push_str("/FontType 11 def\n")
+    out.push_str("/CIDSystemInfo 3 dict dup begin\n")
+    out.push_str("  /Registry (Adobe) def\n")
+    out.push_str("  /Ordering (Identity) def\n")
+    out.push_str("  /Supplement 0 def\n")
+    out.push_str("end def\n")
+    out.push_str("/FontMatrix [ 1 0 0 1 0 0 ] def\n")
+    out.push_str("/PaintType 0 def\n")
+
+    let denom = (hhea.ascent.to_i32() + hhea.descent.to_i32()).to_f64()
+    let d_safe = if denom == 0.0 { head.units_per_em.to_f64() } else { denom }
+    out.push_str("/FontBBox [ ${fmt_f4(head.x_min.to_f64() / d_safe)} ${fmt_f4(head.y_min.to_f64() / d_safe)} ${fmt_f4(head.x_max.to_f64() / d_safe)} ${fmt_f4(head.y_max.to_f64() / d_safe)} ] readonly def\n")
+
+    out.push_str("/FontInfo 12 dict dup begin\n")
+    if sf.read_name_win(5) is .Some(ver) {
+        let v_cut = if ver.len() > 8 { ver[8..].clone() } else { "" }
+        out.push_str("  /Version ($v_cut) readonly def\n")
+    }
+    if sf.read_name_win(0) is .Some(notice) {
+        out.push_str("  /Notice (")
+        push_ps_escaped_notice(mut out, notice)
+        out.push_str(") readonly def\n")
+    }
+    if sf.read_name_win(4) is .Some(full) { out.push_str("  /FullName ($full) readonly def\n") }
+    if sf.read_name_win(1) is .Some(fam) { out.push_str("  /FamilyName ($fam) readonly def\n") }
+    if sf.read_name_win(2) is .Some(wt) { out.push_str("  /Weight ($wt) readonly def\n") }
+
+    let italic = post.italic_angle.to_u32().to_f64() / 65536.0
+    out.push_str("  /ItalicAngle ${fmt_g_short(italic)} def\n")
+    let fixed_s = if post.is_fixed_pitch > 0 { "true" } else { "false" }
+    out.push_str("  /isFixedPitch $fixed_s def\n")
+    out.push_str("  /UnderlinePosition ${fmt_g_short(post.underline_pos.to_f64() / d_safe)} def\n")
+    out.push_str("  /UnderlineThickness ${fmt_g_short(post.underline_thick.to_f64() / d_safe)} def\n")
+    let ad = hhea.ascent.to_i32() + hhea.descent.to_i32()
+    if hhea.ascent.to_i32() != (8 * ad) / 10 {
+        out.push_str("  /ascent ${hhea.ascent} def\n")
+    }
+    out.push_str("  /FSType 8 def\n")
+
+    // /GlyphNames2Unicode << ... >> def (matching add_otf_g2u_table)
+    out.push_str("  /GlyphNames2Unicode <<\n")
+    for entry in g2u_entries {
+        if entry.1.len() > 0 {
+            out.push_str("    ${entry.0} <")
+            for u in entry.1 { push_hex4_u16(mut out, u) }
+            out.push_str(">\n")
+        }
+    }
+    out.push_str("    >> def\n")
+    out.push_str("end readonly def\n")
+
+    // Emit /sfnts [ ... ] def
+    out.push_str("/sfnts [\n")
+    let nk = kept.len()
+    let hdr: Vec<u8> = []
+    push_be32(mut hdr, sf.sfnt_version)
+    push_be16(mut hdr, nk.to_u16())
+    let sr = max2floor(nk) * 16
+    push_be16(mut hdr, sr.to_u16())
+    push_be16(mut hdr, log2floor(nk).to_u16())
+    push_be16(mut hdr, (nk * 16 - sr).to_u16())
+
+    let cur_off = 12 + 16 * nk
+    for k in kept {
+        if cur_off % 4 != 0 { cur_off += 4 - (cur_off % 4) }
+        hdr.push(k.0[0]); hdr.push(k.0[1]); hdr.push(k.0[2]); hdr.push(k.0[3])
+        push_be32(mut hdr, k.2)
+        push_be32(mut hdr, cur_off.to_u32())
+        push_be32(mut hdr, k.1.len().to_u32())
+        cur_off += k.1.len()
+    }
+    dump_sfnt_chunk(mut out, hdr)
+
+    // Build final loca array in case glyf > 65534 needs glyph-boundary splitting
+    let split_loca: Vec<u64> = []
+    if over_loca is .Some(l) {
+        for i in 0..maxcid + 2 {
+            if i * 4 + 4 <= l.len() { split_loca.push(s_be32(l, i * 4).to_u64()) }
+        }
+    } else {
+        split_loca = orig_loca
+    }
+
+    for k in kept {
+        let len_pad = if k.1.len() % 4 != 0 { 4 - (k.1.len() % 4) } else { 0 }
+        if tag_eq(k.0, "glyf") && k.1.len() > 65534 && split_loca.len() >= maxcid + 2 {
+            let last: u64 = 0
+            let chunk: Vec<u8> = []
+            for j in 0..maxcid + 1 {
+                if split_loca[j + 1] - last > 65534 {
+                    dump_sfnt_chunk(mut out, chunk)
+                    chunk.clear()
+                    last = split_loca[j]
+                }
+                let a = split_loca[j]
+                let b = split_loca[j + 1]
+                if b <= k.1.len() && b > a { chunk.push_bytes(k.1[a..b]) }
+            }
+            for _ in 0..len_pad { chunk.push(0) }
+            dump_sfnt_chunk(mut out, chunk)
+        } else {
+            let buf = k.1.clone()
+            for _ in 0..len_pad { buf.push(0) }
+            dump_sfnt_chunk(mut out, buf)
+        }
+    }
+    out.push_str("  ] def\n")
+
+    out.push_str("  /CharStrings 1 dict dup begin\n")
+    out.push_str("    /.notdef 0 def\n")
+    out.push_str("  end readonly def\n")
+    let cid_cnt = maxcid + 1
+    let gdbytes: i64 = if cid_cnt > 65535 { 3 } else { 2 }
+    out.push_str("  /CIDCount $cid_cnt def\n")
+    out.push_str("  /GDBytes $gdbytes def\n")
+    out.push_str("  /CIDMap 0 def\n")
+    out.push_str("currentdict end dup /CIDFontName get exch /CIDFont defineresource pop\nend\n")
+    out.push_str("%%EndResource\n")
+    out.push_str("/CID+$ps_name /TeX_Identity-H [/$ps_name] composefont pop\n")
+    .Some(out)
+}
+
+pub fn push_hex4_u16(mut out: Vec<u8>, v: u16) {
+    let hex: [u8] = "0123456789ABCDEF"
+    out.push(hex[((v >> 12) & 15).to_u64()])
+    out.push(hex[((v >> 8) & 15).to_u64()])
+    out.push(hex[((v >> 4) & 15).to_u64()])
+    out.push(hex[(v & 15).to_u64()])
+}
