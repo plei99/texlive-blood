@@ -18,6 +18,16 @@ const SHRINK: u64 = 5
 const FONT_STRETCH: u64 = 6
 const FONT_SHRINK: u64 = 7
 
+/// Flat contiguous active node used when breaking plain paragraphs without arena delta nodes.
+/// Line sums at running cumulative `total` are `total[i] - w[i]`.
+@derive(Copy) struct FlatActive {
+    line: u32 = 0, demerits: i32 = 0, place: u32 = 0, kind: u8 = 0, class: u8 = 0
+    w0: i32 = 0, w1: i32 = 0, w2: i32 = 0, w3: i32 = 0, w4: i32 = 0, w5: i32 = 0
+}
+
+/// Flat passive break record: previous passive index and node in `t.mem` where the break occurred.
+@derive(Copy) struct FlatPassive { prev: u32 = 0, cur: u32 = 0 }
+
 /// The state of breaking one paragraph.
 struct Breaker {
     active: [i32; 8] = [0; 8]
@@ -28,6 +38,12 @@ struct Breaker {
     terms: u64 = 6
     delta_size: u64 = 7
     active_size: u64 = 3
+    flat: bool = false
+    line_penalty: i32 = 0
+    double_hyphen: i32 = 0
+    final_hyphen: i32 = 0
+    adj_demerits: i32 = 0
+    abs_adj: i32 = 0
     cur: u64 = 0
     prev: u64 = 0
     first: u64 = 0
@@ -148,6 +164,16 @@ fn far_ratio(threshold: i32) -> i64 {
 @overflow(wrap) fn Tex.widths_after_break(mut t: Tex, mut b: Breaker, kind: u64) needs { Io } {
     b.at_break = b.background
     let s = b.cur
+    if kind == 0 && s != 0 && !t.is_char(s) && t.typ(s) == GLUE && !b.chain {
+        let next = t.link(s)
+        if t.is_char(next) {
+            let g = t.spec(s)
+            b.at_break[0] -= t.width(g)
+            b.at_break[STRETCH + t.stretch_order(g)] -= t.stretch(g)
+            b.at_break[SHRINK] -= t.shrink(g)
+            return
+        }
+    }
     if kind > 0 && s != 0 {
         let v = s
         for _ in 0..t.replaces(s) { v = t.link(v); t.add_item(v, b.terms, -1, mut b.at_break, "disc1") }
@@ -300,8 +326,324 @@ fn Tex.trace_new_active(mut t: Tex, b: Breaker, q: u64) needs { Io } {
     fit
 }
 
+/// Notes in `far` that a flat active node at 1-based index `idx` is `short` with stretch `(w1, w2, w3, w4)`.
+@inline @overflow(wrap) fn far_note_flat(mut f: Far, idx: u64, short: i32, w1: i32, w2: i32, w3: i32, w4: i32) {
+    let slack = 297 * short.to_i64() - f.ratio * w1.to_i64()
+    if short <= 0 || slack <= f.margin || w2 | w3 | w4 != 0 { f.from = 0; return }
+    if f.from == 0 { f.from = idx; f.room = 1 << 62; f.slack = 1 << 62 }
+    f.room = std.num.min(f.room, short.to_i64())
+    f.slack = std.num.min(f.slack, slack)
+}
+
+/// Appends newly created flat active nodes for the current break into `dest`.
+@inline @overflow(wrap) fn Tex.add_active_flat(mut t: Tex, mut b: Breaker, kind: u64, to_next: bool) {
+    let min_d = if b.abs_adj >= AWFUL_BAD - b.minimum { AWFUL_BAD - 1 } else { b.minimum + b.abs_adj }
+    let b0 = b.active[0] - b.at_break[0]
+    let b1 = b.active[1] - b.at_break[1]
+    let b2 = b.active[2] - b.at_break[2]
+    let b3 = b.active[3] - b.at_break[3]
+    let b4 = b.active[4] - b.at_break[4]
+    let b5 = b.active[5] - b.at_break[5]
+    let cur32 = b.cur.to_u32()
+    let k8 = kind.to_u8()
+    for class in 0..4 {
+        let best = b.best[class]
+        if best.demerits <= min_d {
+            let pid = t.passives.len().to_u32()
+            t.passives.push(FlatPassive { prev: best.place.to_u32(), cur: cur32 })
+            let node = FlatActive {
+                line: (best.line + 1).to_u32(), demerits: best.demerits, place: pid, kind: k8, class: class.to_u8()
+                w0: b0, w1: b1, w2: b2, w3: b3, w4: b4, w5: b5
+            }
+            if to_next { t.next_actives.push(node) } else { t.actives.push(node) }
+        }
+        b.best[class].demerits = AWFUL_BAD
+    }
+    b.minimum = AWFUL_BAD
+}
+
+/// Result of single-borrow in-place evaluation of flat active nodes.
+@derive(Copy) struct EvalRes { write: u64, stopped: u64, old_line: u64, line_width: i32, far: Far }
+
+/// Evaluates flat active nodes in place in a single borrow of `acts` (when `shape == 0`).
+/// Stops early with `stopped < acts.len` only if a mid-list insertion is required.
+@overflow(wrap) fn eval_actives_flat(
+    mut acts: [FlatActive], mut b: Breaker, pi: i32, early: bool, watch: bool
+    pi_pen: i32, hyph_pen: i32
+) -> EvalRes {
+    let far = Far { ratio: b.far.ratio, margin: b.far.margin }
+    let s0 = b.active[0]
+    let s1 = b.active[1]
+    let s2 = b.active[2]
+    let s3 = b.active[3]
+    let s4 = b.active[4]
+    let s5 = b.active[5]
+    let line_pen = b.line_penalty
+    let adj_pen = b.adj_demerits
+    let easy_line = b.easy_line
+    let last_special = b.last_special
+    let first_width = b.first_width
+    let second_width = b.second_width
+    let threshold = b.threshold
+    let final_pass = b.final_pass
+    let n = acts.len
+    let old_line: u64 = 0
+    let line_width: i32 = 0
+    let write: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let a = acts[i]
+        let l = a.line.to_u64()
+        if early && i + 1 == b.far.from && (b.minimum == AWFUL_BAD || old_line == EMPTY - 1) {
+            let old = b.far
+            let dw = (s0 - old.active[0]).to_i64()
+            let slack = old.slack - 297 * dw - old.ratio * (s1 - old.active[1]).to_i64()
+            if far.from == 0 { far.from = write + 1; far.room = 1 << 62; far.slack = 1 << 62 }
+            far.room = std.num.min(far.room, old.room - dw)
+            far.slack = std.num.min(far.slack, slack)
+            if write != i {
+                for j in i..n { acts[write] = acts[j]; write += 1 }
+            } else { write = n }
+            return EvalRes { write, stopped: n, old_line, line_width, far }
+        }
+        if l > old_line {
+            if b.minimum < AWFUL_BAD && old_line != easy_line {
+                return EvalRes { write, stopped: i, old_line, line_width, far }
+            }
+            if l > easy_line { line_width = second_width; old_line = EMPTY - 1 } else {
+                old_line = l
+                line_width = if l > last_special { second_width } else { first_width }
+            }
+        }
+        let short = line_width - (s0 - a.w0)
+        let bad: i32 = 0
+        let class: u64 = DECENT
+        if short > 0 {
+            let w1 = s1 - a.w1
+            let w2 = s2 - a.w2
+            let w3 = s3 - a.w3
+            let w4 = s4 - a.w4
+            if watch { far_note_flat(mut far, write + 1, short, w1, w2, w3, w4) }
+            if w2 | w3 | w4 == 0 {
+                if short > 7230584 && w1 < 1663497 { bad = INF_BAD; class = 0 } else {
+                    bad = badness(short, w1)
+                    class = loose_class(bad)
+                }
+            }
+        } else {
+            if watch { far.from = 0 }
+            let w5 = s5 - a.w5
+            bad = if 0 - short > w5 { INF_BAD + 1 } else { badness(0 - short, w5) }
+            if bad > 12 { class = 3 }
+        }
+        let artificial = false
+        let stays = false
+        if bad > INF_BAD || pi == EJECT_PENALTY {
+            artificial = final_pass && b.minimum == AWFUL_BAD && i + 1 == n && write == 0
+        } else { stays = true }
+        if !artificial && bad > threshold {
+            if stays {
+                if write != i { acts[write] = a }
+                write += 1
+            } else { far.from = 0 }
+            i += 1
+            continue
+        }
+        if stays {
+            if write != i { acts[write] = a }
+            write += 1
+        } else { far.from = 0 }
+        let d: i32 = 0
+        if !artificial {
+            d = line_pen + bad
+            d = if d >= 10000 || d <= -10000 { 100000000 } else { d * d }
+            d += pi_pen
+            if hyph_pen != 0 && a.kind == HYPHENATED.to_u8() { d += hyph_pen }
+            let ac = a.class.to_u64()
+            if class > ac + 1 || ac > class + 1 { d += adj_pen }
+        }
+        d += a.demerits
+        if d <= b.best[class].demerits {
+            b.best[class] = Best { demerits: d, place: a.place.to_u64(), line: l }
+            if d < b.minimum { b.minimum = d }
+        }
+        i += 1
+    }
+    EvalRes { write, stopped: n, old_line, line_width, far }
+}
+
+/// Slow tail of `try_break_flat` for `\parshape` or mid-list insertions.
+@inline(never) @overflow(wrap) fn Tex.try_break_flat_split(
+    mut t: Tex, mut b: Breaker, kind: u64, pi: i32, early: bool, watch: bool
+    pi_pen: i32, hyph_pen: i32, shape: u64, res: EvalRes
+) needs { Io } {
+    let n = t.actives.len()
+    let fresh = true
+    let far = res.far
+    let old_line = res.old_line
+    let line_width = res.line_width
+    let write = res.write
+    let split = false
+    let i = res.stopped
+    let s0 = b.active[0]
+    let s1 = b.active[1]
+    let s2 = b.active[2]
+    let s3 = b.active[3]
+    let s4 = b.active[4]
+    let s5 = b.active[5]
+    let line_pen = b.line_penalty
+    let adj_pen = b.adj_demerits
+    while i < n {
+        let a = t.actives[i]
+        let l = a.line.to_u64()
+        if early && i + 1 == b.far.from && (b.minimum == AWFUL_BAD || old_line == EMPTY - 1) {
+            let old = b.far
+            let dw = (s0 - old.active[0]).to_i64()
+            let slack = old.slack - 297 * dw - old.ratio * (s1 - old.active[1]).to_i64()
+            let out_idx = if split { t.next_actives.len() } else { write }
+            if far.from == 0 { far.from = out_idx + 1; far.room = 1 << 62; far.slack = 1 << 62 }
+            far.room = std.num.min(far.room, old.room - dw)
+            far.slack = std.num.min(far.slack, slack)
+            if split {
+                for j in i..n { t.next_actives.push(t.actives[j]) }
+            } else {
+                if write != i {
+                    for j in i..n { t.actives[write] = t.actives[j]; write += 1 }
+                } else { write = n }
+            }
+            break
+        }
+        if l > old_line {
+            if b.minimum < AWFUL_BAD && old_line != b.easy_line {
+                if fresh { fresh = false; t.widths_after_break(mut b, kind) }
+                if !split {
+                    t.next_actives.clear()
+                    for j in 0..write { t.next_actives.push(t.actives[j]) }
+                    split = true
+                }
+                t.add_active_flat(mut b, kind, true)
+                far.from = 0
+            }
+            if l > b.easy_line { line_width = b.second_width; old_line = EMPTY - 1 } else {
+                old_line = l
+                line_width = if l > b.last_special { b.second_width } else if shape == 0 { b.first_width } else { t.int(shape + 2 * l) }
+            }
+        }
+        let short = line_width - (s0 - a.w0)
+        let bad: i32 = 0
+        let class: u64 = DECENT
+        if short > 0 {
+            let w1 = s1 - a.w1
+            let w2 = s2 - a.w2
+            let w3 = s3 - a.w3
+            let w4 = s4 - a.w4
+            if watch {
+                let dest = if split { t.next_actives.len() } else { write }
+                far_note_flat(mut far, dest + 1, short, w1, w2, w3, w4)
+            }
+            if w2 | w3 | w4 == 0 {
+                if short > 7230584 && w1 < 1663497 { bad = INF_BAD; class = 0 } else {
+                    bad = badness(short, w1)
+                    class = loose_class(bad)
+                }
+            }
+        } else {
+            if watch { far.from = 0 }
+            let w5 = s5 - a.w5
+            bad = if 0 - short > w5 { INF_BAD + 1 } else { badness(0 - short, w5) }
+            if bad > 12 { class = 3 }
+        }
+        let artificial = false
+        let stays = false
+        if bad > INF_BAD || pi == EJECT_PENALTY {
+            let out_count = if split { t.next_actives.len() } else { write }
+            artificial = b.final_pass && b.minimum == AWFUL_BAD && i + 1 == n && out_count == 0
+        } else { stays = true }
+        if !artificial && bad > b.threshold {
+            if stays {
+                if split { t.next_actives.push(a) } else { if write != i { t.actives[write] = a }; write += 1 }
+            } else { far.from = 0 }
+            i += 1
+            continue
+        }
+        if stays {
+            if split { t.next_actives.push(a) } else { if write != i { t.actives[write] = a }; write += 1 }
+        } else { far.from = 0 }
+        let d: i32 = 0
+        if !artificial {
+            d = line_pen + bad
+            d = if d >= 10000 || d <= -10000 { 100000000 } else { d * d }
+            d += pi_pen
+            if hyph_pen != 0 && a.kind == HYPHENATED.to_u8() { d += hyph_pen }
+            let ac = a.class.to_u64()
+            if class > ac + 1 || ac > class + 1 { d += adj_pen }
+        }
+        d += a.demerits
+        if d <= b.best[class].demerits {
+            b.best[class] = Best { demerits: d, place: a.place.to_u64(), line: l }
+            if d < b.minimum { b.minimum = d }
+        }
+        i += 1
+    }
+    if !split { t.actives.truncate(write) }
+    if b.minimum < AWFUL_BAD {
+        if fresh { t.widths_after_break(mut b, kind) }
+        let first_new = if split { t.next_actives.len() } else { t.actives.len() }
+        t.add_active_flat(mut b, kind, split)
+        if old_line == EMPTY - 1 {
+            if watch { far_note_flat(mut far, first_new + 1, b.second_width - b.at_break[0], b.at_break[1], b.at_break[2], b.at_break[3], b.at_break[4]) }
+        } else { far.from = 0 }
+    }
+    if split { std.mem.swap(mut t.actives, mut t.next_actives) }
+    if !watch { far.from = 0 }
+    far.all = far.from == 1
+    far.active = b.active
+    b.far = far
+}
+
+/// Flat-array fast path of `try_break`: zero delta nodes, zero arena allocations, contiguous scans.
+@inline(never) @overflow(wrap) fn Tex.try_break_flat(mut t: Tex, mut b: Breaker, penalty: i32, kind: u64) needs { Io } {
+    if penalty >= INF_PENALTY { return }
+    let pi = if penalty < EJECT_PENALTY { EJECT_PENALTY } else { penalty }
+    let early = pi > EJECT_PENALTY && b.too_early()
+    if early && b.far.all { return }
+    let watch = b.threshold < INF_BAD
+    let pi_pen: i32 = if pi > 0 { pi * pi } else if pi > EJECT_PENALTY { 0 - pi * pi } else { 0 }
+    let hyph_pen: i32 = if kind == HYPHENATED { if b.cur != 0 { b.double_hyphen } else { b.final_hyphen } } else { 0 }
+    let shape = t.equiv(PARSHAPE)
+    let n = t.actives.len()
+    if shape != 0 {
+        t.try_break_flat_split(mut b, kind, pi, early, watch, pi_pen, hyph_pen, shape, EvalRes { write: 0, stopped: 0, old_line: 0, line_width: 0, far: Far { ratio: b.far.ratio, margin: b.far.margin } })
+        return
+    }
+    let res = eval_actives_flat(mut t.actives, mut b, pi, early, watch, pi_pen, hyph_pen)
+    if res.stopped < n {
+        t.try_break_flat_split(mut b, kind, pi, early, watch, pi_pen, hyph_pen, 0, res)
+        return
+    }
+    t.actives.truncate(res.write)
+    let far = res.far
+    if b.minimum < AWFUL_BAD {
+        t.widths_after_break(mut b, kind)
+        let first_new = t.actives.len()
+        t.add_active_flat(mut b, kind, false)
+        if res.old_line == EMPTY - 1 {
+            if watch { far_note_flat(mut far, first_new + 1, b.second_width - b.at_break[0], b.at_break[1], b.at_break[2], b.at_break[3], b.at_break[4]) }
+        } else { far.from = 0 }
+    }
+    if !watch { far.from = 0 }
+    far.all = far.from == 1
+    far.active = b.active
+    b.far = far
+}
+
 /// Tries to end lines at the current node, after which comes a penalty of `pi`.
-@overflow(wrap) fn Tex.try_break(mut t: Tex, mut b: Breaker, penalty: i32, kind: u64) needs { Io } {
+@inline @overflow(wrap) fn Tex.try_break(mut t: Tex, mut b: Breaker, penalty: i32, kind: u64) needs { Io } {
+    if b.flat { t.try_break_flat(mut b, penalty, kind); return }
+    t.try_break_arena(mut b, penalty, kind)
+}
+
+@inline(never) @overflow(wrap) fn Tex.try_break_arena(mut t: Tex, mut b: Breaker, penalty: i32, kind: u64) needs { Io } {
     if penalty >= INF_PENALTY { return }
     let pi = if penalty < EJECT_PENALTY { EJECT_PENALTY } else { penalty }
     let early = pi > EJECT_PENALTY && b.too_early()
@@ -510,8 +852,14 @@ fn Tex.trace_break(mut t: Tex, mut b: Breaker, r: u64, bad: i32, pi: i32, d: i32
         }
     }
     t.set_line_shape(mut b)
+    b.line_penalty = t.par(LINEPENALTY)
+    b.double_hyphen = t.par(DOUBLEHYPHENDEMERITS)
+    b.final_hyphen = t.par(FINALHYPHENDEMERITS)
+    b.adj_demerits = t.par(ADJDEMERITS)
+    b.abs_adj = abs32(b.adj_demerits)
     b.threshold = t.par(PRETOLERANCE)
     let tracing = t.par(TRACINGPARAGRAPHS) > 0
+    b.flat = !t.exact && !t.al && !t.jp && !t.mltex && b.terms == 6 && !b.fit_last && !tracing && t.par(PDFPROTRUDECHARS) <= 1
     if tracing { t.begin_diagnostic() }
     if b.threshold >= 0 { if tracing { t.say_nl("@firstpass") } } else {
         b.threshold = t.par(TOLERANCE)
@@ -519,8 +867,9 @@ fn Tex.trace_break(mut t: Tex, mut b: Breaker, r: u64, bad: i32, pi: i32, d: i32
         b.final_pass = t.par(EMERGENCYSTRETCH) <= 0
     }
     loop {
-        if t.find_breaks(mut b, start) { break }
-        t.free_break_nodes(b)
+        let ok = if b.flat { t.find_breaks_flat(mut b, start) } else { t.find_breaks(mut b, start) }
+        if ok { break }
+        if !b.flat { t.free_break_nodes(b) }
         if !b.second_pass {
             if tracing { t.say_nl("@secondpass") }
             b.threshold = t.par(TOLERANCE)
@@ -542,7 +891,7 @@ fn Tex.trace_break(mut t: Tex, mut b: Breaker, r: u64, bad: i32, pi: i32, d: i32
         t.set_spec(b.last_fill, q)
     }
     t.post_line_break(b, display)
-    t.free_break_nodes(b)
+    if !b.flat { t.free_break_nodes(b) }
     t.pack_begin_line = 0
     t.charge_back(work)
 }
@@ -574,6 +923,77 @@ fn Tex.trace_break(mut t: Tex, mut b: Breaker, r: u64, bad: i32, pi: i32, d: i32
     }
     q = b.passive
     while q != 0 { let next = t.link(q); t.free_node(q, if t.al { LINE_ENDS_SIZE } else { 2 }); q = next }
+}
+
+/// Flat-array fast path of `find_breaks`.
+@overflow(wrap) fn Tex.find_breaks_flat(mut t: Tex, mut b: Breaker, start: Language) -> bool needs { Io } {
+    if b.second_pass {
+        if t.patterns.is_open() { t.init_trie() }
+        t.language = start
+        t.find_hyph_index()
+    }
+    t.actives.clear()
+    t.passives.clear()
+    t.passives.push(FlatPassive {})
+    t.actives.push(FlatActive { line: (t.cur.graf + 1).to_u32(), demerits: 0, place: 0, kind: UNHYPHENATED.to_u8(), class: DECENT.to_u8() })
+    b.active = b.background
+    b.far = Far { ratio: if b.threshold < INF_BAD { far_ratio(b.threshold) } else { 0 }, margin: 74 * abs32(b.second_width).to_i64() }
+    b.cur = t.link(t.temp_head)
+    b.auto_breaking = true
+    b.prev = b.cur
+    b.first = b.cur
+    t.prev_char = 0
+    while b.cur != 0 && !t.actives.is_empty() {
+        let (cur, prev) = scan_par_run(t.mem, t.chars, t.hi_mem, mut b.active, b.cur, b.prev, b.auto_breaking, b.second_pass)
+        b.cur = cur
+        b.prev = prev
+        if cur == 0 { break }
+        if !t.is_char(cur) {
+            let kind = t.typ(cur)
+            if kind == GLUE {
+                if b.auto_breaking {
+                    let q = b.prev
+                    if t.is_char(q) || precedes_break(t.typ(q)) || t.typ(q) == KERN_NODE && !t.is_explicit(q) { t.try_break_flat(mut b, 0, UNHYPHENATED) }
+                }
+                let g = t.spec(cur)
+                if t.shrink_order(g) != 0 && t.shrink(g) != 0 { g = t.finite_shrink(g); t.set_spec(cur, g) }
+                t.add_glue(g, mut b.active)
+                if b.second_pass && b.auto_breaking { t.hyphenate_after(b) }
+                b.prev = cur
+                b.cur = t.link(cur)
+            } else if kind == PENALTY {
+                t.try_break_flat(mut b, t.int(cur + 1), UNHYPHENATED)
+                b.prev = cur
+                b.cur = t.link(cur)
+            } else {
+                t.break_at_node(mut b)
+            }
+        } else {
+            t.break_at_node(mut b)
+        }
+    }
+    if b.cur != 0 { return false }
+    t.try_break_flat(mut b, EJECT_PENALTY, HYPHENATED)
+    if t.actives.is_empty() { return false }
+    let fewest = AWFUL_BAD
+    for i in 0..t.actives.len() {
+        if t.actives[i].demerits < fewest { fewest = t.actives[i].demerits; b.best_bet = i }
+    }
+    b.best_line = t.actives[b.best_bet].line.to_u64()
+    let wanted = t.par(LOOSENESS)
+    if wanted == 0 { return true }
+    let actual: i32 = 0
+    for i in 0..t.actives.len() {
+        let a = t.actives[i]
+        let diff = a.line.to_i32() - b.best_line.to_i32()
+        if diff < actual && wanted <= diff || diff > actual && wanted >= diff {
+            b.best_bet = i
+            actual = diff
+            fewest = a.demerits
+        } else if diff == actual && a.demerits < fewest { b.best_bet = i; fewest = a.demerits }
+    }
+    b.best_line = t.actives[b.best_bet].line.to_u64()
+    actual == wanted || b.final_pass
 }
 
 /// Goes through the paragraph once; tells whether that gave an acceptable way to break it.
@@ -751,19 +1171,26 @@ fn Tex.line_penalty(t: Tex, param: u64, n: i32, single: i32) -> i32 {
     let lr = t.cur.etex_aux
     let mixed = t.par(TEXXETSTATE) > 0
     let head = t.temp_head
-    // turns the chain of breaks around
     let cur: u64 = 0
-    let q = t.link(b.best_bet + 1)
-    while q != 0 { let r = q; q = t.info(q + 1); t.set_info(r + 1, cur); cur = r }
+    if b.flat {
+        t.break_points.clear()
+        let p = t.actives[b.best_bet].place.to_u64()
+        while p != 0 { t.break_points.push(t.passives[p].cur); p = t.passives[p].prev.to_u64() }
+        cur = t.break_points.len()
+    } else {
+        // turns the chain of breaks around
+        let q = t.link(b.best_bet + 1)
+        while q != 0 { let r = q; q = t.info(q + 1); t.set_info(r + 1, cur); cur = r }
+    }
     let line = t.cur.graf + 1
     t.ja.last_shift = 0
     let best_line = b.best_line.to_i32()
     let protruding = t.par(PDFPROTRUDECHARS) > 0
     while cur != 0 {
-        let at = t.link(cur + 1)
+        let at = if b.flat { t.break_points[cur - 1].to_u64() } else { t.link(cur + 1) }
         if mixed { t.open_directions(mut lr, at) }
         if t.al && (t.om.last_turn != 0 || t.om.turns.open != 0) { t.open_line_turns(at) }
-        q = at
+        let q = at
         let (at_disc, post_disc, at_glue) = (false, false, false)
         if q != 0 && !t.is_char(q) && t.typ(q) == GLUE {
             t.delete_glue_ref(t.spec(q))
@@ -833,8 +1260,8 @@ fn Tex.line_penalty(t: Tex, param: u64, n: i32, single: i32) -> i32 {
             if pen != 0 { let r = t.new_penalty(pen); t.append(r) }
         }
         line += 1
-        cur = t.info(cur + 1)
-        if cur != 0 && !post_disc { t.drop_line_start(cur, mixed, mut lr) }
+        cur = if b.flat { cur - 1 } else { t.info(cur + 1) }
+        if cur != 0 && !post_disc { t.drop_line_start(if b.flat { t.break_points[cur - 1].to_u64() } else { t.link(cur + 1) }, mixed, mut lr) }
     }
     if line != best_line || t.link(head) != 0 { t.confusion("line breaking") }
     if t.al { t.flush_node_list(t.om.dropped); t.om.dropped = 0 }
@@ -901,12 +1328,12 @@ fn Tex.line_penalty(t: Tex, param: u64, n: i32, single: i32) -> i32 {
 }
 
 /// Drops the glue, kerns and penalties that vanish after a break.
-@overflow(wrap) fn Tex.drop_line_start(mut t: Tex, cur: u64, mixed: bool, mut lr: u64) needs { Io } {
+@overflow(wrap) fn Tex.drop_line_start(mut t: Tex, stop: u64, mixed: bool, mut lr: u64) needs { Io } {
     let head = t.temp_head
     let r = head
     let q = t.link(r)
     loop {
-        if q == t.link(cur + 1) || t.is_char(q) || precedes_break(t.typ(q)) && !(t.al && t.is_local_par(q)) || t.typ(q) == KERN_NODE && !t.is_explicit(q) { break }
+        if q == stop || t.is_char(q) || precedes_break(t.typ(q)) && !(t.al && t.is_local_par(q)) || t.typ(q) == KERN_NODE && !t.is_explicit(q) { break }
         r = q
         if mixed && t.typ(q) == MATH { t.track_direction(mut lr, q) }
         q = t.link(r)

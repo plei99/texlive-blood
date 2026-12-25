@@ -22,33 +22,10 @@ const POST_POST: u8 = 249
 /// A move by `size` whose opcode is at byte `at`, and what it can still be turned into.
 @derive(Copy) struct Move { size: i32, state: u32, at: u64 }
 
-// What the writer works out between the bytes of a page.
-const MOVE_RIGHT: u32 = 0
-const MOVE_DOWN: u32 = 1
-const ENTER_BOX: u32 = 2
-const LEAVE_BOX: u32 = 3
-const LEAVE_PAGE: u32 = 4
-const PAGE_LINK: u32 = 5
-
-/// Something to do before byte `at` goes to the file; `w` is the size of a move.
-@derive(Copy) struct DviStep { at: u32, kind: u32, w: i32 }
-
-/// The pages TeX has made since the writer last got some, and where TeX is on the page.
-struct Script {
-    bytes: Vec<u8> = [], steps: Vec<DviStep> = []
-    h: i32 = 0, v: i32 = 0, font: u64 = 0
-}
-
-@inline fn Script.put(mut s: Script, b: u8) { s.bytes.push(b) }
-@inline fn Script.step(mut s: Script, kind: u32, w: i32) { s.steps.push(DviStep { at: s.bytes.len().to_u32(), kind, w }) }
-fn Script.four(mut s: Script, x: i32) { s.bytes.push_u32_be(x.to_u32()) }
-
-/// The end of a box; `inner` if there was a push before it.
-fn Script.leave(mut s: Script, inner: bool) { s.step(if inner { LEAVE_BOX } else { LEAVE_PAGE }, 0) }
-
 /// The output file as far as it has been made. `bytes` starts at `base`, what comes before is on disk.
 struct Dvi {
     sink: Sink = Sink {}, bytes: Vec<u8> = [], base: u64 = 0
+    h: i32 = 0, v: i32 = 0, font: u64 = 0
     /// The size of the buffer other TeXs have, which decides how far back they change a move.
     half: u64 = 8192
     /// Where the boxes in hand start.
@@ -60,17 +37,21 @@ struct Dvi {
 
 @inline fn Dvi.here(d: Dvi) -> u64 { d.base + d.bytes.len() }
 @inline fn Dvi.put(mut d: Dvi, b: u8) { d.bytes.push(b) }
+@inline fn Dvi.four(mut d: Dvi, x: i32) { d.bytes.push_u32_be(x.to_u32()) }
+@inline fn Dvi.enter_box(mut d: Dvi) { d.boxes.push(d.here()) }
+@inline fn Dvi.leave(mut d: Dvi, inner: bool) {
+    let start = d.boxes.try_pop() ?? 0
+    d.prune(start)
+    if inner { d.pop(start) }
+}
+@inline fn Dvi.page_link(mut d: Dvi) {
+    let bop = d.here() - 41
+    d.four(d.last_page)
+    d.last_page = bop.to_i32()
+}
 
 /// Up to where the bytes can no longer change.
 @inline fn Dvi.gone(d: Dvi) -> u64 { let n = d.here() / d.half; if n < 2 { 0 } else { (n - 1) * d.half } }
-
-fn Dvi.four(mut d: Dvi, x: i32) {
-    let w = x.to_u32()
-    d.bytes.push((w >> 24).to_u8())
-    d.bytes.push((w >> 16).to_u8())
-    d.bytes.push((w >> 8).to_u8())
-    d.bytes.push(w.to_u8())
-}
 
 /// Leaves a level, or takes back the push if nothing was put since `at`.
 fn Dvi.pop(mut d: Dvi, at: u64) {
@@ -89,94 +70,9 @@ fn Dvi.drain(mut d: Dvi) needs { std.sys.Fs } {
     d.base += n
 }
 
-/// Writes what TeX has recorded.
-fn Dvi.play(mut d: Dvi, s: Script) needs { std.sys.Fs } {
-    let from: u64 = 0
-    for step in s.steps {
-        let to = step.at.to_u64()
-        if to > from { d.bytes.push_bytes(s.bytes[from..to]); from = to }
-        match step.kind {
-            MOVE_RIGHT => d.movement(step.w, RIGHT1)
-            MOVE_DOWN => d.movement(step.w, DOWN1)
-            ENTER_BOX => d.boxes.push(d.here())
-            PAGE_LINK => {
-                let bop = d.here() - 41
-                d.four(d.last_page)
-                d.last_page = bop.to_i32()
-            }
-            kind => {
-                let start = d.boxes.try_pop() ?? 0
-                d.prune(start)
-                if kind == LEAVE_BOX { d.pop(start) }
-            }
-        }
-    }
-    d.bytes.push_bytes(s.bytes[from..])
-    d.drain()
-}
-
-/// The writer's work: the file, which comes first, and pages for it.
-enum Work { File(Dvi), Pages(Script) }
-
-/// How TeX and the writer, a task of its own, reach each other.
-struct Post { work: std.sync.Channel<Work>, done: std.sync.Channel<Dvi> }
-
-fn Post.new() -> Post { Post { work: std.sync.Channel.new(16), done: std.sync.Channel.new(1) } }
-
-/// Writes all pages, and gives the file back.
-fn Post.write(p: Post) needs { std.sys.Fs } {
-    let d = Dvi {}
-    loop {
-        match p.work.recv() catch { _ => break } {
-            .File(f) => { std.mem.swap(mut d, mut f); (move f).end() }
-            .Pages(s) => d.play(s)
-        }
-    }
-    match p.done.send(move d) { .Ok(_) => {}, .Err(e) => match move e { .Full { item } => (move item).end(), .Closed { item } => (move item).end() } }
-}
-
 fn Dvi.end(move d: Dvi) needs { std.sys.Fs } { let Dvi { sink, .. } = move d; (move sink).end() }
 
-/// Hands the pages made so far to the writer once there are some.
-fn Tex.post_pages(mut t: Tex, all: bool) needs { Io } {
-    if !all && t.dvi.steps.len() < 4096 && t.dvi.bytes.len() < 0x8000 { return }
-    let pages = Script { bytes: std.mem.take(mut t.dvi.bytes), steps: std.mem.take(mut t.dvi.steps) }
-    if t.post is .None { t.file.play(pages); return }
-    let work: Vec<Work> = []
-    if !t.posted { t.posted = true; work.push(.File(std.mem.replace(mut t.file, Dvi {}))) }
-    work.push(.Pages(move pages))
-    if t.post is .Some(s) { s.with { p => p.send(mut work) } }
-    work.drain_with({ move w => w.end() })
-}
-
-fn Post.send(p: Post, mut work: Vec<Work>) needs { std.sys.Fs } {
-    std.mem.take(mut work).drain_with({ move w => match p.work.send(move w) { .Ok(_) => {}, .Err(e) => match move e { .Full { item } => (move item).end(), .Closed { item } => (move item).end() } } })
-}
-
-fn Work.end(move w: Work) needs { std.sys.Fs } { match move w { .File(d) => (move d).end(), .Pages(_) => {} } }
-
-/// Lets the writer end, and gives the file back.
-fn Post.last(p: Post) -> Dvi {
-    p.work.close()
-    p.done.recv() catch { _ => Dvi {} }
-}
-
-/// Has everything written that TeX has made, and takes the file back.
-fn Tex.collect_pages(mut t: Tex) needs { Io } {
-    if !t.posted {
-        t.file.play(t.dvi)
-        t.dvi.bytes.clear()
-        t.dvi.steps.clear()
-        return
-    }
-    t.post_pages(true)
-    t.posted = false
-    let d = match t.post { .Some(s) => s.with({ p => p.last() }), .None => Dvi {} }
-    std.mem.swap(mut t.file, mut d)
-    (move d).end()
-}
-
-fn Script.define_font(mut d: Script, f: u64, font: Font, area: [u8], name: [u8]) {
+fn Dvi.define_font(mut d: Dvi, f: u64, font: Font, area: [u8], name: [u8]) {
     if f <= 256 { d.put(FNT_DEF1); d.put((f - 1).to_u8()) } else {
         d.put(FNT_DEF1 + 1)
         d.put(((f - 1) >> 8).to_u8())
@@ -202,21 +98,72 @@ const FIXED: u32 = 6
 const Y_SEEN: u32 = 6
 const Z_SEEN: u32 = 12
 
-/// Moves right or down by `w`, with the short form that repeats an earlier move if it can.
-fn Dvi.movement(mut d: Dvi, w: i32, op: u8) {
+/// Moves right by `w`, with the short form that repeats an earlier move if it can.
+@overflow(wrap) fn Dvi.move_right(mut d: Dvi, w: i32) {
+    let n = d.right.len()
+    if n > 0 {
+        let top = d.right[n - 1]
+        if top.state <= Z_HERE {
+            if top.size == w { d.bytes.push(if top.state == Y_HERE { RIGHT1 + 4 } else { RIGHT1 + 9 }); return }
+            if n > 1 {
+                let prev = d.right[n - 2]
+                if prev.size == w && prev.state <= Z_HERE && prev.state != top.state {
+                    d.bytes.push(if prev.state == Y_HERE { RIGHT1 + 4 } else { RIGHT1 + 9 })
+                    return
+                }
+            }
+        } else if top.size == w && top.state < FIXED && top.at >= d.gone() {
+            let st = if top.state == Z_OK { Z_HERE } else { Y_HERE }
+            d.bytes[top.at - d.base] += if st == Y_HERE { 5 } else { 10 }
+            d.right[n - 1].state = st
+            d.bytes.push(if st == Y_HERE { RIGHT1 + 4 } else { RIGHT1 + 9 })
+            return
+        }
+    }
     let gone = d.gone()
     let at = d.here()
-    let state = if op == DOWN1 { repeat_move(mut d.down, mut d.bytes, d.base, gone, w) } else { repeat_move(mut d.right, mut d.bytes, d.base, gone, w) }
-    let move_ = Move { size: w, state, at }
-    if op == DOWN1 { d.down.push(move_) } else { d.right.push(move_) }
-    if state == Y_HERE { d.put(op + 4); return }
-    if state == Z_HERE { d.put(op + 9); return }
+    let state = if n == 0 { YZ_OK } else { repeat_move(mut d.right, mut d.bytes, d.base, gone, w) }
+    d.right.push(Move { size: w, state, at })
+    d.emit_move(w, state, RIGHT1)
+}
+
+/// Moves down by `w`, with the short form that repeats an earlier move if it can.
+@overflow(wrap) fn Dvi.move_down(mut d: Dvi, w: i32) {
+    let n = d.down.len()
+    if n > 0 {
+        let top = d.down[n - 1]
+        if top.state <= Z_HERE {
+            if top.size == w { d.bytes.push(if top.state == Y_HERE { DOWN1 + 4 } else { DOWN1 + 9 }); return }
+            if n > 1 {
+                let prev = d.down[n - 2]
+                if prev.size == w && prev.state <= Z_HERE && prev.state != top.state {
+                    d.bytes.push(if prev.state == Y_HERE { DOWN1 + 4 } else { DOWN1 + 9 })
+                    return
+                }
+            }
+        } else if top.size == w && top.state < FIXED && top.at >= d.gone() {
+            let st = if top.state == Z_OK { Z_HERE } else { Y_HERE }
+            d.bytes[top.at - d.base] += if st == Y_HERE { 5 } else { 10 }
+            d.down[n - 1].state = st
+            d.bytes.push(if st == Y_HERE { DOWN1 + 4 } else { DOWN1 + 9 })
+            return
+        }
+    }
+    let gone = d.gone()
+    let at = d.here()
+    let state = if n == 0 { YZ_OK } else { repeat_move(mut d.down, mut d.bytes, d.base, gone, w) }
+    d.down.push(Move { size: w, state, at })
+    d.emit_move(w, state, DOWN1)
+}
+
+@inline @overflow(wrap) fn Dvi.emit_move(mut d: Dvi, w: i32, state: u32, op: u8) {
+    if state == Y_HERE { d.bytes.push(op + 4); return }
+    if state == Z_HERE { d.bytes.push(op + 9); return }
     let size = if w < 0 { 0i32.wrapping_sub(w) } else { w }
-    if size >= 0x800000 { d.put(op + 3); d.four(w); return }
-    if size >= 0x8000 { d.put(op + 2); d.put((w >> 16).to_u8()); d.put((w >> 8).to_u8()) }
-    else if size >= 0x80 { d.put(op + 1); d.put((w >> 8).to_u8()) }
-    else { d.put(op) }
-    d.put(w.to_u8())
+    if size >= 0x800000 { d.bytes.push(op + 3); d.four(w); return }
+    if size >= 0x8000 { d.bytes.push_bytes([op + 2, (w >> 16).to_u8(), (w >> 8).to_u8(), w.to_u8()]); return }
+    if size >= 0x80 { d.bytes.push_bytes([op + 1, (w >> 8).to_u8(), w.to_u8()]); return }
+    d.bytes.push_bytes([op, w.to_u8()])
 }
 
 /// Looks back for a move by `w` that a new one can repeat, changes its opcode if need be, and marks those
@@ -259,13 +206,23 @@ fn Dvi.movement(mut d: Dvi, w: i32, op: u8) {
 }
 
 /// Forgets the moves made since `at`.
-fn Dvi.prune(mut d: Dvi, at: u64) {
-    while !d.down.is_empty() && d.down[d.down.len() - 1].at >= at { d.down.truncate(d.down.len() - 1) }
-    while !d.right.is_empty() && d.right[d.right.len() - 1].at >= at { d.right.truncate(d.right.len() - 1) }
+@inline fn Dvi.prune(mut d: Dvi, at: u64) {
+    let k = d.down.len()
+    if k > 0 && d.down[k - 1].at >= at {
+        k -= 1
+        while k > 0 && d.down[k - 1].at >= at { k -= 1 }
+        d.down.truncate(k)
+    }
+    k = d.right.len()
+    if k > 0 && d.right[k - 1].at >= at {
+        k -= 1
+        while k > 0 && d.right[k - 1].at >= at { k -= 1 }
+        d.right.truncate(k)
+    }
 }
 
-@inline fn Tex.sync_h(mut t: Tex) needs { Io } { if t.cur_h != t.dvi.h { t.dvi.step(MOVE_RIGHT, t.cur_h.wrapping_sub(t.dvi.h)); t.dvi.h = t.cur_h } }
-@inline fn Tex.sync_v(mut t: Tex) needs { Io } { if t.cur_v != t.dvi.v { t.dvi.step(MOVE_DOWN, t.cur_v.wrapping_sub(t.dvi.v)); t.dvi.v = t.cur_v } }
+@inline fn Tex.sync_h(mut t: Tex) needs { Io } { if t.cur_h != t.dvi.h { t.dvi.move_right(t.cur_h.wrapping_sub(t.dvi.h)); t.dvi.h = t.cur_h } }
+@inline fn Tex.sync_v(mut t: Tex) needs { Io } { if t.cur_v != t.dvi.v { t.dvi.move_down(t.cur_v.wrapping_sub(t.dvi.v)); t.dvi.v = t.cur_v } }
 
 fn Tex.define_dvi_font(mut t: Tex, f: u64) needs { Io } {
     if t.fonts[f].native != 0 { t.define_native_font(f); return }
@@ -329,7 +286,7 @@ fn Tex.open_output(mut t: Tex, ext: str) needs { Io } {
     let name = t.job_file(ext)
     loop {
         if t.open_out(name) is .Some(path) {
-            std.mem.swap(mut t.file.sink, mut t.opened)
+            std.mem.swap(mut t.dvi.sink, mut t.opened)
             if t.jp { let _ = t.ja.take_fd() }
             t.output_name = t.make_name_string(path)
             return
@@ -347,35 +304,33 @@ fn Tex.finish_dvi(mut t: Tex) needs { Io } {
     }
     if t.total_pages == 0 { t.say_nl("No pages of output."); return }
     if t.dvi_level == -2 { return }
-    t.collect_pages()
-    t.file.put(POST)
-    let post = t.file.last_page
-    t.file.last_page = t.file.here().to_i32() - 1
-    t.file.four(post)
-    t.file.four(25400000)
-    t.file.four(473628672)
+    t.dvi.put(POST)
+    let post = t.dvi.last_page
+    t.dvi.last_page = t.dvi.here().to_i32() - 1
+    t.dvi.four(post)
+    t.dvi.four(25400000)
+    t.dvi.four(473628672)
     t.prepare_mag()
-    t.file.four(t.par(MAG))
-    t.file.four(t.max_v)
-    t.file.four(t.max_h)
-    t.file.put((t.max_push >> 8).to_u8())
-    t.file.put(t.max_push.to_u8())
-    t.file.put((t.total_pages >> 8).to_u8())
-    t.file.put(t.total_pages.to_u8())
+    t.dvi.four(t.par(MAG))
+    t.dvi.four(t.max_v)
+    t.dvi.four(t.max_h)
+    t.dvi.put((t.max_push >> 8).to_u8())
+    t.dvi.put(t.max_push.to_u8())
+    t.dvi.put((t.total_pages >> 8).to_u8())
+    t.dvi.put(t.total_pages.to_u8())
     let f = t.fonts.len()
     while f > 1 {
         f -= 1
         if t.fonts[f].used { t.define_dvi_font(f) }
     }
-    t.file.bytes.push_bytes(t.dvi.bytes)
-    t.file.put(POST_POST)
-    t.file.four(t.file.last_page)
-    t.file.put(if t.xetex { 7 } else if t.jp && t.ja.dir_used { 3 } else { 2 })
-    let size = 2 * t.file.half
-    let k = 4 + (size - t.file.here() % size) % 4
-    for _ in 0..k { t.file.put(223) }
-    t.file.sink.waiting.push_bytes(t.file.bytes)
-    t.file.sink.close()
+    t.dvi.put(POST_POST)
+    t.dvi.four(t.dvi.last_page)
+    t.dvi.put(if t.xetex { 7 } else if t.jp && t.ja.dir_used { 3 } else { 2 })
+    let size = 2 * t.dvi.half
+    let k = 4 + (size - t.dvi.here() % size) % 4
+    for _ in 0..k { t.dvi.put(223) }
+    t.dvi.sink.waiting.push_bytes(t.dvi.bytes)
+    t.dvi.sink.close()
     if t.xetex { t.tell_output(); return }
     t.say_nl("Output written on ")
     t.print_file_name(0, t.output_name, 0)
@@ -383,6 +338,6 @@ fn Tex.finish_dvi(mut t: Tex) needs { Io } {
     t.unum(t.total_pages)
     t.say(if t.total_pages != 1 { " pages" } else { " page" })
     t.say(", ")
-    t.unum(t.file.here())
+    t.unum(t.dvi.here())
     t.say(" bytes).")
 }
