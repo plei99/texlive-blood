@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Build the hand-written programs (lib/, cmd/) and install them for testing.
 
-usage: make.py [--quick] [--source DIR] [BINARY...]     all of NAMES when none is named
+usage: make.py [--quick] [--source DIR] [--bin DIR] [BINARY...]     all of NAMES when none is named
   --quick       no profile-guided step
   --source DIR  take lib/ and cmd/ from another checkout
+  --bin DIR     install into texlive-release/bin/DIR instead of bin/new
 Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
 so that they find the same fonts and macros. The engines, METAFONT, both Luas and dvipic are built twice: the first build counts what the
 files in tools/pgo do, the second is optimised for that.
@@ -206,6 +207,11 @@ def main(argv):
         i = argv.index('--source')
         SOURCE = os.path.abspath(argv[i + 1])
         argv = argv[:i] + argv[i + 2:]
+    where = 'new'
+    if '--bin' in argv:
+        i = argv.index('--bin')
+        where = argv[i + 1]
+        argv = argv[:i] + argv[i + 2:]
     names = [a for a in argv if not a.startswith('-')] or list(NAMES)
     for name in names:
         ws = stage(name)
@@ -215,7 +221,7 @@ def main(argv):
                 options += ([] if '--quick' in argv else ['--pgo', 'use=' + train(name, ws, tmp)])
             out = os.path.join(tmp, name)
             compile(ws, name, out, *options)
-            d = install(out, 'new', NAMES[name])
+            d = install(out, where, NAMES[name])
             print('%s: %d bytes, %d programs in %s' % (name, os.path.getsize(out), len(NAMES[name]), os.path.relpath(d, ROOT)))
 
 
