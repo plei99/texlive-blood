@@ -25,5 +25,9 @@ def cases():
     # Error cases
     yield 'bad-pre', {'b.gf': b'\x00\x83\x00'}, ['b.gf'], env_gray
     yield 'bad-id', {'b.gf': b'\xf7\x82\x00'}, ['b.gf'], env_gray
+    p_logo = os.path.join(INPUTS, 'logo10.2602gf')
+    if os.path.exists(p_logo):
+        d_logo = read(p_logo)
+        yield 'bad-mid-flush', {'logo10.2602gf': d_logo[:2489] + b'\xf3' + d_logo[2489:]}, ['logo10'], env_gray
     for a in ([], ['a', 'b'], ['--help'], ['--version'], ['-bogus', 'x'], ['nosuch.gf'], ['-verbose', 'nosuch.gf']):
         yield 'args-' + '_'.join(a), {}, a, env_gray

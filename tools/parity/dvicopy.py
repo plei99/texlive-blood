@@ -27,6 +27,9 @@ def cases():
     # Error cases
     yield 'bad-pre', {'b.dvi': b'\x00' * 60}, ['b.dvi', 'out.dvi'], {}
     yield 'bad-trunc', {'b.dvi': story[:30]}, ['b.dvi', 'out.dvi'], {}
+    yield 'bad-trunc-stdout', {'b.dvi': story[:30]}, ['b.dvi'], {}
+    yield 'bad-trunc-quad', {'b.dvi': story[:13]}, ['b.dvi', 'out.dvi'], {}
+    yield 'bad-trunc-50', {'b.dvi': story[:50]}, ['b.dvi', 'out.dvi'], {}
     for a in (['a', 'b', 'c'], ['--help'], ['--version'], ['-bogus', 'x'], ['nosuch'],
               ['-page-start=abc', 'nosuch'], ['-page-start=1.2.3.4.5.6.7.8.9.10.11', 'nosuch']):
         yield 'args-' + '_'.join(a), {}, a, {}

@@ -39,6 +39,8 @@ def cases():
     yield 'bad-pre', {'b.dvi': b'\x00' * 60}, ['b.dvi'], {}
     yield 'bad-short', {'b.dvi': story[:30]}, ['b.dvi'], {}
     yield 'bad-sig', {'b.dvi': story[:-1] + b'\x01'}, ['b.dvi'], {}
+    # High-byte preamble comment testing putc2 UTF-8 handling in upDVItype.
+    yield 'pre-high-bytes', {'b.dvi': story[:15] + b'\xdf\xdf\xdf' + story[18:]}, ['b.dvi'], {}
     for a in ([], ['a', 'b'], ['--help'], ['--version'], ['-bogus', 'x'], ['nosuch'],
               ['-output-level=5', 'nosuch'], ['-page-start=abc', 'nosuch'],
               ['-page-start=1.2.3.4.5.6.7.8.9.10.11', 'nosuch'], ['-kanji=bad', 'nosuch']):

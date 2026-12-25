@@ -30,6 +30,10 @@ these groups.
 | `ttf2pk` | Prints glyph numbers from uninitialised memory for fonts without glyph names. |
 | `ttf2tfm` | Reads past a table of 257 entries, and may list glyphs above 256 or not. |
 | `ttfdump` | For a simple glyph with `numberOfContours == 0`, `ttfPrintSimpleGlyph` indexes `endPtsOfContours[-1]` out of bounds. |
+| `makejvf` | On damaged JFM or AFM files, `jfmread` and `tfmidx` index `char_info`, `width`, `param`, `glue_kern`, `kern`, and `glue` without bounds checks, and out-of-range `double`-to-`int` conversions produce undefined results. |
+| `dvicopy` | Setting a character before any font is selected emits the sentinel slot `font 400 =  scaled 0` before reporting `Bad DVI file`. |
+| `ptekf` | When the last line before EOF contains a NUL byte and no trailing newline, `ptekf.c` re-prints the stale buffer after `mfgets` returns `NULL`. |
+| `updvitype` | When a `xxx` special ends with an incomplete UTF-8 lead byte, `putc2` holds the pending bytes across a direct `fprintf` of `non-ASCII character in xxx command!`. |
 | `detex -n` | Crashes on an empty `\includeonly{}`. |
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |
 | `dvispc -d` | Keeps the stacks of `color` and `pdf:bcolor` in one buffer, where they overwrite each other. |

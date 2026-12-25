@@ -64,3 +64,4 @@ def cases():
     afm = b'StartFontMetrics 2.0\nFontBBox 0 -120 1000 880\nCH <2421> ; B 100 50 700 650\nCH <2422> ; B 120 80 880 820\nCH <213C> ; B 50 400 950 500\nCH <216C> ; B 100 600 300 850\nCH <216D> ; B 100 600 450 850\nEndFontMetrics\n'
     yield ('afm_kanatume_h', {'min10.tfm': min10, 'test.afm': afm}, ['-a', 'test.afm', '-k', '50', 'min10', 'rml'], {})
     yield ('afm_kanatume_v', {'tmin10.tfm': tmin10, 'test.afm': afm}, ['-a', 'test.afm', '-k', '50', '-m', 'tmin10', 'rmlv'], {})
+    yield ('trunc_jfm_eof_ff', {'min10.tfm': min10[:40]}, ['min10', 'rml'], {})

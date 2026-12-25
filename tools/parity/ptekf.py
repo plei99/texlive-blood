@@ -94,6 +94,8 @@ def cases():
     yield ('empty_guess', {'e.txt': b''}, ['-g', 'e.txt'], {})
     yield ('empty_conv', {'e.txt': b''}, ['-U', '-u', 'e.txt'], {})
     yield ('binary_nul', {'b.bin': b'abc\x00def\n'}, ['-g', 'b.bin'], {})
+    yield ('nul_line_trunc', {'b.txt': b'abc\x00def\nghi\n'}, ['-S', '-b', 'b.txt'], {})
+    yield ('bom_keep_Gu', {'bom.txt': b'\xef\xbb\xbf% UTF-8 BOM\n'}, ['-Gu', 'bom.txt'], {})
     yield ('iso8859', {'iso.txt': b'caf\xe9 na\xefve\n'}, ['-g', 'iso.txt'], {})
     yield ('multi_files', {'a.txt': b'hello\n', 'b.txt': jstr + b'\n'}, ['-g', 'a.txt', 'b.txt'], {})
 
