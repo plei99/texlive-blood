@@ -135,6 +135,7 @@ Files that hold the same but are made in another way: formats have a layout of t
 | `fontloader`: DecoType Nastaleeq Urdu of macOS | Has 1.4 thousand million pairs of kerns; both programs write them out until the memory is full. |
 | `mplib`: `figure:postscript()` after `finish` | Uses freed memory; ours gives nil. |
 | `ffi`: a fifth float argument of a callback, stack arguments that need a certain alignment, small integers after `...` | Loses or misplaces them; ours arrive as the machine wants. |
+| `kpse.lookup` with `path` and `-output-directory`, when the file is not in that directory; `subdir` | Crashes; compares with freed memory. |
 | `ffi`: null pointers, "dasm_link error", failed assertions | Ends the program; ours works or gives an ordinary error. |
 
 The library `ffi` works, callbacks included, with these limits:
