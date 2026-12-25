@@ -112,6 +112,35 @@ def cases():
     yield 'err-missing-idx', {}, ['nonexistent.idx'], {}
     yield 'err-missing-sty', {'a.idx': MULTI_IDX}, ['-s', 'nonexistent.ist', 'a.idx'], {}
 
+    # Overlay edge cases: duplicate resets, contractions, canonical closure, and syntax errors
+    yield 'icu-rules-resets-contractions', {
+        'm.idx': (
+            '\\indexentry{a}{1}\n\\indexentry{x}{2}\n\\indexentry{X}{3}\n\\indexentry{y}{4}\n'
+            '\\indexentry{z}{5}\n\\indexentry{c}{6}\n\\indexentry{ch}{7}\n\\indexentry{Ch}{8}\n'
+            '\\indexentry{CH}{9}\n\\indexentry{cz}{10}\n\\indexentry{C\u0327}{11}\n\\indexentry{Ç}{12}\n'
+            '\\indexentry{ú}{13}\n\\indexentry{ć}{14}\n'
+        ),
+        's.ist': 'lethead_flag 1\nicu_locale "es@collation=traditional"\nicu_rules "&a < x < z &a < y &x << X &c < cz &u << ü"\n',
+    }, ['-s', 's.ist', 'm.idx'], {}
+    yield 'icu-rules-empty-reset-err', {
+        'm.idx': '\\indexentry{a}{1}\n',
+        's.ist': 'icu_rules "&a &b < c"\n',
+    }, ['-s', 's.ist', 'm.idx'], {}
+
+    # Entries sorting before the first heading letter (kana_head / hangul_head j == 0)
+    yield 'head-before-first-kana', {
+        'm.idx': '\\indexentry{ー}{1}\n\\indexentry{あ}{2}\n\\indexentry{か}{3}\n',
+        's.ist': 'lethead_flag 1\n',
+    }, ['-s', 's.ist', 'm.idx'], {}
+    yield 'head-before-first-kana-after-latin', {
+        'm.idx': '\\indexentry{alpha}{1}\n\\indexentry{ー}{2}\n\\indexentry{あ}{3}\n',
+        's.ist': 'lethead_flag 1\n',
+    }, ['-s', 's.ist', 'm.idx'], {}
+    yield 'head-before-first-hangul', {
+        'm.idx': '\\indexentry{alpha}{1}\n\\indexentry{가}{2}\n\\indexentry{나}{3}\n',
+        's.ist': 'lethead_flag 1\nhangul_head "나다라"\n',
+    }, ['-s', 's.ist', 'm.idx'], {}
+
 
 def mask(b):
     """The version of ICU: the system's here, TeX Live's in the reference."""

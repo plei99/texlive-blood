@@ -146,3 +146,12 @@ def cases():
     yield 'gt-in-text', {
         'b.hint': b'HINT 2.2 x\n<directory 2>\n<definitions <max>>\n<content <hbox 1pt 0pt 1pt "a>b">>\n'
     }, ['b.hint'], {}
+    deep = '<adjust <' * 70 + "<glyph 'x' *0><glyph '''' *0><glyph 'ä' *0><glyph 0x1F600 *0><glyph 0 *0><kern ! *10><glue *15><disc *0>" + '>>' * 70
+    yield 'deep-and-leaf-nodes', {
+        'd.hint': (
+            "HINT 2.2 deep\n<directory 2>\n"
+            "<definitions <max <font 2> <dimen 12> <glue 16> <disc 2>>\n"
+            " <dimen *10 1pt> <glue *15 2pt> <font *0 'cmr10' 10pt 0 <glue *0> <disc <><>>> <disc *0 <><>>\n>\n"
+            "<content\n (comment\n " + deep + "\n>\n"
+        ).encode('utf-8')
+    }, ['d.hint'], {}

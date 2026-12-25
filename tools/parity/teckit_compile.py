@@ -106,3 +106,16 @@ def cases():
     yield ("no_args", {}, [], {})
     yield ("bad_opt", {}, ["-q"], {})
     yield ("missing_file", {}, ["nonexistent.map"], {})
+
+    # Unicode character name table boundary & mixed-case lookups
+    uname_map = (
+        b"LHSName \"UName-Bounds\"\n"
+        b"RHSName \"UNICODE\"\n"
+        b"Pass(Unicode)\n"
+        b"abacus <> U+E000\n"
+        b"Account_Of <> U+E001\n"
+        b"Z_NOTATION_TYPE_COLON <> U+E002\n"
+        b"mathematical_bold_capital_a <> U+E003\n"
+        b"zero_width_joiner <> U+E004\n"
+    )
+    yield ("uname_bounds", {"uname.map": uname_map}, ["uname.map"], {})

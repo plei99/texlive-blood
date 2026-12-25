@@ -8,18 +8,28 @@ namespace canvas
 @derive(Copy) struct Runner { x: i64, rest: i64, size: i64, step: i64 = 0, step_rest: i64 = 0, full: i64 = 0, full_rest: i64 = 0, cell: i64, from: i64, left: i64, turn: i64 }
 
 /// What is known of a row of pixels: at each, how many rows begin to be covered there, and what part of them comes too early.
-struct Row { rise: Vec<i64>, early: Vec<i64>, low: u64, high: u64 = 0 }
+struct Row { rise: Vec<i32>, early: Vec<i32>, low: u64, high: u64 = 0, limit: u64 = 0 }
 
-fn Row.new(n: u64) -> Row { Row { rise: Vec.filled(n, 0i64), early: Vec.filled(n, 0i64), low: n } }
+fn Row.new(n: u64) -> Row { Row { rise: Vec.filled(n, 0i32), early: Vec.filled(n, 0i32), low: n, limit: n } }
+
+fn Row.prepare(mut r: Row, n: u64) {
+    if n > r.rise.len() {
+        r.rise = Vec.filled(n, 0i32)
+        r.early = Vec.filled(n, 0i32)
+    }
+    r.limit = n
+    r.low = n
+    r.high = 0
+}
 
 @inline(always)
 fn Row.add(mut r: Row, at: i64, rows: i64, early: i64) {
-    if at >= r.rise.len().to_i64() { return }
+    if at >= r.limit.to_i64() { return }
     let i = if at < 0 { 0u64 } else { at.to_u64() }
     if i < r.low { r.low = i }
     if i > r.high { r.high = i }
-    r.rise[i] += rows
-    if at >= 0 { r.early[i] += early }
+    r.rise[i] += rows.to_i32()
+    if at >= 0 { r.early[i] += early.to_i32() }
 }
 
 fn floored(a: i64, b: i64) -> (i64, i64) { let (q, r) = (a / b, a % b); if r < 0 { (q - 1, r + b) } else { (q, r) } }
@@ -71,13 +81,50 @@ fn Runner.new(e: Edge, quality: Quality, top: i64, bottom: i64) -> Option<Runner
     .Some(r)
 }
 
-@inline(always)
+/// An active edge in the current row, kept compact so sorting and span sweeps stay in L1 cache.
+@derive(Copy) struct Active { cell: i64, idx: u32, turn: i32 }
+
+@inline(always) @overflow(wrap)
 fn Runner.go(mut r: Runner, x: i64, rest: i64, near: bool) {
     if r.size == 0 { return }
     r.x += x
     r.rest += rest
     if r.rest < 0 { r.x -= 1; r.rest += r.size } else if r.rest >= r.size { r.x += 1; r.rest -= r.size }
-    r.cell = if near && r.rest >= r.size / 2 { r.x + 1 } else { r.x }
+    r.cell = if near && r.rest >= (r.size >> 1) { r.x + 1 } else { r.x }
+}
+
+@inline(always) @overflow(wrap)
+fn Runner.step_good(mut r: Runner) -> i64 {
+    let sz = r.size
+    if sz != 0 {
+        let x = r.x + r.step
+        let rest = r.rest + r.step_rest
+        let neg = rest < 0
+        let hi = rest >= sz
+        x = x - (if neg { 1i64 } else { 0i64 }) + (if hi { 1i64 } else { 0i64 })
+        rest = rest + (if neg { sz } else { 0i64 }) - (if hi { sz } else { 0i64 })
+        r.x = x
+        r.rest = rest
+        r.cell = x + (if rest >= (sz >> 1) { 1i64 } else { 0i64 })
+    }
+    r.cell
+}
+
+@inline(always) @overflow(wrap)
+fn Runner.step_plain(mut r: Runner) -> i64 {
+    let sz = r.size
+    if sz != 0 {
+        let x = r.x + r.step
+        let rest = r.rest + r.step_rest
+        let neg = rest < 0
+        let hi = rest >= sz
+        x = x - (if neg { 1i64 } else { 0i64 }) + (if hi { 1i64 } else { 0i64 })
+        rest = rest + (if neg { sz } else { 0i64 }) - (if hi { sz } else { 0i64 })
+        r.x = x
+        r.rest = rest
+        r.cell = x
+    }
+    r.cell
 }
 
 /// What the edge leaves free in a whole row of pixels that it crosses.
@@ -115,76 +162,164 @@ fn Runner.half_back(r: Runner) -> (i64, i64) {
 }
 
 /// Paints the pixels in `area` that the edges go around.
-fn scan(edges: Vec<Edge>, quality: Quality, area: Frame, mut pixels: Vec<u32>, width: u64, ink: u32) {
+@overflow(wrap)
+fn scan(edges: Vec<Edge>, quality: Quality, area: Frame, mut pixels: Vec<u32>, width: u64, ink: u32, mut w: Row) {
     let rows: i64 = match quality { .None => 1, .Fast => 4, .Good => 15 }
-    let grid: i64 = match quality { .None => 1, .Fast => 4, .Good => 256 }
+    let shift: i64 = match quality { .None => 0, .Fast => 2, .Good => 8 }
+    let grid: i64 = 1i64 << shift
+    let mask: i64 = grid - 1
     let gap: i64 = if quality == .None { 1 } else { 0 }
     let good = quality == .Good
     let waiting: Vec<Runner> = []
     for e in edges { if Runner.new(e, quality, area.top * rows, area.bottom * rows) is .Some(r) { waiting.push(r) } }
     if waiting.is_empty() { return }
     waiting.sort_by_key(|r: Runner| -> i64 { r.from })
-    let w = Row.new(area.right.to_u64())
-    let run: Vec<Runner> = []
+    let x_end = area.right.to_u64()
+    let x_min = if area.left > 0 { area.left.to_u64() } else { 0u64 }
+    w.prepare(x_end)
+    let run: Vec<Active> = []
     let next: u64 = 0
     let y = waiting[0].from / rows
     while y < area.bottom {
         if run.is_empty() { if next == waiting.len() { return }; y = std.num.max(y, waiting[next].from / rows) }
         let sub = y * rows
-        while next < waiting.len() && waiting[next].from == sub { enter(mut run, waiting[next]); next += 1 }
-        if good && whole_row(run) && (next == waiting.len() || waiting[next].from >= sub + 15) {
+        while next < waiting.len() && waiting[next].from == sub {
+            enter(mut run, Active { cell: waiting[next].cell, idx: next.to_u32(), turn: waiting[next].turn.to_i32() })
+            next += 1
+        }
+        if good && whole_row(run, waiting) && (next == waiting.len() || waiting[next].from >= sub + 15) {
             let first: Option<u64> = .None
             let end: Option<u64> = .None
             let about: i64 = 0
             for k in 0..run.len() {
                 let was = about != 0
-                about += run[k].turn
+                about += run[k].turn.to_i64()
                 let now = about != 0
                 if now && !was {
-                    if end is .Some(e) && first is .Some(f) { if run[k].cell == run[e].cell { end = .None; continue }; w.slant(run[f], 1); w.slant(run[e], -1) }
+                    if end is .Some(e) && first is .Some(f) {
+                        if run[k].cell == run[e].cell { end = .None; continue }
+                        w.slant(waiting[run[f].idx.to_u64()], 1)
+                        w.slant(waiting[run[e].idx.to_u64()], -1)
+                    }
                     first = .Some(k)
                     end = .None
                 } else if was && !now { end = .Some(k) }
             }
-            if end is .Some(e) && first is .Some(f) { w.slant(run[f], 1); w.slant(run[e], -1) }
-            for k in 0..run.len() { let (a, b) = (run[k].full, run[k].full_rest); run[k].go(a, b, true); run[k].left -= 15 }
-            run.retain(|r: Runner| -> bool { r.left > 0 })
+            if end is .Some(e) && first is .Some(f) {
+                w.slant(waiting[run[f].idx.to_u64()], 1)
+                w.slant(waiting[run[e].idx.to_u64()], -1)
+            }
+            let keep: u64 = 0
+            for k in 0..run.len() {
+                let idx = run[k].idx.to_u64()
+                waiting[idx].left -= 15
+                if waiting[idx].left > 0 {
+                    let (a, b) = (waiting[idx].full, waiting[idx].full_rest)
+                    waiting[idx].go(a, b, true)
+                    let act = Active { cell: waiting[idx].cell, idx: run[k].idx, turn: run[k].turn }
+                    run[keep] = act
+                    keep += 1
+                }
+            }
+            run.truncate(keep)
+        } else if good {
+            for s in 0..15i64 {
+                while next < waiting.len() && waiting[next].from == sub + s {
+                    enter(mut run, Active { cell: waiting[next].cell, idx: next.to_u32(), turn: waiting[next].turn.to_i32() })
+                    next += 1
+                }
+                w.points_fast(run, 8, 255)
+                let keep: u64 = 0
+                for k in 0..run.len() {
+                    let idx = run[k].idx.to_u64()
+                    waiting[idx].left -= 1
+                    if waiting[idx].left > 0 {
+                        let c = waiting[idx].step_good()
+                        run[keep] = Active { cell: c, idx: run[k].idx, turn: run[k].turn }
+                        keep += 1
+                    }
+                }
+                run.truncate(keep)
+                for k in 1..run.len() {
+                    if run[k - 1].cell > run[k].cell {
+                        let r = run[k]
+                        let i = k
+                        while i > 0 && run[i - 1].cell > r.cell { run[i] = run[i - 1]; i -= 1 }
+                        run[i] = r
+                    }
+                }
+            }
         } else {
             for s in 0..rows {
-                while next < waiting.len() && waiting[next].from == sub + s { enter(mut run, waiting[next]); next += 1 }
-                w.points(run, grid, gap)
-                let ended = false
-                for k in 0..run.len() { let (a, b) = (run[k].step, run[k].step_rest); run[k].left -= 1; if run[k].left == 0 { ended = true } else { run[k].go(a, b, good) } }
-                if ended { run.retain(|r: Runner| -> bool { r.left > 0 }) }
+                while next < waiting.len() && waiting[next].from == sub + s {
+                    enter(mut run, Active { cell: waiting[next].cell, idx: next.to_u32(), turn: waiting[next].turn.to_i32() })
+                    next += 1
+                }
+                if gap == 0 { w.points_fast(run, shift, mask) } else { w.points_none(run, waiting) }
+                let keep: u64 = 0
+                for k in 0..run.len() {
+                    let idx = run[k].idx.to_u64()
+                    waiting[idx].left -= 1
+                    if waiting[idx].left > 0 {
+                        let c = waiting[idx].step_plain()
+                        run[keep] = Active { cell: c, idx: run[k].idx, turn: run[k].turn }
+                        keep += 1
+                    }
+                }
+                run.truncate(keep)
                 for k in 1..run.len() {
-                    let r = run[k]
-                    let i = k
-                    while i > 0 && run[i - 1].cell > r.cell { run[i] = run[i - 1]; i -= 1 }
-                    run[i] = r
+                    if run[k - 1].cell > run[k].cell {
+                        let r = run[k]
+                        let i = k
+                        while i > 0 && run[i - 1].cell > r.cell { run[i] = run[i - 1]; i -= 1 }
+                        run[i] = r
+                    }
                 }
             }
         }
-        if w.low < w.rise.len() {
+        if w.low < x_end {
+            let row_off = y.to_u64() * width
             let cover: i64 = 0
             let x = w.low
-            while x < w.rise.len() {
-                if x > w.high && cover == 0 { break }
-                cover += w.rise[x]
-                let c = cover * grid * 2 - w.early[x]
-                w.rise[x] = 0
-                w.early[x] = 0
+            let hi = w.high
+            while x < x_end {
+                let dr = w.rise[x]
+                let de = w.early[x]
+                if dr == 0 && de == 0 {
+                    if cover == 0 {
+                        if x > hi { break }
+                        x += 1
+                        while x <= hi && w.rise[x] == 0 && w.early[x] == 0 { x += 1 }
+                        continue
+                    }
+                    if cover == rows && x >= x_min {
+                        pixels[row_off + x] = ink
+                        x += 1
+                        while x < x_end && w.rise[x] == 0 && w.early[x] == 0 {
+                            pixels[row_off + x] = ink
+                            x += 1
+                        }
+                        continue
+                    }
+                } else {
+                    w.rise[x] = 0
+                    w.early[x] = 0
+                    cover += dr.to_i64()
+                }
+                let c = (cover << (shift + 1)) - de.to_i64()
                 let alpha = match quality { .None => if c > 0 { 255 } else { 0 }, .Fast => (c << 3 | -((c & 0x20) >> 5)) & 255, .Good => (c + (c << 4) + 256) >> 9 }
-                if alpha > 0 && x.to_i64() >= area.left { blend(mut pixels[y.to_u64() * width + x], ink, alpha.to_u32()) }
+                if alpha > 0 && x >= x_min { blend(mut pixels[row_off + x], ink, alpha.to_u32()) }
                 x += 1
             }
-            w.low = w.rise.len()
+            w.low = x_end
             w.high = 0
         }
         y += 1
     }
 }
 
-fn enter(mut run: Vec<Runner>, r: Runner) {
+@inline(always)
+fn enter(mut run: Vec<Active>, r: Active) {
     run.push(r)
     let i = run.len() - 1
     while i > 0 && run[i - 1].cell > r.cell { run[i] = run[i - 1]; i -= 1 }
@@ -192,9 +327,10 @@ fn enter(mut run: Vec<Runner>, r: Runner) {
 }
 
 /// Whether all edges go on for a row of pixels, and none crosses another.
-fn whole_row(run: Vec<Runner>) -> bool {
+fn whole_row(run: Vec<Active>, waiting: Vec<Runner>) -> bool {
     let last = std.i64.MIN
-    for r in run {
+    for a in run {
+        let r = waiting[a.idx.to_u64()]
         if r.left < 15 { return false }
         let e = r
         e.go(r.full, r.full_rest, true)
@@ -204,36 +340,54 @@ fn whole_row(run: Vec<Runner>) -> bool {
     true
 }
 
-fn Row.points(mut w: Row, run: Vec<Runner>, grid: i64, gap: i64) {
+@inline(always) @overflow(wrap)
+fn Row.points_fast(mut w: Row, run: Vec<Active>, shift: i64, mask: i64) {
     let (first, end) = (0i64, 0i64)
     let (open, ended) = (false, false)
     let about: i64 = 0
     for r in run {
         let was = about != 0
-        about += r.turn
+        about += r.turn.to_i64()
         let now = about != 0
-        let x = if gap == 1 { (r.x + 127) >> 8 } else { r.cell }
+        let x = r.cell
         if now && !was {
-            if open && ended { if x <= end + gap { ended = false; continue }; w.span(first, end, grid) }
+            if open && ended { if x <= end { ended = false; continue }; w.span(first, end, shift, mask) }
             open = true
             ended = false
             first = x
         } else if was && !now { end = x; ended = true }
     }
-    if open && ended { w.span(first, end, grid) }
+    if open && ended { w.span(first, end, shift, mask) }
+}
+
+fn Row.points_none(mut w: Row, run: Vec<Active>, waiting: Vec<Runner>) {
+    let (first, end) = (0i64, 0i64)
+    let (open, ended) = (false, false)
+    let about: i64 = 0
+    for r in run {
+        let was = about != 0
+        about += r.turn.to_i64()
+        let now = about != 0
+        let x = (waiting[r.idx.to_u64()].x + 127) >> 8
+        if now && !was {
+            if open && ended { if x <= end + 1 { ended = false; continue }; w.span(first, end, 0, 0) }
+            open = true
+            ended = false
+            first = x
+        } else if was && !now { end = x; ended = true }
+    }
+    if open && ended { w.span(first, end, 0, 0) }
 }
 
 @inline(always)
-fn Row.span(mut w: Row, a: i64, b: i64, grid: i64) {
+fn Row.span(mut w: Row, a: i64, b: i64, shift: i64, mask: i64) {
     if a == b { return }
-    let (i, f) = floored(a, grid)
-    w.add(i, 1, 2 * f)
-    let (j, g) = floored(b, grid)
-    w.add(j, -1, -2 * g)
+    w.add(a >> shift, 1, 2 * (a & mask))
+    w.add(b >> shift, -1, -2 * (b & mask))
 }
 
 /// The same for edges that go straight down, with the exact part of each pixel.
-fn areas(edges: Vec<Edge>, area: Frame, mut pixels: Vec<u32>, width: u64, ink: u32) {
+fn areas(edges: Vec<Edge>, area: Frame, mut pixels: Vec<u32>, width: u64, ink: u32, mut w: Row) {
     let heights: Vec<i64> = []
     let list: Vec<Edge> = []
     for e in edges { if e.bottom > area.top * PIXEL && e.top < area.bottom * PIXEL { list.push(e) } }
@@ -241,7 +395,9 @@ fn areas(edges: Vec<Edge>, area: Frame, mut pixels: Vec<u32>, width: u64, ink: u
     for e in list { heights.push(std.num.max(e.top, area.top * PIXEL)); heights.push(std.num.min(e.bottom, area.bottom * PIXEL)) }
     list.sort_by_key(|e: Edge| -> i64 { e.a.x })
     heights.sort_by_key(|y: i64| -> i64 { y })
-    let w = Row.new(area.right.to_u64())
+    let x_end = area.right.to_u64()
+    let x_min = if area.left > 0 { area.left.to_u64() } else { 0u64 }
+    w.prepare(x_end)
     let k: u64 = 0
     let y = heights[0]
     while true {
@@ -260,19 +416,40 @@ fn areas(edges: Vec<Edge>, area: Frame, mut pixels: Vec<u32>, width: u64, ink: u
         }
         y = to
         if y % PIXEL == 0 || y == heights[heights.len() - 1] {
+            let row_off = row.to_u64() * width
             let cover: i64 = 0
             let x = w.low
-            while x < w.rise.len() {
-                if x > w.high && cover == 0 { break }
-                cover += w.rise[x] * PIXEL
-                let c = (cover - w.early[x]) >> 8
+            let hi = w.high
+            while x < x_end {
+                let dr = w.rise[x]
+                let de = w.early[x]
+                if dr == 0 && de == 0 {
+                    if cover == 0 {
+                        if x > hi { break }
+                        x += 1
+                        while x <= hi && w.rise[x] == 0 && w.early[x] == 0 { x += 1 }
+                        continue
+                    }
+                    if cover == PIXEL * PIXEL && x >= x_min {
+                        pixels[row_off + x] = ink
+                        x += 1
+                        while x < x_end && w.rise[x] == 0 && w.early[x] == 0 {
+                            pixels[row_off + x] = ink
+                            x += 1
+                        }
+                        continue
+                    }
+                } else {
+                    w.rise[x] = 0
+                    w.early[x] = 0
+                    cover += dr.to_i64() * PIXEL
+                }
+                let c = (cover - de.to_i64()) >> 8
                 c -= c >> 8
-                w.rise[x] = 0
-                w.early[x] = 0
-                if c > 0 && x.to_i64() >= area.left { blend(mut pixels[row.to_u64() * width + x], ink, c.to_u32()) }
+                if c > 0 && x >= x_min { blend(mut pixels[row_off + x], ink, c.to_u32()) }
                 x += 1
             }
-            w.low = w.rise.len()
+            w.low = x_end
             w.high = 0
         }
     }

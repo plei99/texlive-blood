@@ -3,16 +3,26 @@ namespace kpath
 @derive(Copy)
 struct Entry { name: u32, len: u32, dir: u32, next: u32 }
 
-/// One `ls-R` file: its text, the directories it lists, and a hash index of the file names, which
-/// stay in the text.
+/// One `ls-R` file: its text, and a lazily built hash index of the file names, which stay in the text.
 struct Index {
     root: str
     text: Vec<u8>
-    dirs: Vec<str>
+    /// Packed `(start << 32) | len` byte spans of listed directory lines in `text`.
+    dirs: Vec<u64>
     entries: Vec<Entry>
     heads: Vec<u32>
     /// Listed directories that are skipped as their names start with a dot.
     hidden: u64 = 0
+    /// Whether `dirs`/`entries`/`heads` have been built from `text`.
+    indexed: bool = false
+    /// Whether `text` contains at least one usable entry.
+    usable: bool = false
+    /// Direct-scan queries answered before materializing the hash table.
+    scans: u32 = 0
+    /// Cached filenames and flat path spans from up to 6 prior direct scans (reusing Vec<str>/Vec<u32>).
+    scan_names: Vec<str>
+    scan_paths: Vec<str>
+    scan_ends: Vec<u32>
 }
 
 const NONE: u32 = 0xFFFF_FFFF
@@ -24,6 +34,7 @@ fn hash(name: [u8]) -> u64 {
 }
 
 /// A directory line with a component that starts with a dot, other than `.` itself.
+@inline(never)
 fn hidden(line: [u8]) -> bool {
     for i in 1..line.len() {
         if line[i] == '.' && line[i - 1] == '/' && i + 1 < line.len() && line[i + 1] != '/' { return true }
@@ -31,10 +42,48 @@ fn hidden(line: [u8]) -> bool {
     false
 }
 
-fn Index.build(root: str, move text: Vec<u8>) -> Index {
-    let dirs: Vec<str> = []
-    let entries: Vec<Entry> = Vec.with_capacity(text.len() / 14)
-    let d: [u8] = text
+@inline(never)
+fn dir_prefix(line: [u8], root: str) -> str {
+    let body = line[..line.len() - 1]
+    let name = std.text.from_utf8_lossy(if body[0] == '.' && body.len() >= 2 { body[2..] } else { body })
+    if body[0] == '.' { "$root$name/" } else { "$name/" }
+}
+
+@inline(never)
+fn is_dir_line(line: [u8]) -> bool {
+    line.len() > 0 && line[line.len() - 1] == ':' && (line[0] == '/' || (line[0] == '.' && line.len() > 1 && (line[1] == '/' || line[1] == '.')))
+}
+
+fn has_usable_entry(d: [u8]) -> bool {
+    let at: u64 = 0
+    let listed = false
+    while at < d.len() {
+        let start = at
+        let end = std.bytes.next_line(d, mut at)
+        if start == end { continue }
+        let line = d[start..end]
+        if is_dir_line(line) {
+            listed = !hidden(line)
+        } else if listed && !(line[0] == '.' && (line.len() == 1 || (line.len() == 2 && line[1] == '.'))) {
+            return true
+        }
+    }
+    false
+}
+
+fn Index.build(root: str, move text: Vec<u8>, eager: bool) -> Index {
+    let usable = if eager { false } else { has_usable_entry(text) }
+    let x = Index { root: root.clone(), text: move text, dirs: [], entries: [], heads: [], hidden: 0, indexed: false, usable, scans: 0, scan_names: [], scan_paths: [], scan_ends: [] }
+    if eager { x.ensure_indexed() }
+    x
+}
+
+@inline(never)
+fn Index.ensure_indexed(mut x: Index) {
+    if x.indexed { return }
+    let dirs: Vec<u64> = []
+    let entries: Vec<Entry> = Vec.with_capacity(x.text.len() / 14)
+    let d: [u8] = x.text
     let at: u64 = 0
     let listed = false
     let skipped: u64 = 0
@@ -43,12 +92,10 @@ fn Index.build(root: str, move text: Vec<u8>) -> Index {
         let end = std.bytes.next_line(d, mut at)
         if start == end { continue }
         let line = d[start..end]
-        if line[line.len() - 1] == ':' && (line[0] == '/' || (line[0] == '.' && line.len() > 1 && (line[1] == '/' || line[1] == '.'))) {
+        if is_dir_line(line) {
             listed = !hidden(line)
             if listed {
-                let body = line[..line.len() - 1]
-                let name = std.text.from_utf8_lossy(if body[0] == '.' && body.len() >= 2 { body[2..] } else { body })
-                dirs.push(if body[0] == '.' { "$root$name/" } else { "$name/" })
+                dirs.push((start << 32) | line.len())
             } else {
                 skipped += 1
             }
@@ -68,7 +115,65 @@ fn Index.build(root: str, move text: Vec<u8>) -> Index {
         entries[i].next = heads[slot]
         heads[slot] = i.to_u32()
     }
-    Index { root: root.clone(), text: move text, dirs, entries, heads, hidden: skipped }
+    x.usable = !entries.is_empty()
+    x.dirs = move dirs
+    x.entries = move entries
+    x.heads = move heads
+    x.hidden = skipped
+    x.indexed = true
+}
+
+@inline(never)
+fn find_enclosing_dir(d: [u8], pos: u64, root: str) -> Option<str> {
+    let cur = pos
+    while cur > 0 {
+        let line_end = cur - 1
+        let ls = line_end
+        while ls > 0 && d[ls - 1] != '\n' { ls -= 1 }
+        let body_end = if line_end > ls && d[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        let line = d[ls..body_end]
+        if is_dir_line(line) {
+            if hidden(line) { return .None }
+            return .Some(dir_prefix(line, root))
+        }
+        cur = ls
+    }
+    .None
+}
+
+@inline(never) @overflow(wrap)
+fn Index.scan_all(x: Index, name: str, mut out: Vec<str>) {
+    let want: [u8] = name
+    let wlen = want.len()
+    if wlen == 0 || (want[0] == '.' && (wlen == 1 || (wlen == 2 && want[1] == '.'))) || is_dir_line(want) { return }
+    let d: [u8] = x.text
+    let dlen = d.len()
+    if wlen > dlen { return }
+    let b0 = want[0].to_u64() * 0x0101_0101_0101_0101u64
+    let b1 = want[wlen - 1].to_u64() * 0x0101_0101_0101_0101u64
+    let p: u64 = 0
+    while p + wlen <= dlen {
+        if p + wlen + 7 <= dlen {
+            let x1 = std.bytes.load_u64_le(d, p + wlen - 1) ^ b1
+            let m1 = (x1 - 0x0101_0101_0101_0101u64) & ~x1 & 0x8080_8080_8080_8080u64
+            if m1 == 0 { p += 8; continue }
+            let x0 = std.bytes.load_u64_le(d, p) ^ b0
+            let m = m1 & (x0 - 0x0101_0101_0101_0101u64) & ~x0
+            if m == 0 { p += 8; continue }
+            p += m.trailing_zeros() >> 3
+        }
+        let end = p + wlen
+        if d[p] == want[0]
+            && (p == 0 || d[p - 1] == '\n')
+            && (end == dlen || d[end] == '\n' || (d[end] == '\r' && (end + 1 == dlen || d[end + 1] == '\n')))
+            && d[p..end] == want
+        {
+            if find_enclosing_dir(d, p, x.root) is .Some(dir_prefix) {
+                out.push("$dir_prefix$name")
+            }
+        }
+        p += 1
+    }
 }
 
 /// Whether `file` lies in a directory that the path element `elt` names. `//` in `elt` stands for
@@ -95,14 +200,52 @@ fn under(file: [u8], elt: [u8]) -> bool {
 }
 
 /// Adds every listed path of `name` that lies under `elt`, in file order.
-fn Index.find(x: Index, name: str, elt: str, mut out: Vec<str>) {
+@inline(never)
+fn Index.find(mut x: Index, name: str, elt: str, mut out: Vec<str>) {
+    if !x.usable { return }
+    if !x.indexed {
+        let hit = false
+        let lo: u64 = 0
+        let hi: u64 = 0
+        for ci in 0..x.scan_names.len() {
+            if x.scan_names[ci] == name {
+                lo = if ci == 0 { 0 } else { x.scan_ends[ci - 1].to_u64() }
+                hi = x.scan_ends[ci].to_u64()
+                hit = true
+                break
+            }
+        }
+        if !hit && x.scans < 16 {
+            x.scans += 1
+            lo = x.scan_paths.len()
+            x.scan_all(name, mut x.scan_paths)
+            hi = x.scan_paths.len()
+            x.scan_names.push(name.clone())
+            x.scan_ends.push(hi.to_u32())
+            hit = true
+        }
+        if hit {
+            for pi in lo..hi {
+                let p = x.scan_paths[pi]
+                if under(p, elt) { out.push(p.clone()) }
+            }
+            return
+        }
+        x.scan_names.clear()
+        x.scan_paths.clear()
+        x.scan_ends.clear()
+        x.ensure_indexed()
+    }
     let want: [u8] = name
     let i = x.heads[hash(want) & (x.heads.len() - 1)]
     while i != NONE {
         let e = x.entries[i.to_u64()]
         i = e.next
         if e.len.to_u64() == want.len() && x.text[e.name.to_u64()..(e.name + e.len).to_u64()] == want {
-            let path = "${x.dirs[e.dir.to_u64()]}$name"
+            let span = x.dirs[e.dir.to_u64()]
+            let ds = span >> 32
+            let dl = span & 0xFFFF_FFFF
+            let path = "${dir_prefix(x.text[ds..ds + dl], x.root)}$name"
             if under(path, elt) { out.push(path) }
         }
     }
