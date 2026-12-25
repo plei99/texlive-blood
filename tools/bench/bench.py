@@ -112,6 +112,7 @@ A = 'arxiv'          # optional: the source of arXiv 1706.03762 unpacked in buil
 # name: (program, input files, commands before timing (run by the release tools), arguments)
 CASES = {
     'tex': ('tex', ['plain.tex'], [], ['-fmt=tex', '-interaction=batchmode', 'plain']),
+    'tex-listing': ('tex', ['listing.tex'], [], ['-fmt=tex', '-interaction=batchmode', 'listing']),
     'pdftex-latex': ('pdftex', ['article.tex'], [], ['-fmt=pdflatex', '-interaction=batchmode', 'article']),
     'pdftex-paper': ('pdftex', [A], [], ['-fmt=pdflatex', '-interaction=batchmode', 'ms']),
     'pdftex-dvi': ('pdftex', ['ltx.tex'], [], ['-fmt=latex', '-interaction=batchmode', 'ltx']),
@@ -182,9 +183,10 @@ def formats(side, need):
 
 
 def intermediate(src):
-    """DVI, XDV and GF inputs, made once by the release programs."""
+    """DVI, XDV, GF and WEAVE outputs that others read, made once by the release programs."""
     made = {'plain.dvi': ('tex', ['-fmt=tex', '-interaction=batchmode', 'plain']),
             'uni.xdv': ('xetex', ['-fmt=xelatex', '-no-pdf', '-interaction=batchmode', 'uni']),
+            'listing.tex': ('weave', [WEB + '/tex.web', '-', 'listing.tex']),
             'cmr10.gf': ('mf-nowin', ['-progname=mf', r'\mode=supre; mag=4; batchmode; input cmr10'])}
     for f, (prog, args) in made.items():
         if not os.path.exists(os.path.join(src, f)):

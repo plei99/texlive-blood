@@ -5,7 +5,7 @@ usage: make.py [--quick] [--source DIR] [BINARY...]     all of NAMES when none i
   --quick       no profile-guided step
   --source DIR  take lib/ and cmd/ from another checkout
 Each program is a link to one of the binaries. They go to texlive-release/bin/new, next to the official ones,
-so that they find the same fonts and macros. The engine, METAFONT, both Luas and dvipic are built twice: the first build counts what the
+so that they find the same fonts and macros. The engines, METAFONT, both Luas and dvipic are built twice: the first build counts what the
 files in tools/pgo do, the second is optimised for that.
 """
 import os, re, shutil, subprocess, sys, tempfile
@@ -37,12 +37,13 @@ NAMES = {
     'luajit': '''texluajit texluajitc mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit'''.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
+    'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev'.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # binaries whose Lua machine also speaks LuaJIT's dialect
 JIT = {'luajit'}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'engine': '2', 'metafont': '2', 'dvipic': '2'}
+LEVEL = {'engine': '2', 'luatex': '2', 'metafont': '2', 'dvipic': '2'}
 # program, arguments, whether the run makes a format
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
@@ -71,6 +72,15 @@ RUNS = {'engine': [
     ('aleph', ['-ini', '-etex', '-jobname=alplain', 'plain.tex', '\\dump']),
     ('aleph', ['-fmt=alplain', 'prose']),
     ('aleph', ['-fmt=alplain', 'omega']),
+], 'luatex': [
+    ('luahbtex', ['-ini', '-jobname=lualatex', '-progname=lualatex', 'lualatex.ini']),
+    ('luahbtex', ['-fmt=lualatex', 'report']),
+    ('luahbtex', ['-fmt=lualatex', 'unicode']),
+    ('luahbtex', ['-fmt=lualatex', 'unicode']),
+    ('luatex', ['-ini', '-jobname=luaplain', r'\input plain \dump']),
+    ('luatex', ['-fmt=luaplain', 'prose']),
+    ('luatex', ['-fmt=luaplain', 'program']),
+    *[('luatex', ['--luaonly', 'lua_%s.lua' % x]) for x in ('code', 'data', 'libs')],
 ], 'metafont': [
     ('mf-nowin', ['-ini', r'\input mf; dump']),
     *[('mf-nowin', ['-base=mf', '-progname=mf', r'\mode=%s; mag=%s; batchmode; input %s' % x]) for x in
@@ -174,7 +184,7 @@ def train(name, ws, tmp):
         with open(os.path.join(work, 'jit_%s.lua' % part), 'w') as f:
             f.write(script)
     for i, (prog, args) in enumerate(RUNS[name]):
-        env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work,
+        env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work, TEXMFVAR=os.path.join(work, 'var'),
                    TEX=os.path.join(RELEASE, 'bin/universal-darwin/tex'))       # for the labels of MetaPost
         p = subprocess.run([os.path.join(bins, prog)] + args, cwd=work, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
