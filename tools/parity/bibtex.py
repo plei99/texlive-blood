@@ -75,6 +75,7 @@ def cases():
         'stuff': '\\citation{a}x\n\\bibdata{d}\n', 'unclosed': '\\citation{a\n\\bibstyle{t\n\\bibdata{d', 'allall': aux('t', 'd', '*', '*'),
         'input': '\\@input{sub.aux}\n\\@input{sub.aux}\n\\@input{gone.aux}\n\\@input{sub}\n' + aux('t', 'd'), 'empty': '', 'loop': '\\@input{t.aux}\n',
         'emptycite': '\\citation{}\n\\bibstyle{t}\n\\bibdata{d}\n',
+        'raw-nonutf8': b'\\bibstyle{alph\xffa}\n\\@input{sub\xff.aux}\n\\citation{one}\n',
     }.items():
         yield 'aux-' + n, dict(tiny(), **{'t.aux': a, 'sub.aux': '\\citation{two}\n\\citation{two\n'}), ['t'], {}
     deep = {'a%d.aux' % i: '\\@input{a%d.aux}\n' % (i + 1) for i in range(30)}

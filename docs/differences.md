@@ -20,6 +20,8 @@ these groups.
 |---|---|
 | `bibtex` | An error in the line of a style that holds `read` shows a piece of the database in place of the line; `int.to.str$` garbles -2147483648. |
 | `bibtexu` | `change.case$` loses or repeats the end of a string when a letter's other case has another number of bytes, and prints `Error in icu_toUChars` for an accented letter after a colon. Bytes that are not UTF-8 make it print debugging lines. |
+| `upbibtex` | `is.kanji.str$` steps backwards through `str_pool` on an invalid UTF-8 lead byte (`multibytelen < 0`). |
+| `tangle` | Bytes above 127 inside strings or verbatim text are misinterpreted as two-byte tokens in `tok_mem`, reading arbitrary entries of `ilk`/`equiv` or corrupting module numbers. |
 | `makeindex` | An unclosed string in a style file prints uninitialised stack bytes in `No closing delimiter`; a page number with more than 10 fields writes past `type_guess[10]`. |
 | `mendex` | A truncated multibyte UTF-8 sequence at the end of a line or before NUL reads past the line's NUL terminator in `copy_multibyte_char` and `convline`. |
 | `kpsewhich -path=a:b` | Loses its place in the path when it reads `texmf.cnf`, which is during the first search: the first file is only looked for in `a`. |

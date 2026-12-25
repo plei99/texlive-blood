@@ -179,3 +179,11 @@ def cases():
     # Large database for stress testing
     many = '\n'.join('@article{k%d, author = {山田 %d and 佐藤 %d}, title = {日本語論文タイトル第%d報}, journal = {学会誌}, year = %d}' % (i, i, i, i, 2000 + i % 25) for i in range(1000))
     yield 'big-1000', {'x.aux': aux('jplain', 'big'), 'big.bib': many}, ['x'], {}
+
+    # Damaged-input parity cases: DEL/NUL/control xchr, empty aux guess, non-UTF-8 style, EUC non-lead byte
+    yield 'ctrl-xchr-and-raw-style', {
+        't.aux': b'\\bibstyle{t\x7f\xff}\n\\citation{one}\n',
+    }, ['-kanji=euc', '-kanji-internal=euc', 't'], {}
+    yield 'empty-aux-noguess', {'t.aux': b''}, ['-guess-input-enc', 't'], {}
+    yield 'euc-non-lead-names', tiny('FUNCTION{go}{%s}' % nm_code, 'ITERATE{go}', db=b'@article{one, author = {\xe5\xb1\xb1\xe7\x94\xb0\xe3\x80\x80\xe5\xa4\xaa\xe9\x83\x8e\xe3\x80\x81\xe4\xbd\x90\xe8\x97\xa4\xe3\x80"\x80\xe8\x8a\xb1\xe5\xad\x90\xef\xbc\x8cJohn Smith and \xe9\x88\xb4\xe6\x9c\xa8\xe3\x80\x80\xe4\xb8\x80\xe9\x83\x8e}}'), ['-kanji-internal=euc', 't'], {}
+    yield 'ctrl-in-bbl-and-bst', tiny('FUNCTION{go}{title write$ newline$}\nFUNCTION{x}{a\x07b}', 'ITERATE{go}', db=b'@article{one, title = {ab\x00cd}}'), ['t'], {}

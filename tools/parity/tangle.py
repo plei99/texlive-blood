@@ -112,6 +112,8 @@ x_a := x_a + 1
         'crlf': b'@* Hi.\r\n@p begin\r\n x := 1;\r\nend.\r\n',
         'nul-del': b'@* Hi\x00\x7f.\n@p begin x := 1 end.\n',
         'no-trailing-nl': b'@p begin x := 1 end.',
+        'unclosed-param-macro': b'@d bar(#) == (# + 1)\n@p begin x := bar(1; end.\n',
+        'ctrl-text-eof': b'@p begin @t foo',
     }
     for name, data in bads.items():
         yield 'bad-' + name, {'b.web': data}, ['b'], {}
