@@ -1,5 +1,5 @@
 """MFLua parity suite: CLI, hooks, MFbuiltin, runscript, kpse, lpeg, potrace, otfcc, trap, and real fonts."""
-import glob, os
+import glob, json, os
 from run import ROOT
 
 DIST = os.path.join(ROOT, 'texlive-release/texmf-dist')
@@ -214,6 +214,48 @@ MIN_CFF_JSON = '''{
 }'''
 
 
+def _make_subr_cff_json():
+    """Multi-glyph CFF JSON with shared curves, stems, and long rolled ops for -O2/-O3 subroutinizer parity."""
+    font = json.loads(MIN_CFF_JSON)
+    # Shared contours exercising doublets, nested rules, singlet >15B rolled ops, and endchar rules
+    arch = [
+        {"x": 50, "y": 0, "on": True}, {"x": 50, "y": 500, "on": True},
+        {"x": 50, "y": 640, "on": False}, {"x": 160, "y": 720, "on": False}, {"x": 300, "y": 720, "on": True},
+        {"x": 440, "y": 720, "on": False}, {"x": 550, "y": 640, "on": False}, {"x": 550, "y": 500, "on": True},
+        {"x": 550, "y": 0, "on": True}, {"x": 460, "y": 0, "on": True}, {"x": 460, "y": 480, "on": True},
+        {"x": 460, "y": 580, "on": False}, {"x": 390, "y": 630, "on": False}, {"x": 300, "y": 630, "on": True},
+        {"x": 210, "y": 630, "on": False}, {"x": 140, "y": 580, "on": False}, {"x": 140, "y": 480, "on": True},
+        {"x": 140, "y": 0, "on": True},
+    ]
+    serif = [
+        {"x": 20, "y": 0, "on": True}, {"x": 20, "y": 40, "on": True},
+        {"x": 200, "y": 40, "on": True}, {"x": 200, "y": 0, "on": True},
+    ]
+    stems_h = [{"position": 0, "width": 40}, {"position": 630, "width": 90}]
+    stems_v = [{"position": 50, "width": 90}, {"position": 460, "width": 90}]
+    order = [".notdef", "A", "B"]
+    cmap = {"65": "A", "66": "B"}
+    for i in range(16):
+        name = "G%02d" % i
+        order.append(name)
+        cmap[str(67 + i)] = name
+        dx = (i % 4) * 30
+        dy = (i // 4) * 20
+        c1 = [{"x": p["x"] + dx, "y": p["y"] + dy, "on": p["on"]} for p in arch]
+        c2 = [{"x": p["x"] + dx, "y": p["y"] + dy, "on": p["on"]} for p in serif]
+        c3 = [{"x": p["x"] + dx + 380, "y": p["y"] + dy, "on": p["on"]} for p in serif]
+        font["glyf"][name] = {
+            "advanceWidth": 600 + (i % 3) * 20,
+            "contours": [c1, c2, c3] if i % 2 == 0 else [c1, c2],
+            "stemH": stems_h,
+            "stemV": stems_v,
+        }
+    font["glyph_order"] = order
+    font["cmap"] = cmap
+    font["maxp"]["numGlyphs"] = len(order)
+    return json.dumps(font)
+
+
 def cases():
     # 1. CLI flags and error handling
     for n, args in (
@@ -291,7 +333,7 @@ def cases():
         ) % p
         yield 'otf-ttf-' + base, {'mflua.lua': end_script(body)}, ['-ini', '-interaction=nonstopmode', '\\end.'], CLOCK
 
-    # 8. otfcc: CFF OTF build + round-trip dump + options (-O0, -O1, --short-post, --dummy-dsig, --force-cid, --merge-features, --stub-cmap4)
+    # 8. otfcc: CFF OTF build + round-trip dump + options (-O0, -O1, -O2, -O3, --subroutinize, --short-post, --dummy-dsig, --force-cid, --merge-features, --stub-cmap4)
     cff_body = (
         'mflua.otf.build({"--keep-modified-time", "-O1", "-o", "out1.otf", "in.json"})\n'
         'mflua.otf.dump({"--pretty", "-o", "rt1.json", "out1.otf"})\n'
@@ -300,6 +342,20 @@ def cases():
         'mflua.otf.dump({"-o", "rt_cid.json", "out_cid.otf"})\n'
     )
     yield 'otf-cff-roundtrip', {'mflua.lua': end_script(cff_body), 'in.json': MIN_CFF_JSON}, ['-ini', '-interaction=nonstopmode', '\\end.'], CLOCK
+
+    # 8b. otfcc: CFF subroutinization (-O2, -O3, --subroutinize, --verbose) with repeated contours, curves, and stems
+    # (Skip dumping the subroutinized OTFs here because upstream's arm64 CFF reader hits UB/SIGBUS on subrs.)
+    subr_json = _make_subr_cff_json()
+    subr_no_otl = json.loads(subr_json)
+    for k in ('GSUB', 'GPOS', 'GDEF'):
+        subr_no_otl.pop(k, None)
+    subr_body = (
+        'mflua.otf.build({"--keep-modified-time", "-O1", "--subroutinize", "-o", "subr1.otf", "subr.json"})\n'
+        'mflua.otf.build({"--keep-modified-time", "-O2", "-o", "subr2.otf", "subr.json"})\n'
+        'mflua.otf.build({"--keep-modified-time", "-O3", "-o", "subr3.otf", "subr.json"})\n'
+        'mflua.otf.build({"--keep-modified-time", "-O2", "--verbose", "-o", "subr_v.otf", "subr_plain.json"})\n'
+    )
+    yield 'otf-cff-subroutinize', {'mflua.lua': end_script(subr_body), 'subr.json': subr_json, 'subr_plain.json': json.dumps(subr_no_otl)}, ['-ini', '-interaction=nonstopmode', '\\end.'], CLOCK
 
     # 9. otfcc: dump options & CLI flags & error cases
     marvo = os.path.join(DIST, 'fonts/truetype/public/marvosym/marvosym.ttf')
