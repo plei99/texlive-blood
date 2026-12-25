@@ -34,3 +34,6 @@ def cases():
     yield ('not_pfb', {'bad.pfb': b'hello world'}, ['bad.pfb', 'out.pfa'], {})
     yield ('unknown_type', {'bad.pfb': b'\x80\x09\x00\x00\x00\x00'}, ['bad.pfb', 'out.pfa'], {})
     yield ('cr_conversion', {'cr.pfb': b'\x80\x01\x06\x00\x00\x00a\rb\nc\r\x80\x03'}, ['cr.pfb', 'out.pfa'], {})
+    yield ('cut_text', {'cut.pfb': b'\x80\x01\x20\x00\x00\x00abc'}, ['cut.pfb', 'out.pfa'], {})
+    yield ('cut_binary', {'cut.pfb': b'\x80\x02\x20\x00\x00\x00abc'}, ['-v', 'cut.pfb', 'out.pfa'], {})
+    yield ('no_end', {'cut.pfb': b'\x80\x02\x03\x00\x00\x00abc'}, ['cut.pfb', 'out.pfa'], {})

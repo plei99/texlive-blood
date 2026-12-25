@@ -38,6 +38,17 @@ def damaged(r, data, others):
     return bytes(data)
 
 
+def local(name, files, args, env, *_):
+    """The case with copies of the files that its arguments name by their full paths, so that these can be damaged too."""
+    files, args = dict(files), list(args)
+    for i, a in enumerate(args):
+        base = os.path.basename(a)
+        if a.startswith('/') and base not in files and os.path.isfile(a) and os.path.getsize(a) < 300000:
+            with open(a, 'rb') as f: files[base] = f.read()
+            args[i] = base
+    return name, files, args, env
+
+
 def main():
     ap = argparse.ArgumentParser(usage=__doc__)
     ap.add_argument('programs', nargs='+')
@@ -53,7 +64,7 @@ def main():
         m = importlib.import_module(p)
         old = os.path.join(d, 'universal-darwin')
         bins = [old if os.path.exists(os.path.join(old, p)) and p != 'ttf2pk' else os.path.join(d, 'ref'), os.path.join(d, o.bin)]
-        cases = [c for c in m.cases() if any(v and len(v) < 300000 for v in c[1].values())]
+        cases = [c for c in (local(*c) for c in m.cases()) if any(v and len(v) < 300000 for v in c[1].values())]
         if not cases: print(p, 'no cases with files'); continue
         lines = [l for c in cases[:60] for v in c[1].values() if v and len(v) < 50000 for l in (v.encode() if isinstance(v, str) else v).split(b'\n')[:200]]
         setup = getattr(m, 'setup', None)

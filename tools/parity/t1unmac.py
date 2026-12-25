@@ -40,3 +40,4 @@ def cases():
     yield ('bad_macbin', {'bad.bin': b'\x01' + b'\x00' * 127}, ['--macbinary', 'bad.bin'], {})
     yield ('bad_binhex', {'bad.hqx': b'hello world\n'}, ['--binhex', 'bad.hqx'], {})
     yield ('bad_appledouble', {'bad.ad': b'12345678'}, ['--appledouble', 'bad.ad'], {})
+    yield ('three_bytes', {'bad.bin': b'abc'}, ['bad.bin'], {})

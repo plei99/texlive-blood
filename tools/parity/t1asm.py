@@ -28,3 +28,7 @@ def cases():
     # Edge cases: no charstrings warning, crlf line endings
     yield ('no_cs', {'plain.raw': b'%!PS\ncurrentfile eexec\nfoo\ncurrentfile closefile\n'}, ['-a', 'plain.raw'], {})
     yield ('crlf_raw', {'crlf.raw': sym_raw.replace(b'\n', b'\r\n')}, ['-a', 'crlf.raw', 'out.pfa'], {})
+    odd = b'%!PS\n/RD {string currentfile exch readstring pop} def\ncurrentfile eexec\n/Subrs 2 array\ndup 0 '
+    yield ('odd_tokens', {'odd.raw': odd + b'{\n 1 \xff \xe9t\xc3\xa9 a\0b - return\n} NP\n'}, ['-a', 'odd.raw'], {})
+    yield ('brace_on_next_line', {'odd.raw': odd + b'\n{\n 1 2 hstem return } |\nend\0 more\ncurrentfile closefile\n'}, ['-a', 'odd.raw'], {})
+    yield ('ends_in_charstring', {'odd.raw': odd + b'{\n 1 2 hstem\n'}, ['-a', 'odd.raw'], {})

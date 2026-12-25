@@ -35,3 +35,6 @@ def cases():
     # Broken inputs
     yield ('bad_magic', {'bad.pfb': b'not a font'}, ['bad.pfb'], {})
     yield ('truncated', {'bad.pfb': sym_pfb[:200]}, ['bad.pfb'], {})
+    # another byte in the encrypted part makes NULs, "\r\n" and charstrings that end in the middle of a number
+    for at in 9000, 9001, 12345, 15002, 20011:
+        yield ('damaged_%d' % at, {'bad.pfb': sym_pfb[:at] + b'\xff' + sym_pfb[at + 1:]}, ['bad.pfb'], {})

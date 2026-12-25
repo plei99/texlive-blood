@@ -44,3 +44,4 @@ def cases():
     yield ('trailing_after_eof', {'bad.pfb': sym_pfb + b'extra'}, ['bad.pfb'], {})
     yield ('bad_marker', {'bad.pfb': b'\x80\x09\x00\x00\x00\x00'}, ['bad.pfb'], {})
     yield ('bad_length', {'bad.pfb': b'\x80\x01\x05\x00'}, ['bad.pfb'], {})
+    yield ('nul_in_text', {'bad.pfb': b'\x80\x01\x0c\x00\x00\x00abc\0def\nghi\n\x80\x03'}, ['bad.pfb'], {})
