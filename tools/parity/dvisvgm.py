@@ -3,7 +3,7 @@ command, outline, bitmap, virtual and native fonts in every format, every option
 optimiser, upstream's own test files, and broken files.
 
 DVIPS_FONTS=1 in the environment tries every font of the font map instead of one in forty."""
-import os, random, re
+import os, random, re, struct, zlib
 from fonts import damaged, read
 from run import ROOT
 import dvipdfmx
@@ -17,6 +17,26 @@ UPSTREAM = os.path.join(SRC, 'dvisvgm')
 def mask(b):
     b = re.sub(rb'converted in [\d.e+-]+ seconds', b'converted in T seconds', b)
     return re.sub(rb'(temporary folder: ).*', rb'\1T', b)
+
+
+def to_woff(sfnt):
+    flavor, ntables = struct.unpack('>IH', sfnt[:6])
+    recs = []
+    for i in range(ntables):
+        tag, csum, off, length = struct.unpack('>4sIII', sfnt[12 + i * 16:28 + i * 16])
+        data = sfnt[off:off + length]
+        comp = zlib.compress(data, 6)
+        if len(comp) >= len(data): comp = data
+        recs.append((tag, csum, length, comp))
+    out = bytearray(44 + 20 * len(recs))
+    body = bytearray()
+    for i, (tag, csum, orig_len, comp) in enumerate(recs):
+        struct.pack_into('>4sIIII', out, 44 + 20 * i, tag, len(out) + len(body), len(comp), orig_len, csum)
+        body += comp
+        body += bytes((-len(body)) & 3)
+    total_sfnt = 12 + 16 * len(recs) + sum((orig_len + 3) & ~3 for _, _, orig_len, _ in recs)
+    struct.pack_into('>4sIIHHIHHIIIII', out, 0, b'wOFF', flavor, len(out) + len(body), len(recs), 0, total_sfnt, 1, 0, 0, 0, 0, 0, 0)
+    return bytes(out + body)
 
 
 NATIVE = [os.path.join(DIST, p) for p in ('opentype/public/lm/lmroman10-regular.otf', 'opentype/public/tex-gyre/texgyreheros-bold.otf', 'type1/public/amsfonts/cm/cmr10.pfb', 'type1/public/amsfonts/cm/cmsy10.pfb',
@@ -391,3 +411,57 @@ def cases():
     for m in ('upjf.map', 'upjf-hara.map'):
         for flags in ([], ['-n'], ['-f', 'woff']):
             yield 'upstream-upjf %s %s' % (m, ' '.join(flags)), here, ['-v7', '-m', m, *flags, 'upjf.dvi'], env
+
+    # WOFF 1.0 input files (OTF, TTF, and damaged WOFF) via XDV and LuaTeX [path]
+    woff_srcs = [
+        ('lm.woff', DIST + '/opentype/public/lm/lmroman10-regular.otf', list(range(1, 35))),
+        ('marvo.woff', DIST + '/truetype/public/marvosym/marvosym.ttf', list(range(1, 35))),
+    ]
+    for wname, src_path, gids in woff_srcs:
+        if not os.path.exists(src_path): continue
+        wdata = to_woff(read(src_path))
+        define = dvipdfmx.native_font(wname)
+        d = Dvi(kind=7).page().down(30 * SP).raw(define + b'\xac' + dvipdfmx.show_glyphs(gids))
+        d.fonts['native'] = 1, define
+        xdv = d.done()
+        for flags in FORMATS + (['-e', '-n'],):
+            yield 'woff-xdv-%s %s' % (wname, ' '.join(flags)), {wname: wdata, 'doc.xdv': xdv}, flags + ['doc.xdv'], HOME
+        # LuaTeX-style [path] in standard DVI
+        ld = Dvi().page().down(30 * SP).font('[%s]' % wname).text('Hello')
+        for flags in ([], ['-n'], ['-f', 'woff2']):
+            yield 'woff-lua-%s %s' % (wname, ' '.join(flags)), {wname: wdata, 'doc.dvi': ld.done()}, flags + ['doc.dvi'], HOME
+    if os.path.exists(DIST + '/opentype/public/lm/lmroman10-regular.otf'):
+        bad_w = to_woff(read(DIST + '/opentype/public/lm/lmroman10-regular.otf'))[:120]
+        define = dvipdfmx.native_font('bad.woff')
+        d = Dvi(kind=7).page().down(30 * SP).raw(define + b'\xac' + dvipdfmx.show_glyphs([1, 2, 3]))
+        d.fonts['native'] = 1, define
+        yield 'woff-truncated', {'bad.woff': bad_w, 'doc.xdv': d.done()}, ['doc.xdv'], HOME
+
+    # Variable fonts: default shape + named instances (fvar/avar/gvar/MVAR/CFF2, TTF/TTC/WOFF)
+    var_fonts = [
+        ('/System/Library/Fonts/Supplemental/STIXTwoText.ttf', [0, 0x10000, 0x20000, 0x30000, 0x40000], list(range(1, 40))),
+        ('/System/Library/Fonts/Supplemental/Skia.ttf', [0, 0x10000, 0x20000], list(range(1, 40))),
+        ('/System/Library/Fonts/SFIndia.ttc', [0, 1, 0x10000, 0x20000, 0x10001], list(range(1, 35))),
+        ('/System/Library/Fonts/ADTNumeric.ttc', [0, 0x10000, 0x20001], list(range(1, 30))),
+    ]
+    for path, indices, gids in var_fonts:
+        if not os.path.exists(path): continue
+        base = os.path.basename(path)
+        for idx in indices:
+            define = dvipdfmx.native_font(path, index=idx)
+            d = Dvi(kind=7).page().down(30 * SP).raw(define + b'\xac' + dvipdfmx.show_glyphs(gids))
+            d.fonts['native'] = 1, define
+            xdv = d.done()
+            for flags in FORMATS:
+                yield 'var-%s-%x %s' % (base, idx, ' '.join(flags)), {'doc.xdv': xdv}, flags + ['doc.xdv'], HOME
+        # LuaTeX-style [path]:index=N for named instance
+        ld = Dvi().page().down(30 * SP).font('[%s]:index=%d' % (path, indices[1])).text('AB')
+        yield 'var-lua-%s' % base, {'doc.dvi': ld.done()}, ['-n', 'doc.dvi'], HOME
+    stix = '/System/Library/Fonts/Supplemental/STIXTwoText.ttf'
+    if os.path.exists(stix):
+        wdata = to_woff(read(stix))
+        for idx in (0, 0x20000):
+            define = dvipdfmx.native_font('stix.woff', index=idx)
+            d = Dvi(kind=7).page().down(30 * SP).raw(define + b'\xac' + dvipdfmx.show_glyphs(list(range(1, 30))))
+            d.fonts['native'] = 1, define
+            yield 'var-woff-%x' % idx, {'stix.woff': wdata, 'doc.xdv': d.done()}, ['-n', 'doc.xdv'], HOME

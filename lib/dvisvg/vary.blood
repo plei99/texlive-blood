@@ -1,0 +1,600 @@
+/// WOFF 1.0 unpacking and OpenType variable fonts (`fvar`, `avar`, `gvar`, `HVAR`, `VVAR`, `MVAR`).
+namespace dvisvg
+
+struct Vary {
+    coords: Vec<i64> = []
+    varied: bool = false
+    gvar: Tab = Tab {}
+}
+
+/// Unpacks a WOFF 1.0 file into a standard SFNT font buffer.
+@inline(never)
+fn unpack_woff(d: [u8]) -> Option<Vec<u8>> {
+    if d.len < 44 || four(d, 0) != 0x774F4646 { return .None }
+    let flavor = four(d, 4)
+    if flavor != 0x10000 && flavor != 0x4F54544F && flavor != 0x74727565 { return .None }
+    let num = two(d, 12)
+    let reserved = two(d, 14)
+    if reserved != 0 || num == 0 || 44 + 20 * num > d.len { return .None }
+    let total = four(d, 16)
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(total, 64 * 1024 * 1024))
+    // 12-byte SFNT header
+    push_four(mut out, flavor)
+    push_two(mut out, num)
+    let sr: u64 = 16
+    let es: u64 = 0
+    while sr * 2 <= num * 16 { sr *= 2; es += 1 }
+    push_two(mut out, sr)
+    push_two(mut out, es)
+    push_two(mut out, num * 16 - sr)
+    // Reserve table directory
+    let dir_at = out.len()
+    for _ in 0..16 * num { out.push(0) }
+    let i: u64 = 0
+    while i < num {
+        let e = 44 + 20 * i
+        let tag = four(d, e)
+        let off = four(d, e + 4)
+        let comp = four(d, e + 8)
+        let orig = four(d, e + 12)
+        let csum = four(d, e + 16)
+        if off + comp > d.len || comp > orig { return .None }
+        let at = out.len()
+        if comp < orig {
+            let inf = flate.inflate(d[off..off + comp])
+            if inf.ending != .Whole || inf.data.len() != orig { return .None }
+            out.push_bytes(inf.data)
+        } else {
+            out.push_bytes(d[off..off + orig])
+        }
+        while out.len() & 3 != 0 { out.push(0) }
+        let r = dir_at + 16 * i
+        put_four(mut out, r, tag)
+        put_four(mut out, r + 4, csum)
+        put_four(mut out, r + 8, at)
+        put_four(mut out, r + 12, orig)
+        i += 1
+    }
+    .Some(out)
+}
+
+fn push_two(mut v: Vec<u8>, x: u64) { v.push((x >> 8).to_u8()); v.push((x & 255).to_u8()) }
+fn push_four(mut v: Vec<u8>, x: u64) { push_two(mut v, x >> 16); push_two(mut v, x & 0xFFFF) }
+fn put_four(mut v: Vec<u8>, at: u64, x: u64) {
+    v[at] = (x >> 24).to_u8(); v[at + 1] = ((x >> 16) & 255).to_u8()
+    v[at + 2] = ((x >> 8) & 255).to_u8(); v[at + 3] = (x & 255).to_u8()
+}
+
+@inline(always) fn sfour(d: [u8], i: u64) -> i64 { four(d, i).to_u32().to_i32().to_i64() }
+
+/// Sets up variable font coordinates and MVAR metrics for 1-based named instance `inst` (0 = default).
+/// Returns `false` if `inst` is out of range (matching FreeType's `FT_New_Face`).
+@inline(never) @overflow(wrap)
+fn setup_variation(d: [u8], fvar: Tab, avar: Tab, mvar: Tab, name: Tab, inst: u64, mut f: Face) -> bool {
+    if fvar.len < 16 { return inst == 0 }
+    if four(d, fvar.from) != 0x10000 { return inst == 0 }
+    let off_data = two(d, fvar.from + 4)
+    let axis_count = two(d, fvar.from + 8)
+    let axis_size = two(d, fvar.from + 10)
+    let inst_count = two(d, fvar.from + 12)
+    let inst_size = two(d, fvar.from + 14)
+    if axis_count == 0 || axis_size < 20 || inst_size < 4 + 4 * axis_count { return inst == 0 }
+    let axes_at = fvar.from + off_data
+    let insts_at = axes_at + axis_count * axis_size
+    if insts_at + inst_count * inst_size > fvar.from + fvar.len { return inst == 0 }
+
+    let mins: Vec<i64> = Vec.with_capacity(axis_count)
+    let defs: Vec<i64> = Vec.with_capacity(axis_count)
+    let maxs: Vec<i64> = Vec.with_capacity(axis_count)
+    let i: u64 = 0
+    while i < axis_count {
+        let p = axes_at + i * axis_size
+        let lo = sfour(d, p + 4)
+        let mid = sfour(d, p + 8)
+        let hi = sfour(d, p + 12)
+        if lo > mid || mid > hi { lo = mid; hi = mid }
+        mins.push(lo); defs.push(mid); maxs.push(hi)
+        i += 1
+    }
+
+    // Check if default instance is explicitly listed; if not, FreeType synthesizes one at the end.
+    let def_found = false
+    i = 0
+    while i < inst_count {
+        let p = insts_at + i * inst_size + 4
+        let same_def = true
+        let k: u64 = 0
+        while k < axis_count {
+            if sfour(d, p + 4 * k) != defs[k] { same_def = false; break }
+            k += 1
+        }
+        if same_def { def_found = true; break }
+        i += 1
+    }
+    let total_inst = if def_found { inst_count } else { inst_count + 1 }
+    if inst > total_inst { return false }
+    if inst == 0 || inst > inst_count { return true }
+
+    let p = insts_at + (inst - 1) * inst_size
+    let strid = two(d, p)
+    let style = name_of(d, name, strid)
+    if !style.is_empty() { f.style = style }
+
+    // Normalize design coordinates to 16.16 [-0x10000, 0x10000]
+    let norm: Vec<i64> = Vec.with_capacity(axis_count)
+    i = 0
+    while i < axis_count {
+        let c = sfour(d, p + 4 + 4 * i)
+        let v: i64 = 0
+        if c > defs[i] { v = if c >= maxs[i] { 0x10000 } else { contour.div_fix(c - defs[i], maxs[i] - defs[i]) } }
+        else if c < defs[i] { v = if c <= mins[i] { -0x10000 } else { contour.div_fix(c - defs[i], defs[i] - mins[i]) } }
+        norm.push(v)
+        i += 1
+    }
+
+    // Apply `avar` segment mapping (and v2 ItemVariationStore if present)
+    if avar.len >= 8 { apply_avar(d, avar, mut norm) }
+
+    let varied = false
+    for c in norm { if c != 0 { varied = true } }
+    f.vary.coords = move norm
+    f.vary.varied = varied
+
+    // Apply `MVAR` metrics adjustments (`hasc`, `hdsc`) matching FreeType's `tt_apply_mvar`
+    if varied && mvar.len >= 12 && four(d, mvar.from) == 0x10000 {
+        let vsize = two(d, mvar.from + 6)
+        let vcount = two(d, mvar.from + 8)
+        let store_off = two(d, mvar.from + 10)
+        if store_off > 0 && vsize >= 8 && 12 + vcount * vsize <= mvar.len {
+            let store = mvar.from + store_off
+            let m: u64 = 0
+            while m < vcount {
+                let r = mvar.from + 12 + m * vsize
+                let tag = four(d, r)
+                if tag == 0x68617363 || tag == 0x68647363 {
+                    let delta = item_delta(d, store, two(d, r + 4), two(d, r + 6), f.vary.coords)
+                    if tag == 0x68617363 { f.ascent += delta } else { f.descent += delta }
+                }
+                m += 1
+            }
+            f.line = f.ascent - f.descent
+        }
+    }
+    true
+}
+
+@inline(never) @overflow(wrap)
+fn apply_avar(d: [u8], avar: Tab, mut norm: Vec<i64>) {
+    let major = two(d, avar.from)
+    if major != 1 && major != 2 { return }
+    let count = two(d, avar.from + 6)
+    let at = avar.from + 8
+    let end = avar.from + avar.len
+    let i: u64 = 0
+    while i < count {
+        if at + 2 > end { return }
+        let pairs = two(d, at)
+        at += 2
+        if at + 4 * pairs > end { return }
+        if i < norm.len() && pairs >= 2 {
+            let v = norm[i]
+            let j: u64 = 1
+            while j < pairs {
+                let f1 = half(d, at + 4 * j) << 2
+                if v < f1 {
+                    let f0 = half(d, at + 4 * (j - 1)) << 2
+                    let t0 = half(d, at + 4 * (j - 1) + 2) << 2
+                    let t1 = half(d, at + 4 * j + 2) << 2
+                    if f1 != f0 { norm[i] = contour.mul_div(v - f0, t1 - t0, f1 - f0) + t0 }
+                    break
+                }
+                j += 1
+            }
+        }
+        at += 4 * pairs
+        i += 1
+    }
+    if major >= 2 && at + 8 <= end {
+        let map_off = four(d, at)
+        let store_off = four(d, at + 4)
+        if store_off > 0 && avar.from + store_off < end {
+            let store = avar.from + store_off
+            let old = norm.clone()
+            let k: u64 = 0
+            while k < norm.len() {
+                let (outer, inner) = if map_off > 0 { delta_map_lookup(d, avar.from + map_off, k) } else { (0u64, k) }
+                let delta = item_delta(d, store, outer, inner, old)
+                let v = old[k] + delta * 4
+                if v > 0x10000 { v = 0x10000 } else if v < -0x10000 { v = -0x10000 }
+                norm[k] = v
+                k += 1
+            }
+        }
+    }
+}
+
+/// Looks up `(outer, inner)` in a DeltaSetIndexMap at `at`.
+@inline(never)
+fn delta_map_lookup(d: [u8], at: u64, g: u64) -> (u64, u64) {
+    if at + 4 > d.len { return (0, g) }
+    let fmt = d[at]
+    let entry_fmt = d[at + 1].to_u64()
+    let (count, hdr): (u64, u64) = if fmt == 1 {
+        if at + 6 > d.len { return (0, g) }
+        (four(d, at + 2), 6)
+    } else if fmt == 0 { (two(d, at + 2), 4) } else { return (0, g) }
+    if count == 0 { return (0, g) }
+    let idx = if g >= count { count - 1 } else { g }
+    let entry_size = ((entry_fmt >> 4) & 3) + 1
+    let inner_bits = (entry_fmt & 15) + 1
+    let p = at + hdr + idx * entry_size
+    if p + entry_size > d.len { return (0, g) }
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < entry_size { v = (v << 8) | d[p + k].to_u64(); k += 1 }
+    let mask = (1u64 << inner_bits) - 1
+    (v >> inner_bits, v & mask)
+}
+
+/// Computes an ItemVariationStore delta matching FreeType's `tt_var_get_item_delta`.
+@inline(never) @overflow(wrap)
+fn item_delta(d: [u8], store: u64, outer: u64, inner: u64, coords: [i64]) -> i64 {
+    if coords.len == 0 || (outer == 0xFFFF && inner == 0xFFFF) { return 0 }
+    if store + 8 > d.len { return 0 }
+    let reg_off = four(d, store + 2)
+    let data_count = two(d, store + 6)
+    if outer >= data_count || store + 8 + 4 * outer + 4 > d.len { return 0 }
+    let data_off = four(d, store + 8 + 4 * outer)
+    if data_off == 0 || store + data_off + 6 > d.len { return 0 }
+    let vd = store + data_off
+    let item_count = two(d, vd)
+    if inner >= item_count { return 0 }
+    let words = two(d, vd + 2)
+    let long_words = words & 0x8000 != 0
+    let word_count = words & 0x7FFF
+    let reg_idx_count = two(d, vd + 4)
+    if reg_idx_count == 0 { return 0 }
+    let regions = store + reg_off
+    if regions + 4 > d.len { return 0 }
+    let axis_count = two(d, regions)
+    let reg_count = two(d, regions + 2)
+    let row_size = (word_count + reg_idx_count) * (if long_words { 2u64 } else { 1 })
+    let p = vd + 6 + 2 * reg_idx_count + inner * row_size
+    if p + row_size > d.len { return 0 }
+    let acc: i64 = 0
+    let m: u64 = 0
+    while m < reg_idx_count {
+        let ridx = two(d, vd + 6 + 2 * m)
+        let is_wide = m < word_count
+        let step: u64 = if long_words { if is_wide { 4 } else { 2 } } else if is_wide { 2 } else { 1 }
+        if ridx < reg_count {
+            let scalar = region_scalar(d, regions, axis_count, ridx, coords)
+            if scalar != 0 {
+                let delta: i64 = if long_words {
+                    if is_wide { sfour(d, p) } else { half(d, p) }
+                } else if is_wide { half(d, p) } else { d[p].to_i8().to_i64() }
+                acc += delta * scalar
+            }
+        }
+        p += step
+        m += 1
+    }
+    (acc + 0x8000) >> 16
+}
+
+@inline(never) @overflow(wrap)
+fn region_scalar(d: [u8], regions: u64, axis_count: u64, ridx: u64, coords: [i64]) -> i64 {
+    let scalar: i64 = 0x10000
+    let j: u64 = 0
+    while j < axis_count {
+        let p = regions + 4 + 6 * (ridx * axis_count + j)
+        if p + 6 > d.len { return 0 }
+        let start = half(d, p) << 2
+        let peak = half(d, p + 2) << 2
+        let end = half(d, p + 4) << 2
+        let ncv = if j < coords.len { coords[j] } else { 0 }
+        if peak == ncv || peak == 0 { j += 1; continue }
+        if ncv <= start || ncv >= end { return 0 }
+        if ncv < peak { scalar = contour.mul_div(scalar, ncv - start, peak - start) }
+        else { scalar = contour.mul_div(scalar, end - ncv, end - peak) }
+        j += 1
+    }
+    scalar
+}
+
+/// Applies `gvar` glyph variation deltas to `pts` (glyph points + 4 phantom points) and returns `(left, hadv, vadv)`.
+@inline(never) @overflow(wrap)
+fn apply_gvar(
+    d: [u8], gvar: Tab, g: u64, coords: [i64],
+    left: i64, hadv: i64, top: i64, vadv: i64,
+    ends: [u32], mut pts: Vec<contour.Point>,
+) -> (i64, i64, i64) {
+    let base_n = pts.len()
+    pts.push(contour.Point { x: left.to_i32(), y: 0 })
+    pts.push(contour.Point { x: (left + hadv).to_i32(), y: 0 })
+    pts.push(contour.Point { x: 0, y: top.to_i32() })
+    pts.push(contour.Point { x: 0, y: (top - vadv).to_i32() })
+    let n = base_n + 4
+    if gvar.len < 20 || four(d, gvar.from) != 0x10000 { return (left, hadv, vadv) }
+    let axis_count = two(d, gvar.from + 4)
+    let shared_count = two(d, gvar.from + 6)
+    let shared_off = four(d, gvar.from + 8)
+    let glyph_count = two(d, gvar.from + 12)
+    let flags = two(d, gvar.from + 14)
+    let data_off = four(d, gvar.from + 16)
+    if g >= glyph_count { return (left, hadv, vadv) }
+    let (a, b): (u64, u64) = if flags & 1 != 0 {
+        if 20 + 4 * g + 8 > gvar.len { return (left, hadv, vadv) }
+        (four(d, gvar.from + 20 + 4 * g), four(d, gvar.from + 24 + 4 * g))
+    } else {
+        if 20 + 2 * g + 4 > gvar.len { return (left, hadv, vadv) }
+        (2 * two(d, gvar.from + 20 + 2 * g), 2 * two(d, gvar.from + 22 + 2 * g))
+    }
+    if a >= b || data_off + b > gvar.len { return (left, hadv, vadv) }
+    let base = gvar.from + data_off + a
+    let limit = gvar.from + data_off + b
+    if base + 4 > limit { return (left, hadv, vadv) }
+    let tuple_hdr = two(d, base)
+    let data_pos = base + two(d, base + 2)
+    if data_pos > limit { return (left, hadv, vadv) }
+    let shared_pts: Vec<u32> = []
+    let has_shared = false
+    if tuple_hdr & 0x8000 != 0 {
+        shared_pts = read_packed_points(d, mut data_pos, limit)
+        has_shared = true
+    }
+
+    // Flat buffers of length 2*n: [0..n] = X, [n..2*n] = Y
+    let acc: Vec<i64> = Vec.filled(2 * n, 0i64)
+    let org: Vec<i64> = Vec.filled(2 * n, 0i64)
+    let out: Vec<i64> = Vec.filled(2 * n, 0i64)
+    let j0: u64 = 0
+    while j0 < n { org[j0] = pts[j0].x.to_i64() << 16; org[n + j0] = pts[j0].y.to_i64() << 16; j0 += 1 }
+    let has_d: Vec<bool> = Vec.filled(n, false)
+    let dbuf: Vec<i64> = []
+    let tuple_count = tuple_hdr & 0xFFF
+    let hp = base + 4
+    let ti: u64 = 0
+    while ti < tuple_count {
+        if hp + 4 > limit { break }
+        let tsize = two(d, hp)
+        let tidx = two(d, hp + 2)
+        hp += 4
+        let peak_at: u64 = 0
+        if tidx & 0x8000 != 0 { peak_at = hp; hp += 2 * axis_count }
+        else { let sidx = tidx & 0xFFF; if sidx < shared_count { peak_at = gvar.from + shared_off + 2 * axis_count * sidx } }
+        let im_at: u64 = 0
+        if tidx & 0x4000 != 0 { im_at = hp; hp += 4 * axis_count }
+        if hp > limit { break }
+        let dp = data_pos
+        data_pos += tsize
+        if data_pos > limit { break }
+        let apply = if peak_at != 0 { gvar_tuple_scale(d, peak_at, im_at, tidx, axis_count, coords) } else { 0 }
+        if apply == 0 { ti += 1; continue }
+
+        let local_pts: Vec<u32> = []
+        let use_local = tidx & 0x2000 != 0
+        if use_local { local_pts = read_packed_points(d, mut dp, data_pos) }
+        let pcount = if use_local { local_pts.len() } else if has_shared { shared_pts.len() } else { 0 }
+        let all_pts = pcount == 0
+        let count = if all_pts { n } else { pcount }
+        dbuf.clear()
+        if !read_packed_deltas(d, mut dp, data_pos, count, mut dbuf) || !read_packed_deltas(d, mut dp, data_pos, 2 * count, mut dbuf) { ti += 1; continue }
+        if all_pts {
+            let j: u64 = 0
+            while j < n {
+                acc[j] += contour.mul_fix(dbuf[j], apply)
+                acc[n + j] += contour.mul_fix(dbuf[n + j], apply)
+                j += 1
+            }
+        } else {
+            let j: u64 = 0
+            while j < n { has_d[j] = false; out[j] = org[j]; out[n + j] = org[n + j]; j += 1 }
+            let k: u64 = 0
+            while k < count {
+                let idx = (if use_local { local_pts[k] } else { shared_pts[k] }).to_u64()
+                if idx < n {
+                    has_d[idx] = true
+                    out[idx] += contour.mul_fix(dbuf[k], apply)
+                    out[n + idx] += contour.mul_fix(dbuf[count + k], apply)
+                }
+                k += 1
+            }
+            iup_deltas(ends, n, org, mut out, has_d)
+            j = 0
+            while j < 2 * n { acc[j] += out[j] - org[j]; j += 1 }
+        }
+        ti += 1
+    }
+
+    let i: u64 = 0
+    while i < n {
+        pts[i].x += ((acc[i] + 0x8000) >> 16).to_i16().to_i32()
+        pts[i].y += ((acc[n + i] + 0x8000) >> 16).to_i16().to_i32()
+        i += 1
+    }
+    let u0x = (left << 6) + ((acc[base_n] + 0x200) >> 10)
+    let u1x = ((left + hadv) << 6) + ((acc[base_n + 1] + 0x200) >> 10)
+    let u2y = (top << 6) + ((acc[n + base_n + 2] + 0x200) >> 10)
+    let u3y = ((top - vadv) << 6) + ((acc[n + base_n + 3] + 0x200) >> 10)
+    (pts[base_n].x.to_i64(), ((u1x - u0x + 32) & ~63i64) >> 6, ((u2y - u3y + 32) & ~63i64) >> 6)
+}
+
+@inline(never) @overflow(wrap)
+fn gvar_tuple_scale(d: [u8], peak_at: u64, im_at: u64, tidx: u64, axes: u64, coords: [i64]) -> i64 {
+    let apply: i64 = 0x10000
+    let i: u64 = 0
+    while i < axes {
+        let peak = half(d, peak_at + 2 * i) << 2
+        if peak == 0 { i += 1; continue }
+        let ncv = if i < coords.len { coords[i] } else { 0 }
+        if ncv == 0 { return 0 }
+        if peak == ncv { i += 1; continue }
+        if tidx & 0x4000 == 0 {
+            if (peak > ncv && ncv > 0) || (peak < ncv && ncv < 0) { apply = contour.mul_div(apply, ncv, peak) }
+            else { return 0 }
+        } else {
+            let start = half(d, im_at + 2 * i) << 2
+            let end = half(d, im_at + 2 * (axes + i)) << 2
+            if ncv <= start || ncv >= end { return 0 }
+            if ncv < peak { apply = contour.mul_div(apply, ncv - start, peak - start) }
+            else { apply = contour.mul_div(apply, end - ncv, end - peak) }
+        }
+        i += 1
+    }
+    apply
+}
+
+@inline(never)
+fn read_packed_points(d: [u8], mut at: u64, limit: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    if at >= limit { return v }
+    let count = d[at].to_u64()
+    at += 1
+    if count & 0x80 != 0 {
+        if at >= limit { return v }
+        count = ((count & 0x7F) << 8) | d[at].to_u64()
+        at += 1
+    }
+    if count == 0 { return v }
+    let num: u32 = 0
+    while v.len() < count && at < limit {
+        let ctrl = d[at]
+        at += 1
+        let run = (ctrl & 0x7F).to_u64() + 1
+        let words = ctrl & 0x80 != 0
+        let k: u64 = 0
+        while k < run && v.len() < count {
+            if words {
+                if at + 2 > limit { return v }
+                num += two(d, at).to_u32(); at += 2
+            } else {
+                if at >= limit { return v }
+                num += d[at].to_u32(); at += 1
+            }
+            v.push(num)
+            k += 1
+        }
+    }
+    v
+}
+
+@inline(never)
+fn read_packed_deltas(d: [u8], mut at: u64, limit: u64, target: u64, mut v: Vec<i64>) -> bool {
+    while v.len() < target {
+        if at >= limit { return false }
+        let ctrl = d[at]
+        at += 1
+        let run = (ctrl & 0x3F).to_u64() + 1
+        let zeros = ctrl & 0x80 != 0
+        let words = ctrl & 0x40 != 0
+        let k: u64 = 0
+        while k < run && v.len() < target {
+            if zeros { v.push(0) }
+            else if words {
+                if at + 2 > limit { return false }
+                v.push(half(d, at) << 16); at += 2
+            } else {
+                if at >= limit { return false }
+                v.push(d[at].to_i8().to_i64() << 16); at += 1
+            }
+            k += 1
+        }
+    }
+    true
+}
+
+/// Computes varied composite component offsets in `pts` and returns `(left, hadv, vadv)`.
+@inline(never) @overflow(wrap)
+fn vary_composite(
+    d: [u8], from: u64, end: u64, vary: Vary, g: u64,
+    left: i64, hadv: i64, top: i64, vadv: i64, mut pts: Vec<contour.Point>,
+) -> (i64, i64, i64) {
+    let ends: Vec<u32> = []
+    let at = from
+    let ci: u64 = 0
+    loop {
+        if at + 4 > end { break }
+        let flags = two(d, at)
+        at += 4
+        let need: u64 = (if flags & 1 != 0 { 4u64 } else { 2u64 }) + (if flags & 8 != 0 { 2u64 } else if flags & 0x40 != 0 { 4u64 } else if flags & 0x80 != 0 { 8u64 } else { 0u64 })
+        if at + need > end { break }
+        let (a, b): (i64, i64) = if flags & 3 == 3 { (half(d, at), half(d, at + 2)) }
+            else if flags & 1 != 0 { (two(d, at).to_i64(), two(d, at + 2).to_i64()) }
+            else if flags & 2 != 0 { (d[at].to_i8().to_i64(), d[at + 1].to_i8().to_i64()) }
+            else { (d[at].to_i64(), d[at + 1].to_i64()) }
+        at += need
+        pts.push(contour.Point { x: a.to_i32(), y: b.to_i32() })
+        ends.push(ci.to_u32())
+        ci += 1
+        if flags & 0x20 == 0 { break }
+    }
+    apply_gvar(d, vary.gvar, g, vary.coords, left, hadv, top, vadv, ends, mut pts)
+}
+
+@inline(never) @overflow(wrap)
+fn iup_interp_axis(p1: u64, p2: u64, ref1: u64, ref2: u64, base: u64, org: [i64], mut out: Vec<i64>) {
+    let (r1, r2) = if org[base + ref1] > org[base + ref2] { (ref2, ref1) } else { (ref1, ref2) }
+    let in1 = org[base + r1]
+    let in2 = org[base + r2]
+    let out1 = out[base + r1]
+    let out2 = out[base + r2]
+    let d1 = out1 - in1
+    let d2 = out2 - in2
+    if in1 != in2 || out1 == out2 {
+        let scale = if in1 != in2 { contour.div_fix(out2 - out1, in2 - in1) } else { 0 }
+        let p = p1
+        while p <= p2 {
+            let v = org[base + p]
+            if v <= in1 { v += d1 }
+            else if v >= in2 { v += d2 }
+            else { v = out1 + contour.mul_fix(v - in1, scale) }
+            out[base + p] = v
+            p += 1
+        }
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn iup_deltas(ends: [u32], n: u64, org: [i64], mut out: Vec<i64>, has_d: [bool]) {
+    let first: u64 = 0
+    for e in ends {
+        let end = e.to_u64()
+        if end < first || end >= n { return }
+        let p = first
+        while p <= end && !has_d[p] { p += 1 }
+        if p <= end {
+            let first_delta = p
+            let cur_delta = p
+            p += 1
+            while p <= end {
+                if has_d[p] {
+                    if cur_delta + 1 <= p - 1 {
+                        iup_interp_axis(cur_delta + 1, p - 1, cur_delta, p, 0, org, mut out)
+                        iup_interp_axis(cur_delta + 1, p - 1, cur_delta, p, n, org, mut out)
+                    }
+                    cur_delta = p
+                }
+                p += 1
+            }
+            if cur_delta == first_delta {
+                let dx = out[cur_delta] - org[cur_delta]
+                let dy = out[n + cur_delta] - org[n + cur_delta]
+                if dx != 0 || dy != 0 {
+                    let q = first
+                    while q <= end { if q != cur_delta { out[q] += dx; out[n + q] += dy }; q += 1 }
+                }
+            } else {
+                if cur_delta + 1 <= end {
+                    iup_interp_axis(cur_delta + 1, end, cur_delta, first_delta, 0, org, mut out)
+                    iup_interp_axis(cur_delta + 1, end, cur_delta, first_delta, n, org, mut out)
+                }
+                if first_delta > first {
+                    iup_interp_axis(first, first_delta - 1, cur_delta, first_delta, 0, org, mut out)
+                    iup_interp_axis(first, first_delta - 1, cur_delta, first_delta, n, org, mut out)
+                }
+            }
+        }
+        first = end + 1
+    }
+}

@@ -114,7 +114,8 @@ for name in ('__main__', 'run'):
 
 
 def mask(b):
-    return re.sub(rb'/[^ ]*/build/parity/dvipng/(ref|new)/', b'', b)
+    b = re.sub(rb'/[^ ]*/build/parity/dvipng/(ref|new)/', b'', b)
+    return re.sub(rb'  (?:COMPILED WITH FREETYPE|USING LIBFT) [^\n]*\n', b'', b)
 
 
 def png(wide, high, kind, bits=8, palette=b'', clear=b'', seed=1, extra=b'', filters=5, lace=0):
@@ -328,3 +329,54 @@ def cases():
     up = read(os.path.join(SRC, 'dvipng/dvipng-test.dvi'))
     for flags in (['-T', 'tight', '-strict'], ['--gif', '-T', 'tight', '-strict'], ['-T', 'bbox', '-D', '300']):
         yield 'upstream ' + ' '.join(flags), {'doc.dvi': up}, flags + ['doc'], EPOCH
+
+    # OpenType (CFF) and TrueType (TTF/TTC) fonts: ps2pk.map, ttfonts.map, encodings, slant/extend, SFD subfonts
+    cmr_tfm = own['mine.tfm']
+    otf_map = (
+        'myotf10 LM <lmroman10-regular.otf\n'
+        'myotf8r LM " TeXBase1Encoding ReEncodeFont " <8r.enc <lmroman10-regular.otf\n'
+        'myotfse Hero " .167 SlantFont 1.2 ExtendFont " <texgyreheros-bold.otf\n'
+        'myttf10 MarVoSym <marvosym.ttf\n'
+        'myttfcjk@UGB@ YinshuiHei <YinshuiHei-Regular.ttf\n'
+    )
+    ttf_map = (
+        'ttm10 marvosym.ttf Slant=0.2 Extend=1.15\n'
+        'ttcjk@UGB@ YinshuiHei-Regular.ttf Pid=3 Eid=1\n'
+    )
+    sf_env = {**EPOCH, 'TEXFONTMAPS': '.:', 'TFMFONTS': '.:'}
+    sf_files = {'ps2pk.map': otf_map, 'ttfonts.map': ttf_map}
+    for fname, chars, flist in (
+        ('myotf10', list(range(65, 91)) + list(range(97, 110)), (['-T', 'tight'], ['-D', '200', '-T', 'tight'], ['-D', '300', '-Q', '5'], ['--gif', '-bg', 'Transparent'])),
+        ('myotf8r', [33, 40, 65, 66, 97, 98, 130, 140, 160, 200], (['-T', 'tight'], ['-D', '200', '-T', 'tight'])),
+        ('myotfse', list(range(65, 80)) + list(range(97, 110)), (['-T', 'tight'], ['-D', '200', '-Q', '4'])),
+        ('myttf10', [33, 35, 65, 66, 67, 70, 75, 80, 97, 98], (['-T', 'tight'], ['-D', '200', '-T', 'tight'], ['-D', '300', '-Q', '1'], ['--truecolor', '-bg', 'Transparent'])),
+        ('myttfcjk10', list(range(0, 16)), (['-T', 'tight'], ['-D', '200', '-T', 'tight'])),
+        ('ttm10', [33, 35, 65, 66, 67, 70, 75, 80, 97, 98], (['-T', 'tight'], ['-D', '200', '-T', 'tight'])),
+        ('ttcjk10', list(range(0, 16)), (['-T', 'tight'], ['-D', '200', '-T', 'tight'])),
+    ):
+        f_in = {**sf_files, fname + '.tfm': cmr_tfm, 'doc.dvi': font_page(fname, chars)}
+        for flags in flist:
+            yield 'sfnt-%s %s' % (fname, ' '.join(flags)), f_in, flags + ['doc'], sf_env
+    songti = '/System/Library/Fonts/Supplemental/Songti.ttc'
+    if os.path.exists(songti):
+        ttc_env = {**sf_env, 'TTFONTS': '.:/System/Library/Fonts/Supplemental:'}
+        ttc_files = {
+            'ps2pk.map': 'myttc@UGB@ Songti <<Songti.ttc\n',
+            'ttfonts.map': 'ttsong@UGB@ Songti.ttc Fontindex=1\n',
+            'myttc10.tfm': cmr_tfm, 'ttsong10.tfm': cmr_tfm,
+        }
+        for fname in ('myttc10', 'ttsong10'):
+            for flags in (['-T', 'tight'], ['-D', '200', '-T', 'tight']):
+                yield 'sfnt-%s %s' % (fname, ' '.join(flags)), {**ttc_files, 'doc.dvi': font_page(fname, list(range(0, 12)))}, flags + ['doc'], ttc_env
+
+    # Debug output (-d N) across all 9 DEBUG_PRINT bits (1..256)
+    dbg_dvi = Dvi().page().down(30 * SP).font('cmr10').text('Hello').font('ptmr7t').text('World').font('mine').text('AB')
+    dbg_dvi.special('color push Red').text('R').special('color pop')
+    dbg_dvi.special('PSfile=fig.eps llx=0 lly=0 urx=30 ury=20 rwi=300')
+    dbg_files = {'doc.dvi': dbg_dvi.done(), **own, 'fig.eps': '%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 30 20\n0 0 moveto 30 20 lineto stroke\n'}
+    for flags in (['-d', '1'], ['-d', '2'], ['-d', '4'], ['-d', '8'], ['-d', '16'], ['-d', '32'], ['-d', '64'], ['-d', '128'], ['-d', '256'],
+                  ['-d', '511'], ['-d', '0'], ['-d'], ['--freetype0', '-d', '511'], ['-T', 'tight', '-bg', 'Transparent', '--gamma', '1.5', '-d', '511']):
+        yield 'debug ' + ' '.join(flags), dbg_files, ['--nogs'] + flags + ['doc'], EPOCH
+    for fname in ('myotf10', 'ttm10'):
+        f_in = {**sf_files, fname + '.tfm': cmr_tfm, 'doc.dvi': font_page(fname, [65, 66, 97])}
+        yield 'debug-sfnt-%s -d 96' % fname, f_in, ['-d', '96', 'doc'], sf_env
