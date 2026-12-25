@@ -1,0 +1,332 @@
+/// The PDF file: its objects, how they are put into words, and streams, which are compressed when they go out.
+namespace luacore
+
+/// What an object is. Those up to `THREAD_OBJ` form lists, the newest first.
+const FONT_OBJ: u8 = 0
+const OUTLINE_OBJ: u8 = 1
+const DEST_OBJ: u8 = 2
+const STRUCT_DEST_OBJ: u8 = 3
+const USER_OBJ: u8 = 4
+const FORM_OBJ: u8 = 5
+const IMAGE_OBJ: u8 = 6
+const THREAD_OBJ: u8 = 7
+const PAGE_STREAM_OBJ: u8 = 8
+const PAGE_OBJ: u8 = 9
+const PAGES_OBJ: u8 = 10
+const CATALOG_OBJ: u8 = 11
+const INFO_OBJ: u8 = 12
+const LINK_OBJ: u8 = 13
+const ANNOT_OBJ: u8 = 14
+const ANNOTS_OBJ: u8 = 15
+const BEAD_OBJ: u8 = 16
+const BEADS_OBJ: u8 = 17
+const PACK_OBJ: u8 = 18
+const OTHER_OBJ: u8 = 19
+const OBJECT_NAMES: [str; 20] = ["font", "outline", "dest", "struct dest", "obj", "xform", "ximage", "thread", "pagestream", "page", "pages", "catalog", "info", "link", "annot", "annots", "bead", "beads", "objstm", "others"]
+
+// The place in the file of an object that is not there yet.
+const UNSEEN: i64 = -2
+/// A page refers to it.
+const EXPECTED: i64 = -1
+
+@derive(Copy) struct PdfObject {
+    kind: u8 = OTHER_OBJ
+    /// Its number among those of its kind, or its name as a negative string.
+    info: i32 = 0
+    /// The next in the list of its kind; at the end, the next free number.
+    next: u32 = 0
+    /// See `PdfFile.here`; for an object in an object stream the number of that.
+    offset: i64 = UNSEEN
+    /// Where it is in an object stream, or -1.
+    index: i32 = -1
+    /// What belongs to it: a node, or a place in one of the tables of `Pdf`.
+    data: u32 = 0
+    /// The last page that used it.
+    serial: u32 = 0
+}
+
+/// When an object goes into an object stream: if `\pdfvariable objcompresslevel` is at least this. 0 stands for never.
+const ALWAYS: u8 = 1
+const NEVER: u8 = 0
+
+/// A stretch of the file: text as it is, or a stream to be compressed at `level`.
+struct Part { data: Vec<u8>, level: u8 = 0 }
+
+struct PdfFile {
+    /// What is being written: text of the file, the stream in hand, or objects for an object stream.
+    out: Vec<u8> = []
+    /// The file's text while objects go into an object stream, and those objects while they don't.
+    other: Vec<u8> = []
+    /// What is still to go to the disk, and how many bytes of it are to be compressed.
+    parts: Vec<Part> = []
+    waiting: u64 = 0
+    /// Where the parts before those start, and the first of them.
+    starts: Vec<u64> = [0]
+    /// Whether objects may go into object streams, and whether one does now.
+    can_pack: bool = false
+    packing: bool = false
+    /// The object stream in hand, the objects in it with their places, and how many streams there were.
+    pack: u64 = 0
+    packed: Vec<(u64, u64)> = []
+    /// The last of them is not complete; if it never is, the next takes its place.
+    in_pack: bool = false
+    packs: u64 = 0
+    /// How many objects went into object streams.
+    packed_count: u64 = 0
+    /// Where an uncompressed stream starts, or 0.
+    stream_at: u64 = 0
+    /// Whether the last item needs a space before the next.
+    space: bool = false
+    /// The levels of `\pdfvariable compresslevel` and `objcompresslevel` in force.
+    level: i32 = 0
+    pack_level: i32 = 0
+    /// Nothing is written.
+    draft: bool = false
+}
+
+const PACK_SIZE: u64 = 100
+/// As much as is kept in memory.
+const DRAIN_SIZE: u64 = 0x2000000
+
+/// The next place in the file: the number of the part, and where in it.
+@inline fn PdfFile.here(f: PdfFile) -> i64 { ((f.starts.len() - 1 + f.parts.len()) << 36 | f.out.len()).to_i64() }
+
+/// Where a place is in bytes, once all before it is on the disk.
+fn PdfFile.offset(f: PdfFile, place: i64) -> u64 { let p = place.to_u64(); f.starts[p >> 36] + (p & 0xFFFFFFFFF) }
+
+fn PdfFile.close_part(mut f: PdfFile, level: u8) {
+    let part = Part { data: std.mem.take(mut f.out), level }
+    if level > 0 { f.waiting += part.data.len() }
+    f.parts.push(move part)
+}
+
+/// Turns to the object stream, or back to the file.
+fn PdfFile.turn(mut f: PdfFile, pack: bool) { if pack != f.packing { std.mem.swap(mut f.out, mut f.other); f.packing = pack } }
+
+/// Compresses what waits, fills in the lengths and writes it all out.
+fn PdfFile.drain(mut f: PdfFile, mut to: Sink) needs { std.sys.Fs } {
+    f.close_part(0)
+    let parts = std.mem.take(mut f.parts)
+    let deflater = flate.Deflater.new()
+    let packed: Vec<Vec<u8>> = [[] for _ in parts]
+    for i in 0..parts.len() { if parts[i].level > 0 { packed[i] = deflater.run(parts[i].data, parts[i].level.to_u64(), 131072) } }
+    f.waiting = 0
+    let at = f.starts[f.starts.len() - 1]
+    for i in 0..parts.len() {
+        // the text before a stream ends with room for its length
+        if i + 1 < parts.len() && parts[i + 1].level > 0 { let end = parts[i].data.len(); put_length(mut parts[i].data, end, packed[i + 1].len()) }
+        let n = if parts[i].level > 0 { to.waiting.push_bytes(packed[i]); packed[i].len() } else { to.waiting.push_bytes(parts[i].data); parts[i].data.len() }
+        at += n
+        f.starts.push(at)
+        if to.waiting.len() > SINK_SIZE { to.flush() }
+    }
+    to.flush()
+}
+
+const STREAM: str = "\nstream\n"
+
+/// Fills in the length of the stream that begins at `end`, over the end of its dictionary.
+fn put_length(mut out: Vec<u8>, end: u64, n: u64) {
+    let text = std.bytes.of_str("$n >>")
+    while text.len() < 14 { text.push(' ') }
+    out.copy_from_slice(end - STREAM.len() - 14, text, 0, 14)
+}
+
+// Entries. A space goes before each item that follows another.
+
+@inline fn PdfFile.put(mut f: PdfFile, s: str) { f.out.push_str(s) }
+@inline fn PdfFile.apart(mut f: PdfFile) { if f.space { f.out.push(' '); f.space = false } }
+
+fn PdfFile.item(mut f: PdfFile, s: str) { f.apart(); f.out.push_str(s); f.space = true }
+fn PdfFile.item_bytes(mut f: PdfFile, s: [u8]) { f.apart(); f.out.push_bytes(s); f.space = true }
+fn PdfFile.open_dict(mut f: PdfFile) { f.item("<<") }
+fn PdfFile.close_dict(mut f: PdfFile) { f.item(">>") }
+fn PdfFile.open_array(mut f: PdfFile) { f.item("[") }
+fn PdfFile.close_array(mut f: PdfFile) { f.item("]") }
+fn PdfFile.name(mut f: PdfFile, s: str) { f.apart(); f.out.push('/'); f.out.push_str(s); f.space = true }
+fn PdfFile.int(mut f: PdfFile, n: i64) { f.apart(); f.out.push_i64(n); f.space = true }
+fn PdfFile.link(mut f: PdfFile, n: u64) { f.apart(); f.out.push_u64(n); f.out.push_str(" 0 R"); f.space = true }
+fn PdfFile.string(mut f: PdfFile, s: [u8]) { f.apart(); put_string(mut f.out, s); f.space = true }
+
+fn PdfFile.key_name(mut f: PdfFile, key: str, s: str) { f.name(key); f.name(s) }
+fn PdfFile.key_int(mut f: PdfFile, key: str, n: i64) { f.name(key); f.int(n) }
+fn PdfFile.key_link(mut f: PdfFile, key: str, n: u64) { f.name(key); f.link(n) }
+fn PdfFile.key_string(mut f: PdfFile, key: str, s: [u8]) { f.name(key); f.string(s) }
+
+/// A string, with parentheses unless it is one already.
+fn put_string(mut out: Vec<u8>, s: [u8]) {
+    let n = s.len
+    let whole = n > 0 && s[0] == '(' && s[n - 1] == ')' || n > 0 && s[0] == '<' && s[n - 1] == '>' && n % 2 == 0 && s[1..n - 1].all({ c => is_hex(c) })
+    if whole { out.push_bytes(s); return }
+    out.push('(')
+    out.push_bytes(s)
+    out.push(')')
+}
+
+fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f' }
+
+const TENS: [i64; 10] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000]
+
+/// The nearest integer, away from zero in the middle.
+@inline fn nearest(x: f64) -> i64 { if x >= 0.0 { (x + 0.49999999999999994).to_i64() } else { (x - 0.49999999999999994).to_i64() } }
+
+/// `m / 10^digits` without zeros at the end.
+@overflow(wrap) fn put_real(mut out: Vec<u8>, value: i64, digits: u64) {
+    let m = value
+    if m < 0 { out.push('-'); m = 0 - m }
+    let ten = TENS[digits]
+    out.push_i64(m / ten)
+    m %= ten
+    if m == 0 { return }
+    out.push('.')
+    let d = digits - 1
+    while m < TENS[d] { out.push('0'); d -= 1 }
+    while m % 10 == 0 { m /= 10 }
+    out.push_i64(m)
+}
+
+// Objects.
+
+fn Pdf.new_object(mut p: Pdf, kind: u8, info: i32) -> u64 {
+    let n = p.objects.len()
+    let next = if kind <= THREAD_OBJ { std.mem.replace(mut p.newest[kind.to_u64()], n.to_u32()) } else { 0 }
+    p.objects.push(PdfObject { kind, info, next })
+    if n > p.object_room { p.object_room += p.object_room / 5 }
+    n
+}
+
+/// The objects of a kind that forms a list, the newest first.
+fn Pdf.all_of(p: Pdf, kind: u8) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let k = p.newest[kind.to_u64()]
+    while k != 0 { list.push(k.to_u64()); k = p.objects[k.to_u64()].next }
+    list
+}
+
+@inline fn Pdf.is_written(p: Pdf, n: u64) -> bool { p.objects[n].offset > EXPECTED }
+@inline fn Pdf.is_expected(p: Pdf, n: u64) -> bool { p.objects[n].offset > UNSEEN }
+fn Pdf.expect(mut p: Pdf, n: u64) { if p.objects[n].offset == UNSEEN { p.objects[n].offset = EXPECTED } }
+
+/// How many words the original takes from its memory for things that belong to objects.
+fn Pdf.take_words(mut p: Pdf, n: i64) {
+    if p.words + n > p.word_room { p.word_room = std.num.max(p.words + n, p.word_room + p.word_room / 4) }
+    p.words += n
+}
+
+/// Starts object `n`; see `ALWAYS` for `level`.
+fn Tex.begin_object(mut t: Tex, n: u64, level: u8) needs { Io } { t.open_output(); t.pdf.begin(n, level) }
+
+fn Pdf.begin(mut p: Pdf, n: u64, level: u8) {
+    let pack = level > 0 && p.file.can_pack && p.file.pack_level >= level.to_i32()
+    p.file.turn(pack)
+    p.file.space = false
+    if pack {
+        if p.file.pack == 0 {
+            p.file.pack = p.new_object(PACK_OBJ, 0)
+            p.file.packs += 1
+            p.file.packed.clear()
+            p.file.out.clear()
+        }
+        if p.file.in_pack { let _ = p.file.packed.try_pop() }
+        p.file.in_pack = true
+        p.objects[n].index = p.file.packed.len().to_i32()
+        p.objects[n].offset = p.file.pack.to_i64()
+        p.file.packed.push((n, p.file.out.len()))
+        if p.file.level != 0 { return }
+        p.file.out.push_str("% ")
+    } else {
+        p.objects[n].index = -1
+        p.objects[n].offset = p.file.here()
+    }
+    p.file.out.push_u64(n)
+    p.file.out.push_str(" 0 obj\n")
+}
+
+fn Tex.end_object(mut t: Tex) needs { Io } {
+    if t.pdf.file.packing {
+        t.pdf.file.packed_count += 1
+        t.pdf.file.in_pack = false
+        if t.pdf.file.packed.len() == PACK_SIZE { t.write_pack() } else { t.pdf.file.out.push(10) }
+        return
+    }
+    t.pdf.file.out.push_str("\nendobj\n")
+    if t.pdf.file.draft { t.pdf.file.out.clear() } else if t.pdf.file.out.len() + t.pdf.file.waiting > DRAIN_SIZE { t.drain_pdf() }
+}
+
+fn Tex.drain_pdf(mut t: Tex) needs { Io } { t.pdf.file.drain(mut t.dvi.file) }
+
+fn Tex.begin_dict(mut t: Tex, n: u64, level: u8) needs { Io } { t.begin_object(n, level); t.pdf.file.open_dict() }
+fn Tex.end_dict(mut t: Tex) needs { Io } { t.pdf.file.close_dict(); t.end_object() }
+
+/// Ends a dictionary; what is written next is the stream.
+fn PdfFile.begin_stream(mut f: PdfFile) {
+    if f.level > 0 { f.key_name("Filter", "FlateDecode") }
+    f.name("Length")
+    f.put(" x          ")
+    f.close_dict()
+    f.begin_body(f.level > 0)
+}
+
+/// Starts the stream after its dictionary.
+fn PdfFile.begin_body(mut f: PdfFile, squeeze: bool) {
+    f.put(STREAM)
+    if squeeze { f.close_part(0); f.stream_at = 0 } else { f.stream_at = f.out.len() }
+}
+
+fn Tex.end_stream(mut t: Tex) needs { Io } { t.close_stream(); t.end_object() }
+
+/// Ends a stream but not its object.
+fn Tex.close_stream(mut t: Tex) {
+    let from = t.pdf.file.stream_at
+    if from == 0 {
+        if t.pdf.file.draft { t.pdf.file.out.clear(); let _ = t.pdf.file.parts.try_pop() } else { t.pdf.file.close_part(t.pdf.file.level.to_u8()) }
+    } else { let n = t.pdf.file.out.len() - from; put_length(mut t.pdf.file.out, from, n) }
+    t.pdf.file.put("\nendstream")
+    t.pdf.streams += 1
+}
+
+/// Ends a stream whose dictionary says nothing about it.
+fn Tex.end_stream_without_length(mut t: Tex) needs { Io } {
+    t.pdf.file.put("\nendstream")
+    t.pdf.streams += 1
+    t.end_object()
+}
+
+/// Writes the object stream in hand.
+fn Tex.write_pack(mut t: Tex) needs { Io } {
+    if t.pdf.file.pack == 0 { return }
+    t.pdf.file.turn(false)
+    let body = std.mem.take(mut t.pdf.file.other)
+    let head: Vec<u8> = []
+    let packed = std.mem.take(mut t.pdf.file.packed)
+    for i in 0..packed.len() {
+        head.push_u64(packed[i].0)
+        head.push(' ')
+        head.push_u64(packed[i].1)
+        head.push(if i % 10 == 9 || i + 1 == packed.len() { 10 } else { ' ' })
+    }
+    t.begin_dict(t.pdf.file.pack, NEVER)
+    t.pdf.file.key_name("Type", "ObjStm")
+    t.pdf.file.key_int("N", packed.len().to_i64())
+    t.pdf.file.key_int("First", head.len().to_i64())
+    t.pdf.file.begin_stream()
+    t.pdf.file.out.push_bytes(head)
+    t.pdf.file.out.push_bytes(body)
+    t.end_stream()
+    t.pdf.file.pack = 0
+}
+
+/// The text of a token list, unless it is empty.
+fn Tex.put_tokens(mut t: Tex, p: u64) {
+    if p == 0 { return }
+    let s = t.list_text(p)
+    if s.len() > 0 { t.pdf.file.item_bytes(s) }
+}
+
+/// A length in big points.
+fn Tex.put_points(mut t: Tex, s: i32) {
+    let m = nearest(s.to_f64() * t.pdf.page.k1)
+    t.pdf.file.apart()
+    put_real(mut t.pdf.file.out, m, t.pdf.page.digits)
+    t.pdf.file.space = true
+}

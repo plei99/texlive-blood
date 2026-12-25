@@ -1,0 +1,175 @@
+/// Opens locked files.
+namespace pdfdoc
+
+struct Lock {
+    /// Whether it is known that the file is locked, and whether text and streams are.
+    known: bool = false
+    text: bool = false
+    stream: bool = false
+    /// The new block cipher and not the old one, for text and for streams.
+    text_aes: bool = false
+    stream_aes: bool = false
+    open_metadata: bool = false
+    /// All objects have the same key.
+    one_key: bool = false
+    key: Vec<u8> = []
+}
+
+const PADDING: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A
+]
+
+/// Tries passwords, unless the file is open already. The owner's one opens only files with keys of 256
+/// bits, as in pplib.
+pub fn Doc.unlock(mut d: Doc, user: [u8], owner: Option<[u8]>) {
+    if d.status != .Locked { return }
+    // to read what is needed now
+    d.lock.known = false
+    d.status = d.try_passwords(user, owner)
+    d.lock.known = true
+    if d.status.code() >= 0 { d.look_over() }
+}
+
+fn Doc.text_in(mut d: Doc, s: Span, key: str) -> Option<Vec<u8>> { let .Some(o) = d.look(s, key) else { return .None }; d.decoded_text(o) }
+fn Doc.whole_in(mut d: Doc, s: Span, key: str) -> Option<i64> { if d.look(s, key) is .Some(.Int(n)) { .Some(n) } else { .None } }
+
+fn Doc.try_passwords(mut d: Doc, user: [u8], owner: Option<[u8]>) -> Status {
+    let .Some(trailer) = d.trailer() else { return .Open }
+    if d.get(trailer, "Encrypt") is .None { return .Open }
+    let .Some(e) = d.dict_in(trailer, "Encrypt") else { return .Strange }
+    if d.look(e, "Filter") is .Some(.Name(n)) && !std.bytes.eq(d.bytes_of(n), "Standard") { return .Strange }
+    let (.Some(variant), .Some(revision), .Some(permissions)) = (d.whole_in(e, "V"), d.whole_in(e, "R"), d.whole_in(e, "P")) else { return .Strange }
+    if variant < 1 || variant > 5 || revision < 1 || revision > 6 { return .Strange }
+    let (.Some(user_key), .Some(owner_key)) = (d.text_in(e, "U"), d.text_in(e, "O")) else { return .Strange }
+    let least: u64 = if variant < 5 { 32 } else { 48 }
+    if user_key.len() < least || owner_key.len() < least { return .Strange }
+    let k = Lock { one_key: variant == 5 }
+    let size: i64 = 5
+    if revision < 4 {
+        if revision > 1 && d.whole_in(e, "Length") is .Some(n) { size = n / 8 }
+        k.text = true
+        k.stream = true
+    } else {
+        let .Some(kinds) = d.dict_in(e, "CF") else { return .Strange }
+        if d.look(e, "EncryptMetadata") is .Some(.Bool(false)) { k.open_metadata = true }
+        let (stream, text) = (d.cipher(e, kinds, "StmF"), d.cipher(e, kinds, "StrF"))
+        if stream is .Some((aes, n)) { k.stream = true; k.stream_aes = aes; size = n }
+        if text is .Some((aes, n)) { k.text = true; k.text_aes = aes; if k.stream && n != size { return .Strange }; size = n }
+        if (k.stream || k.text) && size == 0 { return .Strange }
+    }
+    if size < 0 || size > 32 { return .Strange }
+    if variant < 5 {
+        let .Some(.Array(ids)) = d.look(trailer, "ID") else { return .Strange }
+        let .Some(first) = d.at(ids, 0) else { return .Strange }
+        let .Some(id) = d.decoded_text(first) else { return .Strange }
+        let .Some(password) = in_document_letters(user) else { return .Locked }
+        password.push_bytes(PADDING)
+        password.truncate(32)
+        password.push_bytes(owner_key)
+        for i in 0i64..4 { password.push((permissions >> (8 * i) & 255).to_u8()) }
+        password.push_bytes(id)
+        if revision >= 4 && k.open_metadata { for _ in 0..4 { password.push(255) } }
+        let n = std.num.min(size.to_u64(), 16)
+        let key = std.crypto.md5(password)
+        if revision >= 3 { for _ in 0..50 { key = std.crypto.md5(key[..n]) } }
+        let probe = PADDING[..].to_vec()
+        if revision <= 2 { pdfparts.unlock_rc4(key[..n], mut probe) } else {
+            probe.push_bytes(id)
+            probe = std.crypto.md5(probe)[..].to_vec()
+            for i in 0u8..20 { pdfparts.unlock_rc4([c ^ i for c in key[..n]], mut probe) }
+        }
+        if !std.bytes.eq(probe, user_key[..probe.len()]) { return .Locked }
+        k.key = key[..n].to_vec()
+    } else {
+        let (.Some(user_secret), .Some(owner_secret), .Some(perms)) = (d.text_in(e, "UE"), d.text_in(e, "OE"), d.text_in(e, "Perms")) else { return .Strange }
+        if user_secret.len() < 32 || owner_secret.len() < 32 || perms.len() != 16 { return .Strange }
+        let secret: Vec<u8> = Vec.filled(16, 0)
+        let opener: Vec<u8> = []
+        if std.bytes.eq(pdfparts.password_digest(user, user_key[32..40], [], revision), user_key[..32]) {
+            opener = pdfparts.password_digest(user, user_key[40..48], [], revision)
+            secret.push_bytes(user_secret[..32])
+        } else if owner is .Some(o) && std.bytes.eq(pdfparts.password_digest(o, owner_key[32..40], user_key[..48], revision), owner_key[..32]) {
+            opener = pdfparts.password_digest(o, owner_key[40..48], user_key[..48], revision)
+            secret.push_bytes(owner_secret[..32])
+        } else { return .Locked }
+        k.key = pdfparts.unlock_aes(opener, secret, false)
+    }
+    d.lock = move k
+    .Unlocked
+}
+
+/// Whether the cipher named by `key` is the new one, and the size of its keys.
+fn Doc.cipher(mut d: Doc, e: Span, kinds: Span, key: str) -> Option<(bool, i64)> {
+    let .Some(.Name(name)) = d.look(e, key) else { return .None }
+    let .Some(kind) = d.dict_in(kinds, d.bytes_of(name).to_vec()) else { return .None }
+    let way = d.look(kind, "CFM")
+    let usual: i64 = if d.is_named(way, "V2") { 5 } else if d.is_named(way, "AESV2") { 16 } else if d.is_named(way, "AESV3") { 32 } else { return .None }
+    .Some((usual > 5, d.whole_in(kind, "Length") ?? usual))
+}
+
+/// UTF-8 as one byte for each letter; none if it has others than Latin ones.
+fn in_document_letters(s: [u8]) -> Option<Vec<u8>> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c >= 32 && c < 127 { v.push(c); continue }
+        if (c != 0xC2 && c != 0xC3) || i >= s.len { return .None }
+        let x = (c & 3) << 6 | s[i] & 63
+        i += 1
+        if x < 161 || x == 173 { return .None }
+        v.push(x)
+    }
+    .Some(v)
+}
+
+/// Unlocks something of object `whose`.
+fn Lock.open(k: Lock, data: [u8], whose: (u32, u32), aes: bool) -> Vec<u8> {
+    let key = k.key.clone()
+    if !k.one_key {
+        for i in 0u32..3 { key.push((whose.0 >> (8 * i) & 255).to_u8()) }
+        for i in 0u32..2 { key.push((whose.1 >> (8 * i) & 255).to_u8()) }
+        if aes { key.push_str("sAlT") }
+        key = std.crypto.md5(key)[..std.num.min(k.key.len() + 5, 16)].to_vec()
+    }
+    if aes { return pdfparts.unlock_aes(key, data, true) }
+    let v = data.to_vec()
+    pdfparts.unlock_rc4(key, mut v)
+    v
+}
+
+fn Doc.keep(mut d: Doc, v: [u8]) -> Span { let from = d.bytes.len(); d.bytes.push_bytes(v); span(from, d.bytes.len()) }
+
+/// Unlocks text, and writes it down as pplib does.
+fn Doc.unlock_text(mut d: Doc, s: Span, whose: (u32, u32)) -> Span {
+    let raw = d.bytes_of(s)
+    let v = d.lock.open(unescape(raw), whose, d.lock.text_aes)
+    // only text that had something to escape is escaped again
+    let escaped = false
+    for c in raw { if c < 32 || c >= 128 || c == '\\' || c == '(' || c == ')' { escaped = true } }
+    if !escaped { return d.keep(v) }
+    let out: Vec<u8> = Vec.with_capacity(v.len() + 8)
+    for c in v {
+        let short: u8 = match c { 8 => 'b', 9 => 't', 10 => 'n', 12 => 'f', 13 => 'r', '(' | ')' | '\\' => c, _ => 0 }
+        if short != 0 { out.push('\\'); out.push(short) } else if c >= 32 && c < 128 { out.push(c) }
+        else { out.push('\\'); out.push('0' + (c >> 6)); out.push('0' + (c >> 3 & 7)); out.push('0' + (c & 7)) }
+    }
+    d.keep(out)
+}
+
+fn Doc.unlock_digits(mut d: Doc, s: Span, whose: (u32, u32)) -> Span {
+    let v = d.lock.open(from_digits(d.bytes_of(s)), whose, d.lock.text_aes)
+    let digits: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = Vec.with_capacity(v.len() * 2)
+    for c in v { out.push(digits[(c >> 4).to_u64()]); out.push(digits[(c & 15).to_u64()]) }
+    d.keep(out)
+}
+
+fn Doc.unlock_stream(d: Doc, n: u32, from: u64, to: u64) -> Vec<u8> {
+    let i = d.streams[n.to_u64()].entry
+    if i == 0 { return d.bytes[from..to].to_vec() }
+    let e = d.entries[i - 1]
+    d.lock.open(d.bytes[from..to], (e.number, e.version), d.lock.stream_aes)
+}

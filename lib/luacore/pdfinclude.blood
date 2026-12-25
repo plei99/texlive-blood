@@ -1,0 +1,372 @@
+/// Pages of other PDF files as images.
+namespace luacore
+
+/// A PDF file that images or the library `pdfe` use. It stays open for the next that wants it.
+struct PdfSource {
+    path: Vec<u8> = []
+    /// The size and time of the file, which must not change; for text from Lua its hash.
+    size: u64 = 0
+    time: i64 = 0
+    memory: bool = false
+    doc: Option<pdfdoc.Doc> = .None
+    uses: i64 = 0
+    /// What was wrong with it when it was opened.
+    faults: Vec<str> = []
+    /// The objects that were copied, with their new numbers, and those still to be written.
+    copies: Map<u32, u64> = Map.new()
+    queue: Vec<(u32, u64)> = []
+}
+
+fn Tex.source_of(t: Tex, path: [u8]) -> Option<u64> {
+    for i in 0..t.pdf.images.sources.len() { if std.bytes.eq(t.pdf.images.sources[i].path, path) { return .Some(i) } }
+    .None
+}
+
+fn Tex.source_stop(mut t: Tex, text: [u8]) needs { Io } { t.stop_with("pdf inclusion", text) }
+
+fn stamp_of(path: [u8]) -> Option<(u64, i64)> needs { Io } {
+    let s = try { std.sys.Fs.stat(system_name(path))? } catch { _ => return .None }
+    .Some((s.len, s.modified.ns / 1000000000))
+}
+
+/// Opens a file, unless it is open. If it can't be read, that ends the job if `insist` is set. `data` is
+/// what is in it if that was read already.
+fn Tex.open_source(mut t: Tex, path: [u8], move data: Vec<u8>, user: Option<Vec<u8>>, owner: Option<Vec<u8>>, insist: bool) -> Option<u64> needs { Io } {
+    let stamp = stamp_of(path)
+    if stamp is .None { if insist { t.source_stop(with_bytes("could not stat() file '", path, "'")) }; return .None }
+    if t.source_of(path) is .Some(i) {
+        if stamp is .Some(s) && (s.0 != t.pdf.images.sources[i].size || s.1 != t.pdf.images.sources[i].time) { t.source_stop(with_bytes("file has changed '", path, "'")) }
+        t.reuse_source(i)
+        return .Some(i)
+    }
+    let d = move data
+    if d.len() == 0 { try { d = std.sys.Fs.read(system_name(path))? } catch { _ => {} } }
+    let faults: Vec<str> = []
+    let .Some(f) = pdfdoc.Doc.open(move d, mut faults) else { for s in faults { t.warn("pdfe", s) }; if insist { t.source_stop("reading image failed") }; return .None }
+    if f.status.code() < 0 {
+        if user is .None { t.source_stop(with_bytes("the pdf file '", path, "' is encrypted, passwords wrong")) }
+        let (one, other) = (user.clone() ?? [], owner.clone() ?? [])
+        f.unlock(one, .None)
+        if f.status.code() < 0 { f.unlock([], .Some(other[..])) }
+        if f.status.code() < 0 { t.source_stop(with_bytes("the pdf file '", path, "' is encrypted, provide proper passwords")) }
+    }
+    faults = f.complaints.clone()
+    t.tell_complaints(mut f)
+    let (size, time) = stamp ?? (0, 0)
+    t.pdf.images.sources.push(PdfSource { path: path.to_vec(), size, time, doc: .Some(move f), uses: 1, faults })
+    .Some(t.pdf.images.sources.len() - 1)
+}
+
+fn Tex.reuse_source(mut t: Tex, i: u64) needs { Io } {
+    // the original opens the file anew once nobody uses it, and complains again
+    if t.pdf.images.sources[i].uses == 0 { for s in t.pdf.images.sources[i].faults.clone() { t.warn("pdfe", s) } }
+    t.pdf.images.sources[i].uses += 1
+}
+
+/// Prints what the reader has found wrong since it was asked last.
+fn Tex.tell_complaints(mut t: Tex, mut d: pdfdoc.Doc) needs { Io } { for s in std.mem.take(mut d.complaints) { t.warn("pdfe", s) } }
+
+fn Tex.close_source(mut t: Tex, i: u64) needs { Io } {
+    if t.pdf.images.sources[i].uses > 0 { t.pdf.images.sources[i].uses -= 1; return }
+    let path = t.pdf.images.sources[i].path.clone()
+    t.warn("pdf inclusion", with_bytes("there can be a mismatch in opening and closing file '", path, "'"))
+}
+
+/// The file that an image is a page of.
+fn Tex.source_for(mut t: Tex, p: Picture, move data: Vec<u8>) -> Option<u64> needs { Io } {
+    let path = p.path.clone() ?? []
+    if p.kind == PDF_IMAGE {
+        return t.open_source(path, move data, p.user, p.owner, true)
+    }
+    let i = t.source_of(path)
+    if i is .None { t.source_stop("memstream not initialized") }
+    if i is .Some(k) { t.pdf.images.sources[k].uses += 1 }
+    i
+}
+
+/// Reads what must be known of the page that an image is.
+fn Tex.read_page(mut t: Tex, mut p: Picture, move data: Vec<u8>) needs { Io } {
+    let i = t.source_for(p, move data) ?? return
+    let .Some(d) = std.mem.replace(mut t.pdf.images.sources[i].doc, .None) else { return }
+    let (major, minor) = d.version_numbers()
+    if 100 * major + minor > 100 * p.major + p.minor {
+        let text = "PDF inclusion: found PDF version '$major.$minor', but at most version '${p.major}.${p.minor}' allowed"
+        if p.strictness > 0 { t.source_stop(text) } else { t.warn("pdf inclusion", text) }
+    }
+    p.pages = d.page_count().to_i32()
+    if p.page_name is .Some(_) { t.source_stop("named pages are not supported") }
+    if p.page <= 0 || p.page > p.pages { t.source_stop("required page '${p.page}' does not exist") }
+    if page_dict(mut d, p.page) is .Some(page) {
+        let b = page_bounds(mut d, page, p.page_box)
+        p.x_from = in_scaled(std.num.min(b[0], b[2]))
+        p.x_size = in_scaled(std.f64.abs(b[2] - b[0]))
+        p.y_from = in_scaled(std.num.min(b[1], b[3]))
+        p.y_size = in_scaled(std.f64.abs(b[3] - b[1]))
+        if d.look(page, "Rotate") is .Some(.Int(n)) {
+            match (n.to_i32() % 360 + 360) % 360 {
+                0 => p.rotation = 0
+                90 => p.rotation = 3
+                180 => p.rotation = 2
+                270 => p.rotation = 1
+                _ => t.warn("pdf inclusion", "/Rotate parameter in PDF file not multiple of 90 degrees")
+            }
+        }
+    } else { t.source_stop("unable to retrive dictionary for page '${p.page}'") }
+    t.tell_complaints(mut d)
+    t.pdf.images.sources[i].doc = .Some(move d)
+    if !p.keep_open { t.close_source(i) }
+}
+
+fn page_dict(mut d: pdfdoc.Doc, n: i32) -> Option<pdfdoc.Span> {
+    if n <= 0 { return .None }
+    let k = d.page(n.to_u64()) ?? return .None
+    d.dict_of(d.object(k))
+}
+
+/// The box of a page that is asked for, or one that holds in its place.
+fn page_bounds(mut d: pdfdoc.Doc, page: pdfdoc.Span, which: u64) -> [f64; 4] {
+    let b: [f64; 4] = [0.0; 4]
+    if d.box_of(page, "MediaBox") is .Some(x) { b = x }
+    if which == MEDIA_BOX { return b }
+    if d.box_of(page, "CropBox") is .Some(x) { b = x }
+    let name = match which { 3 => "BleedBox", 4 => "TrimBox", 5 => "ArtBox", _ => return b }
+    if d.box_of(page, name) is .Some(x) { b = x }
+    b
+}
+
+/// Big points in scaled points.
+fn in_scaled(x: f64) -> i32 {
+    let r = x * (HUNDRED_POINTS / 100.0)
+    if r > 2147483647.0 { 2147483647 } else if r < -2147483647.0 { -2147483647 } else if r >= 0.0 { (r + 0.5).to_i32() } else { (r - 0.5).to_i32() }
+}
+
+/// Writes a page as a form.
+fn Tex.write_page_image(mut t: Tex, p: Picture) needs { Io } {
+    let i = t.source_for(p, []) ?? return
+    let s = std.mem.replace(mut t.pdf.images.sources[i], PdfSource {})
+    if std.mem.replace(mut s.doc, .None) is .Some(f) {
+        let d = move f
+        if page_dict(mut d, p.page) is .Some(page) {
+            t.write_page_form(p, mut d, mut s.copies, mut s.queue, page)
+            t.write_copies(mut d, mut s.copies, mut s.queue)
+        } else { t.source_stop("unable to retrive dictionary for page '${p.page}'") }
+        t.tell_complaints(mut d)
+        s.doc = .Some(move d)
+    }
+    t.pdf.images.sources[i] = move s
+    if !p.keep_open { t.close_source(i) }
+}
+
+fn Tex.write_page_form(mut t: Tex, p: Picture, mut d: pdfdoc.Doc, mut copies: Map<u32, u64>, mut queue: Vec<(u32, u64)>, page: pdfdoc.Span) needs { Io } {
+    let quiet = t.par(PDF_SUPPRESS_INFO)
+    t.begin_dict(p.object, NEVER)
+    t.put_form_type()
+    if t.par(PDF_IMAGE_ADD_FILENAME) > 0 && quiet & 2 == 0 {
+        let name = p.shown.clone() ?? p.path.clone() ?? []
+        if name.len() > 0 {
+            t.pdf.file.name(if t.par(PDF_PTEX_PREFIX) != 0 { "PTEX_FileName" } else { "PTEX.InfoDict" })
+            t.pdf.file.put(" (")
+            escape_name(mut t.pdf.file.out, name)
+            t.pdf.file.put(")")
+        }
+    }
+    if quiet & 4 == 0 { let key = t.own_key("PageNumber"); t.pdf.file.key_int(key, p.page.to_i64()) }
+    if quiet & 8 == 0 && d.info() is .Some(info) { let key = t.own_key("InfoDict"); t.pdf.file.name(key); t.copy_value(mut d, mut copies, mut queue, .Dict(info)) }
+    let b: [f64; 4] = [0.0; 4]
+    if p.bounds is .Some(own) { for i in 0u64..4 { b[i] = own[i].to_f64() * 100.0 / HUNDRED_POINTS } } else { b = page_bounds(mut d, page, p.page_box) }
+    t.pdf.file.name("BBox")
+    t.pdf.file.open_array()
+    for x in b { t.put_number(x) }
+    t.pdf.file.close_array()
+    if d.get(page, "Metadata") is .Some(o) && !(o is .Ref(_)) { t.warn("pdf inclusion", "/Metadata must be indirect object") }
+    for key in ["Group", "LastModified", "Metadata", "PieceInfo", "SeparationInfo"] {
+        if d.get(page, key) is .Some(o) { t.pdf.file.name(key); t.copy_value(mut d, mut copies, mut queue, o) }
+    }
+    let resources = d.look(page, "Resources")
+    if resources is .None {
+        let above = d.look(page, "Parent")
+        while resources is .None {
+            let .Some(.Dict(up)) = above else { break }
+            resources = d.look(up, "Resources")
+            above = d.get(up, "Parent")
+        }
+    }
+    if resources is .Some(o) { t.pdf.file.name("Resources"); t.copy_value(mut d, mut copies, mut queue, o) } else { t.warn("pdf inclusion", "Page /Resources missing") }
+    t.put_attr(p)
+    let open = t.pdf.file.level == 0 || t.pdf.images.recompress
+    match d.look(page, "Contents") {
+        .Some(.Stream(k)) => {
+            let length = d.look(d.stream_dict(k), "Length")
+            if !open && length is .Some(n) {
+                t.pdf.file.name("Length")
+                t.copy_value(mut d, mut copies, mut queue, n)
+                if d.look(d.stream_dict(k), "Filter") is .Some(o) { t.pdf.file.name("Filter"); t.copy_value(mut d, mut copies, mut queue, o) }
+                t.pdf.file.close_dict()
+                t.pdf.file.begin_body(false)
+                t.copy_data(mut d, k)
+                t.end_stream_without_length()
+                return
+            }
+            t.pdf.file.begin_stream()
+            let data = d.stream_data(k, true) ?? []
+            if open && data.len() > 0 && t.callback(PROCESS_PDF_IMAGE_CONTENT) > 0 { data = t.changed_content(data) }
+            t.pdf.file.out.push_bytes(data)
+        }
+        .Some(.Array(a)) => {
+            t.pdf.file.begin_stream()
+            let more = false
+            for i in 0..a.size.to_u64() {
+                if d.look_at(a, i) is .Some(.Stream(k)) {
+                    if more { t.pdf.file.out.push(' ') }
+                    more = true
+                    t.pdf.file.out.push_bytes(d.stream_data(k, true) ?? [])
+                }
+            }
+        }
+        _ => t.pdf.file.begin_stream()
+    }
+    t.end_stream()
+}
+
+/// What a callback makes of the content of a page; no more than there was.
+fn Tex.changed_content(mut t: Tex, data: [u8]) -> Vec<u8> needs { Io } {
+    let v = t.ask_for_text(PROCESS_PDF_IMAGE_CONTENT, until_zero(data)) ?? []
+    v.truncate(std.num.min(v.len(), data.len))
+    v
+}
+
+/// A text between parentheses.
+fn escape_name(mut out: Vec<u8>, s: [u8]) {
+    for c in s {
+        if c < '!' || c > '~' { out.push(92); out.push('0' + (c >> 6)); out.push('0' + (c >> 3 & 7)); out.push('0' + (c & 7)) }
+        else { if c == '(' || c == ')' || c == 92 { out.push(92) }; out.push(c) }
+    }
+}
+
+// Copying objects from file to file.
+
+/// The new number of object `n`.
+fn Tex.copy_of(mut t: Tex, mut copies: Map<u32, u64>, mut queue: Vec<(u32, u64)>, n: u32) -> u64 needs { Io } {
+    if n == 0 { t.source_stop("reference to invalid object (broken pdf)") }
+    if copies.lookup(n) is .Some(k) { return k }
+    let k = t.pdf.new_object(OTHER_OBJ, 0)
+    copies.insert(n, k)
+    queue.push((n, k))
+    k
+}
+
+fn Tex.copy_value(mut t: Tex, mut d: pdfdoc.Doc, mut copies: Map<u32, u64>, mut queue: Vec<(u32, u64)>, o: pdfdoc.Obj) needs { Io } {
+    match o {
+        .None => ()
+        .Null => t.pdf.file.item("null")
+        .Bool(b) => t.pdf.file.item(if b { "true" } else { "false" })
+        .Int(n) => t.pdf.file.int(n)
+        .Num(x) => t.put_number(x)
+        .Name(s) => t.copy_name(d, s)
+        .Text(s) => t.copy_text(d, s, "(", ")")
+        .Hex(s) => t.copy_text(d, s, "<", ">")
+        .Array(a) => {
+            t.pdf.file.open_array()
+            for i in 0..a.size.to_u64() { if d.at(a, i) is .Some(x) { t.copy_value(mut d, mut copies, mut queue, x) } }
+            t.pdf.file.close_array()
+        }
+        .Dict(s) => { t.copy_entries(mut d, mut copies, mut queue, s, false); t.pdf.file.close_dict() }
+        .Stream(n) => t.copy_stream(mut d, mut copies, mut queue, n)
+        .Ref(n) => { let k = t.copy_of(mut copies, mut queue, n); t.pdf.file.link(k) }
+    }
+}
+
+fn Tex.copy_name(mut t: Tex, d: pdfdoc.Doc, s: pdfdoc.Span) {
+    t.pdf.file.apart()
+    t.pdf.file.out.push('/')
+    t.pdf.file.out.push_bytes(d.bytes_of(s))
+    t.pdf.file.space = true
+}
+
+fn Tex.copy_text(mut t: Tex, d: pdfdoc.Doc, s: pdfdoc.Span, open: str, close: str) {
+    t.pdf.file.apart()
+    t.pdf.file.put(open)
+    t.pdf.file.out.push_bytes(d.bytes_of(s))
+    t.pdf.file.put(close)
+    t.pdf.file.space = true
+}
+
+/// Copies a dictionary up to its end; `fresh` leaves out what tells how a stream was packed.
+fn Tex.copy_entries(mut t: Tex, mut d: pdfdoc.Doc, mut copies: Map<u32, u64>, mut queue: Vec<(u32, u64)>, s: pdfdoc.Span, fresh: bool) needs { Io } {
+    t.pdf.file.open_dict()
+    let i: u64 = 0
+    while d.pair(s, i) is .Some((key, value)) {
+        i += 1
+        if fresh && ["Filter", "DecodeParms", "Length", "DL"].any({ k => std.bytes.eq(d.bytes_of(key), k) }) { continue }
+        t.copy_name(d, key)
+        t.copy_value(mut d, mut copies, mut queue, value)
+    }
+}
+
+fn Tex.copy_stream(mut t: Tex, mut d: pdfdoc.Doc, mut copies: Map<u32, u64>, mut queue: Vec<(u32, u64)>, n: u32) needs { Io } {
+    let s = d.stream_dict(n)
+    let fresh = false
+    if (t.pdf.file.level == 0 || t.pdf.images.recompress) && d.get(s, "Filter") is .Some(.Name(f)) {
+        fresh = ["ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "FlateDecode", "LZWDecode"].any({ k => std.bytes.eq(d.bytes_of(f), k) })
+    }
+    t.copy_entries(mut d, mut copies, mut queue, s, fresh)
+    if fresh {
+        t.pdf.file.begin_stream()
+        t.pdf.file.out.push_bytes(d.stream_data(n, true) ?? [])
+        t.close_stream()
+        return
+    }
+    t.pdf.file.close_dict()
+    t.pdf.file.begin_body(false)
+    t.copy_data(mut d, n)
+    t.pdf.file.put("\nendstream")
+    t.pdf.streams += 1
+}
+
+/// The data of a stream as they are.
+fn Tex.copy_data(mut t: Tex, mut d: pdfdoc.Doc, n: u32) {
+    if d.plain_data(n) is .Some(v) { t.pdf.file.out.push_bytes(v); return }
+    t.pdf.file.out.push_bytes(d.stream_data(n, false) ?? [])
+}
+
+/// Writes the objects that were asked for, and those that they ask for.
+fn Tex.write_copies(mut t: Tex, mut d: pdfdoc.Doc, mut copies: Map<u32, u64>, mut queue: Vec<(u32, u64)>) needs { Io } {
+    let i: u64 = 0
+    while i < queue.len() {
+        let (n, k) = queue[i]
+        i += 1
+        if !d.has(n) { t.warn("pdf inclusion", "ignoring missing object $n, case 1\n"); continue }
+        t.write_copy(mut d, mut copies, mut queue, n, k)
+    }
+    queue.clear()
+}
+
+fn Tex.write_copy(mut t: Tex, mut d: pdfdoc.Doc, mut copies: Map<u32, u64>, mut queue: Vec<(u32, u64)>, n: u32, to: u64) needs { Io } {
+    let o = d.object(n)
+    t.begin_object(to, if o is .Stream(_) { NEVER } else { 2 })
+    t.copy_value(mut d, mut copies, mut queue, o)
+    t.end_object()
+}
+
+/// Copies object `n` of the file that an image is from. Gives its new number, for which the number of
+/// objects so far is taken, as LuaTeX does.
+fn Tex.write_source_object(mut t: Tex, p: Picture, n: i32) -> i32 needs { Io } {
+    if p.kind != PDF_IMAGE { t.source_stop("unknown document") }
+    let i = t.source_for(p, []) ?? return 0
+    let s = std.mem.replace(mut t.pdf.images.sources[i], PdfSource {})
+    let made: i32 = 0
+    if std.mem.replace(mut s.doc, .None) is .Some(f) {
+        let d = move f
+        if n >= 0 && d.has(n.to_u32()) {
+            made = t.pdf.object_count
+            t.pdf.object_count += 1
+            t.write_copy(mut d, mut s.copies, mut s.queue, n.to_u32(), made.to_u64())
+            t.write_copies(mut d, mut s.copies, mut s.queue)
+        } else { t.warn("pdf inclusion", "ignoring missing image $n, case 1\n") }
+        t.tell_complaints(mut d)
+        s.doc = .Some(move d)
+    }
+    t.pdf.images.sources[i] = move s
+    if !p.keep_open { t.close_source(i) }
+    made
+}

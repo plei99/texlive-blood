@@ -1,0 +1,820 @@
+/// The fonts of a PDF file: the font map, what fonts have in common, and the objects that they become at the end.
+namespace luacore
+
+@derive(Copy, Eq) enum FontKind { Type1, TrueType, OpenType }
+
+/// A line of the font map; its texts are pieces of `FontSet.map_text`.
+@derive(Copy) struct MapEntry {
+    /// The font's name to TeX and to PostScript, its encoding file and its font file.
+    tfm: Span = Span {}
+    ps: Span = Span {}
+    encoding: Span = Span {}
+    file: Span = Span {}
+    kind: FontKind = .Type1
+    /// `<` or `<<` stands before the font file, and only `<`.
+    included: bool = false
+    subset: bool = false
+    /// Which of the 14 fonts that every PDF viewer has it is, or -1.
+    standard: i32 = -1
+    /// The flags for the font's descriptor, or -1.
+    flags: i32 = -1
+    slant: i32 = 0
+    extend: i32 = 1000
+    slant_set: bool = false
+    extend_set: bool = false
+    used: bool = false
+}
+
+@derive(Copy, Eq) enum MapMode { Add, Replace, Delete }
+
+/// What the PDF file needs to know of a font of TeX's.
+@derive(Copy) struct FontPlace {
+    /// Its object, or less than 0 the font whose object it uses.
+    object: i32 = 0
+    entry: Option<u32> = .None
+}
+
+struct FontSet {
+    /// Type 1 fonts go out as wide fonts.
+    wide_type1: bool = false
+    /// The map file to be read first, unless a map item without `+`, `=` or `-` comes before.
+    first_map: Option<Vec<u8>> = .Some(std.bytes.of_str("pdftex.map"))
+    begun: bool = false
+    map_text: Vec<u8> = []
+    map: Vec<MapEntry> = []
+    by_name: pdfparts.Names = pdfparts.Names.new()
+    /// By TeX's numbers.
+    places: Vec<FontPlace> = []
+    encodings: Vec<Encoding> = []
+    parts: pdfparts.Parts = pdfparts.Parts.new()
+    /// Where Type 1 font files are.
+    type1_paths: Map<Vec<u8>, Option<Vec<u8>>> = Map.new()
+    /// Type 1 fonts, which are written after all others.
+    programs: Vec<Program> = []
+    waiting: Vec<PdfFont> = []
+    /// What glyph names stand for.
+    meaning_names: pdfparts.Names = pdfparts.Names.new()
+    meanings: Vec<Meaning> = []
+    /// Set once a font was to say what its characters mean and nothing was known.
+    meaningless: bool = false
+}
+
+struct Encoding { name: Vec<u8>, glyphs: Vec<Vec<u8>>, object: u64 = 0, used: [bool; 256] = [false; 256] }
+
+/// What the objects of a font say about it.
+struct Face {
+    tfm: Vec<u8>
+    ps: Vec<u8>
+    file: Vec<u8> = []
+    kind: FontKind = .Type1
+    included: bool = false
+    subset: bool = false
+    standard: i32 = -1
+    flags: i32 = -1
+    /// Its characters have two bytes.
+    wide: bool = false
+}
+
+/// A font file with the descriptor that tells of it.
+struct Program {
+    face: Face
+    cut: pdfparts.Cut
+    object: u64 = 0
+    file: u64 = 0
+    encoding: Option<u64> = .None
+    /// Of a font with wide characters: its number to TeX, the glyphs that go into the file, 0 first, or none if all do,
+    /// and the object that tells which there are.
+    font: u64 = 0
+    glyphs: Vec<u16> = []
+    cid_set: u64 = 0
+}
+
+/// A font object to be written.
+@derive(Copy) struct PdfFont { font: u64, program: u64, encoding: Option<u64>, widths: u64, first: u64, last: u64 }
+
+@inline fn FontSet.text(s: FontSet, p: Span) -> [u8] { s.map_text[p.at.to_u64()..(p.at + p.len).to_u64()] }
+
+// Files, for which callbacks may answer.
+
+/// Where the file `name` is.
+fn Tex.find_data(mut t: Tex, id: u64, name: [u8], kinds: [kpath.Format]) -> Option<Vec<u8>> needs { Io } {
+    if t.callback(id) > 0 { return t.ask_for_file(id, name) }
+    for k in kinds { if t.find_file(name, k, false) is .Some(p) { return .Some(p) } }
+    .None
+}
+
+/// What is in the file at `path`.
+fn Tex.read_data(mut t: Tex, id: u64, path: [u8]) -> Option<Vec<u8>> needs { Io } {
+    if t.callback(id) > 0 { return t.ask_for_bytes(id, path) }
+    let b = try { std.sys.Fs.read(system_name(path))? } catch { _ => return .None }
+    .Some(move b)
+}
+
+/// The same for a file that ends the run where it is missing.
+fn Tex.read_or_leave(mut t: Tex, id: u64, path: [u8]) -> Vec<u8> needs { Io } {
+    if t.read_data(id, path) is .Some(data) { return data }
+    if t.callback(id) <= 0 {
+        t.flush_terminal()
+        std.sys.Stdio.eprintln("${t.libs.me()}: ${system_name(path)}: No such file or directory")
+        t.flush_log()
+        t.exit(1)
+    }
+    []
+}
+
+/// Asks a callback for a file's name and complains if it is no text.
+fn Tex.ask_for_text(mut t: Tex, id: u64, name: [u8]) -> Option<Vec<u8>> needs { Io } {
+    let v = t.lua_text(name)
+    let .Some(out) = t.run_callback(id, [v], 1) else { return .None }
+    let s = t.text_result(out[0]) ?? return .None
+    s.truncate(std.bytes.find_byte(s, 0, s.len(), 0))
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+// The font map.
+
+/// `\pdfextension mapfile` and `mapline`.
+fn Tex.map_item(mut t: Tex, item: [u8], file: bool) needs { Io } {
+    let s = item
+    if s.len > 0 && s[0] == ' ' { s = s[1..] }
+    let mode: MapMode = .Add
+    if s.len > 0 && (s[0] == '+' || s[0] == '=' || s[0] == '-') {
+        mode = if s[0] == '+' { .Add } else if s[0] == '=' { .Replace } else { .Delete }
+        s = s[1..]
+    } else { t.pdf.fonts.first_map = .None }
+    if s.len > 0 && s[0] == ' ' { s = s[1..] }
+    if file { s = s[..std.bytes.find_byte(s, 0, s.len, ' ')] }
+    t.read_first_map()
+    if s.len == 0 { return }
+    t.pdf.fonts.begun = true
+    if file { t.read_map(s, mode) } else {
+        let at = t.pdf.fonts.map_text.len()
+        t.pdf.fonts.map_text.push_bytes(s)
+        t.map_line(at, mode)
+    }
+}
+
+fn Tex.read_first_map(mut t: Tex) needs { Io } {
+    t.pdf.fonts.begun = true
+    let name = std.mem.take(mut t.pdf.fonts.first_map) ?? return
+    t.read_map(name, .Add)
+}
+
+fn Tex.read_map(mut t: Tex, name: [u8], mode: MapMode) needs { Io } {
+    let path = t.find_data(FIND_MAP_FILE, name, [.Fontmap]) ?? return
+    t.file_in_use = .Some(path.clone())
+    if t.read_data(READ_MAP_FILE, path) is .Some(data) {
+        t.record("INPUT", system_name(path))
+        t.report_start_file(FILETYPE_MAP, path)
+        let i: u64 = 0
+        while i < data.len() {
+            let at = t.pdf.fonts.map_text.len()
+            let last: u8 = ' '
+            while i < data.len() {
+                let c = data[i]
+                i += 1
+                if c == 10 || c == 13 { break }
+                if c == 9 { c = ' ' }
+                if c != ' ' || last != ' ' { t.pdf.fonts.map_text.push(c); last = c }
+            }
+            t.map_line(at, mode)
+        }
+        t.report_stop_file(FILETYPE_MAP)
+    } else { t.warn("map file", with_bytes("cannot open font map file '", path, "'")) }
+    t.file_in_use = .None
+}
+
+const FILETYPE_MAP: u64 = 2
+const FILETYPE_SUBSET: u64 = 4
+const FILETYPE_FONT: u64 = 5
+
+/// Reads the line that starts at `at` in the text of the map.
+fn Tex.map_line(mut t: Tex, at: u64, mode: MapMode) needs { Io } {
+    let l = MapLine { d: t.pdf.fonts.map_text, at, end: t.pdf.fonts.map_text.len(), told: [] }
+    if at == l.end || std.bytes.find_byte("*#;%\n", 0, 5, l.here()) < 5 { return }
+    let e = l.entry()
+    let ok = e.kind == .Type1
+    let MapLine { told, good, .. } = move l
+    ok = good
+    for (text, name) in told { t.warn("map file", t.map_words(e.tfm, text, name)) }
+    if ok { t.add_entry(e, mode) }
+}
+
+/// A complaint, where `%` in `text` stands for the name of the font.
+fn Tex.map_words(t: Tex, tfm: Span, text: str, more: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(text) { if c == '%' { out.push_bytes(t.pdf.fonts.text(tfm)) } else if c == '&' { out.push_bytes(more) } else { out.push(c) } }
+    out
+}
+
+fn Tex.add_entry(mut t: Tex, e: MapEntry, mode: MapMode) needs { Io } {
+    let name = t.pdf.fonts.text(e.tfm).to_vec()
+    if t.pdf.fonts.by_name.get(name) is .Some(i) {
+        if mode == .Add { t.warn("map file", with_bytes("entry for '", name, "' already exists, duplicates ignored")); return }
+        if t.pdf.fonts.map[i.to_u64()].used { t.warn("map file", with_bytes("entry for '", name, "' has been used, replace/delete not allowed")); return }
+        t.pdf.fonts.by_name.remove(name)
+    }
+    if mode == .Delete { return }
+    t.pdf.fonts.by_name.put(name, t.pdf.fonts.map.len().to_u32())
+    t.pdf.fonts.map.push(e)
+}
+
+/// The entry for a font, which can't be changed any more after this.
+fn Tex.map_entry(mut t: Tex, name: [u8]) -> Option<u32> needs { Io } {
+    if !t.pdf.fonts.begun { t.read_first_map() }
+    let i = t.pdf.fonts.by_name.get(name) ?? return .None
+    t.pdf.fonts.map[i.to_u64()].used = true
+    .Some(i)
+}
+
+/// A line of a font map being read.
+struct MapLine { d: [u8], at: u64, end: u64, told: Vec<(str, Vec<u8>)>, good: bool = true }
+
+@inline fn MapLine.here(l: MapLine) -> u8 { if l.at < l.end { l.d[l.at] } else { 0 } }
+
+fn MapLine.skip(mut l: MapLine) { while l.here() == ' ' { l.at += 1 } }
+
+/// The word up to a space, `<` or `"`.
+fn MapLine.field(mut l: MapLine) -> Span {
+    let from = l.at
+    while l.at < l.end && l.d[l.at] != ' ' && l.d[l.at] != '<' && l.d[l.at] != '"' { l.at += 1 }
+    let s = Span { at: from.to_u32(), len: (l.at - from).to_u32() }
+    l.skip()
+    s
+}
+
+fn MapLine.tell(mut l: MapLine, text: str, more: [u8]) { l.told.push((text.clone(), more.to_vec())) }
+
+fn MapLine.entry(mut l: MapLine) -> MapEntry {
+    let e = MapEntry { tfm: l.field() }
+    if l.at < l.end && !is_digit(l.here()) { e.ps = l.field() }
+    if is_digit(l.here()) {
+        let i = l.at
+        let n: i32 = 0
+        while i < l.end && is_digit(l.d[i]) { n = n.wrapping_mul(10).wrapping_add((l.d[i] - '0').to_i32()); i += 1 }
+        if i == l.end || l.d[i] == ' ' || l.d[i] == '"' || l.d[i] == '<' { e.flags = n; l.at = i }
+    }
+    // the marks before a file name, which may stand apart from it
+    let (marked, twice) = (false, false)
+    loop {
+        l.skip()
+        if l.at >= l.end { break }
+        match l.here() {
+            '"' => {
+                marked = false
+                twice = false
+                l.at += 1
+                l.specials(mut e)
+                if l.here() != '"' { l.tell("invalid entry for '%': closing quote missing", ""); l.good = false; return e }
+                l.at += 1
+            }
+            'P' => { l.tell("invalid entry for '%': subfonts are not supported", ""); l.good = false; return e }
+            _ => {
+                let mark = l.here() == '<'
+                let double = false
+                if mark { l.at += 1; if l.here() == '<' || l.here() == '[' { double = true; l.at += 1 } }
+                let s = l.field()
+                let name = l.d[s.at.to_u64()..(s.at + s.len).to_u64()]
+                if s.len > 4 && ends_like(name, ".enc") { e.encoding = s } else if s.len > 0 {
+                    if mark || marked { e.included = true; if if mark { !double } else { !twice } { e.subset = true } }
+                    e.file = s
+                } else { marked = mark; twice = double; continue }
+                marked = false
+                twice = false
+            }
+        }
+    }
+    let file = l.d[e.file.at.to_u64()..(e.file.at + e.file.len).to_u64()]
+    if ends_like(file, ".ttf") || ends_like(file, ".ttc") { e.kind = .TrueType } else if ends_like(file, ".otf") { e.kind = .OpenType }
+    e.standard = standard_font(l.d[e.ps.at.to_u64()..(e.ps.at + e.ps.len).to_u64()])
+    l.check(mut e)
+    e
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn ends_like(s: [u8], end: str) -> bool {
+    if s.len < end.len() { return false }
+    let from = s.len - end.len()
+    for i in 0..end.len() { let c = s[from + i]; if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != end.byte(i) { return false } }
+    true
+}
+
+/// What stands between quotes: numbers before `SlantFont` and `ExtendFont`.
+fn MapLine.specials(mut l: MapLine, mut e: MapEntry) {
+    loop {
+        l.skip()
+        let from = l.at
+        let i = l.at
+        if i < l.end && (l.d[i] == '-' || l.d[i] == '+') { i += 1 }
+        let digits = i
+        while i < l.end && (is_digit(l.d[i]) || l.d[i] == '.') { i += 1 }
+        if i > digits && !(i == digits + 1 && l.d[digits] == '.') {
+            if i + 1 < l.end && (l.d[i] == 'e' || l.d[i] == 'E') {
+                let k = i + 1
+                if k + 1 < l.end && (l.d[k] == '-' || l.d[k] == '+') { k += 1 }
+                if is_digit(l.d[k]) { while k < l.end && is_digit(l.d[k]) { k += 1 }; i = k }
+            }
+            let x = (std.num.parse_f64_bytes(l.d[if l.d[from] == '+' { from + 1 } else { from }..i]) ?? 0.0).to_f32() * 1000.0f32
+            let n = (if x > 0.0 { x.to_f64() + 0.5 } else { x.to_f64() - 0.5 }).to_i32()
+            l.at = i
+            l.skip()
+            let rest = l.d[l.at..l.end]
+            if rest.starts_with("SlantFont") { e.slant = n; e.slant_set = true; l.at += 9 } else if rest.starts_with("ExtendFont") { e.extend = n; e.extend_set = true; l.at += 10 } else {
+                let at = l.at
+                l.to_blank()
+                let name = l.d[at..l.at].to_vec()
+                l.tell("invalid entry for '%': unknown name '&' ignored", name)
+            }
+        } else { l.to_blank() }
+        if l.here() != ' ' { return }
+    }
+}
+
+fn MapLine.to_blank(mut l: MapLine) { while l.at < l.end && l.d[l.at] != ' ' && l.d[l.at] != '"' { l.at += 1 } }
+
+fn MapLine.check(mut l: MapLine, mut e: MapEntry) {
+    if e.file.len > 0 && !e.included {
+        l.tell("ambiguous entry for '%': font file present but not included, will be treated as font file not present", "")
+        e.file = Span {}
+    }
+    if e.ps.len == 0 && e.file.len == 0 { l.tell("invalid entry for '%': both ps_name and font file missing", ""); l.good = false }
+    if e.kind == .TrueType && e.encoding.len > 0 && !e.subset { l.tell("invalid entry for '%': only subsetted TrueType font can be reencoded", ""); l.good = false }
+    let size: Vec<u8> = []
+    if e.slant < -2000 || e.slant > 2000 { put_real(mut size, e.slant.to_i64(), 3); l.tell("invalid entry for '%': value '&' is to large for SlantFont", size); l.good = false }
+    size.clear()
+    if e.extend < -5000 || e.extend > 5000 { put_real(mut size, e.extend.to_i64(), 3); l.tell("invalid entry for '%': value '&' is too large for ExtendFont", size); l.good = false }
+}
+
+const STANDARD_FONTS: [str; 14] = ["Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Symbol", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "ZapfDingbats"]
+const STANDARD_FLAGS: [i32; 14] = [35, 262179, 99, 262243, 32, 262176, 96, 262240, 4, 34, 262178, 98, 262242, 4]
+
+fn standard_font(name: [u8]) -> i32 {
+    if name.len < 6 || name.len > 21 { return -1 }
+    for i in 0u64..14 { if std.bytes.eq(name, STANDARD_FONTS[i]) { return i.to_i32() } }
+    -1
+}
+
+// The use of fonts.
+
+fn Tex.font_place(mut t: Tex, f: u64) -> FontPlace {
+    while t.pdf.fonts.places.len() <= f { t.pdf.fonts.places.push(FontPlace {}) }
+    t.pdf.fonts.places[f]
+}
+
+/// Notes that the page uses font `f`; gives the font whose object it has.
+fn Tex.use_font(mut t: Tex, f: u64) -> u64 needs { Io } {
+    if t.font_place(f).object == 0 { t.start_font(f) }
+    let n = t.pdf.fonts.places[f].object
+    let owner = if n < 0 { (-n).to_u64() } else { f }
+    t.pdf.use_as(FONT_OBJ, t.pdf.fonts.places[owner].object.to_u64())
+    owner
+}
+
+/// Finds the map entry and the object for a font that is used for the first time.
+fn Tex.start_font(mut t: Tex, f: u64) needs { Io } {
+    let entry = t.map_entry(t.fonts[f].name.clone())
+    if entry is .Some(i) {
+        let e = t.pdf.fonts.map[i.to_u64()]
+        if e.slant_set { t.fonts[f].slant = e.slant }
+        if e.extend_set { t.fonts[f].extend = e.extend }
+    }
+    let object: i32 = 0
+    t.pdf.fonts.places[f].entry = entry
+    for n in t.pdf.all_of(FONT_OBJ) {
+        let k = t.pdf.objects[n].info.to_u64()
+        if t.same_font(f, k) { let o = t.pdf.fonts.places[k].object; object = if o < 0 { o } else { -k.to_i32() }; break }
+    }
+    if object == 0 { object = t.pdf.new_object(FONT_OBJ, f.to_i32()).to_i32() }
+    t.pdf.fonts.places[f].object = object
+    t.fonts[f].used = true
+}
+
+/// Whether two fonts can have the same object.
+fn Tex.same_font(t: Tex, f: u64, k: u64) -> bool {
+    let a = t.fonts[f]
+    let b = t.fonts[k]
+    if a.registry is .None && b.registry is .None && a.encoding_bytes != 2 && b.encoding_bytes != 2 {
+        return t.pdf.fonts.places[f].entry is .Some(_) && t.pdf.fonts.places[k].entry is .Some(_) && std.bytes.eq(a.name, b.name)
+    }
+    let .Some(x) = a.file_name else { return false }
+    let .Some(y) = b.file_name else { return false }
+    let .Some(p) = a.full_name else { return false }
+    let .Some(q) = b.full_name else { return false }
+    std.bytes.eq(x, y) && std.bytes.eq(p, q)
+}
+
+/// Marks a character as used, whether it exists or not.
+fn Font.mark(mut f: Font, c: u64) { let k = f.place(c); f.more[k].used = true }
+
+/// The characters that were used, in order.
+fn Font.marked(f: Font) -> Vec<u64> {
+    let list: Vec<u64> = []
+    if f.first < 0 || f.last < f.first { return list }
+    let (c, last) = (f.first.to_u64(), f.last.to_u64())
+    while c <= last {
+        if c % PAGE == 0 && !f.more[0].used && (c / PAGE >= f.pages.len() || f.pages[c / PAGE] == 0) { c += PAGE; continue }
+        if f.more[f.place(c)].used { list.push(c) }
+        c += 1
+    }
+    list
+}
+
+// The end of the file.
+
+/// Writes all fonts.
+fn Tex.write_fonts(mut t: Tex) needs { Io } {
+    t.pdf.fonts.parts.set.codes_first = true
+    t.join_marks()
+    let fonts = [t.pdf.objects[n].info.to_u64() for n in t.pdf.all_of(FONT_OBJ)]
+    let more = false
+    for f in fonts { if t.is_drawn(f) && t.fonts[f].marked().len() > 0 { t.start_drawn_font(f); more = true } }
+    if more { t.join_marks() }
+    for k in 1..t.fonts.len() {
+        let o = t.font_place(k).object
+        if o >= 0 { continue }
+        let i = (-o).to_u64()
+        let (a, b) = (t.fonts[i].attributes, t.fonts[k].attributes)
+        if a == 0 && b != 0 { t.fonts[i].attributes = b } else if a != 0 && b == 0 { t.fonts[k].attributes = a } else if a != 0 && !std.bytes.eq(t.text(a), t.text(b)) {
+            t.warn("pdf backend", "fontattr of font $i and $k are conflicting, k is used")
+        }
+    }
+    for f in fonts { t.write_font(f) }
+    t.write_programs()
+    let encodings = std.mem.take(mut t.pdf.fonts.encodings)
+    let order = [i for i in 0..encodings.len() if encodings[i].object != 0]
+    order.sort_by({ a, b => std.bytes.cmp(encodings[a].name, encodings[b].name) })
+    for i in order { t.write_encoding(encodings[i]) }
+    let waiting = std.mem.take(mut t.pdf.fonts.waiting)
+    waiting.sort_by({ a, b => std.bytes.cmp(t.fonts[a.font].name, t.fonts[b.font].name) })
+    let programs = std.mem.take(mut t.pdf.fonts.programs)
+    for p in waiting { t.write_font_object(p, programs[p.program], encodings) }
+}
+
+/// Marks what fonts use in the font whose object they share.
+fn Tex.join_marks(mut t: Tex) {
+    for k in 1..t.fonts.len() {
+        let o = t.font_place(k).object
+        if o >= 0 { continue }
+        for c in t.fonts[k].marked() { if t.fonts[k].has(c) { t.fonts[(-o).to_u64()].mark(c) } }
+    }
+}
+
+/// Whether Lua code draws the characters of font `f`.
+fn Tex.is_drawn(t: Tex, f: u64) -> bool {
+    if t.fonts[f].encoding_bytes == 2 { return false }
+    match t.fonts[f].ps_name { .Some(s) => std.bytes.find(s, 0, s.len(), "none") < s.len(), .None => false }
+}
+
+fn Tex.write_font(mut t: Tex, f: u64) needs { Io } {
+    let used = t.fonts[f].marked()
+    if used.is_empty() { return }
+    if t.fonts[f].encoding_bytes == 2 { t.write_wide_font(f, used); return }
+    if t.is_drawn(f) { t.write_drawn_font(f, used); return }
+    let .Some(i) = t.pdf.fonts.places[f].entry else { t.write_bitmap_font(f, used); return }
+    t.write_outline_font(f, t.pdf.fonts.map[i.to_u64()], used)
+}
+
+/// Writes what can be written for an outline font at once, and notes the rest.
+fn Tex.write_outline_font(mut t: Tex, f: u64, e: MapEntry, used: Vec<u64>) needs { Io } {
+    let (first, last) = (used[0], std.num.min(used[used.len() - 1], 255))
+    if first > last { return }
+    let used = [c for c in used if c < 256]
+    let s = t.pdf.fonts
+    let face = Face { tfm: s.text(e.tfm).to_vec(), ps: s.text(e.ps).to_vec(), file: s.text(e.file).to_vec(), kind: e.kind, included: e.included, subset: e.subset, standard: e.standard, flags: e.flags }
+    let encoding: Option<u64> = .None
+    if e.encoding.len > 0 {
+        let i = t.encoding(s.text(e.encoding).to_vec())
+        encoding = .Some(i)
+        if e.kind != .TrueType {
+            if t.pdf.fonts.encodings[i].object == 0 { t.pdf.fonts.encodings[i].object = t.pdf.new_object(OTHER_OBJ, 0) }
+            for c in used { t.pdf.fonts.encodings[i].used[c] = true }
+        }
+    }
+    let font = PdfFont { font: f, program: 0, encoding, widths: t.write_char_widths(f, used), first, last }
+    let has_file = face.file.len() > 0
+    let program: Option<Program> = .None
+    if has_file && e.kind == .Type1 {
+        for i in 0..t.pdf.fonts.programs.len() { if std.bytes.eq(t.pdf.fonts.programs[i].face.file, face.file) { font.program = i; t.mark_glyphs(mut font, used); t.pdf.fonts.waiting.push(font); return } }
+    }
+    font.program = t.pdf.fonts.programs.len()
+    let p = t.new_program(f, move face)
+    p.encoding = encoding
+    t.pdf.fonts.programs.push(move p)
+    if has_file { t.mark_glyphs(mut font, used) }
+    if has_file && e.kind == .Type1 { t.pdf.fonts.waiting.push(font); return }
+    let p = std.mem.replace(mut t.pdf.fonts.programs[font.program], t.no_program())
+    let _ = t.pdf.fonts.programs.try_pop()
+    let ps = p.face.ps.clone()
+    let kind = p.face.kind
+    t.write_program(mut p)
+    if !has_file && e.standard < 0 { t.warn("map file", with_bytes("font '", ps, "' is not a standard font; I suppose it is available to your PDF viewer then")) }
+    if kind == .Type1 {
+        // it waits for the others of its kind
+        t.pdf.fonts.programs.push(move p)
+        t.pdf.fonts.waiting.push(font)
+    } else { let e = std.mem.take(mut t.pdf.fonts.encodings); t.write_font_object(font, p, e); t.pdf.fonts.encodings = move e }
+}
+
+/// Notes which glyphs of its file a font needs.
+fn Tex.mark_glyphs(mut t: Tex, mut font: PdfFont, used: Vec<u64>) {
+    let i = font.program
+    if font.encoding is .Some(e) {
+        if t.pdf.fonts.programs[i].face.subset {
+            let glyphs = std.mem.take(mut t.pdf.fonts.programs[i].cut.glyphs)
+            for c in used { let g = t.pdf.fonts.encodings[e].glyphs[c]; if !std.bytes.eq(g, ".notdef") { glyphs.push(g.clone()) } }
+            glyphs.sort_by({ a, b => std.bytes.cmp(a, b) })
+            let once: Vec<Vec<u8>> = []
+            for g in move glyphs { if once.is_empty() || !std.bytes.eq(once[once.len() - 1], g) { once.push(move g) } }
+            t.pdf.fonts.programs[i].cut.glyphs = move once
+        }
+        if t.pdf.fonts.programs[i].face.kind == .Type1 { return }
+    }
+    for c in used { t.pdf.fonts.programs[i].cut.codes[c] = true }
+}
+
+/// A font file with the measures that TeX knows, in case the file tells none.
+fn Tex.new_program(t: Tex, f: u64, move face: Face) -> Program {
+    let x = t.fonts[f]
+    let m: [i32; 10] = [0; 10]
+    m[0] = thousandths(x.glyph('h').height, x.size, 3)
+    m[1] = thousandths(x.glyph('H').height, x.size, 3)
+    m[2] = std.num.min(-thousandths(x.glyph('y').depth, x.size, 3), 0)
+    m[4] = thousandths(x.glyph('.').width / 3, x.size, 3)
+    m[5] = thousandths(x.param(5), x.size, 3)
+    m[7] = m[2]
+    m[8] = thousandths(x.param(6), x.size, 3)
+    m[9] = std.num.max(m[1], m[0])
+    let name = if face.ps.len() > 0 { face.ps.clone() } else if x.full_name is .Some(s) { s.clone() } else { face.tfm.clone() }
+    Program { cut: pdfparts.Cut.new(face.subset, name, m), face: move face }
+}
+
+fn Tex.no_program(t: Tex) -> Program { Program { face: Face { tfm: [], ps: [] }, cut: pdfparts.Cut.new(false, "", [0; 10]) } }
+
+/// `s / m` in units of `10^-digits`, by long division.
+@overflow(wrap) fn thousandths(value: i32, unit: i32, digits: u64) -> i32 {
+    let (s, m) = (value.to_i64().abs(), unit.to_i64().abs())
+    if m == 0 { return 0 }
+    let (q, r) = (s / m, s % m)
+    for _ in 0..digits { q = 10 * q + 10 * r / m; r = 10 * r % m }
+    if 2 * r >= m { q += 1 }
+    (if (value < 0) != (unit < 0) { 0 - q } else { q }).to_i32()
+}
+
+/// The encoding in the file `name`, read if it wasn't yet.
+fn Tex.encoding(mut t: Tex, name: Vec<u8>) -> u64 needs { Io } {
+    for i in 0..t.pdf.fonts.encodings.len() { if std.bytes.eq(t.pdf.fonts.encodings[i].name, name) { return i } }
+    let path = t.find_data(FIND_ENC_FILE, name, [.Enc])
+    let .Some(path) = path else { t.stop_with("type 1", with_bytes("cannot find encoding file '", name, "' for reading")); return 0 }
+    t.file_in_use = .Some(path.clone())
+    let data = t.read_data(READ_ENC_FILE, path)
+    let .Some(data) = move data else { t.stop_with("type 1", with_bytes("cannot open encoding file '", path, "' for reading")); return 0 }
+    t.report_start_file(FILETYPE_MAP, path)
+    let items: Vec<pdfparts.Item> = []
+    let glyphs = pdfparts.encoding_names(move data, mut items)
+    t.tell_items("type 1", items)
+    t.report_stop_file(FILETYPE_MAP)
+    t.file_in_use = .None
+    t.pdf.fonts.encodings.push(Encoding { name: name.clone(), glyphs: move glyphs ?? [] })
+    t.pdf.fonts.encodings.len() - 1
+}
+
+/// Gives on the warnings and errors about a font file.
+fn Tex.tell_items(mut t: Tex, tag: str, items: Vec<pdfparts.Item>) needs { Io } {
+    for x in items { match x { .Warn(s) => t.warn(tag, our_words(s)), .Fail(s) => t.stop_with(tag, our_words(s)), _ => {} } }
+}
+
+/// A message of pdfTeX's as LuaTeX says it.
+fn our_words(text: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = [if c == '`' { '\'' } else { c } for c in text[2..]]
+    if std.bytes.starts_with(s, "Subrs array: ") { change(mut s, "range (", "range '"); change(mut s, ")", "'") }
+    else if std.bytes.starts_with(s, "CharStrings dict: ") { change(mut s, "size (", "size '"); change(mut s, ")", "'") }
+    else if std.bytes.starts_with(s, "CharString: ") { change(mut s, "access (", "access '"); change(mut s, ") to stack (", "' to stack, '"); change(mut s, " entries)", "' entries") }
+    else if std.bytes.starts_with(s, "Subr (") { change(mut s, "(", "'"); change(mut s, ")", "'") }
+    else if std.bytes.starts_with(s, "This Type 1 font uses ") { change(mut s, "This Type 1 font uses ", ""); change(mut s, "pairs.", "pairs") }
+    else if std.bytes.starts_with(s, "cmap: multiple") { change(mut s, "cmap: ", "cmap issue, "); change(mut s, "only ", ""); change(mut s, " (glyph ", ", "); change(mut s, " being ignored)", " is ignored)") }
+    else if std.bytes.starts_with(s, "cmap: glyph") { change(mut s, "cmap: ", "cmap issue, ") }
+    else if std.bytes.starts_with(s, "unsupported format (") { change(mut s, "(", "'"); change(mut s, ")", "'") }
+    else if std.bytes.starts_with(s, "'unicode uni") { change(mut s, "'", ""); change(mut s, "'", "") }
+    else if std.bytes.starts_with(s, "invalid encoding vector: ") { change(mut s, "expected: '", "expected: `") }
+    else if std.bytes.ends_with(s, " bytes more than expected") { s.push_str(" were ignored") }
+    s
+}
+
+fn change(mut s: Vec<u8>, from: str, to: str) {
+    let at = std.bytes.find(s, 0, s.len(), from)
+    if at < s.len() { let tail = s[at + from.len()..].to_vec(); s.truncate(at); s.push_str(to); s.push_bytes(tail) }
+}
+
+/// Writes the widths, in thousandths of the font's size.
+fn Tex.write_char_widths(mut t: Tex, f: u64, used: Vec<u64>) -> u64 needs { Io } {
+    let n = t.pdf.new_object(OTHER_OBJ, 0)
+    t.begin_object(n, ALWAYS)
+    t.pdf.file.open_array()
+    let c = used[0]
+    for u in used {
+        while c < u { if c > used[0] { t.pdf.put(" ") }; t.pdf.put("0"); c += 1 }
+        if u > used[0] { t.pdf.put(" ") }
+        put_real(mut t.pdf.file.out, t.fonts[f].pdf_width(u), 1)
+        c += 1
+    }
+    t.pdf.file.close_array()
+    t.end_object()
+    n
+}
+
+fn Tex.write_encoding(mut t: Tex, e: Encoding) needs { Io } {
+    t.begin_dict(e.object, ALWAYS)
+    t.pdf.file.key_name("Type", "Encoding")
+    t.pdf.file.name("Differences")
+    t.pdf.file.open_array()
+    for c in 0u64..256 {
+        if !e.used[c] { continue }
+        if c == 0 || !e.used[c - 1] { t.pdf.file.int(c.to_i64()) }
+        t.pdf.file.name_bytes(e.glyphs[c])
+    }
+    t.pdf.file.close_array()
+    t.end_dict()
+}
+
+/// Reads the files of the Type 1 fonts, in the order of their names, and writes them.
+fn Tex.write_programs(mut t: Tex) needs { Io } {
+    let programs = std.mem.take(mut t.pdf.fonts.programs)
+    let order = [i for i in 0..programs.len() if programs[i].object == 0]
+    order.sort_by({ a, b => std.bytes.cmp(programs[a].face.file, programs[b].face.file) })
+    for i in order { t.write_program(mut programs[i]) }
+    t.pdf.fonts.programs = move programs
+}
+
+/// Writes a font file, if there is one, and its descriptor.
+fn Tex.write_program(mut t: Tex, mut p: Program) needs { Io } {
+    if t.callback(FONT_DESCRIPTOR_OBJNUM_PROVIDER) > 0 {
+        let name = t.lua_text(p.cut.name)
+        if t.run_callback(FONT_DESCRIPTOR_OBJNUM_PROVIDER, [name], 1) is .Some(v) { if t.number_result(v[0]) is .Some(n) { if n >= 1.0 { p.object = n.to_u64() } } }
+    }
+    if p.object == 0 { p.object = t.pdf.new_object(OTHER_OBJ, 0) }
+    if p.face.file.len() > 0 && p.face.included {
+        if p.face.wide { t.cut_wide(mut p) } else { t.cut_program(mut p) }
+        t.write_font_file(mut p)
+    }
+    t.begin_dict(p.object, ALWAYS)
+    t.pdf.file.key_name("Type", "FontDescriptor")
+    t.pdf.file.name("FontName")
+    t.pdf.file.name_bytes(p.full_name())
+    let flags = p.face.flags
+    if flags == -1 {
+        flags = 4
+        if p.file == 0 {
+            flags = if p.face.standard >= 0 { STANDARD_FLAGS[p.face.standard.to_u64()] } else { 0x22 }
+            let m = with_bytes("No flags specified for non-embedded font '", if p.face.ps.len() > 0 { p.face.ps[..] } else { std.bytes.of_str("No name given")[..] }, "' (")
+            m.push_bytes(p.face.tfm)
+            m.push_str("), I'm using $flags, fix your map entry")
+            t.warn("map file", m)
+        }
+    }
+    t.pdf.file.key_int("Flags", flags.to_i64())
+    t.write_measures(p.cut.measures, p.cut.known)
+    if p.file != 0 {
+        if !p.face.wide && p.face.subset && p.face.kind == .Type1 && t.par(PDF_OMIT_CHARSET) == 0 && t.pdf.major == 1 {
+            t.pdf.file.name("CharSet")
+            t.pdf.put("(")
+            for g in p.cut.glyphs { t.pdf.file.name_bytes(g) }
+            t.pdf.put(")")
+            t.pdf.file.space = true
+        }
+        t.pdf.file.key_link(match p.face.kind { .Type1 if !p.face.wide => "FontFile", .TrueType => "FontFile2", _ => "FontFile3" }, p.file)
+    }
+    if p.cid_set != 0 && t.par(PDF_OMIT_CIDSET) == 0 && t.pdf.major == 1 { t.pdf.file.key_link("CIDSet", p.cid_set) }
+    t.end_dict()
+}
+
+/// The font's name after its tag.
+fn Program.full_name(p: Program) -> Vec<u8> {
+    let s = p.cut.tag.clone()
+    if s.len() > 0 { s.push('+') }
+    s.push_bytes(p.cut.name)
+    s
+}
+
+fn PdfFile.name_bytes(mut f: PdfFile, s: [u8]) { f.apart(); f.out.push('/'); f.out.push_bytes(s); f.space = true }
+
+fn Tex.write_measures(mut t: Tex, measures: [i32; 10], known: [bool; 10]) {
+    let m = measures
+    for i in [6u64, 7] { if m[i + 2] < m[i] { let x = m[i]; m[i] = m[i + 2]; m[i + 2] = x } else if m[i] == m[i + 2] { m[i + 2] = m[i] + 1 } }
+    t.pdf.file.name("FontBBox")
+    t.pdf.file.open_array()
+    for i in 6u64..10 { t.pdf.file.int(m[i].to_i64()) }
+    t.pdf.file.close_array()
+    let keys = ["Ascent", "CapHeight", "Descent", "ItalicAngle", "StemV", "XHeight"]
+    for i in 0u64..6 { if known[i] { t.pdf.file.key_int(keys[i], m[i].to_i64()) } }
+}
+
+/// Finds and reads a font file; says where it is.
+fn Tex.font_file(mut t: Tex, tag: str, name: [u8], find: u64, read: u64, kinds: [kpath.Format]) -> (Vec<u8>, Vec<u8>) needs { Io } {
+    let .Some(path) = t.find_data(find, name, kinds) else { t.stop_with(tag, with_bytes("cannot find font file for reading '", name, "'")); return ([], []) }
+    t.file_in_use = .Some(path.clone())
+    let .Some(data) = t.read_data(read, path) else { t.stop_with(tag, with_bytes("cannot open font file for reading '", path, "'")); return ([], []) }
+    (move path, move data)
+}
+
+/// Says that a TrueType or OpenType file goes into the PDF file.
+fn Tex.say_font_file(mut t: Tex, mark: str, path: [u8]) needs { Io } { if t.trace_file_names { t.say(mark); t.say(path) } }
+
+/// Makes what goes into the PDF file out of the font file.
+fn Tex.cut_program(mut t: Tex, mut p: Program) needs { Io } {
+    let name = p.face.file.clone()
+    if p.encoding is .Some(e) { if p.face.kind == .TrueType { p.cut.encoding = t.pdf.fonts.encodings[e].glyphs.clone() } }
+    match p.face.kind {
+        .Type1 => {
+            let path = t.type1_path(name)
+            let data = t.read_type1(path, name)
+            let kind = if p.face.subset { FILETYPE_SUBSET } else { FILETYPE_FONT }
+            t.report_start_file(kind, path)
+            p.cut.type1(data)
+            t.pdf.fonts.parts.tag_type1(mut p.cut)
+            t.tell_items("type 1", p.cut.items)
+            t.report_stop_file(kind)
+        }
+        .TrueType => {
+            if p.face.subset && p.encoding is .None { t.stop_with("ttf font", "subset must be a reencoded font") }
+            let (path, data) = t.font_file("ttf font", name, FIND_TRUETYPE_FILE, READ_TRUETYPE_FILE, [.Truetype])
+            t.say_font_file(if p.face.subset { "<" } else { "<<" }, path)
+            t.pdf.fonts.parts.cut_truetype(mut p.cut, name, move data)
+            t.tell_items("ttf font", p.cut.items)
+            if t.trace_file_names { t.say(if p.face.subset { ">" } else { ">>" }) }
+        }
+        .OpenType => {
+            let (path, data) = t.font_file("otf font", name, FIND_OPENTYPE_FILE, READ_OPENTYPE_FILE, [.Opentype, .Truetype])
+            t.say_font_file("<<", path)
+            p.cut.opentype(move data)
+            t.tell_items("ttf font", p.cut.items)
+            if t.trace_file_names { t.say(">>") }
+        }
+    }
+    t.file_in_use = .None
+}
+
+/// Where a Type 1 font file is.
+fn Tex.type1_path(mut t: Tex, name: Vec<u8>) -> Vec<u8> needs { Io } {
+    if t.pdf.fonts.type1_paths.lookup(name) is .None {
+        let p = if t.callback(FIND_TYPE1_FILE) > 0 { t.ask_for_text(FIND_TYPE1_FILE, name) } else { t.find_data(FIND_TYPE1_FILE, name, [.Type1]) }
+        t.pdf.fonts.type1_paths.insert(name.clone(), move p)
+    }
+    let found = match t.pdf.fonts.type1_paths.lookup(name) { .Some(.Some(p)) => p.clone(), _ => { t.stop_with("type 1", with_bytes("cannot open file for reading '", name, "'")); return [] } }
+    let path = t.find_data(FIND_TYPE1_FILE, found, [.Type1])
+    match path { .Some(p) => p, .None => { t.stop_with("type 1", with_bytes("cannot open file for reading '", found, "'")); [] } }
+}
+
+fn Tex.read_type1(mut t: Tex, path: Vec<u8>, name: Vec<u8>) -> Vec<u8> needs { Io } {
+    t.file_in_use = .Some(path.clone())
+    let data = t.read_or_leave(READ_TYPE1_FILE, path)
+    t.record("INPUT", system_name(path))
+    data
+}
+
+fn Tex.write_font_file(mut t: Tex, mut p: Program) needs { Io } {
+    p.file = t.pdf.new_object(OTHER_OBJ, 0)
+    t.begin_dict(p.file, NEVER)
+    match p.face.kind {
+        .Type1 if !p.face.wide => {
+            t.pdf.file.key_int("Length1", p.cut.lengths[0].to_i64())
+            t.pdf.file.key_int("Length2", p.cut.lengths[1].to_i64())
+            t.pdf.file.key_int("Length3", 0)
+        }
+        .TrueType => if !p.face.wide { t.pdf.file.key_int("Length1", p.cut.data.len().to_i64()) }
+        _ => t.pdf.file.key_name("Subtype", if p.face.wide { "CIDFontType0C" } else { "Type1C" })
+    }
+    t.pdf.file.begin_stream()
+    if t.pdf.file.out.len() == 0 { t.pdf.file.out = std.mem.take(mut p.cut.data) } else { t.pdf.file.out.push_bytes(p.cut.data); p.cut.data = [] }
+    t.end_stream()
+}
+
+/// Writes the object of a font whose characters have one byte.
+fn Tex.write_font_object(mut t: Tex, font: PdfFont, p: Program, encodings: Vec<Encoding>) needs { Io } {
+    let f = font.font
+    let kind = p.face.kind
+    let unicode: u64 = 0
+    if t.par(PDF_GEN_TOUNICODE) > 0 && !t.pdf.fonts.meaningless {
+        if font.encoding is .Some(e) { unicode = t.write_meanings(encodings[e].glyphs, encodings[e].name, f) } else if kind == .Type1 {
+            if p.cut.builtin is .Some(g) { let name = match t.pdf.fonts.places[f].entry { .Some(i) => t.pdf.fonts.text(t.pdf.fonts.map[i.to_u64()].tfm).to_vec(), .None => p.face.tfm.clone() }; unicode = t.write_meanings(g, name, f) } else { t.stop_with("font", "builtin glyph names is empty") }
+        }
+    }
+    t.begin_dict(t.pdf.fonts.places[f].object.to_u64(), ALWAYS)
+    t.pdf.file.key_name("Type", "Font")
+    t.pdf.file.key_name("Subtype", if kind == .TrueType { "TrueType" } else { "Type1" })
+    t.pdf.file.name("BaseFont")
+    t.pdf.file.name_bytes(p.full_name())
+    t.pdf.file.key_link("FontDescriptor", p.object)
+    t.pdf.file.key_int("FirstChar", font.first.to_i64())
+    t.pdf.file.key_int("LastChar", font.last.to_i64())
+    t.pdf.file.key_link("Widths", font.widths)
+    if kind != .TrueType && font.encoding is .Some(e) { if encodings[e].object != 0 { t.pdf.file.key_link("Encoding", encodings[e].object) } }
+    if unicode != 0 { t.pdf.file.key_link("ToUnicode", unicode) }
+    t.put_font_attributes(f)
+    t.end_dict()
+}
+
+fn Tex.put_font_attributes(mut t: Tex, f: u64) needs { Io } {
+    let s = t.fonts[f].attributes
+    if s != 0 { let text = t.printed({ mut t => t.print(s) }); t.pdf.file.item_bytes(text) }
+}

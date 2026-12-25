@@ -1,0 +1,367 @@
+/// The library `img`.
+namespace luacore
+
+const IMAGE_FUNCTIONS: str = "new copy scan write immediatewrite immediatewriteobject node fields types boxes"
+const IMAGE_METHODS: str = "__index __newindex __mul __tostring"
+const IMAGE_FIELDS: str = "attribute_list bbox colordepth colorspace depth filename filepath height imagetype index keepopen objnum pagebox page pages ref_count rotation stream transform visiblefilename width xres xsize yres ysize"
+const IMAGE_KINDS: str = "none pdf png jpg jp2 jbig2 stream memstream"
+
+fn open_images(mut l: lua.State) {
+    let k = l.module(IMG_LIB, IMAGE_FUNCTIONS)
+    l.set_name(k, "keys", l.get_name(k, "fields"))
+    let meta = named_table(mut l, "image.meta")
+    l.add_functions(meta, IMG_LIB + 10, IMAGE_METHODS)
+    l.publish("img", k)
+}
+
+fn image_function(mut l: lua.State, mut t: Tex, id: u32, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    match id {
+        0 => {
+            if c.count > 0 && !(l.arg(c, c.count) is .Table(_)) { l.complain("img.new needs table as optional argument")? }
+            let v = new_image(mut l, mut t, if c.count == 1 { l.arg(c, 1) } else { .Nil })?
+            l.give(c, v)
+        }
+        1 => {
+            if c.count != 1 { l.complain("img.copy needs an image as argument")? }
+            if l.arg(c, 1) is .Table(_) { let v = new_image(mut l, mut t, l.arg(c, 1))?; return l.give(c, v) }
+            copy_image(mut l, mut t, c, 1, 1.0)?
+        }
+        2 => {
+            if c.count != 1 { l.complain("img.scan needs exactly 1 argument")? }
+            let v = image_argument(mut l, mut t, c)?
+            t.lending(mut l) { mut t => t.want_pdf("img.scan") }
+            scale_image(mut l, mut t, v)
+            l.give(c, v)
+        }
+        3 | 6 => use_image(mut l, mut t, c, id)?
+        4 | 5 => {
+            let name = if id == 4 { "img.immediatewrite" } else { "img.immediatewriteobject" }
+            t.lending(mut l) { mut t => t.need_pdf(name) }
+            if t.shipping { l.complain("$name can not be used with \\latelua")? }
+            if id == 4 { return use_image(mut l, mut t, c, id)? }
+            if c.count != 2 { l.complain("img.immediatewrite() expects two argument")? }
+            let i = l.check_user(c, 1, IMAGE_DATA, "image.meta")?
+            let n = whole_of(l, l.arg(c, 2))
+            let made = t.lending(mut l) { mut t =>
+                t.read_picture(i)
+                let p = std.mem.replace(mut t.pdf.images.all[i], Picture {})
+                let made = t.write_source_object(p, n)
+                t.pdf.images.all[i] = move p
+                made
+            }
+            l.give(c, whole(made))
+        }
+        7 | 8 | 9 => {
+            let k = l.new_table(0, 0)
+            let n: i64 = if id == 8 { 0 } else { 1 }
+            for w in (match id { 7 => IMAGE_FIELDS, 8 => IMAGE_KINDS, _ => "none media crop bleed trim art" }).split(" ") { let v = l.text_value(w); l.set_item(k, n, v); n += 1 }
+            l.give(c, .Table(k))
+        }
+        10 => {
+            let i = l.check_user(c, 1, IMAGE_DATA, "image.meta")?
+            let name = text_of(mut l, l.arg(c, 2)) ?? []
+            let v = image_field(mut l, t, l.arg(c, 1), i, str.from_utf8_lossy(name))
+            l.give(c, v)
+        }
+        11 => {
+            let _ = l.check_user(c, 1, IMAGE_DATA, "image.meta")?
+            set_image_field(mut l, mut t, l.arg(c, 1), l.arg(c, 2), l.arg(c, 3))?
+            0
+        }
+        12 => {
+            let at: u64 = if is_number(l.arg(c, 1)) { 2 } else { 1 }
+            if at == 2 || !is_number(l.arg(c, 2)) { let _ = l.check_user(c, at, IMAGE_DATA, "image.meta")? }
+            let scale = l.to_float(l.arg(c, 3 - at)) ?? 0.0
+            copy_image(mut l, mut t, c, at, scale)?
+        }
+        _ => {
+            let i = l.check_user(c, 1, IMAGE_DATA, "image.meta")?
+            let ref = t.pdf.images.all[i].refs
+            let m = std.bytes.of_str("<img ")
+            if t.pdf.images.all[i].file is .Some(f) {
+                m.push_bytes(f)
+                m.push_str(" : ")
+                if t.pdf.images.all[i].page_name is .Some(s) && s.len() > 0 { m.push_bytes(s) } else { m.push_str("${t.pdf.images.all[i].page}") }
+            } else { m.push_str("unset") }
+            m.push_str(" : $ref >")
+            let v = l.text_value(m)
+            l.give(c, v)
+        }
+    }
+}
+
+// An image for Lua is a userdata with the number of its `Picture` and, as words, the size and transform it has here.
+
+fn image_words(l: lua.State, v: lua.Value) -> (Size, i32) {
+    let w = l.words(v)
+    (Size { width: low_half(w[0]), height: low_half(w[1]), depth: low_half(w[2]) }, low_half(w[3]))
+}
+
+@overflow(wrap) fn set_image_words(mut l: lua.State, v: lua.Value, s: Size, transform: i32) { l.set_words(v, [s.width.to_u32().to_u64(), s.height.to_u32().to_u64(), s.depth.to_u32().to_u64(), transform.to_u32().to_u64()]) }
+
+fn image_value(mut l: lua.State, mut t: Tex, i: u64, s: Size, transform: i32) -> lua.Value {
+    let v = l.new_user(IMAGE_DATA, i, l.registry_table("image.meta"))
+    set_image_words(mut l, v, s, transform)
+    t.pdf.images.all[i].refs += 1
+    v
+}
+
+/// `img.new`; `from` may be a table with fields.
+fn new_image(mut l: lua.State, mut t: Tex, from: lua.Value) -> lua.Value needs { Io } fails { lua.Raise } {
+    let i = t.lending(mut l) { mut t => t.new_picture() }
+    let v = image_value(mut l, mut t, i, Size { width: RUNNING, height: RUNNING, depth: RUNNING }, 0)
+    if from is .Table(k) {
+        let at: u64 = 0
+        while l.next_pair(k, mut at) is .Some(pair) {
+            // the original changes the number to a text, and then cannot go on
+            if is_number(pair.0) { l.complain("invalid key to 'next'")? }
+            set_image_field(mut l, mut t, v, pair.0, pair.1)?
+        }
+    }
+    v
+}
+
+/// The only argument, an image or a table to make one from.
+fn image_argument(mut l: lua.State, mut t: Tex, c: lua.Call) -> lua.Value needs { Io } fails { lua.Raise } {
+    if l.arg(c, 1) is .Table(_) { return new_image(mut l, mut t, l.arg(c, 1))? }
+    let _ = l.check_user(c, 1, IMAGE_DATA, "image.meta")?
+    l.arg(c, 1)
+}
+
+fn scaled_by(n: i32, scale: f64) -> i32 {
+    if n == RUNNING { return n }
+    let r = n.to_f64() * scale
+    if r > 2147483647.0 { 2147483647 } else if r < -2147483647.0 { -2147483647 } else if r >= 0.0 { (r + 0.5).to_i32() } else { (r - 0.5).to_i32() }
+}
+
+fn copy_image(mut l: lua.State, mut t: Tex, c: lua.Call, at: u64, scale: f64) -> u64 needs { Io } fails { lua.Raise } {
+    let i = l.check_user(c, at, IMAGE_DATA, "image.meta")?
+    let (s, transform) = image_words(l, l.arg(c, at))
+    let v = image_value(mut l, mut t, i, Size { width: scaled_by(s.width, scale), height: scaled_by(s.height, scale), depth: scaled_by(s.depth, scale) }, transform)
+    l.give(c, v)
+}
+
+/// Reads the image if that was not done, and gives it a size.
+fn scale_image(mut l: lua.State, mut t: Tex, v: lua.Value) needs { Io } {
+    let i = l.user_data(v, IMAGE_DATA) ?? return
+    let (s, transform) = image_words(l, v)
+    let made = t.lending(mut l) { mut t => t.ready_picture(i, s, transform) }
+    set_image_words(mut l, v, made, transform)
+}
+
+fn Tex.ready_picture(mut t: Tex, i: u64, s: Size, transform: i32) -> Size needs { Io } {
+    if t.pdf.images.all[i].state == NEW_PICTURE {
+        if t.pdf.images.all[i].kind == STREAM_IMAGE {
+            if t.pdf.images.all[i].bounds is .None && !t.pdf.images.all[i].no_bounds { t.pdf_stop("image.stream: no bbox given") }
+            t.pdf.images.all[i].state = SCANNED
+        } else { t.read_picture(i) }
+    }
+    if t.pdf.images.all[i].kind == NO_IMAGE || t.pdf.images.all[i].state == NEW_PICTURE {
+        t.warn("image", "don't rely on the image data to be okay")
+        return Size {}
+    }
+    if s.width == RUNNING || s.height == RUNNING || s.depth == RUNNING { t.sized(i, s, transform) } else { s }
+}
+
+/// Makes an image ready to be shown.
+fn Tex.set_up_picture(mut t: Tex, i: u64, s: Size, transform: i32, what: str) -> Size needs { Io } {
+    t.want_pdf(what)
+    let made = t.ready_picture(i, s, transform)
+    if t.pdf.images.all[i].object == 0 { t.place_picture(i) }
+    made
+}
+
+/// Warns if the output is no PDF file.
+fn Tex.want_pdf(mut t: Tex, what: str) needs { Io } {
+    let mode = if t.output_mode == NO_OUTPUT { t.wanted_output() } else { t.output_mode }
+    if mode != PDF_OUTPUT { t.warn("pdf backend", "$what not allowed in DVI mode (outputmode = ${t.par(OUTPUT_MODE)})") }
+}
+
+/// `img.write`, `img.immediatewrite` and `img.node`.
+fn use_image(mut l: lua.State, mut t: Tex, c: lua.Call, id: u32) -> u64 needs { Io } fails { lua.Raise } {
+    let what = match id { 3 => "img.write()", 4 => "img.immediatewrite()", _ => "img.node()" }
+    if c.count != 1 { l.complain("$what expects an argument")? }
+    let v = image_argument(mut l, mut t, c)?
+    let i = l.user_data(v, IMAGE_DATA) ?? return 0
+    let (s, transform) = image_words(l, v)
+    let q: u64 = 0
+    let made = t.lending(mut l) { mut t =>
+        let made = t.set_up_picture(i, s, transform, what)
+        if id == 4 { t.write_picture(i) } else {
+            q = t.new_rule(IMAGE_RULE)
+            t.set_node_size(q, made)
+            t.show_picture(q, i, transform)
+            if id == 3 { t.tail_append(q) }
+        }
+        made
+    }
+    set_image_words(mut l, v, made, transform)
+    if t.pdf.images.all[i].state < IN_NODE { t.pdf.images.all[i].state = IN_NODE }
+    if id == 6 { let n = node_value(mut l, t, q); return l.give(c, n) }
+    l.give(c, v)
+}
+
+/// The image of a step of a virtual font, kept for it.
+fn image_reference(mut l: lua.State, mut t: Tex, v: lua.Value) -> u64 needs { Io } fails { lua.Raise } {
+    let v = if v is .Table(_) { new_image(mut l, mut t, v)? } else { v }
+    if l.user_data(v, IMAGE_DATA) is .None { l.complain("bad argument #-1 to 'define_font' (image.meta expected, got ${str.from_utf8_lossy(l.type_shown(v))})")? }
+    hold_value(mut l, mut t, v)
+}
+
+fn Tex.packet_image(mut t: Tex, place: u64) needs { Io } {
+    let v = t.with_lua() { mut l, mut t => l.held(place) }
+    let (i, s, transform) = t.with_lua() { mut l, mut t => let (s, turn) = image_words(l, v); (l.user_data(v, IMAGE_DATA) ?? 0, s, turn) }
+    let made = t.set_up_picture(i, s, transform, "write vf image")
+    t.with_lua() { mut l, mut t => set_image_words(mut l, v, made, transform) }
+    t.draw_picture(i, made, transform)
+}
+
+/// `pdf.includeimage`: writes an image and tells what a page that uses it by itself has to know.
+fn include_image(mut l: lua.State, mut t: Tex, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    let index = whole_of(l, l.arg(c, 1))
+    if index <= 0 || index.to_u64() >= t.pdf.images.placed.len() { return 0 }
+    let i = t.pdf.images.placed[index.to_u64()]
+    if t.pdf.images.all[i].state < ON_PAGE { t.pdf.images.all[i].state = ON_PAGE }
+    let n = t.pdf.images.all[i].object
+    if !t.pdf.is_written(n) { t.lending(mut l) { mut t => t.write_image(n) } }
+    let p = t.pdf.images.all[i]
+    let all: [i32; 7] = [p.kind.to_i32(), p.x_from, p.y_from, p.x_size, p.y_size, p.rotation, n.to_i32()]
+    let png = p.kind == PNG_IMAGE
+    let _ = give_numbers(mut l, c, all)
+    l.give_at(c, 7, if png { .Int(0) } else { .Nil })
+    8
+}
+
+// Fields.
+
+fn or_nil(n: i32) -> lua.Value { if n == 0 { .Nil } else { whole(n) } }
+
+/// A text as a C program sees it; nil if there is none in it.
+fn some_text(mut l: lua.State, s: Option<Vec<u8>>) -> lua.Value { if s is .Some(b) && b.len() > 0 { l.text_value(b) } else { .Nil } }
+
+@overflow(wrap) fn image_field(mut l: lua.State, t: Tex, v: lua.Value, i: u64, name: str) -> lua.Value {
+    let p = t.pdf.images.all[i]
+    let (s, transform) = image_words(l, v)
+    let turned = p.rotation & 1 != 0
+    match name {
+        "width" => if s.width == RUNNING { .Nil } else { whole(s.width) }
+        "height" => if s.height == RUNNING { .Nil } else { whole(s.height) }
+        "depth" => if s.depth == RUNNING { .Nil } else { whole(s.depth) }
+        "transform" => whole(transform)
+        "filename" => some_text(mut l, p.file)
+        "filepath" => some_text(mut l, p.path)
+        "attr" => some_text(mut l, p.attr)
+        "visiblefilename" => some_text(mut l, p.shown)
+        "userpassword" => some_text(mut l, p.user)
+        "ownerpassword" => some_text(mut l, p.owner)
+        "stream" => if p.kind == STREAM_IMAGE { some_text(mut l, p.stream) } else { .Nil }
+        "keepopen" => flag(p.keep_open)
+        "nolength" => flag(p.no_length)
+        "notype" => flag(p.no_type)
+        "nobbox" => flag(p.no_bounds)
+        "page" => if p.page_name is .Some(s) && s.len() > 0 { l.text_value(s) } else { whole(p.page) }
+        "pages" => whole(p.pages)
+        "xsize" => whole(if turned { p.y_size } else { p.x_size })
+        "ysize" => whole(if turned { p.x_size } else { p.y_size })
+        "xres" => whole(p.x_res)
+        "yres" => whole(p.y_res)
+        "rotation" => whole(p.rotation)
+        "orientation" => whole(p.orientation)
+        "colorspace" => or_nil(p.colorspace)
+        "colordepth" => or_nil(p.depth)
+        "imagetype" => if p.kind == NO_IMAGE { .Nil } else { l.text_value(kind_name(p.kind)) }
+        "pagebox" => l.text_value(PAGE_BOXES[p.page_box])
+        "bbox" => { let b = p.bounds ?? [p.x_from, p.y_from, p.x_from + p.x_size, p.y_from + p.y_size]; new_list(mut l, b) }
+        "objnum" => or_nil(p.object.to_i32())
+        "index" => or_nil(p.index)
+        "ref_count" => .Int(p.refs)
+        _ => .Nil
+    }
+}
+
+fn kind_name(kind: u64) -> str { match kind { PDF_IMAGE => "pdf", PNG_IMAGE => "png", JPG_IMAGE => "jpg", JP2_IMAGE => "jp2", JBIG2_IMAGE => "jbig2", STREAM_IMAGE => "stream", _ => "memstream" } }
+
+/// A size out of a number or a text such as "10pt".
+fn size_from(mut l: lua.State, mut t: Tex, v: lua.Value, wrong: str) -> i32 needs { Io } fails { lua.Raise } {
+    if is_number(v) { return rounded(l, v) }
+    if !is_text(v) { l.complain(wrong)? }
+    dimension_of(mut l, mut t, v)?
+}
+
+fn set_image_field(mut l: lua.State, mut t: Tex, v: lua.Value, key: lua.Value, x: lua.Value) needs { Io } fails { lua.Raise } {
+    let i = l.user_data(v, IMAGE_DATA) ?? return
+    let name = if is_text(key) { str.from_utf8_lossy(l.text(key)) } else { "" }
+    let stream = t.pdf.images.all[i].kind == STREAM_IMAGE
+    match name {
+        "width" | "height" | "depth" => {
+            let n = if x is .Nil { RUNNING } else { size_from(mut l, mut t, x, "img.$name needs integer or nil value or dimension string")? }
+            let (s, transform) = image_words(l, v)
+            match name { "width" => s.width = n, "height" => s.height = n, _ => s.depth = n }
+            set_image_words(mut l, v, s, transform)
+            return
+        }
+        "transform" => {
+            if !is_number(x) { l.complain("img.transform needs integer value")? }
+            let (s, _) = image_words(l, v)
+            set_image_words(mut l, v, s, whole_of(l, x))
+            return
+        }
+        "nolength" => { t.pdf.images.all[i].no_length = truth(x); return }
+        "notype" => { t.pdf.images.all[i].no_type = truth(x); return }
+        "nobbox" => { t.pdf.images.all[i].no_bounds = truth(x); return }
+        "stream" => if t.pdf.images.all[i].file is .Some(_) { l.complain("img.stream can't be used with image.filename")? }
+        "filename" | "visiblefilename" | "userpassword" | "ownerpassword" | "attr" | "page" | "colorspace" | "pagebox" | "keepopen" | "bbox" => ()
+        _ => return
+    }
+    if t.pdf.images.all[i].state >= SCANNED { l.complain("img.$name is now read-only")? }
+    match name {
+        "filename" | "visiblefilename" | "userpassword" | "ownerpassword" => {
+            if stream { if name != "filename" { set_name_field(mut t.pdf.images.all[i], name, .None) }; return }
+            if !is_text(x) { l.complain("img.$name needs string value")? }
+            let s = until_zero(l.text(x)).to_vec()
+            set_name_field(mut t.pdf.images.all[i], name, .Some(s))
+        }
+        "attr" => {
+            if !is_text(x) && !(x is .Nil) { l.complain("img.attr needs string or nil value")? }
+            t.pdf.images.all[i].attr = if x is .Nil { .None } else { .Some(until_zero(l.text(x)).to_vec()) }
+        }
+        "page" => {
+            if is_text(x) { t.pdf.images.all[i].page_name = .Some(until_zero(l.text(x)).to_vec()); t.pdf.images.all[i].page = 0 }
+            else if is_number(x) { t.pdf.images.all[i].page = whole_of(l, x); t.pdf.images.all[i].page_name = .None }
+            else { l.complain("img.page needs integer or string value")? }
+        }
+        "colorspace" => {
+            if !is_number(x) && !(x is .Nil) { l.complain("img.colorspace needs integer or nil value")? }
+            t.pdf.images.all[i].colorspace = whole_of(l, x)
+        }
+        "pagebox" => {
+            let box = MEDIA_BOX
+            if is_number(x) { let n = whole_of(l, x); if n >= 0 && n < 6 { box = n.to_u64() } }
+            else if is_text(x) { for k in 0u64..6 { if is_word(l, x, PAGE_BOXES[k]) { box = k } } }
+            else if !(x is .Nil) { l.complain("img.pagebox needs string, number or nil value")? }
+            t.pdf.images.all[i].page_box = box
+        }
+        "keepopen" => {
+            if !is_flag(x) { l.complain("img.bbox needs boolean value")? }
+            t.pdf.images.all[i].keep_open = truth(x)
+        }
+        "bbox" => {
+            if !(x is .Table(_)) { l.complain("img.bbox needs table value")? }
+            let .Table(k) = x else { return }
+            if l.items(k) != 4 { l.complain("img.bbox table must have exactly 4 elements")? }
+            let b: [i32; 4] = [0; 4]
+            for n in 0u64..4 { b[n] = size_from(mut l, mut t, l.item(k, n.to_i64() + 1), "img.bbox table needs integer value or dimension string elements")? }
+            t.pdf.images.all[i].bounds = .Some(b)
+        }
+        _ => {
+            t.pdf.images.all[i].stream = .Some(text_of(mut l, x) ?? [])
+            t.pdf.images.all[i].kind = STREAM_IMAGE
+        }
+    }
+}
+
+fn truth(v: lua.Value) -> bool { !(v is .Nil | .False) }
+
+fn set_name_field(mut p: Picture, name: str, move s: Option<Vec<u8>>) {
+    match name { "filename" => p.file = move s, "visiblefilename" => p.shown = move s, "userpassword" => p.user = move s, _ => p.owner = move s }
+}

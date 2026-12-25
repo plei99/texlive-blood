@@ -1,0 +1,751 @@
+/// Annotations, links, destinations, article threads and outlines of a PDF file, and the actions they lead to.
+namespace luacore
+
+/// Links that are open, with a copy of the node to go on with in the next line.
+@derive(Copy) struct OpenLink { depth: i32, copy: u64, node: u64, dir: i32, count: u32 }
+const LINK_DEPTH: u64 = 10
+
+/// The thread in hand: how large its beads are, and its name or number.
+@derive(Copy) struct OpenThread { node: u64 = 0, size: Size = Size {}, id: u32 = 0, named: bool = false, depth: i32 = 0 }
+
+struct Bead { next: u64 = 0, prev: u64 = 0, page: u64 = 0, node: u64 = 0, attr: u64 = 0, rect: u64 = 0 }
+struct Outline { title: u64, parent: u64, prev: u64 = 0, next: u64 = 0, first: u64 = 0, last: u64 = 0, action: u64, attr: u64 }
+
+fn Tex.pdf_stop(mut t: Tex, text: [u8]) needs { Io } { t.stop_with("pdf backend", text) }
+
+/// Does what the whatsit `p` in the box `this` says; `h` and `v` tell where in the box it is.
+fn Tex.pdf_whatsit_out(mut t: Tex, p: u64, this: u64, h: i64, v: i64) needs { Io } {
+    match t.sub(p) {
+        PDF_LITERAL_NODE | PDF_LATE_LITERAL_NODE => t.literal_out(p)
+        PDF_SAVE_NODE => t.save_out()
+        PDF_RESTORE_NODE => t.restore_out()
+        PDF_SETMATRIX_NODE => t.matrix_out(p)
+        PDF_COLORSTACK_NODE => t.color_out(p)
+        PDF_REFOBJ_NODE => t.pdf.use_object(t.info(p + 2))
+        PDF_LINK_STATE_NODE => { let s = t.low(p + 2); if s == 0 || s == 1 { t.pdf.link_state = s } }
+        PDF_ANNOT_NODE => t.annot_out(p, this, h, v)
+        PDF_START_LINK_NODE => t.link_out(p, this, h, v)
+        PDF_END_LINK_NODE => t.end_link(p)
+        PDF_DEST_NODE => t.dest_out(p, this, h, v)
+        PDF_THREAD_NODE => t.thread_out(p, this, h, v)
+        // the original has forgotten what to do with these
+        PDF_START_THREAD_NODE => t.pdf_stop("no output function for whatsit pdf_start_thread")
+        PDF_END_THREAD_NODE => t.end_thread()
+        _ => ()
+    }
+}
+
+// Rectangles. A node has one in its words 2 to 5: left, top, right, bottom; word 8 has the margin.
+
+fn Tex.set_bounds(mut t: Tex, p: u64, b: Bounds) { t.set_int(p + 2, b.left); t.set_int(p + 3, b.top); t.set_int(p + 4, b.right); t.set_int(p + 5, b.bottom) }
+fn Tex.bounds(t: Tex, p: u64) -> Bounds { Bounds { left: t.int(p + 2), top: t.int(p + 3), right: t.int(p + 4), bottom: t.int(p + 5) } }
+/// The size in the words of a node that its rectangle takes later.
+fn Tex.node_size(t: Tex, p: u64) -> Size { Size { width: t.width(p), height: t.height(p), depth: t.depth(p) } }
+
+/// Where the reference point of a list is, seen from a place `h` along and `v` down in it.
+@overflow(wrap) fn Tex.place_at(t: Tex, dir: i32, h: i64, v: i64) -> (i32, i32) {
+    let at = t.at
+    let (x, y) = match dir { 0 => (at.h + h, at.v - v), 1 => (at.h - h, at.v - v), 2 => (at.h + v, at.v - h), _ => (at.h - v, at.v - h) }
+    (x.to_i32(), y.to_i32())
+}
+
+/// Sets the rectangle of `p` to one of this size at the place reached; what is running reaches to the edge of the box `this`.
+@overflow(wrap) fn Tex.set_rectangle(mut t: Tex, p: u64, this: u64, h: i64, v: i64, size: Size) {
+    let (dir, w, before, after) = (t.at.dir, size.width, 0i32, 0i32)
+    if t.par(PDF_LINKING) != 0 {
+        if t.sub(p) == PDF_LINK_DATA_NODE {
+            let (room, left, _) = t.width_to_end_link(t.list(this), this)
+            w = room
+            before = 0 - left
+            if t.pdf.links[t.pdf.links.len() - 1].dir == 1 { w = 0 - w; dir = 1; before = left }
+        } else if t.sub(p) == PDF_START_LINK_NODE { w = t.width_to_end_link(p, this).0 }
+    }
+    let right = if w == RUNNING { t.width(this).to_i64() - h } else { (w - before - after).to_i64() }
+    let low = if size.depth == RUNNING { t.depth(this).to_i64() - v } else { size.depth.to_i64() }
+    let top = if size.height == RUNNING { (0 - t.height(this)).to_i64() - v } else { (0 - size.height).to_i64() }
+    let (x0, y0) = t.place_at(dir, (0 - before - after).to_i64(), low)
+    let (x1, y1) = t.place_at(dir, right, top)
+    let b = Bounds { left: x0, bottom: y0, right: x1, top: y1 }
+    if t.pdf.on_page && t.pdf.matrices.len() > 0 { t.pdf.last_box = b; b = t.pdf.moved_box(b) }
+    t.set_bounds(p, b)
+}
+
+/// How far it is from `p` to the end of its link, or to the end of the line, without the glue at the margins, which comes next.
+@overflow(wrap) fn Tex.width_to_end_link(t: Tex, p: u64, this: u64) -> (i32, i32, i32) {
+    let (q, w, left, right, level) = (p, 0i32, 0i32, 0i32, 0i32)
+    let (glue, dir) = (t.glue_run(this), t.box_dir(this))
+    while q != 0 {
+        match t.typ(q) {
+            GLYPH_NODE => w += t.glyph_size(q, dir).width
+            HLIST_NODE | VLIST_NODE => w += if is_parallel(t.box_dir(q), dir) { t.width(q) } else { t.depth(q) + t.height(q) }
+            RULE_NODE | MARGIN_KERN_NODE => w += t.width(q)
+            KERN_NODE => w += t.width(q) + t.ex_kern(q)
+            MATH_NODE => w += if t.glue_is_zero(q) { t.surround(q) } else { t.glue_room(mut glue, q) }
+            GLUE_NODE => {
+                let room = t.glue_room(mut glue, q)
+                if t.sub(q) == LEFT_SKIP_GLUE { left = room } else if t.sub(q) == RIGHT_SKIP_GLUE { right = room } else { w += room }
+            }
+            DISC_NODE => w += t.advance_width(t.link(no_break(q)))
+            WHATSIT_NODE => {
+                if t.sub(q) == PDF_START_LINK_NODE { level += 1 }
+                else if t.sub(q) == PDF_END_LINK_NODE { if level == 0 { return (w, left, right) }; level -= 1 }
+            }
+            _ => ()
+        }
+        q = t.link(q)
+    }
+    (w, left, right)
+}
+
+@overflow(wrap) fn Tex.put_bounds(mut t: Tex, p: u64) {
+    let (b, m) = (t.bounds(p), t.int(p + 8))
+    t.put_points(std.num.min(b.left, b.right) - m)
+    t.put_points(std.num.min(b.bottom, b.top) - m)
+    t.put_points(std.num.max(b.left, b.right) + m)
+    t.put_points(std.num.max(b.bottom, b.top) + m)
+}
+
+fn Tex.put_rect(mut t: Tex, p: u64) { t.pdf.file.name("Rect"); t.pdf.file.open_array(); t.put_bounds(p); t.pdf.file.close_array() }
+
+// Annotations and links. Word 7 of the node has the number of the object.
+
+fn Tex.annot_out(mut t: Tex, p: u64, this: u64, h: i64, v: i64) needs { Io } {
+    if !t.pdf.on_page { t.pdf_stop("annotations cannot be inside an xform") }
+    if t.in_leaders { return }
+    if t.pdf.is_expected(t.link(p + 7)) { t.set_link(p + 7, t.pdf.new_object(ANNOT_OBJ, 0)) }
+    let n = t.link(p + 7)
+    t.set_rectangle(p, this, h, v, t.node_size(p))
+    t.pdf.objects[n].data = p.to_u32()
+    t.pdf.use_as(ANNOT_OBJ, n)
+}
+
+fn Tex.link_out(mut t: Tex, p: u64, this: u64, h: i64, v: i64) needs { Io } {
+    if !t.pdf.on_page { t.pdf_stop("link annotations cannot be inside an xform") }
+    if t.pdf.is_expected(t.link(p + 7)) { t.set_link(p + 7, t.pdf.new_object(OTHER_OBJ, 0)) }
+    if t.pdf.links.len() >= LINK_DEPTH { t.overflow("pdf link stack size", LINK_DEPTH.to_i64()) }
+    let copy = t.copy_list(p)
+    t.pdf.links.push(OpenLink { depth: t.out_depth, copy, node: p, dir: t.at.dir, count: 1 })
+    t.set_rectangle(p, this, h, v, t.node_size(p))
+    t.set_int(p + 8, t.par(PDF_LINK_MARGIN))
+    let n = t.link(p + 7)
+    t.pdf.objects[n].data = p.to_u32()
+    t.pdf.expect(n)
+    t.pdf.use_as(LINK_OBJ, n)
+}
+
+/// Goes on with open links in the box `this`, one line further down.
+fn Tex.continue_links(mut t: Tex, this: u64) needs { Io } {
+    if t.pdf.link_state == 1 { return }
+    for i in 0..t.pdf.links.len() {
+        if t.pdf.links[i].depth != t.out_depth { continue }
+        let p = t.copy_node(t.pdf.links[i].copy)
+        t.pdf.links[i].node = p
+        t.pdf.links[i].count += 1
+        t.set_sub(p, PDF_LINK_DATA_NODE)
+        t.set_rectangle(p, this, 0, 0, t.node_size(p))
+        let n = t.pdf.new_object(OTHER_OBJ, 0)
+        t.pdf.objects[n].data = p.to_u32()
+        t.pdf.expect(t.link(p + 7))
+        t.pdf.use_as(LINK_OBJ, n)
+    }
+}
+
+@overflow(wrap) fn Tex.end_link(mut t: Tex, p: u64) needs { Io } {
+    if t.pdf.links.is_empty() { t.pdf_stop("pdf link_stack empty, 'endlink' used without 'startlink'") }
+    let k = t.pdf.links[t.pdf.links.len() - 1]
+    if k.depth != t.out_depth { t.pdf_stop("'endlink' ended up in different nesting level than 'startlink'") }
+    if t.width(k.copy) == RUNNING {
+        let (q, h, v) = (k.node, t.at.h.to_i32(), t.at.v.to_i32())
+        let b = t.bounds(q)
+        if t.pdf.on_page && t.pdf.matrices.len() > 0 {
+            t.pdf.last_box.right = h
+            let m = t.pdf.moved_box(t.pdf.last_box)
+            // top and bottom change places as in the original
+            b = Bounds { left: m.left, top: m.bottom, right: m.right, bottom: m.top }
+        } else if t.at.dir == 0 { b.right = h }
+        else if t.at.dir > 1 { b.bottom = v }
+        else if t.par(PDF_LINKING) != 0 && k.count > 1 {
+            b.right = b.right - b.left + h
+            b.left = h
+            if b.left > b.right { b.right = h - b.right }
+        } else if b.left < b.right { b.left = h } else { b.right = h }
+        t.set_bounds(q, b)
+    }
+    t.flush_nodes(k.copy)
+    let _ = t.pdf.links.try_pop()
+}
+
+/// Writes the annotations and links of the page.
+fn Tex.write_annots(mut t: Tex) needs { Io } {
+    for n in t.pdf.used(ANNOT_OBJ) {
+        if t.pdf.objects[n].kind != ANNOT_OBJ { continue }
+        let p = t.pdf.objects[n].data.to_u64()
+        t.begin_dict(n, ALWAYS)
+        t.pdf.file.key_name("Type", "Annot")
+        t.put_tokens(t.info(p + 6))
+        t.put_rect(p)
+        t.end_dict()
+    }
+    let links = t.pdf.used(LINK_OBJ)
+    for n in links {
+        let p = t.pdf.objects[n].data.to_u64()
+        let action = t.link(p + 6)
+        let user = t.link(action + 2) == PDF_ACTION_USER
+        t.begin_dict(n, ALWAYS)
+        t.pdf.file.key_name("Type", "Annot")
+        if !user { t.pdf.file.key_name("Subtype", "Link") }
+        t.put_tokens(t.info(p + 6))
+        t.put_rect(p)
+        if !user { t.pdf.put("/A ") }
+        t.write_action(action)
+        t.end_dict()
+    }
+    for n in links { let p = t.pdf.objects[n].data.to_u64(); if t.sub(p) == PDF_LINK_DATA_NODE { t.flush_node(p) } }
+}
+
+// Destinations. Word 6 has the type, whether there is a name, and name or number; word 7 zoom and the object of a structure.
+
+fn Tex.dest_out(mut t: Tex, p: u64, this: u64, h: i64, v: i64) needs { Io } {
+    if !t.pdf.on_page { t.pdf_stop("destinations cannot be inside an xform") }
+    if t.in_leaders { return }
+    let n = t.object_for(if t.link(p + 7) == 0 { DEST_OBJ } else { STRUCT_DEST_OBJ }, t.int(p + 6), t.sub(p + 6) > 0)
+    if t.pdf.objects[n].data != 0 { t.warn_same_dest(p); return }
+    t.pdf.objects[n].data = p.to_u32()
+    t.pdf.use_as(DEST_OBJ, n)
+    let (size, kind) = (t.node_size(p), t.typ(p + 6))
+    t.set_int(p + 8, t.par(PDF_DEST_MARGIN))
+    match kind {
+        FIT_R => t.set_rectangle(p, this, h, v, size)
+        FIT | FIT_B => ()
+        _ => if t.pdf.matrices.len() > 0 { t.set_rectangle(p, this, h, v, size) } else {
+            if kind != FIT_V && kind != FIT_BV { t.set_int(p + 3, t.at.v.to_i32()) }
+            if kind != FIT_H && kind != FIT_BH { t.set_int(p + 2, t.at.h.to_i32()) }
+        }
+    }
+}
+
+// How much of the page a destination shows.
+const XYZ: u64 = 0
+const FIT: u64 = 1
+const FIT_H: u64 = 2
+const FIT_V: u64 = 3
+const FIT_B: u64 = 4
+const FIT_BH: u64 = 5
+const FIT_BV: u64 = 6
+const FIT_R: u64 = 7
+const VIEWS: [str; 8] = ["XYZ", "Fit", "FitH", "FitV", "FitB", "FitBH", "FitBV", "FitR"]
+
+fn Tex.warn_same_dest(mut t: Tex, p: u64) needs { Io } {
+    if t.sub(p + 6) > 0 { let s = t.list_text(t.link(p + 6)); t.warn("pdf backend", with_bytes("ignoring duplicate destination with the name '", s, "'")) }
+    else { t.warn("pdf backend", "ignoring duplicate destination with the num '${t.int(p + 6)}'") }
+}
+
+/// Writes the destinations of the page.
+fn Tex.write_dests(mut t: Tex) needs { Io } {
+    for n in t.pdf.used(DEST_OBJ) {
+        if t.pdf.is_written(n) { t.pdf_stop("destination has been already written (this shouldn't happen)") }
+        let p = t.pdf.objects[n].data.to_u64()
+        let (part, kind, zoom, b) = (t.link(p + 7), t.typ(p + 6), t.low(p + 7), t.bounds(p))
+        let named = t.sub(p + 6) > 0 && part == 0
+        t.begin_object(n, ALWAYS)
+        if named { t.pdf.file.open_dict(); t.pdf.file.name("D") }
+        t.pdf.file.open_array()
+        t.pdf.file.link(if part == 0 { t.pdf.page_object } else { part })
+        if kind > FIT_R { t.pdf_stop("unknown dest type") }
+        t.pdf.file.name(VIEWS[kind])
+        match kind {
+            XYZ => {
+                t.put_points(b.left)
+                t.put_points(b.top)
+                t.pdf.file.item(if zoom == 0 { "null" } else { "${zoom / 1000}.${zoom % 1000}" })
+            }
+            FIT_H | FIT_BH => t.put_points(b.top)
+            FIT_V | FIT_BV => t.put_points(b.left)
+            FIT_R => t.put_bounds(p)
+            _ => ()
+        }
+        t.pdf.file.close_array()
+        if named { t.pdf.file.close_dict() }
+        t.end_object()
+    }
+}
+
+/// The object of a thing with a number, or with a name made of the tokens `id`; a new one if there is none.
+fn Tex.object_for(mut t: Tex, kind: u8, id: i32, named: bool) -> u64 needs { Io } {
+    if !named {
+        if t.pdf.numbers.lookup((kind, id)) is .Some(n) { return n.to_u64() }
+        return t.new_numbered(kind, id)
+    }
+    let text = t.list_text(id.to_u64())
+    let s = t.string_of(text)
+    let key = until_zero(text)
+    if t.pdf.names.lookup((kind, key.to_vec())) is .Some(n) { let n = n.to_u64(); t.flush_str(s); return n }
+    let n = t.pdf.new_object(kind, 0 - s.to_i32())
+    let name = key.to_vec()
+    if kind == DEST_OBJ {
+        t.pdf.dests.push((name.clone(), n.to_u32()))
+        t.pdf.dest_total += 1
+        if t.pdf.dests.len() > t.pdf.dest_room { t.pdf.dest_room += t.pdf.dest_room / 5 }
+    }
+    t.pdf.names.insert((kind, move name), n.to_u32())
+    n
+}
+
+fn Tex.new_numbered(mut t: Tex, kind: u8, id: i32) -> u64 {
+    let n = t.pdf.new_object(kind, id)
+    if id != 0 { t.pdf.numbers.insert((kind, id), n.to_u32()) }
+    n
+}
+
+fn until_zero(s: [u8]) -> [u8] from { s } { s[..std.bytes.find_byte(s, 0, s.len, 0)] }
+
+/// The name of an object as its string has it.
+fn Tex.object_name(t: Tex, n: u64) -> Vec<u8> { until_zero(t.text((0 - t.pdf.objects[n].info).to_u64())).to_vec() }
+
+/// Writes those destinations that something leads to but that never came.
+fn Tex.write_missing_dests(mut t: Tex) needs { Io } {
+    for (kind, what) in [(DEST_OBJ, "destination"), (STRUCT_DEST_OBJ, "structure destination")] {
+        for n in t.pdf.all_of(kind) {
+            if t.pdf.objects[n].data != 0 { continue }
+            if t.pdf.objects[n].info < 0 { let s = t.object_name(n); t.warn("pdf backend", with_bytes("unreferenced $what with name '", s, "'")) }
+            else { t.warn("pdf backend", "unreferenced $what with num '${t.pdf.objects[n].info}'") }
+            t.begin_object(n, ALWAYS)
+            t.pdf.file.open_array()
+            if kind == DEST_OBJ { t.pdf.file.link(t.pdf.page_object) } else { t.pdf.file.item("null") }
+            t.pdf.file.name("Fit")
+            t.pdf.file.close_array()
+            t.end_object()
+        }
+    }
+}
+
+/// The bytes a string or hexadecimal string of a PDF file stands for, by which names are sorted.
+fn Tex.plain_name(mut t: Tex, s: [u8]) -> Vec<u8> needs { Io } {
+    let n = s.len
+    if n > 2 && s[0] == '<' && s[n - 1] == '>' && n % 2 == 0 && s[1..n - 1].all({ c => is_hex(c) }) { return pdfparts.unescape_hex(s[1..n - 1]) }
+    if !s.any({ c => c == '\\' || c == 10 || c == 13 }) { return s.to_vec() }
+    let (out, balance) = unescaped(s)
+    if balance != 0 { t.warn("pdf backend", with_bytes("unbalanced () in (", s, ")")) }
+    out
+}
+
+/// Text without the escapes that strings in PDF files have, and how many parentheses are not closed.
+fn unescaped(s: [u8]) -> (Vec<u8>, i64) {
+    let out: Vec<u8> = []
+    let (i, balance, escaped) = (0u64, 0i64, false)
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c == '\\' {
+            if escaped { out.push('\\') }
+            escaped = !escaped
+            continue
+        }
+        if c == 13 {
+            if i < s.len && s[i] == 10 { i += 1 } 
+            if !escaped { out.push(10) }
+        } else if c == 10 { if !escaped { out.push(10) } }
+        else if c == '(' || c == ')' { if !escaped { balance += if c == '(' { 1 } else { -1 } }; out.push(c) }
+        else if escaped && c >= '0' && c <= '7' {
+            let v = (c - '0').to_u32()
+            for _ in 0..2 { if i < s.len && s[i] >= '0' && s[i] <= '7' { v = v * 8 + (s[i] - '0').to_u32(); i += 1 } else { break } }
+            out.push((v & 255).to_u8())
+        } else if escaped { out.push(match c { 'n' => 10, 'r' => 13, 't' => 9, 'b' => 8, 'f' => 12, _ => c }) }
+        else { out.push(c) }
+        escaped = false
+    }
+    (out, balance)
+}
+
+fn empty_name(s: [u8]) -> bool { s.len == 0 || s.len == 2 && s[0] == '<' && s[1] == '>' }
+
+/// Writes the tree of names; gives its object, or 0.
+fn Tex.write_names(mut t: Tex) -> u64 needs { Io } {
+    let dests = std.mem.take(mut t.pdf.dests)
+    let root: u64 = 0
+    if dests.len() > 0 {
+        let sorted = t.sorted_names(dests)
+        // each level in turn: the object of a branch with its first and last name
+        let level: Vec<(u64, u64, u64)> = []
+        let at: u64 = 0
+        while at < sorted.len() {
+            let n = std.num.min(at + BRANCHES, sorted.len())
+            let k = t.begin_names("Names")
+            for i in at..n { t.pdf.file.string(dests[sorted[i]].0); t.pdf.file.link(dests[sorted[i]].1.to_u64()) }
+            t.end_names(dests[sorted[at]].0, dests[sorted[n - 1]].0)
+            level.push((k, at, n - 1))
+            at = n
+        }
+        while level.len() > 1 {
+            let above: Vec<(u64, u64, u64)> = []
+            let at: u64 = 0
+            while at < level.len() {
+                let n = std.num.min(at + BRANCHES, level.len())
+                let k = t.begin_names("Kids")
+                for i in at..n { t.pdf.file.link(level[i].0) }
+                t.end_names(dests[sorted[level[at].1]].0, dests[sorted[level[n - 1].2]].0)
+                above.push((k, level[at].1, level[n - 1].2))
+                at = n
+            }
+            level = move above
+        }
+        root = level[0].0
+    }
+    if root == 0 && t.pdf.name_tokens == 0 { return 0 }
+    let n = t.pdf.new_object(OTHER_OBJ, 0)
+    t.begin_dict(n, ALWAYS)
+    if root != 0 { t.pdf.file.key_link("Dests", root) }
+    let list = std.mem.replace(mut t.pdf.name_tokens, 0)
+    if list != 0 { t.put_tokens(list); t.drop_token_ref(list) }
+    t.put_setting("names")
+    t.end_dict()
+    n
+}
+
+const BRANCHES: u64 = 32
+
+fn Tex.begin_names(mut t: Tex, key: str) -> u64 needs { Io } {
+    let n = t.pdf.new_object(OTHER_OBJ, 0)
+    t.begin_dict(n, ALWAYS)
+    t.pdf.file.name(key)
+    t.pdf.file.open_array()
+    n
+}
+
+fn Tex.end_names(mut t: Tex, first: [u8], last: [u8]) needs { Io } {
+    t.pdf.file.close_array()
+    t.pdf.file.name("Limits")
+    t.pdf.file.open_array()
+    t.pdf.file.string(first)
+    t.pdf.file.string(last)
+    t.pdf.file.close_array()
+    t.end_dict()
+}
+
+/// The order of the names of destinations.
+fn Tex.sorted_names(mut t: Tex, dests: [(Vec<u8>, u32)]) -> Vec<u64> needs { Io } {
+    let plain: Vec<Vec<u8>> = []
+    for d in dests { plain.push(t.plain_name(d.0)) }
+    let order: Vec<u64> = [i for i in 0..dests.len]
+    order.sort_by({ a, b => before_name(dests[a].0, plain[a], dests[b].0, plain[b]) })
+    for i in 1..order.len() {
+        let (a, b) = (order[i - 1], order[i])
+        if plain[a] != plain[b] { continue }
+        if empty_name(dests[a].0) { t.warn("pdf backend", "both entries are empty"); continue }
+        let m = with_bytes("entries ", dests[a].0, " and ")
+        m.push_bytes(with_bytes("", dests[b].0, " are equivalent to "))
+        m.push_bytes(plain[a])
+        t.warn("pdf backend", m)
+    }
+    order
+}
+
+fn before_name(a: [u8], plain_a: [u8], b: [u8], plain_b: [u8]) -> std.Ordering {
+    if empty_name(a) || empty_name(b) { return empty_name(b).cmp(empty_name(a)) }
+    plain_a.cmp(plain_b)
+}
+
+// Threads.
+
+fn Tex.thread_out(mut t: Tex, p: u64, this: u64, h: i64, v: i64) needs { Io } {
+    if t.in_leaders { return }
+    let size = t.node_size(p)
+    if t.sub(p) == PDF_START_THREAD_NODE {
+        t.pdf.thread = OpenThread { node: p, size, id: t.link(p + 6).to_u32(), named: t.sub(p + 6) > 0, depth: t.out_depth }
+        if t.pdf.thread.named { t.add_token_ref(t.link(p + 6)) }
+    }
+    t.set_int(p + 8, t.par(PDF_THREAD_MARGIN))
+    t.set_rectangle(p, this, h, v, size)
+    t.add_bead(p)
+    t.pdf.thread.node = p
+}
+
+/// Goes on with the open thread in the box `this`.
+fn Tex.continue_thread(mut t: Tex, this: u64, v: i64) needs { Io } {
+    let k = t.pdf.thread
+    if k.node == 0 || k.size.depth != RUNNING || k.depth != t.out_depth { return }
+    let p = t.new_node(WHATSIT_NODE, PDF_THREAD_DATA_NODE)
+    t.set_info(p + 7, 0)
+    t.set_link(p + 6, k.id.to_u64())
+    if k.named { t.add_token_ref(k.id.to_u64()) }
+    t.set_sub(p + 6, if k.named { 1 } else { 0 })
+    t.set_rectangle(p, this, 0, v, k.size)
+    t.add_bead(p)
+    t.pdf.thread.node = p
+}
+
+fn Tex.add_bead(mut t: Tex, p: u64) needs { Io } {
+    if !t.pdf.on_page { t.pdf_stop("threads cannot be inside an xform") }
+    let thread = t.object_for(THREAD_OBJ, t.int(p + 6), t.sub(p + 6) > 0)
+    let n = t.pdf.new_object(OTHER_OBJ, 0)
+    t.pdf.take_words(5)
+    let list = t.info(p + 7)
+    let attr = if list != 0 { let s = t.list_text(list); t.string_of(s) } else { 0 }
+    t.pdf.beads.push(Bead { page: t.pdf.page_object, node: p, attr, next: n, prev: n })
+    let place = t.pdf.beads.len() - 1
+    t.pdf.objects[n].data = place.to_u32()
+    let first = t.pdf.objects[thread].data.to_u64()
+    if first == 0 { t.pdf.objects[thread].data = n.to_u32() } else {
+        let a = t.pdf.objects[first].data.to_u64()
+        let last = t.pdf.beads[a].prev
+        t.pdf.beads[place].prev = last
+        t.pdf.beads[place].next = first
+        t.pdf.beads[a].prev = n
+        t.pdf.beads[t.pdf.objects[last].data.to_u64()].next = n
+    }
+    t.pdf.use_as(BEAD_OBJ, n)
+}
+
+fn Tex.end_thread(mut t: Tex) needs { Io } {
+    let k = t.pdf.thread
+    if k.depth != t.out_depth { t.pdf_stop("'endthread' ended up in different nesting level than 'startthread'") }
+    if k.size.depth == RUNNING && k.node != 0 {
+        match t.at.dir {
+            0 | 1 => t.set_int(k.node + 5, t.at.v.to_i32())
+            2 => t.set_int(k.node + 4, t.at.h.to_i32())
+            _ => t.set_int(k.node + 2, t.at.h.to_i32())
+        }
+    }
+    if k.named { t.drop_token_ref(k.id.to_u64()) }
+    t.pdf.thread.node = 0
+}
+
+/// Writes the rectangles of the page's beads.
+fn Tex.write_bead_boxes(mut t: Tex) needs { Io } {
+    for b in t.pdf.used(BEAD_OBJ) {
+        let k = t.pdf.objects[b].data.to_u64()
+        let n = t.pdf.new_object(OTHER_OBJ, 0)
+        let p = t.pdf.beads[k].node
+        t.begin_object(n, ALWAYS)
+        t.pdf.file.open_array()
+        t.put_bounds(p)
+        if t.sub(p) == PDF_THREAD_DATA_NODE { t.flush_node(p) }
+        t.pdf.file.close_array()
+        t.end_object()
+        t.pdf.beads[k].rect = n
+    }
+}
+
+/// Writes a thread and its beads.
+fn Tex.write_thread(mut t: Tex, n: u64) needs { Io } {
+    let first = t.pdf.objects[n].data.to_u64()
+    if first == 0 { t.write_empty_thread(n); return }
+    let (a, attr) = (first, 0u64)
+    loop {
+        let b = t.pdf.objects[a].data.to_u64()
+        if t.pdf.beads[b].attr != 0 { attr = t.pdf.beads[b].attr }
+        a = t.pdf.beads[b].next
+        if a == first { break }
+    }
+    t.begin_dict(n, ALWAYS)
+    if attr != 0 { let s = t.bytes_of(attr); t.pdf.file.out.push_bytes(s); t.pdf.file.out.push(10) } else { t.put_thread_info(n) }
+    t.pdf.file.key_link("F", first)
+    t.end_dict()
+    loop {
+        let b = t.pdf.objects[a].data.to_u64()
+        t.begin_dict(a, ALWAYS)
+        if a == first { t.pdf.file.key_link("T", n) }
+        t.pdf.file.key_link("V", t.pdf.beads[b].prev)
+        t.pdf.file.key_link("N", t.pdf.beads[b].next)
+        t.pdf.file.key_link("P", t.pdf.beads[b].page)
+        t.pdf.file.key_link("R", t.pdf.beads[b].rect)
+        t.end_dict()
+        a = t.pdf.beads[b].next
+        if a == first { break }
+    }
+}
+
+fn Tex.put_thread_info(mut t: Tex, n: u64) {
+    t.pdf.file.name("I")
+    t.pdf.file.open_dict()
+    t.pdf.file.name("Title")
+    t.pdf.put("(")
+    if t.pdf.objects[n].info < 0 { let s = t.bytes_of((0 - t.pdf.objects[n].info).to_u64()); t.pdf.file.out.push_bytes(s) } else { t.pdf.file.out.push_i64(t.pdf.objects[n].info.to_i64()) }
+    t.pdf.put(")")
+    t.pdf.file.close_dict()
+}
+
+/// A thread that only actions know gets one bead as large as the page.
+fn Tex.write_empty_thread(mut t: Tex, n: u64) needs { Io } {
+    if t.pdf.objects[n].info < 0 { let s = t.object_name(n); t.warn("pdf backend", with_bytes("unknown thread destination name '", s, "'")) }
+    else { t.warn("pdf backend", "unknown thread destination num '${t.pdf.objects[n].info}'") }
+    let a = t.pdf.new_object(OTHER_OBJ, 0)
+    t.begin_dict(a, ALWAYS)
+    t.pdf.file.key_link("T", n)
+    t.pdf.file.key_link("V", a)
+    t.pdf.file.key_link("N", a)
+    t.pdf.file.key_link("P", t.pdf.page_object)
+    t.pdf.file.name("R")
+    t.pdf.file.open_array()
+    t.pdf.file.int(0)
+    t.pdf.file.int(0)
+    t.put_points(t.par(PAGE_WIDTH))
+    t.put_points(t.par(PAGE_HEIGHT))
+    t.pdf.file.close_array()
+    t.end_dict()
+    t.begin_dict(n, ALWAYS)
+    t.put_thread_info(n)
+    t.pdf.file.key_link("F", a)
+    t.end_dict()
+}
+
+/// Writes the list of threads and all of them; gives its object, or 0.
+fn Tex.write_threads(mut t: Tex) -> u64 needs { Io } {
+    let all = t.pdf.all_of(THREAD_OBJ)
+    if all.is_empty() { return 0 }
+    let list = t.pdf.new_object(OTHER_OBJ, 0)
+    t.begin_object(list, ALWAYS)
+    t.pdf.file.open_array()
+    for n in all { t.pdf.file.link(n) }
+    t.pdf.file.close_array()
+    t.end_object()
+    for n in all { t.write_thread(n) }
+    list
+}
+
+// Actions: word 2 has flags and type, 3 file and name or number, 4 tokens and window, 5 the structure.
+
+fn Tex.write_action(mut t: Tex, a: u64) needs { Io } {
+    let (kind, flags, file, id, window, part) = (t.link(a + 2), t.info(a + 2), t.info(a + 3), t.link(a + 3), t.link(a + 4), t.info(a + 5))
+    if kind == PDF_ACTION_USER {
+        t.pdf.put("\n")
+        t.put_tokens(t.info(a + 4))
+        t.pdf.put("\n")
+        return
+    }
+    t.pdf.file.open_dict()
+    if file != 0 {
+        t.pdf.file.name("F")
+        t.pdf.put(" ")
+        let s = t.list_text(file)
+        put_string(mut t.pdf.file.out, s)
+        t.pdf.put(" ")
+        if window != 0 { t.pdf.file.name("NewWindow"); t.pdf.file.item(if window == 1 { "true" } else { "false" }) }
+    }
+    let named = flags & 1 != 0
+    match kind {
+        PDF_ACTION_PAGE => {
+            t.pdf.file.key_name("S", "GoTo")
+            t.pdf.file.name("D")
+            t.pdf.file.open_array()
+            if file == 0 { let n = t.object_for(PAGE_OBJ, id.to_i32(), false); t.pdf.file.link(n) } else { t.pdf.file.out.push_i64(id.to_i64() - 1) }
+            let s = t.list_text(t.info(a + 4))
+            t.pdf.put(" ")
+            t.pdf.file.out.push_bytes(until_zero(s))
+            t.pdf.file.close_array()
+        }
+        PDF_ACTION_GOTO => {
+            let n = if file == 0 { t.object_for(DEST_OBJ, id.to_u32().to_i32(), named) } else { 0 }
+            t.pdf.file.key_name("S", if file == 0 { "GoTo" } else { "GoToR" })
+            if named { let s = t.list_text(id); t.pdf.file.key_string("D", s) }
+            else if file == 0 { t.pdf.file.key_link("D", n) }
+            else { t.pdf_stop("'goto' option cannot be used with both 'file' and 'num'") }
+        }
+        PDF_ACTION_THREAD => {
+            t.pdf.file.key_name("S", "Thread")
+            if file == 0 {
+                let n = t.object_for(THREAD_OBJ, id.to_u32().to_i32(), named)
+                if named { let s = t.list_text(id); t.pdf.file.key_string("D", s) } else { t.pdf.file.key_link("D", n) }
+            }
+        }
+        _ => ()
+    }
+    if part != 0 {
+        if file == 0 { let n = t.object_for(STRUCT_DEST_OBJ, part.to_i32(), flags & 2 != 0); t.pdf.file.key_link("SD", n) }
+        else { t.pdf.file.name("SD"); t.put_tokens(part) }
+    }
+    t.pdf.file.close_dict()
+}
+
+// Outlines.
+
+/// The outline that object `n` is.
+@inline fn Pdf.outline(p: Pdf, n: u64) -> u64 { p.objects[n].data.to_u64() }
+
+/// Files an outline; gives its place among them.
+fn Tex.add_outline(mut t: Tex, action: u64, attr: u64, count: i32) -> u64 {
+    let n = t.pdf.new_object(OUTLINE_OBJ, count)
+    t.pdf.take_words(8)
+    t.pdf.outlines.push(Outline { title: 0, parent: t.pdf.parent, action, attr })
+    let k = t.pdf.outlines.len() - 1
+    t.pdf.objects[n].data = k.to_u32()
+    if t.pdf.first_outline == 0 { t.pdf.first_outline = n }
+    if t.pdf.last_outline == 0 { if t.pdf.parent != 0 { t.pdf.outlines[t.pdf.outline(t.pdf.parent)].first = n } }
+    else { t.pdf.outlines[t.pdf.outline(t.pdf.last_outline)].next = n; t.pdf.outlines[k].prev = t.pdf.last_outline }
+    t.pdf.last_outline = n
+    if count != 0 { t.pdf.parent = n; t.pdf.last_outline = 0; return k }
+    if t.pdf.parent == 0 || t.pdf.place_among(n) != t.pdf.objects[t.pdf.parent].info.abs() { return k }
+    let j = n
+    loop {
+        let k = t.pdf.outline(t.pdf.parent)
+        t.pdf.outlines[k].last = j
+        j = t.pdf.parent
+        t.pdf.parent = t.pdf.outlines[k].parent
+        if t.pdf.parent == 0 || t.pdf.place_among(j) < t.pdf.objects[t.pdf.parent].info.abs() { break }
+    }
+    t.pdf.last_outline = if t.pdf.parent == 0 { t.pdf.first_outline } else { t.pdf.outlines[t.pdf.outline(t.pdf.parent)].first }
+    loop {
+        let next = t.pdf.outlines[t.pdf.outline(t.pdf.last_outline)].next
+        if next == 0 { return k }
+        t.pdf.last_outline = next
+    }
+}
+
+/// Which one of its siblings an outline is, counted from 1.
+fn Pdf.place_among(p: Pdf, n: u64) -> i32 {
+    let (k, at) = (1i32, p.outlines[p.outline(n)].prev)
+    while at != 0 { k += 1; at = p.outlines[p.outline(at)].prev }
+    k
+}
+
+/// Links the entries below `n` to it and counts those that show.
+fn Pdf.open_entries(mut p: Pdf, n: u64) -> i32 {
+    let (k, l) = (0i32, p.outlines[p.outline(n)].first)
+    while l != 0 {
+        k += 1
+        let c = p.open_entries(l)
+        if p.objects[l].info > 0 { k += c }
+        let at = p.outline(l)
+        p.outlines[at].parent = n
+        let next = p.outlines[at].next
+        if next == 0 { let up = p.outline(n); p.outlines[up].last = l }
+        l = next
+    }
+    p.objects[n].info = if p.objects[n].info > 0 { k } else { 0 - k }
+    k
+}
+
+/// Writes the outlines; gives the object they hang on, or 0.
+fn Tex.write_outlines(mut t: Tex) -> u64 needs { Io } {
+    if t.pdf.first_outline == 0 { return 0 }
+    let root = t.pdf.new_object(OTHER_OBJ, 0)
+    let (k, l) = (0i32, t.pdf.first_outline)
+    while l != 0 {
+        k += 1
+        let a = t.pdf.open_entries(l)
+        if t.pdf.objects[l].info > 0 { k += a }
+        let at = t.pdf.outline(l)
+        t.pdf.outlines[at].parent = root
+        l = t.pdf.outlines[at].next
+    }
+    t.begin_dict(root, ALWAYS)
+    t.pdf.file.key_name("Type", "Outlines")
+    t.pdf.file.key_link("First", t.pdf.first_outline)
+    t.pdf.file.key_link("Last", t.pdf.last_outline)
+    t.pdf.file.key_int("Count", k.to_i64())
+    t.end_dict()
+    for n in t.pdf.all_of(OUTLINE_OBJ) {
+        let o = t.pdf.outline(n)
+        t.begin_dict(n, ALWAYS)
+        t.pdf.file.key_link("Title", t.pdf.outlines[o].title)
+        t.pdf.file.key_link("A", t.pdf.outlines[o].action)
+        for (key, x) in [("Parent", t.pdf.outlines[o].parent), ("Prev", t.pdf.outlines[o].prev), ("Next", t.pdf.outlines[o].next), ("First", t.pdf.outlines[o].first), ("Last", t.pdf.outlines[o].last)] {
+            if x != 0 { t.pdf.file.key_link(key, x) }
+        }
+        if t.pdf.objects[n].info != 0 { t.pdf.file.key_int("Count", t.pdf.objects[n].info.to_i64()) }
+        let attr = t.pdf.outlines[o].attr
+        if attr != 0 { t.pdf.put("\n"); t.put_tokens(attr); t.pdf.put("\n"); t.drop_token_ref(attr) }
+        t.end_dict()
+    }
+    root
+}

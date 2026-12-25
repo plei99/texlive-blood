@@ -1,0 +1,453 @@
+/// The library `pdfe`, which reads PDF files.
+namespace luacore
+
+const PDFE_FUNCTIONS: str = "type open new close unencrypt getversion getstatus getsize getnofobjects getnofpages getmemoryusage getcatalog gettrailer getinfo getpage getpages getbox getfromreference getfromdictionary getfromarray getfromstream dictionarytotable arraytotable pagestotable getstring getinteger getnumber getboolean getname getdictionary getarray getstream readwholestream openstream readfromstream closestream"
+const PDFE_KINDS: [str; 5] = ["pdfe", "pdfe.dictionary", "pdfe.array", "pdfe.stream", "pdfe.reference"]
+const PDFE_NAMES: [str; 5] = ["document", "dictionary", "array", "stream", "reference"]
+
+// The five kinds of values. Each is a userdata with the number of its file and, as words, its kind and
+// where it is: a span for dictionaries and arrays, a number for streams and references. Streams also
+// have whether they are open (2 once something was read), whether to decode, and how much was read.
+const PDFE_FILE: u64 = 0
+const PDFE_DICTIONARY: u64 = 1
+const PDFE_ARRAY: u64 = 2
+const PDFE_STREAM: u64 = 3
+const PDFE_REFERENCE: u64 = 4
+
+/// The files that Lua has opened. A closed one is empty.
+@derive(Default) struct PdfeFiles {
+    files: Vec<pdfdoc.Doc> = []
+    /// What was unpacked of the streams that are being read, by file and stream.
+    texts: Map<(u64, u64), Vec<u8>> = Map.new()
+}
+
+fn open_pdfe(mut l: lua.State) {
+    let k = l.module(PDFE_LIB, PDFE_FUNCTIONS)
+    for i in 0u64..5 {
+        let meta = named_table(mut l, "luatex.${PDFE_KINDS[i]}")
+        l.add_functions(meta, PDFE_LIB + 36, "__tostring")
+        match i {
+            PDFE_FILE => { l.set_name(meta, "__gc", l.get_name(k, "close")); l.add_functions(meta, PDFE_LIB + 37, "__index") }
+            PDFE_REFERENCE => {}
+            _ => l.add_functions(meta, PDFE_LIB + 37, "__index __len")
+        }
+        if i == PDFE_STREAM { l.set_name(meta, "__call", l.get_name(k, "readwholestream")) }
+    }
+    l.publish("pdfe", k)
+}
+
+fn new_part(mut l: lua.State, file: u64, kind: u64, move words: Vec<u64>) -> lua.Value {
+    let v = l.new_user(PDFE_DATA, file, l.registry_table("luatex.${PDFE_KINDS[kind]}"))
+    l.set_words(v, words)
+    v
+}
+
+fn span_words(kind: u64, s: pdfdoc.Span) -> Vec<u64> { [kind, s.from.to_u64(), s.size.to_u64()] }
+fn dictionary_value(mut l: lua.State, file: u64, s: pdfdoc.Span) -> lua.Value { new_part(mut l, file, PDFE_DICTIONARY, span_words(PDFE_DICTIONARY, s)) }
+
+fn count_in(s: pdfdoc.Span) -> lua.Value { .Int(s.size.to_i64()) }
+
+/// A value for Lua and what comes with it. `alone` leaves sizes out, as the metamethods do.
+fn push_object(mut l: lua.State, d: pdfdoc.Doc, file: u64, o: pdfdoc.Obj, alone: bool, mut out: Vec<lua.Value>) {
+    match o {
+        .None | .Null => out.push(.Nil)
+        .Bool(b) => out.push(flag(b))
+        .Int(n) => out.push(.Int(n))
+        .Num(x) => out.push(.Float(x))
+        .Name(s) => out.push(l.text_value(d.name_text(s)))
+        .Text(s) | .Hex(s) => { out.push(l.text_value(d.bytes_of(s))); if !alone { out.push(flag(o is .Hex(_))) } }
+        .Array(s) => { out.push(new_part(mut l, file, PDFE_ARRAY, span_words(PDFE_ARRAY, s))); if !alone { out.push(count_in(s)) } }
+        .Dict(s) => { out.push(dictionary_value(mut l, file, s)); if !alone { out.push(.Int(s.size.to_i64() / 2)) } }
+        .Stream(n) => {
+            let s = d.stream_dict(n)
+            out.push(new_part(mut l, file, PDFE_STREAM, [PDFE_STREAM, n.to_u64(), 0, 0, 0]))
+            if alone { return }
+            out.push(dictionary_value(mut l, file, s))
+            out.push(.Int(s.size.to_i64() / 2))
+        }
+        .Ref(n) => {
+            // `alone` gives the last of two values: the number
+            if n == 0 { return }
+            if !alone { out.push(new_part(mut l, file, PDFE_REFERENCE, [PDFE_REFERENCE, n.to_u64()])) }
+            out.push(.Int(n.to_i64()))
+        }
+    }
+}
+
+/// The part that argument `i` is if it is of this kind; if not, a warning.
+fn pdfe_part(mut l: lua.State, mut t: Tex, v: lua.Value, kind: u64) -> Option<u64> needs { Io } {
+    if l.user_data(v, PDFE_DATA) is .Some(n) && l.words(v)[0] == kind { return if t.pdf.pdfe.files[n].size > 0 { .Some(n) } else { .None } }
+    t.lending(mut l) { mut t => t.warn("pdfe lib", "lua <pdfe ${PDFE_NAMES[kind]}> expected") }
+    .None
+}
+
+fn part_span(l: lua.State, v: lua.Value) -> pdfdoc.Span { let w = l.words(v); pdfdoc.Span { from: w[1].to_u32(), size: w[2].to_u32() } }
+
+/// Gives the type of an object and the object.
+fn give_object(mut l: lua.State, t: Tex, c: lua.Call, file: u64, o: pdfdoc.Obj) -> u64 {
+    let out: Vec<lua.Value> = [whole(o.kind())]
+    push_object(mut l, t.pdf.pdfe.files[file], file, o, false, mut out)
+    give_all(mut l, c, out)
+}
+
+fn give_dictionary(mut l: lua.State, c: lua.Call, file: u64, s: Option<pdfdoc.Span>) -> u64 {
+    let .Some(s) = s else { return 0 }
+    let v = dictionary_value(mut l, file, s)
+    l.give(c, v)
+}
+
+/// `getfromdictionary` and `getfromstream`: by key or by place.
+fn from_dictionary(mut l: lua.State, t: Tex, c: lua.Call, file: u64, s: pdfdoc.Span) -> u64 fails { lua.Raise } {
+    let key = l.arg(c, 2)
+    if is_text(key) {
+        let .Some(o) = t.pdf.pdfe.files[file].get(s, until_zero(l.text(key))) else { return 0 }
+        return give_object(mut l, t, c, file, o)
+    }
+    let i = l.check_int(c, 2)?.to_i32() - 1
+    if i < 0 { return 0 }
+    let .Some((name, o)) = t.pdf.pdfe.files[file].pair(s, i.to_u64()) else { return 0 }
+    let out: Vec<lua.Value> = [l.text_value(t.pdf.pdfe.files[file].name_text(name)), whole(o.kind())]
+    push_object(mut l, t.pdf.pdfe.files[file], file, o, false, mut out)
+    give_all(mut l, c, out)
+}
+
+/// An object as a table of its type and values; with `flat` as itself if it is one value.
+fn object_table(mut l: lua.State, t: Tex, file: u64, o: pdfdoc.Obj, flat: bool) -> lua.Value {
+    let out: Vec<lua.Value> = []
+    push_object(mut l, t.pdf.pdfe.files[file], file, o, false, mut out)
+    if flat && out.len() < 2 { return if out.len() > 0 { out[0] } else { .Nil } }
+    let k = l.new_table(out.len() + 1, 0)
+    l.set_item(k, 1, whole(o.kind()))
+    for i in 0..out.len() { l.set_item(k, i.to_i64() + 2, out[i]) }
+    .Table(k)
+}
+
+/// What `getstring` and its like look for: argument 2 in argument 1.
+fn wanted_object(mut l: lua.State, mut t: Tex, c: lua.Call) -> Option<(u64, pdfdoc.Obj)> needs { Io } {
+    let (v, key) = (l.arg(c, 1), l.arg(c, 2))
+    if !(v is .User(_)) {
+        t.lending(mut l) { mut t => t.warn("pdfe lib", if is_text(key) { "lua <pdfe dictionary> expected" } else if is_number(key) { "lua <pdfe array> expected" } else { "invalid arguments" }) }
+        return .None
+    }
+    if !is_text(key) && !is_number(key) { t.lending(mut l) { mut t => t.warn("pdfe lib", "second argument should be integer or string") }; return .None }
+    let file = l.user_data(v, PDFE_DATA) ?? return .None
+    if t.pdf.pdfe.files[file].size == 0 { return .None }
+    let kind = l.words(v)[0]
+    let d = t.pdf.pdfe.files[file]
+    let o: pdfdoc.Obj = match kind {
+        PDFE_DICTIONARY => .Dict(part_span(l, v))
+        PDFE_ARRAY => .Array(part_span(l, v))
+        PDFE_REFERENCE => { let n = l.words(v)[1].to_u32(); t.pdf.pdfe.files[file].object(n) }
+        _ => return .None
+    }
+    let found: Option<pdfdoc.Obj> = match o {
+        .Dict(s) if is_text(key) => t.pdf.pdfe.files[file].look(s, until_zero(l.text(key)))
+        .Array(s) if is_number(key) => { let i = l.to_integer(key) ?? 0; if i < 0 { .None } else { t.pdf.pdfe.files[file].look_at(s, i.to_u64()) } }
+        _ => .None
+    }
+    let .Some(x) = found else { return .None }
+    .Some((file, x))
+}
+
+/// Prints what reading has found wrong.
+fn Tex.tell_file_faults(mut t: Tex, mut l: lua.State, file: u64) needs { Io } {
+    let faults = std.mem.take(mut t.pdf.pdfe.files[file].complaints)
+    if faults.len() > 0 { t.lending(mut l) { mut t => for s in faults { t.warn("pdfe", s) } } }
+}
+
+fn keep_file(mut l: lua.State, mut t: Tex, move d: pdfdoc.Doc) -> lua.Value needs { Io } {
+    t.pdf.pdfe.files.push(move d)
+    let file = t.pdf.pdfe.files.len() - 1
+    t.tell_file_faults(mut l, file)
+    new_part(mut l, file, PDFE_FILE, [PDFE_FILE])
+}
+
+/// Reads a PDF file from bytes, and tells what is wrong with it.
+fn doc_of(mut l: lua.State, mut t: Tex, move data: Vec<u8>) -> Option<pdfdoc.Doc> needs { Io } {
+    let wrong: Vec<str> = []
+    let d = pdfdoc.Doc.open(move data, mut wrong)
+    if d is .None && wrong.len() > 0 { t.lending(mut l) { mut t => for s in wrong { t.warn("pdfe", s) } } }
+    d
+}
+
+@overflow(wrap) fn stream_name(id: [u8], data: [u8]) -> Vec<u8> {
+    let h: u64 = 5381
+    for c in data { h = h * 33 + c.to_i8().to_i64().to_u64() }
+    let v = with_bytes(MEMORY_PREFIX, id, "")
+    v.push_hex(h, 1, .Lower)
+    v
+}
+
+/// `pdfe.new`: a file from a string. With a name it is for images, and its full name comes back.
+fn new_file(mut l: lua.State, mut t: Tex, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    if !is_text(l.arg(c, 1)) { l.complain("bad <pdfe> argument: string or lightuserdata expected")? }
+    let size = l.check_int(c, 2)?.to_i32()
+    let data = l.text(l.arg(c, 1)).to_vec()
+    if size < 0 { l.complain("no room for <pdfe> stream")? }
+    data.truncate(size.to_u64())
+    if c.count == 2 {
+        if doc_of(mut l, mut t, move data) is .Some(d) { let v = keep_file(mut l, mut t, d); return l.give(c, v) }
+        t.lending(mut l) { mut t => t.warn("pdfe lib", "no valid pdf mem stream") }
+        return 0
+    }
+    let name = l.check_text(c, 3)?
+    let id = until_zero(l.text(name)).to_vec()
+    if id.len() > 2048 { l.complain("<pdfe> stream has a too long id")? }
+    let path = stream_name(id, data)
+    if t.source_of(path) is .Some(i) { t.lending(mut l) { mut t => t.reuse_source(i) } } else {
+        let size = data.len()
+        if doc_of(mut l, mut t, move data) is .Some(d) {
+            let faults = std.mem.take(mut d.complaints)
+            t.lending(mut l) { mut t => for s in faults { t.warn("pdfe", s) } }
+            t.pdf.images.sources.push(PdfSource { path: path.clone(), size, memory: true, doc: .Some(move d), uses: 1, faults })
+        } else { t.lending(mut l) { mut t => t.stop_with("pdf inclusion", "reading pdf Stream failed") } }
+    }
+    l.give_text(c, path)
+}
+
+/// How `tostring` shows a part.
+fn part_shown(l: lua.State, v: lua.Value, kind: u64) -> Vec<u8> {
+    let w = l.words(v)
+    if kind == PDFE_REFERENCE { return std.bytes.of_str("<pdfe.reference ${w[1]}>") }
+    let m = std.bytes.of_str("<${PDFE_KINDS[kind]} ")
+    // the same place gives the same address
+    lua.push_address(mut m, .Light(0x600000000000 + (l.user_data(v, PDFE_DATA) ?? 0) * 0x100000000 + if w.len > 1 { w[1] * 32 } else { 0 }))
+    m.push('>')
+    m
+}
+
+/// The metamethods `__index` and `__len`.
+fn look_into(mut l: lua.State, mut t: Tex, c: lua.Call, measure: bool) -> u64 needs { Io } {
+    let (v, key) = (l.arg(c, 1), l.arg(c, 2))
+    let file = l.user_data(v, PDFE_DATA) ?? return 0
+    if t.pdf.pdfe.files[file].size == 0 { return 0 }
+    let w = l.words(v)
+    let (kind, first) = (w[0], if w.len > 1 { w[1].to_u32() } else { 0 })
+    if kind == PDFE_FILE {
+        if !is_text(key) { return 0 }
+        let part = match str.from_utf8_lossy(l.text(key)) {
+            "catalog" | "Catalog" => t.pdf.pdfe.files[file].root()
+            "info" | "Info" => t.pdf.pdfe.files[file].info()
+            "trailer" | "Trailer" => t.pdf.pdfe.files[file].trailer()
+            "pages" | "Pages" => return give_pages(mut l, mut t, c, file)
+            _ => Option<pdfdoc.Span>.None
+        }
+        return give_dictionary(mut l, c, file, part)
+    }
+    let s = if kind == PDFE_STREAM { t.pdf.pdfe.files[file].stream_dict(first) } else { part_span(l, v) }
+    if measure { return l.give(c, .Int(if kind == PDFE_ARRAY { s.size } else { s.size / 2 }.to_i64())) }
+    let place: Option<u64> = if is_number(key) && l.to_integer(key) is .Some(n) && n > 0 { .Some(n.to_u64() - 1) } else { .None }
+    let found: Option<pdfdoc.Obj> = if kind == PDFE_ARRAY {
+        if place is .Some(i) { t.pdf.pdfe.files[file].look_at(s, i) } else { .None }
+    } else if is_text(key) { t.pdf.pdfe.files[file].look(s, until_zero(l.text(key))) }
+    else if place is .Some(i) && t.pdf.pdfe.files[file].pair(s, i) is .Some(pair) { .Some(pair.1) } else { .None }
+    let .Some(o) = found else { return 0 }
+    let out: Vec<lua.Value> = []
+    push_object(mut l, t.pdf.pdfe.files[file], file, o, true, mut out)
+    give_all(mut l, c, out)
+}
+
+fn give_pages(mut l: lua.State, mut t: Tex, c: lua.Call, file: u64) -> u64 needs { Io } {
+    let k = l.new_table(0, 0)
+    let i: u64 = 1
+    while t.pdf.pdfe.files[file].page(i) is .Some(n) {
+        if t.pdf.pdfe.files[file].object(n) is .Dict(s) { let v = dictionary_value(mut l, file, s); l.set_item(k, i.to_i64(), v) }
+        i += 1
+    }
+    l.give(c, .Table(k))
+}
+
+fn pdfe_function(mut l: lua.State, mut t: Tex, id: u32, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    let v = l.arg(c, 1)
+    match id {
+        0 => { if l.user_data(v, PDFE_DATA) is .None { return 0 }; l.give_text(c, PDFE_KINDS[l.words(v)[0]]) }
+        1 => {
+            let name = l.check_text(c, 1)?
+            let path = until_zero(l.text(name)).to_vec()
+            let data: Vec<u8> = try { std.sys.Fs.read(system_name(path))? } catch { _ => [] }
+            if doc_of(mut l, mut t, move data) is .Some(d) { let v = keep_file(mut l, mut t, d); return l.give(c, v) }
+            t.lending(mut l) { mut t => t.warn("pdfe lib", with_bytes("no valid pdf file '", path, "'")) }
+            0
+        }
+        2 => new_file(mut l, mut t, c)?
+        12 | 17 | 18 | 19 | 20 | 21 | 22 | 32 | 33 | 34 | 35 => pdfe_part_function(mut l, mut t, id, c)?
+        _ if id >= 24 && id <= 31 => typed_value(mut l, mut t, id, c)
+        16 => {
+            if c.count < 2 || !is_text(l.arg(c, 2)) { return 0 }
+            let file = pdfe_part(mut l, mut t, v, PDFE_DICTIONARY) ?? return 0
+            let .Some(b) = t.pdf.pdfe.files[file].box_of(part_span(l, v), until_zero(l.text(l.arg(c, 2)))) else { return 0 }
+            let k = l.new_table(4, 0)
+            for i in 0u64..4 { l.set_item(k, i.to_i64() + 1, .Float(b[i])) }
+            l.give(c, .Table(k))
+        }
+        36 => {
+            let .Some(_) = l.user_data(v, PDFE_DATA) else { return 0 }
+            l.give_text(c, part_shown(l, v, l.words(v)[0]))
+        }
+        37 | 38 => look_into(mut l, mut t, c, id == 38)
+        _ => pdfe_file_function(mut l, mut t, id, c)?
+    }
+}
+
+/// The functions whose first argument is a file.
+fn pdfe_file_function(mut l: lua.State, mut t: Tex, id: u32, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    let v = l.arg(c, 1)
+    let place = pdfe_part(mut l, mut t, v, PDFE_FILE)
+    if place is .None { return if id == 4 { l.give(c, .Int(-1)) } else { 0 } }
+    let file = place ?? 0
+    match id {
+        3 => { t.pdf.pdfe.files[file] = pdfdoc.Doc.none(); 0 }
+        4 => {
+            if c.count < 2 { return l.give(c, .Int(-1)) }
+            let user = if is_text(l.arg(c, 2)) { l.text(l.arg(c, 2)).to_vec() } else { [] }
+            let owner: Option<Vec<u8>> = if is_text(l.arg(c, 3)) { .Some(l.text(l.arg(c, 3)).to_vec()) } else { .None }
+            if owner is .Some(o) { t.pdf.pdfe.files[file].unlock(user, .Some(o[..])) } else { t.pdf.pdfe.files[file].unlock(user, .None) }
+            t.tell_file_faults(mut l, file)
+            l.give(c, whole(t.pdf.pdfe.files[file].status.code()))
+        }
+        5 => { let (major, minor) = t.pdf.pdfe.files[file].version_numbers(); give_numbers(mut l, c, [major, minor]) }
+        6 => l.give(c, whole(t.pdf.pdfe.files[file].status.code()))
+        7 => l.give(c, .Int(t.pdf.pdfe.files[file].size.to_i64()))
+        8 => l.give(c, .Int(t.pdf.pdfe.files[file].object_count().to_i64()))
+        9 => l.give(c, .Int(t.pdf.pdfe.files[file].page_count()))
+        10 => { let n = t.pdf.pdfe.files[file].size.to_i64(); l.give_two(c, .Int(n), .Int(0)) }
+        11 => give_dictionary(mut l, c, file, t.pdf.pdfe.files[file].root())
+        13 => give_dictionary(mut l, c, file, t.pdf.pdfe.files[file].info())
+        14 => {
+            let n = l.check_int(c, 2)?.to_i32()
+            if n <= 0 || n.to_i64() > t.pdf.pdfe.files[file].page_count() { return 0 }
+            let .Some(k) = t.pdf.pdfe.files[file].page(n.to_u64()) else { return 0 }
+            let o = t.pdf.pdfe.files[file].object(k)
+            give_dictionary(mut l, c, file, t.pdf.pdfe.files[file].dict_of(o))
+        }
+        15 => give_pages(mut l, mut t, c, file)
+        _ => {
+            let k = l.new_table(0, 0)
+            let i: u64 = 1
+            while t.pdf.pdfe.files[file].page(i) is .Some(n) {
+                let row = l.new_table(3, 0)
+                if t.pdf.pdfe.files[file].object(n) is .Dict(s) { let v = dictionary_value(mut l, file, s); l.set_item(row, 1, v); l.set_item(row, 2, .Int(s.size.to_i64() / 2)) }
+                l.set_item(row, 3, .Int(n.to_i64()))
+                l.set_item(k, i.to_i64(), .Table(row))
+                i += 1
+            }
+            l.give(c, .Table(k))
+        }
+    }
+}
+
+/// The functions whose first argument is a part of a file; and `gettrailer`, whose isn't.
+fn pdfe_part_function(mut l: lua.State, mut t: Tex, id: u32, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    let v = l.arg(c, 1)
+    // the original doesn't look whether it has a stream here
+    if id == 20 && !(l.user_data(v, PDFE_DATA) is .Some(_) && l.words(v)[0] == PDFE_STREAM) { return 0 }
+    let kind = match id { 12 => PDFE_FILE, 17 => PDFE_REFERENCE, 18 | 21 => PDFE_DICTIONARY, 19 | 22 => PDFE_ARRAY, _ => PDFE_STREAM }
+    let file = pdfe_part(mut l, mut t, v, kind) ?? return 0
+    match id {
+        12 => give_dictionary(mut l, c, file, t.pdf.pdfe.files[file].trailer())
+        17 => {
+            let n = l.words(v)[1].to_u32()
+            if !t.pdf.pdfe.files[file].has(n) { return 0 }
+            let o = t.pdf.pdfe.files[file].object(n)
+            give_object(mut l, t, c, file, o)
+        }
+        18 => from_dictionary(mut l, t, c, file, part_span(l, v))?
+        19 => {
+            let i = l.check_int(c, 2)?.to_i32() - 1
+            if i < 0 { return 0 }
+            let .Some(o) = t.pdf.pdfe.files[file].at(part_span(l, v), i.to_u64()) else { return 0 }
+            give_object(mut l, t, c, file, o)
+        }
+        20 => { let s = t.pdf.pdfe.files[file].stream_dict(l.words(v)[1].to_u32()); from_dictionary(mut l, t, c, file, s)? }
+        21 => {
+            let (s, flat) = (part_span(l, v), is_flag(l.arg(c, 2)))
+            let k = l.new_table(0, 0)
+            for i in 0..s.size.to_u64() / 2 {
+                let .Some((name, o)) = t.pdf.pdfe.files[file].pair(s, i) else { continue }
+                let one = object_table(mut l, t, file, o, flat)
+                l.set_name(k, t.pdf.pdfe.files[file].name_text(name), one)
+            }
+            l.give(c, .Table(k))
+        }
+        22 => {
+            let (s, flat) = (part_span(l, v), is_flag(l.arg(c, 2)))
+            let k = l.new_table(0, 0)
+            for i in 0..s.size.to_u64() {
+                let .Some(o) = t.pdf.pdfe.files[file].at(s, i) else { continue }
+                let one = object_table(mut l, t, file, o, flat)
+                l.set_item(k, i.to_i64() + 1, one)
+            }
+            l.give(c, .Table(k))
+        }
+        _ => stream_function(mut l, mut t, id, c, file)
+    }
+}
+
+fn close_stream_part(mut l: lua.State, mut t: Tex, v: lua.Value, file: u64) {
+    let n = l.words(v)[1]
+    if l.words(v)[2] > 0 { let _ = t.pdf.pdfe.texts.remove((file, n)); l.set_words(v, [PDFE_STREAM, n, 0, 0, 0]) }
+}
+
+/// Reading streams, at once or in pieces.
+fn stream_function(mut l: lua.State, mut t: Tex, id: u32, c: lua.Call, file: u64) -> u64 needs { Io } {
+    let v = l.arg(c, 1)
+    let w = l.words(v).to_vec()
+    match id {
+        32 => {
+            close_stream_part(mut l, mut t, v, file)
+            let data = t.pdf.pdfe.files[file].stream_data(w[1].to_u32(), l.arg(c, 2) is .True) ?? []
+            t.tell_file_faults(mut l, file)
+            let s = l.text_value(data)
+            l.give_two(c, s, .Int(data.len().to_i64()))
+        }
+        33 => {
+            if w[2] == 0 { l.set_words(v, [PDFE_STREAM, w[1], 1, if is_flag(l.arg(c, 2)) { 1 } else { 0 }, 0]) }
+            give_flag(mut l, c, true)
+        }
+        34 => {
+            if w[2] == 0 { return 0 }
+            if w[2] == 1 {
+                let data = t.pdf.pdfe.files[file].stream_data(w[1].to_u32(), w[3] == 1) ?? []
+                t.tell_file_faults(mut l, file)
+                t.pdf.pdfe.texts.insert((file, w[1]), move data)
+            }
+            let from = w[4]
+            let to = from
+            let s: lua.Value = .Nil
+            if t.pdf.pdfe.texts.lookup((file, w[1])) is .Some(data) {
+                to = std.num.min(data.len(), from + pdfdoc.PIECE)
+                s = l.text_value(data[from..to])
+            } else { s = l.text_value("") }
+            l.set_words(v, [PDFE_STREAM, w[1], 2, w[3], to])
+            l.give_two(c, s, .Int((to - from).to_i64()))
+        }
+        _ => { close_stream_part(mut l, mut t, v, file); 0 }
+    }
+}
+
+/// `getstring`, `getinteger`, `getnumber`, `getboolean`, `getname`, `getdictionary`, `getarray` and `getstream`.
+fn typed_value(mut l: lua.State, mut t: Tex, id: u32, c: lua.Call) -> u64 needs { Io } {
+    if c.count < 2 { return 0 }
+    let how = l.arg(c, 3)
+    let .Some((file, o)) = wanted_object(mut l, mut t, c) else { return 0 }
+    match (id, o) {
+        (24, .Text(s) | .Hex(s)) => {
+            if how is .True { return l.give_text(c, t.pdf.pdfe.files[file].decoded_text(o) ?? []) }
+            let v = l.text_value(t.pdf.pdfe.files[file].bytes_of(s))
+            if how is .False { return l.give_two(c, v, flag(o is .Hex(_))) }
+            l.give(c, v)
+        }
+        (25, .Int(n)) => l.give(c, whole(n.to_i32()))
+        (26, _) => { if pdfdoc.number_of(o) is .Some(x) { l.give(c, .Float(x)) } else { 0 } }
+        (27, .Bool(b)) => give_flag(mut l, c, b)
+        (28, .Name(s)) => l.give_text(c, t.pdf.pdfe.files[file].name_text(s))
+        (29, .Dict(s)) => give_dictionary(mut l, c, file, .Some(s))
+        (30, .Array(_)) => { let out: Vec<lua.Value> = []; push_object(mut l, t.pdf.pdfe.files[file], file, o, true, mut out); give_all(mut l, c, out) }
+        (31, .Stream(n)) => {
+            let out: Vec<lua.Value> = []
+            push_object(mut l, t.pdf.pdfe.files[file], file, o, false, mut out)
+            l.give_two(c, out[0], out[1])
+        }
+        _ => 0
+    }
+}

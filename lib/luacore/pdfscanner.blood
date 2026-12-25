@@ -1,0 +1,344 @@
+/// The library `pdfscanner`, which takes the contents of pages apart.
+namespace luacore
+
+const SCANNER_METHODS: str = "done pop popnumber popname popstring poparray popdictionary popboolean popNumber popName popString popArray popDict popBool"
+
+@derive(Copy, Eq) enum PartKind { Whole, Real, Flag, Name, Operator, Text, ArrayStart, ArrayEnd, DictStart, DictEnd }
+
+struct PagePart { kind: PartKind, value: f64 = 0.0, text: Vec<u8> = [] }
+
+@derive(Copy, Eq) enum InImage { No, Starts, Ends }
+
+struct PageScanner {
+    data: Vec<u8> = []
+    at: u64 = 0
+    /// The streams still to come: file and number.
+    streams: Vec<(u64, u32)> = []
+    next: u64 = 0
+    image: InImage = .No
+    stack: Vec<PagePart> = []
+    /// Where a value is being read from the stack.
+    top: u64 = 0
+    complaint: str = ""
+}
+
+/// What reading gives at the end; bytes from 128 on are negative in the original too.
+const NO_BYTE: i32 = -1
+
+fn open_scanner(mut l: lua.State) {
+    let meta = named_table(mut l, "pdfscanner")
+    l.set_name(meta, "__index", .Table(meta))
+    l.add_functions(meta, SCANNER_LIB + 1, SCANNER_METHODS)
+    let k = l.module(SCANNER_LIB, "scan")
+    l.publish("pdfscanner", k)
+}
+
+fn Tex.next_page_stream(mut t: Tex, n: u64) {
+    let s = t.pdf.scanners[n].streams[t.pdf.scanners[n].next]
+    t.pdf.scanners[n].next += 1
+    t.pdf.scanners[n].data = if t.pdf.pdfe.files[s.0].size > 0 { t.pdf.pdfe.files[s.0].stream_data(s.1, true) ?? [] } else { [] }
+    t.pdf.scanners[n].at = 0
+}
+
+@inline fn PageScanner.here(s: PageScanner) -> i32 { if s.at < s.data.len() { s.data[s.at].to_i8().to_i32() } else { NO_BYTE } }
+@inline fn PageScanner.more(s: PageScanner) -> bool { s.next < s.streams.len() }
+@inline fn PageScanner.ended(s: PageScanner) -> bool { s.at >= s.data.len() && !s.more() }
+
+/// Takes a byte. A negative one ends the stream if there are others.
+@inline fn Tex.take_byte(mut t: Tex, n: u64) -> i32 {
+    let c = t.pdf.scanners[n].here()
+    if c >= 0 { t.pdf.scanners[n].at += 1; return c }
+    if t.pdf.scanners[n].at < t.pdf.scanners[n].data.len() { t.pdf.scanners[n].at += 1 }
+    if t.pdf.scanners[n].more() { t.next_page_stream(n); return t.take_byte(n) }
+    c
+}
+
+/// Looks at the next byte; the first of another stream is taken by that, as in the original.
+@inline fn Tex.peek_byte(mut t: Tex, n: u64) -> i32 {
+    let c = t.pdf.scanners[n].here()
+    if c < 0 && t.pdf.scanners[n].more() { t.next_page_stream(n); return t.take_byte(n) }
+    c
+}
+
+@inline fn is_octal(c: i32) -> bool { c >= 48 && c <= 55 }
+
+fn Tex.scan_page_text(mut t: Tex, n: u64) -> PagePart {
+    let v: Vec<u8> = []
+    let level: u64 = 1
+    // a text without an end goes to the end of the data; the original never comes back
+    while !t.pdf.scanners[n].ended() {
+        let c = t.take_byte(n)
+        if c == '(' { level += 1 } else if c == ')' { level -= 1; if level < 1 { break } } else if c == '\\' {
+            c = t.take_byte(n)
+            match c {
+                10 | 13 => c = 0
+                'n' => c = 10
+                'r' => c = 13
+                't' => c = 9
+                'b' => c = 8
+                'f' => c = 12
+                _ if is_octal(c) => {
+                    c -= 48
+                    if is_octal(t.peek_byte(n)) {
+                        c = 8 * c + t.take_byte(n) - 48
+                        if is_octal(t.peek_byte(n)) { c = 8 * c + t.take_byte(n) - 48 }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if c >= 0 { v.push((c & 255).to_u8()) }
+    }
+    PagePart { kind: .Text, value: v.len().to_f64(), text: v }
+}
+
+@inline fn is_number_part(c: i32) -> bool { c >= 48 && c <= 57 || c == '.' }
+
+fn Tex.scan_page_number(mut t: Tex, n: u64, first: i32) -> PagePart {
+    let c = first
+    let negative = c == '-'
+    if negative { c = t.take_byte(n) }
+    let kind = PartKind.Whole
+    let places: i32 = 0
+    let x: f64 = 0.0
+    if c == '.' { kind = .Real; places = 1 } else { x = (c - 48).to_f64() }
+    while is_number_part(t.peek_byte(n)) {
+        c = t.take_byte(n)
+        if c == '.' { kind = .Real; places = 1 }
+        else if places > 0 { x += (c - 48).to_f64() / std.f64.pow(10.0, places.to_f64()); places += 1 }
+        else { x = x * 10.0 + (c - 48).to_f64() }
+    }
+    PagePart { kind, value: if negative { -x } else { x } }
+}
+
+@inline fn ends_word(c: i32) -> bool { match c { ' ' | 10 | 13 | 9 | '/' | '[' | '(' | '<' => true, _ => false } }
+
+/// The bytes until one that ends a name or operator.
+fn Tex.scan_page_word(mut t: Tex, n: u64, first: i32, stop: bool) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let c = first
+    loop {
+        v.push((c & 255).to_u8())
+        c = t.peek_byte(n)
+        if ends_word(c) || t.pdf.scanners[n].ended() || stop && c < 0 { break }
+        c = t.take_byte(n)
+    }
+    v
+}
+
+fn Tex.scan_page_digits(mut t: Tex, n: u64, first: i32) -> PagePart {
+    let v: Vec<u8> = []
+    let high: Option<u8> = .None
+    let c = first
+    while c != '>' {
+        let x: Option<u8> = if c >= 48 && c <= 57 { .Some((c - 48).to_u8()) } else if c >= 65 && c <= 70 { .Some((c - 55).to_u8()) } else if c >= 97 && c <= 102 { .Some((c - 87).to_u8()) } else { .None }
+        if x is .Some(d) { if high is .Some(h) { v.push(h << 4 | d); high = .None } else { high = .Some(d) } }
+        if t.pdf.scanners[n].ended() { break }
+        c = t.take_byte(n)
+    }
+    PagePart { kind: .Text, value: v.len().to_f64(), text: v }
+}
+
+fn is_image_blank(c: i32) -> bool { c == 0 || c == 32 || c == 10 || c == 13 || c == 9 || c == 11 }
+
+/// The data of an image between `ID` and `EI`.
+fn Tex.scan_page_image(mut t: Tex, n: u64, first: i32) -> PagePart {
+    let c = first
+    if c == 32 { c = t.take_byte(n) }
+    let v: Vec<u8> = [(c & 255).to_u8()]
+    while !t.pdf.scanners[n].ended() {
+        let line = v[v.len() - 1] == 10 || v[v.len() - 1] == 13
+        c = t.peek_byte(n)
+        v.push((t.take_byte(n) & 255).to_u8())
+        if c != 'E' || !line { continue }
+        c = t.peek_byte(n)
+        v.push((t.take_byte(n) & 255).to_u8())
+        if c == 'I' && is_image_blank(t.peek_byte(n)) {
+            v.truncate(v.len() - 2)
+            for b in [10u8, 13] { if v.len() > 0 && v[v.len() - 1] == b { let _ = v.try_pop() } }
+            break
+        }
+    }
+    PagePart { kind: .Text, value: v.len().to_f64(), text: v }
+}
+
+/// The next part of the page; none at its end or at what can't be there.
+fn Tex.scan_part(mut t: Tex, n: u64) -> Option<PagePart> {
+    let c = t.take_byte(n)
+    if t.pdf.scanners[n].image == .Starts { t.pdf.scanners[n].image = .Ends; return .Some(t.scan_page_image(n, c)) }
+    if t.pdf.scanners[n].image == .Ends { t.pdf.scanners[n].image = .No; return .Some(PagePart { kind: .Operator, text: std.bytes.of_str("EI") }) }
+    while c == 32 || c == 13 || c == 10 || c == 9 || c == '%' {
+        if c == '%' { loop { c = t.take_byte(n); if c == 10 || c == 13 || c == NO_BYTE { break } } }
+        c = t.take_byte(n)
+    }
+    if c < 0 { return .None }
+    match c {
+        '(' => .Some(t.scan_page_text(n))
+        '[' => .Some(PagePart { kind: .ArrayStart })
+        ']' => .Some(PagePart { kind: .ArrayEnd })
+        '/' => { let first = t.take_byte(n); let v = t.scan_page_word(n, first, false); let v = until_zero(v).to_vec(); .Some(PagePart { kind: .Name, value: v.len().to_f64(), text: v }) }
+        '<' => { c = t.take_byte(n); if c == '<' { .Some(PagePart { kind: .DictStart }) } else { .Some(t.scan_page_digits(n, c)) } }
+        '>' => { if t.take_byte(n) == '>' { .Some(PagePart { kind: .DictEnd }) } else { t.pdf.scanners[n].complaint = "stray > in stream"; .None } }
+        ')' => { t.pdf.scanners[n].complaint = "stray ) [41] in stream"; .None }
+        _ if c >= 48 && c <= 57 || c == '-' || c == '.' => .Some(t.scan_page_number(n, c))
+        _ => {
+            let v = until_zero(t.scan_page_word(n, c, true)).to_vec()
+            if std.bytes.eq(v, "ID") { t.pdf.scanners[n].image = .Starts }
+            if std.bytes.eq(v, "false") { return .Some(PagePart { kind: .Flag }) }
+            if std.bytes.eq(v, "true") { return .Some(PagePart { kind: .Flag, value: 1.0 }) }
+            .Some(PagePart { kind: .Operator, text: v })
+        }
+    }
+}
+
+/// `pdfscanner.scan(what, operators, info)`: calls a function for every operator that has one.
+fn scan_page(mut l: lua.State, mut t: Tex, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    if c.count != 3 { return 0 }
+    let operators = l.check_table(c, 2)?
+    let _ = l.check_table(c, 3)?
+    let s = PageScanner {}
+    let v = l.arg(c, 1)
+    if is_text(v) { s.data = l.text(v).to_vec() } else if v is .Table(k) {
+        let i: i64 = 1
+        while l.item(k, i) is .User(u) {
+            let one: lua.Value = .User(u)
+            if l.user_data(one, PDFE_DATA) is .Some(file) && l.words(one)[0] == PDFE_STREAM { s.streams.push((file, l.words(one)[1].to_u32())) } else { l.complain("bad argument #-1 to 'pdfscanner.scan' (luatex.pdfe.stream expected, got ${str.from_utf8_lossy(l.type_shown(one))})")? }
+            i += 1
+        }
+    } else {
+        if !(v is .User(_)) { l.want_type(c, 1, "userdata")? }
+        let file = l.check_user(c, 1, PDFE_DATA, "luatex.pdfe.stream")?
+        if l.words(v)[0] != PDFE_STREAM { let _ = l.check_user(c, 1, 0, "luatex.pdfe.stream")? }
+        s.streams.push((file, l.words(v)[1].to_u32()))
+    }
+    let given = [l.new_user(SCANNER_DATA, t.pdf.scanners.len(), l.registry_table("pdfscanner")), l.arg(c, 3)]
+    let n = t.pdf.scanners.len()
+    let from_streams = s.streams.len() > 0
+    t.pdf.scanners.push(move s)
+    if from_streams { t.next_page_stream(n) }
+    // keeps the scanner from the garbage collector
+    l.put(c.func + 1, given[0])
+    let good = true
+    while t.scan_part(n) is .Some(p) {
+        if p.kind != .Operator { t.pdf.scanners[n].stack.push(move p); continue }
+        let f = l.get_name(operators, p.text)
+        if f is .Func(_) | .Native(_) {
+            let _ = call_onwards(mut l, mut t, f, given) catch { lua.Raise { } => { good = false; .Nil } }
+        }
+        t.pdf.scanners[n].stack.clear()
+        if !good { break }
+    }
+    if !t.pdf.scanners[n].complaint.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(t.pdf.scanners[n].complaint)) catch { _ => () } }
+    // one that Lua still holds then has nothing in it
+    let _ = t.pdf.scanners.try_pop()
+    if !good { fail lua.Raise { } }
+    0
+}
+
+fn PartKind.name(k: PartKind) -> str {
+    match k { .Whole => "integer", .Real => "real", .Flag => "boolean", .Name => "name", .Operator => "operator", .Text => "string", .ArrayStart | .ArrayEnd => "array", .DictStart | .DictEnd => "dict" }
+}
+
+/// Puts what is on top of `v` into the table below it. `v` stands for Lua's stack in the original,
+/// for there a dictionary inside of another leaves things on it that then come out in odd places.
+fn set_below(mut l: lua.State, mut v: Vec<lua.Value>, i: i64) {
+    let x = v.try_pop() ?? .Nil
+    if v.len() > 0 { if v[v.len() - 1] is .Table(k) { l.set_item(k, i, x) } }
+}
+
+/// The part at the place where the stack is read, as a table of its type and value.
+fn push_part(mut l: lua.State, mut s: PageScanner, mut v: Vec<lua.Value>) {
+    let k = l.new_table(2, 0)
+    v.push(.Table(k))
+    if s.top == 0 || s.top > s.stack.len() { return }
+    let kind = s.stack[s.top - 1].kind
+    let x = s.stack[s.top - 1].value
+    let name = l.text_value(kind.name())
+    l.set_item(k, 1, name)
+    match kind {
+        .Text | .Name => v.push(l.text_value(s.stack[s.top - 1].text))
+        .Whole | .Real => v.push(.Float(x))
+        .Flag => v.push(flag(x != 0.0))
+        .ArrayStart => push_parts(mut l, mut s, mut v, false)
+        .DictStart => push_parts(mut l, mut s, mut v, true)
+        _ => v.push(.Nil)
+    }
+    set_below(mut l, mut v, 2)
+}
+
+/// The parts of an array or dictionary. One inside of it closes itself, but is counted as open by the
+/// original, which then goes on to the end of the stack.
+fn push_parts(mut l: lua.State, mut s: PageScanner, mut v: Vec<lua.Value>, keyed: bool) {
+    let (start, end) = if keyed { (PartKind.DictStart, PartKind.DictEnd) } else { (PartKind.ArrayStart, PartKind.ArrayEnd) }
+    let open: u64 = 1
+    let i: i64 = 1
+    let key = keyed
+    v.push(.Table(l.new_table(0, 0)))
+    while s.top < s.stack.len() {
+        let kind = s.stack[s.top].kind
+        s.top += 1
+        if kind == end { open -= 1 }
+        if kind == start { open += 1 }
+        if open == 0 { return }
+        if key { v.push(l.text_value(s.stack[s.top - 1].text)); key = false; continue }
+        push_part(mut l, mut s, mut v)
+        if !keyed { set_below(mut l, mut v, i); i += 1; continue }
+        key = true
+        let n = v.len()
+        if n >= 3 { if v[n - 3] is .Table(k) && v[n - 2] is .Str(name) { l.set_name(k, l.text(v[n - 2]).to_vec(), v[n - 1]) } }
+        v.truncate(n - 2)
+    }
+    // the place after the last part, where the original sees that there is none
+    s.top += 1
+}
+
+/// Goes back to where the array or dictionary at the end of the stack starts; false if it doesn't.
+fn PageScanner.find_start(mut s: PageScanner) -> bool {
+    let last = s.stack.len() - 1
+    let end = s.stack[last].kind
+    let start: PartKind = if end == .DictEnd { .DictStart } else { .ArrayStart }
+    let open: i64 = 0
+    let i = s.stack.len()
+    while i > 0 {
+        i -= 1
+        if s.stack[i].kind == end { open += 1 } else if s.stack[i].kind == start { open -= 1 }
+        if open == 0 { s.top = i + 1; return true }
+    }
+    false
+}
+
+/// Takes the last part from the stack if it is of the kind `want`, or any with .None.
+fn pop_part(mut l: lua.State, mut s: PageScanner, want: Option<PartKind>) -> Option<lua.Value> {
+    if s.stack.len() == 0 { return .None }
+    let last = s.stack.len() - 1
+    let kind = s.stack[last].kind
+    if want is .Some(w) && w != kind { return .None }
+    s.top = last + 1
+    if kind == .ArrayEnd || kind == .DictEnd {
+        if !s.find_start() { s.stack.clear(); return .None }
+        last = s.top - 1
+    }
+    let x = s.stack[last].value
+    let v: lua.Value = if want is .Some(w) {
+        match w {
+            .Whole | .Real => .Float(x)
+            .Flag => flag(x != 0.0)
+            .Name | .Text => l.text_value(s.stack[last].text)
+            _ => { let made: Vec<lua.Value> = []; push_part(mut l, mut s, mut made); if made[made.len() - 1] is .Table(k) { l.item(k, 2) } else { .Nil } }
+        }
+    } else { let made: Vec<lua.Value> = []; push_part(mut l, mut s, mut made); made[made.len() - 1] }
+    s.stack.truncate(last)
+    .Some(v)
+}
+
+fn scanner_function(mut l: lua.State, mut t: Tex, id: u32, c: lua.Call) -> u64 needs { Io } fails { lua.Raise } {
+    if id == 0 { return scan_page(mut l, mut t, c)? }
+    if !(l.arg(c, 1) is .User(_)) { l.want_type(c, 1, "userdata")? }
+    let n = l.check_user(c, 1, SCANNER_DATA, "pdfscanner")?
+    if n >= t.pdf.scanners.len() { return if id == 1 { 0 } else { l.give(c, .Nil) } }
+    if id == 1 { while t.take_byte(n) >= 0 {}; return 0 }
+    let want: Option<PartKind> = match id { 2 => .None, 3 | 9 => .Some(.Real), 4 | 10 => .Some(.Name), 5 | 11 => .Some(.Text), 6 | 12 => .Some(.ArrayEnd), 7 | 13 => .Some(.DictEnd), _ => .Some(.Flag) }
+    let v = pop_part(mut l, mut t.pdf.scanners[n], want)
+    if v is .None && want == .Some(.Real) { v = pop_part(mut l, mut t.pdf.scanners[n], .Some(.Whole)) }
+    l.give(c, v ?? .Nil)
+}
