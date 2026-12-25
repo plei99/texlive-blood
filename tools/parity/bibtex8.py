@@ -111,3 +111,164 @@ def cases():
         ),
     }
     yield ("bitwise_ops", bit_files, ["-s", "bit"], {})
+
+    # Every --debug keyword alone, combinations, empty, unknown, --trace, --statistics
+    dbg_files = {
+        "xsort.aux": _f(TESTS_DIR / "sort.aux"),
+        "teststyle.bst": _f(TESTS_DIR / "teststyle.bst"),
+        "testdata.bib": _f(TESTS_DIR / "testdata.bib"),
+        "sort1.csf": _f(TESTS_DIR / "sort1.csf"),
+    }
+    for kw in ("csf", "io", "mem", "misc", "search", "all", "", "unknown", "io,mem", "csf+misc", "foo,mem,bar"):
+        tag = kw.replace(",", "_").replace("+", "_") or "empty"
+        yield (f"dbg_{tag}", dbg_files, [f"--debug={kw}", "--csfile", "sort1.csf", "xsort"], {})
+    yield ("dbg_override", dbg_files, ["-d", "mem", "-d", "io", "--csfile", "sort1.csf", "xsort"], {})
+    yield ("dbg_misc_help", {}, ["-d", "misc", "--help"], {})
+    yield ("dbg_misc_version", {}, ["-d", "misc", "--version"], {})
+    yield ("dbg_misc_badopt", {}, ["-d", "misc", "--no-such-opt"], {})
+    yield ("dbg_all_missing_aux", {}, ["-t", "-s", "-d", "all", "does_not_exist"], {})
+    yield ("trace_sort1", dbg_files, ["-t", "--csfile", "sort1.csf", "xsort"], {})
+    yield ("trace_stats_dbg_sort1", dbg_files, ["-t", "-s", "-d", "all", "--csfile", "sort1.csf", "xsort"], {})
+    yield ("trace_stats_dbg_7bit", exampl_files, ["-7", "-t", "-s", "-d", "all", "xexampl"], {})
+    yield ("trace_stats_dbg_8bit", exampl_files, ["-8", "-t", "-s", "-d", "all", "xexampl"], {})
+    yield ("trace_stats_dbg_exampl", exampl_files, ["-t", "-s", "-d", "all", "xexampl"], {})
+    yield ("trace_stats_dbg_bitwise", bit_files, ["-t", "-s", "-d", "all", "bit"], {})
+    yield ("dbg_csf_missing", {
+        "bit.aux": bit_files["bit.aux"],
+        "bit.bib": bit_files["bit.bib"],
+        "bit.bst": bit_files["bit.bst"],
+    }, ["-d", "all", "--csfile", "no_such.csf", "bit"], {})
+    yield ("dbg_csf_sections", {
+        "bit.aux": bit_files["bit.aux"],
+        "bit.bib": bit_files["bit.bib"],
+        "bit.bst": bit_files["bit.bst"],
+        "custom.csf": b"\\lowercase{\n  ^^c0 ^^e0\n}\n\\uppercase{\n  ^^e1 ^^c1\n}\n\\order{\n  \tA-Z\n  a-z\n}\n",
+    }, ["-d", "csf", "--csfile", "custom.csf", "bit"], {})
+
+    # Error cases in .aux, .bst, .bib under -t -s -d all
+    yield ("err_aux_missing_files", {
+        **csf_def,
+        "e.aux": (
+            b"\\citation{KeyA,KeyA,keya,*,*}\n"
+            b"\\@input{sub.aux}\n"
+            b"\\@input{no_such.aux}\n"
+            b"\\@input{bad.txt}\n"
+            b"\\bibstyle{no_such_bst}\n"
+            b"\\bibdata{no_such_bib}\n"
+        ),
+        "sub.aux": b"\\citation{KeyB}\n\\citation{bad arg}\n\\citation{ok}extra\n\\citation{unclosed\n",
+    }, ["-t", "-s", "-d", "all", "e"], {})
+
+    yield ("err_aux_empty", {
+        **csf_def,
+        "e.aux": b"% nothing here\n",
+    }, ["-t", "-s", "-d", "all", "e"], {})
+
+    yield ("err_bst_syntax_and_exec", {
+        **csf_def,
+        "e.aux": b"\\citation{a,missingkey}\n\\bibstyle{bad}\n\\bibdata{e}\n",
+        "e.bib": (
+            b"@comment{ignored}\n"
+            b"@preamble{\"P\"}\n"
+            b"@string{MyMac = \"val\"}\n"
+            b"@Article{a, Title = MyMac # \" extra\", Extra = {x}, Title = {dup}}\n"
+            b"@Article{a, title = {repeated}}\n"
+            b"@UnknownType{u, title = undefmac}\n"
+        ),
+        "bad.bst": (
+            b"READ\n"
+            b"SORT\n"
+            b"ENTRY { Title Author } { EInt } { EStr }\n"
+            b"ENTRY { dup }\n"
+            b"INTEGERS { GInt }\n"
+            b"STRINGS { GStr s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 }\n"
+            b"MACRO { MyM } { \"hello\" }\n"
+            b"MACRO { MyM } { \"dup\" }\n"
+            b"FUNCTION {MyRec} {\n"
+            b"  #abc\n"
+            b"  #12x\n"
+            b"  \"unterminated\n"
+            b"  \"ok\"y\n"
+            b"  NoSuchFn\n"
+            b"  'NoSuchQuoted\n"
+            b"  MyRec\n"
+            b"  'MyRec\n"
+            b"  #5 'GInt :=\n"
+            b"  \"hi\" 'GStr :=\n"
+            b"  #1 #2 + pop$\n"
+            b"  { #1 } { \"yes\" write$ } { \"no\" write$ } if$\n"
+            b"}\n"
+            b"FUNCTION {Article} {\n"
+            b"  Title missing$ { \"\" } { Title } if$ 'EStr :=\n"
+            b"  #7 'EInt :=\n"
+            b"  Author empty$ pop$\n"
+            b"  pop$\n"
+            b"  #1 \"x\" =\n"
+            b"  pop$\n"
+            b"  \"leftover\"\n"
+            b"}\n"
+            b"READ\n"
+            b"READ\n"
+            b"MACRO { Late } { \"x\" }\n"
+            b"EXECUTE { MyRec }\n"
+            b"ITERATE { Call.Type$ }\n"
+            b"SORT\n"
+            b"REVERSE { Article }\n"
+            b"BOGUS\n"
+        ),
+    }, ["-t", "-s", "-d", "all", "e"], {})
+
+    yield ("err_bst_eof", {
+        **csf_def,
+        "e.aux": b"\\citation{a}\n\\bibstyle{eof}\n\\bibdata{e}\n",
+        "e.bib": b"@misc{a, title={A}}\n",
+        "eof.bst": b"ENTRY { title } {} {}\nBOGUS_AT_EOF",
+    }, ["-t", "-s", "-d", "all", "e"], {})
+
+    yield ("err_bib_syntax_and_xref", {
+        **csf_def,
+        "e.aux": b"\\citation{c1,c2,c3}\n\\bibstyle{plain}\n\\bibdata{e}\n",
+        "e.bib": (
+            b"@article{c1, author={A}, title={T}, journal={J}, year=2020, crossref={p1}}\n"
+            b"@article{c2, author={B}, title={T2}, journal={J}, year=2020, crossref={missing_parent}}\n"
+            b"@article{c3, author={C}, title={Unbal}}, year=2020}\n"
+            b"@article{p1, author={P}, title={PT}, journal={J}, year=2020, crossref={p2}}\n"
+            b"@article{p2, author={P2}, title={PT2}, journal={J}, year=2020}\n"
+            b"@article{bad1 title={no comma}}\n"
+            b"@article{bad2, title {no equals}}\n"
+            b"@string{self = self}\n"
+        ),
+    }, ["-t", "-s", "-d", "all", "e"], {})
+
+    # Reallocation stress: >50 tokens in one function (singl_function) and >50 stack items (lit_stack)
+    big_fn = b" ".join([b"#1"] * 55 + [b"pop$"] * 55)
+    yield ("realloc_fn_and_stack", {
+        **csf_def,
+        "r.aux": b"\\citation{a}\n\\bibstyle{r}\n\\bibdata{r}\n",
+        "r.bib": b"@misc{a, title={A}}\n",
+        "r.bst": b"ENTRY { title } {} {}\nFUNCTION {big} { " + big_fn + b" }\nREAD\nEXECUTE {big}\n",
+    }, ["-t", "-s", "-d", "all", "r"], {})
+
+    # Reallocation stress: >20000-byte line (buffer/ex_buf/name_tok/out_buf/sv_buffer) & >65000 pool
+    long_val = b"x" * 21000
+    yield ("realloc_buf_and_pool", {
+        **csf_def,
+        "b.aux": b"\\citation{a,b,c,d}\n\\bibstyle{b}\n\\bibdata{b}\n",
+        "b.bib": (
+            b"@misc{a, title={" + long_val + b"}}\n"
+            b"@misc{b, title={y" + long_val + b"}}\n"
+            b"@misc{c, title={z" + long_val + b"}}\n"
+            b"@misc{d, title={w" + long_val + b"}}\n"
+        ),
+        "b.bst": b"ENTRY { title } {} {}\nFUNCTION {misc} { title write$ newline$ }\nREAD\nITERATE {call.type$}\n",
+    }, ["-s", "-d", "mem", "b"], {})
+
+    # Reallocation stress: >750 cites (cite_info/cite_list/entry_exists/type_list/field_info)
+    many_aux = b"\\bibstyle{m}\n\\bibdata{m}\n" + b"".join(f"\\citation{{k{i}}}\n".encode() for i in range(760))
+    many_bib = b"".join(f"@misc{{k{i}, title={{T{i}}}}}\n".encode() for i in range(760))
+    yield ("realloc_cites_and_fields", {
+        **csf_def,
+        "m.aux": many_aux,
+        "m.bib": many_bib,
+        "m.bst": b"ENTRY { title f1 f2 f3 f4 f5 f6 } {} {}\nFUNCTION {misc} {}\nREAD\n",
+    }, ["-s", "-d", "mem", "m"], {})

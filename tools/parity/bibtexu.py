@@ -110,6 +110,57 @@ def cases():
     for style in ("plain", "alpha", "abbrv", "unsrt"):
         aux = (web / "exampl.aux").read_bytes().replace(b"apalike", style.encode()).replace(b"{plain}", b"{%s}" % style.encode())
         yield ("exampl-" + style, {"exampl.aux": aux, "xampl.bib": (web / "xampl.bib").read_bytes()}, ["-s", "exampl"], C)
+    # Comprehensive --debug / --trace / --statistics combinations & error cases for bibtexu
+    ubasic_files = upstream("ubasic", "ubasic.bib")
+    for kw in ("csf", "io", "mem", "misc", "search", "all", "", "unknown", "io,mem", "csf+misc", "foo,mem,bar"):
+        tag = kw.replace(",", "_").replace("+", "_") or "empty"
+        yield ("dbg-" + tag, ubasic_files, [f"--debug={kw}", "xubasic"], find)
+    yield ("dbg-override", ubasic_files, ["-d", "mem", "-d", "io", "xubasic"], find)
+    yield ("dbg-misc-help", {}, ["-d", "misc", "--help"], C)
+    yield ("dbg-misc-version", {}, ["-d", "misc", "--version"], C)
+    yield ("dbg-all-missing-aux", {}, ["-t", "-s", "-d", "all", "does_not_exist"], C)
+    yield ("ubasic-t", ubasic_files, ["-t", "xubasic"], find)
+    yield ("ubasic-t-s", ubasic_files, ["-t", "-s", "xubasic"], find)
+    yield ("ubasic-s-dall", ubasic_files, ["-s", "-d", "all", "xubasic"], find)
+    yield ("ubasic-t-s-dall", ubasic_files, ["-t", "-s", "-d", "all", "xubasic"], find)
+    yield ("sortu-en-t-dall", upstream("sortu", "teststyle.bst", "testsortu.bib"), ["-t", "-s", "-d", "all", "-o", "en", "xsortu"], C)
+    yield ("sortu-da-t-dall", upstream("sortu", "teststyle.bst", "testsortu.bib"), ["-t", "-s", "-d", "all", "-o", "da", "xsortu"], C)
+    yield ("exampl-plain-t-s-dall", {
+        "exampl.aux": (web / "exampl.aux").read_bytes(),
+        "xampl.bib": (web / "xampl.bib").read_bytes(),
+    }, ["-t", "-s", "-d", "all", "exampl"], C)
+    yield ("err-aux-bst-bib-t-s-dall", {
+        "e.aux": b"\\citation{a,a,A,missing}\n\\@input{sub.aux}\n\\@input{nope.aux}\n\\bibstyle{bad}\n\\bibdata{e}\n",
+        "sub.aux": b"\\citation{b}\n",
+        "e.bib": (
+            b"@string{M = \"hello\"}\n"
+            b"@article{a, title = M # \" world\", crossref = {missing_p}}\n"
+            b"@article{b, title = {unbal}}, year = 2020}\n"
+        ),
+        "bad.bst": (
+            b"ENTRY { title } { ei } { es }\n"
+            b"INTEGERS { gi }\n"
+            b"STRINGS { gs }\n"
+            b"FUNCTION {badfn} { #bad NoFn badfn 'badfn pop$ }\n"
+            b"FUNCTION {article} { title 'es := #1 'ei := }\n"
+            b"READ\n"
+            b"EXECUTE {badfn}\n"
+            b"ITERATE {call.type$}\n"
+            b"SORT\n"
+            b"REVERSE {article}\n"
+        ),
+    }, ["-t", "-s", "-d", "all", "e"], C)
+    yield ("err-bst-eof-t-s-dall", {
+        "e.aux": b"\\citation{a}\n\\bibstyle{eof}\n\\bibdata{e}\n",
+        "e.bib": b"@misc{a, title={A}}\n",
+        "eof.bst": b"ENTRY { title } {} {}\nBOGUS_AT_EOF",
+    }, ["-t", "-s", "-d", "all", "e"], C)
+    big_fn = b" ".join([b"#1"] * 55 + [b"pop$"] * 55)
+    yield ("realloc-fn-stack-t-s-dall", {
+        "r.aux": b"\\citation{a}\n\\bibstyle{r}\n\\bibdata{r}\n",
+        "r.bib": b"@misc{a, title={A}}\n",
+        "r.bst": b"ENTRY { title } {} {}\nFUNCTION {big} { " + big_fn + b" }\nREAD\nEXECUTE {big}\n",
+    }, ["-t", "-s", "-d", "all", "r"], C)
     for i in range(150):
         where = [[], ["-o", "sv"], ["-l", "tr", "-o", "tr"], ["-o", "ru"], ["-l", "el"], ["-o", "ja"]][i % 6]
         yield ("made-%d" % i, made(i), where + ["m"], dict(C, max_print_line=random.Random(i).choice(["79", "30", "50", "1000"])))
