@@ -823,6 +823,41 @@ Two & 2 \\
         'args': ['-interaction=nonstopmode', '-file-line-error', 'doc.tex'],
     })
 
+    # Format path/suffix, &fmt, %&fmt, -progname, -jobname parity cases
+    dump_step = ('tex', ['-ini', '-jobname=myfmt', '-interaction=nonstopmode', r'\catcode`{=1\catcode`}=2\dump'], b'')
+    for label, step2_args in [
+        ('fmt-dot-slash-ext', ['-fmt=./myfmt.fmt', '-interaction=nonstopmode', r'\end']),
+        ('fmt-dot-slash-bare', ['-fmt=./myfmt', '-interaction=nonstopmode', r'\end']),
+        ('fmt-name-ext', ['-fmt=myfmt.fmt', '-interaction=nonstopmode', r'\end']),
+        ('fmt-amp-ext', ['&./myfmt.fmt', r'\end']),
+        ('fmt-amp-bare', ['&./myfmt', r'\end']),
+        ('fmt-progname-ext', ['-progname=foo', '-fmt=./myfmt.fmt', '-interaction=nonstopmode', r'\end']),
+        ('fmt-jobname-dot', ['-fmt=./myfmt.fmt', '-jobname=./a.b', '-interaction=nonstopmode', r'\message{JOB=\jobname}\end']),
+        ('fmt-missing-ext', ['-fmt=./missing.fmt', '-interaction=nonstopmode', r'\end']),
+    ]:
+        out.append({
+            'name': 'tex-' + label,
+            'prog': 'tex',
+            'env': {'MKTEXFMT': '0'},
+            'two_step': [dump_step, ('tex', step2_args, b'')],
+        })
+    out.append({
+        'name': 'tex-firstline-dot-slash',
+        'prog': 'tex',
+        'files': {'p.tex': '%&./myfmt\n\\end\n'},
+        'env': {'MKTEXFMT': '0'},
+        'two_step': [dump_step, ('tex', ['-parse-first-line', '-interaction=nonstopmode', 'p.tex'], b'')],
+    })
+    out.append({
+        'name': 'pdftex-fmt-dot-slash-ext',
+        'prog': 'pdftex',
+        'env': {'MKTEXFMT': '0'},
+        'two_step': [
+            ('pdftex', ['-ini', '-jobname=myfmt', '-interaction=nonstopmode', r'\catcode`{=1\catcode`}=2\dump'], b''),
+            ('pdftex', ['-fmt=./myfmt.fmt', '-interaction=nonstopmode', r'\end'], b''),
+        ],
+    })
+
     return out
 
 
