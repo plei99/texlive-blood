@@ -43,7 +43,7 @@ PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 # binaries whose Lua machine also speaks LuaJIT's dialect
 JIT = {'luajit'}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'engine': '2', 'luatex': '2', 'metafont': '2', 'dvipic': '2'}
+LEVEL = {'engine': '2', 'luatex': '2', 'metafont': '2', 'dvipic': '2', 'texttools': '2', 'fonttools': '2'}
 # program, arguments, whether the run makes a format
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
