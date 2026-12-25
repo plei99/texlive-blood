@@ -152,6 +152,7 @@ fn Font.colour_extents(f: Font, glyph: u32) -> Option<Extents> {
     }
     if f.span("COLR").len == 0 { return .None }
     if f.clip_box(glyph) is .Some(e) { return .Some(e) }
+    if f.colr_v1_extents(glyph, 1.0, 1.0) is .Some(e) { return .Some(e) }
     f.layer_box(glyph, 1.0, 1.0)
 }
 
@@ -192,4 +193,437 @@ fn Font.clip_box(f: Font, glyph: u32) -> Option<Extents> {
         }
     }
     .None
+}
+
+// ---- COLR version 1 paint-graph extents (matches hb-paint-extents / hb-paint-bounded / COLR.hh)
+
+const COLR_PI: f32 = 3.14159265358979323846f32
+
+@derive(Copy) struct Affine { xx: f32 = 1.0, yx: f32 = 0.0, xy: f32 = 0.0, yy: f32 = 1.0, x0: f32 = 0.0, y0: f32 = 0.0 }
+
+fn Affine.mul(a: Affine, b: Affine) -> Affine {
+    Affine {
+        xx: a.xx * b.xx + a.xy * b.yx
+        yx: a.yx * b.xx + a.yy * b.yx
+        xy: a.xx * b.xy + a.xy * b.yy
+        yy: a.yx * b.xy + a.yy * b.yy
+        x0: a.xx * b.x0 + a.xy * b.y0 + a.x0
+        y0: a.yx * b.x0 + a.yy * b.y0 + a.y0
+    }
+}
+
+@derive(Copy) struct Rect { xmin: f32 = 0.0, ymin: f32 = 0.0, xmax: f32 = -1.0, ymax: f32 = -1.0 }
+
+@inline fn Rect.is_empty(r: Rect) -> bool { r.xmin >= r.xmax || r.ymin >= r.ymax }
+@inline fn Rect.is_void(r: Rect) -> bool { r.xmin > r.xmax }
+
+fn Rect.add_point(mut r: Rect, x: f32, y: f32) {
+    if r.is_void() { r.xmin = x; r.xmax = x; r.ymin = y; r.ymax = y } else {
+        r.xmin = std.num.min(r.xmin, x); r.ymin = std.num.min(r.ymin, y)
+        r.xmax = std.num.max(r.xmax, x); r.ymax = std.num.max(r.ymax, y)
+    }
+}
+
+fn Rect.union_with(mut r: Rect, o: Rect) {
+    if o.is_empty() { return }
+    if r.is_empty() { r = o; return }
+    r.xmin = std.num.min(r.xmin, o.xmin); r.ymin = std.num.min(r.ymin, o.ymin)
+    r.xmax = std.num.max(r.xmax, o.xmax); r.ymax = std.num.max(r.ymax, o.ymax)
+}
+
+fn Rect.intersect_with(mut r: Rect, o: Rect) {
+    if o.is_empty() || r.is_empty() { r = Rect {}; return }
+    r.xmin = std.num.max(r.xmin, o.xmin); r.ymin = std.num.max(r.ymin, o.ymin)
+    r.xmax = std.num.min(r.xmax, o.xmax); r.ymax = std.num.min(r.ymax, o.ymax)
+}
+
+fn Affine.transform_rect(t: Affine, r: Rect) -> Rect {
+    let out = Rect {}
+    for (x, y) in [(r.xmin, r.ymin), (r.xmin, r.ymax), (r.xmax, r.ymin), (r.xmax, r.ymax)] {
+        out.add_point(t.x0 + t.xx * x + t.xy * y, t.y0 + t.yx * x + t.yy * y)
+    }
+    out
+}
+
+@derive(Copy, Eq) enum BoundKind { Unbounded, Bounded, Empty }
+@derive(Copy) struct ClipBounds { kind: BoundKind = .Unbounded, r: Rect = Rect {} }
+
+fn ClipBounds.from_rect(r: Rect) -> ClipBounds {
+    ClipBounds { kind: if r.is_empty() { .Empty } else { .Bounded }, r }
+}
+
+fn ClipBounds.union_with(mut a: ClipBounds, b: ClipBounds) {
+    if b.kind == .Unbounded { a.kind = .Unbounded } else if b.kind == .Bounded {
+        if a.kind == .Empty { a = b } else if a.kind == .Bounded { a.r.union_with(b.r) }
+    }
+}
+
+fn ClipBounds.intersect_with(mut a: ClipBounds, b: ClipBounds) {
+    if b.kind == .Empty { a.kind = .Empty } else if b.kind == .Bounded {
+        if a.kind == .Unbounded { a = b } else if a.kind == .Bounded {
+            a.r.intersect_with(b.r)
+            if a.r.is_empty() { a.kind = .Empty }
+        }
+    }
+}
+
+struct PaintCtx {
+    bounded_only: bool
+    sx: f32
+    sy: f32
+    inv_sx: f32
+    inv_sy: f32
+    transforms: Vec<Affine> = [Affine {}]
+    clips: Vec<ClipBounds> = [ClipBounds { kind: .Unbounded }]
+    groups: Vec<ClipBounds> = [ClipBounds { kind: .Empty }]
+    b_clips: u32 = 0
+    b_ok: bool = true
+    b_groups: Vec<bool> = []
+    glyphs_seen: Vec<u32> = []
+    layers_seen: Vec<u32> = []
+    depth: i32 = 64
+    edges: i32 = 65536
+    base_list: u64 = 0
+    layer_list: u64 = 0
+    var_map: u64 = 0
+    var_store: u64 = 0
+}
+
+fn PaintCtx.push_transform(mut c: PaintCtx, t: Affine) {
+    if c.bounded_only { return }
+    let x0 = if t.x0 == 0.0f32 { 0.0f32 } else { t.x0 }
+    let y0 = if t.y0 == 0.0f32 { 0.0f32 } else { t.y0 }
+    let cur = c.transforms[c.transforms.len() - 1]
+    c.transforms.push(cur.mul(Affine { xx: t.xx, yx: t.yx, xy: t.xy, yy: t.yy, x0, y0 }))
+}
+
+fn PaintCtx.pop_transform(mut c: PaintCtx) {
+    if !c.bounded_only && c.transforms.len() > 1 { let _ = c.transforms.try_pop() }
+}
+
+fn PaintCtx.push_clip_rect(mut c: PaintCtx, r: Rect) {
+    if c.bounded_only { c.b_clips += 1; return }
+    let cur = c.transforms[c.transforms.len() - 1]
+    let b = ClipBounds.from_rect(cur.transform_rect(r))
+    b.intersect_with(c.clips[c.clips.len() - 1])
+    c.clips.push(b)
+}
+
+fn PaintCtx.pop_clip(mut c: PaintCtx) {
+    if c.bounded_only { if c.b_clips > 0 { c.b_clips -= 1 }; return }
+    if c.clips.len() > 1 { let _ = c.clips.try_pop() }
+}
+
+fn PaintCtx.paint(mut c: PaintCtx) {
+    if c.bounded_only { if c.b_clips == 0 { c.b_ok = false }; return }
+    let clip = c.clips[c.clips.len() - 1]
+    let top = c.groups.len() - 1
+    c.groups[top].union_with(clip)
+}
+
+fn PaintCtx.push_group(mut c: PaintCtx) {
+    if c.bounded_only { c.b_groups.push(c.b_ok); c.b_ok = true; return }
+    c.groups.push(ClipBounds { kind: .Empty })
+}
+
+fn PaintCtx.pop_group(mut c: PaintCtx, mode: u32) {
+    if c.bounded_only {
+        let src = c.b_ok
+        c.b_ok = c.b_groups.try_pop() ?? true
+        match mode {
+            0 => { c.b_ok = true }
+            1 | 7 => { c.b_ok = src }
+            2 | 8 => {}
+            5 | 6 => { c.b_ok = c.b_ok && src }
+            _ => { c.b_ok = c.b_ok || src }
+        }
+        return
+    }
+    if c.groups.len() <= 1 { return }
+    let src = c.groups.try_pop() ?? ClipBounds { kind: .Empty }
+    let top = c.groups.len() - 1
+    match mode {
+        0 => { c.groups[top].kind = .Empty }
+        1 | 7 => { c.groups[top] = src }
+        2 | 8 => {}
+        5 | 6 => { c.groups[top].intersect_with(src) }
+        _ => { c.groups[top].union_with(src) }
+    }
+}
+
+fn colr_v1_find_paint(d: [u8], base_list: u64, glyph: u32) -> Option<u64> {
+    if base_list == 0 || base_list + 4 > d.len { return .None }
+    let (low, high) = (0u64, std.num.min(u32_at(d, base_list).to_u64(), (d.len - base_list - 4) / 6))
+    while low < high {
+        let mid = (low + high) / 2
+        let r = base_list + 4 + 6 * mid
+        let g = u16_at(d, r)
+        if glyph < g { high = mid } else if glyph > g { low = mid + 1 } else {
+            let off = u32_at(d, r + 2).to_u64()
+            if off == 0 || base_list + off >= d.len { return .None }
+            return .Some(base_list + off)
+        }
+    }
+    .None
+}
+
+fn Font.colr_delta(f: Font, d: [u8], c: PaintCtx, base: u32, idx: u32) -> f32 {
+    if !f.varied || base == 0xFFFFFFFF || c.var_store == 0 { return 0.0f32 }
+    store_delta(d, c.var_store, delta_index(d, c.var_map, base.wrapping_add(idx)), f.coords)
+}
+
+fn Font.colr_glyph_rect(f: Font, glyph: u32, sx: f32, sy: f32) -> Rect {
+    let b = f.control_bounds(glyph) ?? { return Rect {} }
+    if b.left > b.right || b.low > b.high { return Rect {} }
+    let out = Rect {}
+    for (x, y) in [(b.left.to_f32() * sx, b.low.to_f32() * sy), (b.right.to_f32() * sx, b.high.to_f32() * sy)] {
+        out.add_point(x, y)
+    }
+    out
+}
+
+fn Font.walk_paint(f: Font, d: [u8], at: u64, mut c: PaintCtx) {
+    if at >= d.len || c.depth <= 0 || c.edges <= 0 { return }
+    c.depth -= 1
+    c.edges -= 1
+    let fmt = u8_at(d, at)
+    match fmt {
+        1 => {
+            // PaintColrLayers
+            if at + 6 <= d.len && c.layer_list != 0 && c.layer_list + 4 <= d.len {
+                let num = u8_at(d, at + 1).to_u64()
+                let first = u32_at(d, at + 2).to_u64()
+                let total = u32_at(d, c.layer_list).to_u64()
+                for k in 0..num {
+                    let idx = first + k
+                    if idx >= total || c.layer_list + 4 + 4 * idx + 4 > d.len { break }
+                    let idx32 = idx.to_u32()
+                    if c.layers_seen.contains(idx32) { break }
+                    c.layers_seen.push(idx32)
+                    let off = u32_at(d, c.layer_list + 4 + 4 * idx).to_u64()
+                    if off != 0 { f.walk_paint(d, c.layer_list + off, mut c) }
+                    let _ = c.layers_seen.try_pop()
+                }
+            }
+        }
+        2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => c.paint()
+        10 => {
+            // PaintGlyph
+            if at + 6 <= d.len {
+                let off = u24_at(d, at + 1).to_u64()
+                let gid = u16_at(d, at + 4)
+                c.push_transform(Affine { xx: c.inv_sx, yy: c.inv_sy })
+                c.push_clip_rect(f.colr_glyph_rect(gid, c.sx, c.sy))
+                c.push_transform(Affine { xx: c.sx, yy: c.sy })
+                if off != 0 { f.walk_paint(d, at + off, mut c) }
+                c.pop_transform()
+                c.pop_clip()
+                c.pop_transform()
+            }
+        }
+        11 => {
+            // PaintColrGlyph
+            if at + 3 <= d.len {
+                let gid = u16_at(d, at + 1)
+                if !c.glyphs_seen.contains(gid) {
+                    c.glyphs_seen.push(gid)
+                    let clip = f.clip_box(gid)
+                    if clip is .Some(e) {
+                        c.push_clip_rect(Rect { xmin: e.x.to_f32(), ymin: (e.y + e.height).to_f32(), xmax: (e.x + e.width).to_f32(), ymax: e.y.to_f32() })
+                    }
+                    if colr_v1_find_paint(d, c.base_list, gid) is .Some(p) { f.walk_paint(d, p, mut c) }
+                    if clip is .Some(_) { c.pop_clip() }
+                    let _ = c.glyphs_seen.try_pop()
+                }
+            }
+        }
+        12 | 13 => {
+            // PaintTransform / PaintVarTransform
+            if at + 7 <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let toff = u24_at(d, at + 4).to_u64()
+                let ta = at + toff
+                let need: u64 = if fmt == 13 { 28 } else { 24 }
+                if toff != 0 && ta + need <= d.len {
+                    let vb = if fmt == 13 { u32_at(d, ta + 24) } else { 0xFFFFFFFF }
+                    let t = Affine {
+                        xx: (u32_at(d, ta).to_i32().to_f32() + f.colr_delta(d, c, vb, 0)) / 65536.0f32
+                        yx: (u32_at(d, ta + 4).to_i32().to_f32() + f.colr_delta(d, c, vb, 1)) / 65536.0f32
+                        xy: (u32_at(d, ta + 8).to_i32().to_f32() + f.colr_delta(d, c, vb, 2)) / 65536.0f32
+                        yy: (u32_at(d, ta + 12).to_i32().to_f32() + f.colr_delta(d, c, vb, 3)) / 65536.0f32
+                        x0: (u32_at(d, ta + 16).to_i32().to_f32() + f.colr_delta(d, c, vb, 4)) / 65536.0f32
+                        y0: (u32_at(d, ta + 20).to_i32().to_f32() + f.colr_delta(d, c, vb, 5)) / 65536.0f32
+                    }
+                    c.push_transform(t)
+                    if src != 0 { f.walk_paint(d, at + src, mut c) }
+                    c.pop_transform()
+                }
+            }
+        }
+        14 | 15 => {
+            // PaintTranslate / PaintVarTranslate
+            let need: u64 = if fmt == 15 { 12 } else { 8 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 15 { u32_at(d, at + 8) } else { 0xFFFFFFFF }
+                let dx = i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)
+                let dy = i16_at(d, at + 6).to_f32() + f.colr_delta(d, c, vb, 1)
+                c.push_transform(Affine { x0: dx, y0: dy })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        16 | 17 => {
+            // PaintScale / PaintVarScale
+            let need: u64 = if fmt == 17 { 12 } else { 8 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 17 { u32_at(d, at + 8) } else { 0xFFFFFFFF }
+                let sx = (i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32
+                let sy = (i16_at(d, at + 6).to_f32() + f.colr_delta(d, c, vb, 1)) / 16384.0f32
+                c.push_transform(Affine { xx: sx, yy: sy })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        18 | 19 => {
+            // PaintScaleAroundCenter / PaintVarScaleAroundCenter
+            let need: u64 = if fmt == 19 { 16 } else { 12 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 19 { u32_at(d, at + 12) } else { 0xFFFFFFFF }
+                let sx = (i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32
+                let sy = (i16_at(d, at + 6).to_f32() + f.colr_delta(d, c, vb, 1)) / 16384.0f32
+                let cx = i16_at(d, at + 8).to_f32() + f.colr_delta(d, c, vb, 2)
+                let cy = i16_at(d, at + 10).to_f32() + f.colr_delta(d, c, vb, 3)
+                c.push_transform(Affine { xx: sx, yy: sy, x0: if cx != 0.0f32 { (1.0f32 - sx) * cx } else { 0.0f32 }, y0: if cy != 0.0f32 { (1.0f32 - sy) * cy } else { 0.0f32 } })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        20 | 21 => {
+            // PaintScaleUniform / PaintVarScaleUniform
+            let need: u64 = if fmt == 21 { 10 } else { 6 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 21 { u32_at(d, at + 6) } else { 0xFFFFFFFF }
+                let s = (i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32
+                c.push_transform(Affine { xx: s, yy: s })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        22 | 23 => {
+            // PaintScaleUniformAroundCenter / PaintVarScaleUniformAroundCenter
+            let need: u64 = if fmt == 23 { 14 } else { 10 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 23 { u32_at(d, at + 10) } else { 0xFFFFFFFF }
+                let s = (i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32
+                let cx = i16_at(d, at + 6).to_f32() + f.colr_delta(d, c, vb, 1)
+                let cy = i16_at(d, at + 8).to_f32() + f.colr_delta(d, c, vb, 2)
+                c.push_transform(Affine { xx: s, yy: s, x0: if cx != 0.0f32 { (1.0f32 - s) * cx } else { 0.0f32 }, y0: if cy != 0.0f32 { (1.0f32 - s) * cy } else { 0.0f32 } })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        24 | 25 => {
+            // PaintRotate / PaintVarRotate
+            let need: u64 = if fmt == 25 { 10 } else { 6 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 25 { u32_at(d, at + 6) } else { 0xFFFFFFFF }
+                let rad = (i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32 * COLR_PI
+                let (sn, cs) = (rad.sin(), rad.cos())
+                c.push_transform(Affine { xx: cs, yx: sn, xy: -sn, yy: cs })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        26 | 27 => {
+            // PaintRotateAroundCenter / PaintVarRotateAroundCenter
+            let need: u64 = if fmt == 27 { 14 } else { 10 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 27 { u32_at(d, at + 10) } else { 0xFFFFFFFF }
+                let rad = (i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32 * COLR_PI
+                let cx = i16_at(d, at + 6).to_f32() + f.colr_delta(d, c, vb, 1)
+                let cy = i16_at(d, at + 8).to_f32() + f.colr_delta(d, c, vb, 2)
+                let (sn, cs) = (rad.sin(), rad.cos())
+                c.push_transform(Affine { xx: cs, yx: sn, xy: -sn, yy: cs, x0: (1.0f32 - cs) * cx + sn * cy, y0: -sn * cx + (1.0f32 - cs) * cy })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        28 | 29 => {
+            // PaintSkew / PaintVarSkew
+            let need: u64 = if fmt == 29 { 12 } else { 8 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 29 { u32_at(d, at + 8) } else { 0xFFFFFFFF }
+                let ax = -(i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32 * COLR_PI
+                let ay = (i16_at(d, at + 6).to_f32() + f.colr_delta(d, c, vb, 1)) / 16384.0f32 * COLR_PI
+                c.push_transform(Affine { yx: if ay != 0.0f32 { ay.tan() } else { 0.0f32 }, xy: if ax != 0.0f32 { ax.tan() } else { 0.0f32 } })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        30 | 31 => {
+            // PaintSkewAroundCenter / PaintVarSkewAroundCenter
+            let need: u64 = if fmt == 31 { 16 } else { 12 }
+            if at + need <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let vb = if fmt == 31 { u32_at(d, at + 12) } else { 0xFFFFFFFF }
+                let ax = -(i16_at(d, at + 4).to_f32() + f.colr_delta(d, c, vb, 0)) / 16384.0f32 * COLR_PI
+                let ay = (i16_at(d, at + 6).to_f32() + f.colr_delta(d, c, vb, 1)) / 16384.0f32 * COLR_PI
+                let cx = i16_at(d, at + 8).to_f32() + f.colr_delta(d, c, vb, 2)
+                let cy = i16_at(d, at + 10).to_f32() + f.colr_delta(d, c, vb, 3)
+                let tx = if ax != 0.0f32 { ax.tan() } else { 0.0f32 }
+                let ty = if ay != 0.0f32 { ay.tan() } else { 0.0f32 }
+                c.push_transform(Affine { yx: ty, xy: tx, x0: if cy != 0.0f32 { -tx * cy } else { 0.0f32 }, y0: if cx != 0.0f32 { -ty * cx } else { 0.0f32 } })
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_transform()
+            }
+        }
+        32 => {
+            // PaintComposite
+            if at + 8 <= d.len {
+                let src = u24_at(d, at + 1).to_u64()
+                let mode = u8_at(d, at + 4)
+                let backdrop = u24_at(d, at + 5).to_u64()
+                c.push_group()
+                if backdrop != 0 { f.walk_paint(d, at + backdrop, mut c) }
+                c.push_group()
+                if src != 0 { f.walk_paint(d, at + src, mut c) }
+                c.pop_group(mode)
+                c.pop_group(3)
+            }
+        }
+        _ => {}
+    }
+    c.depth += 1
+}
+
+/// Extents of a COLR version 1 glyph without a clip box, computed by walking its paint graph.
+fn Font.colr_v1_extents(f: Font, glyph: u32, sx: f32, sy: f32) -> Option<Extents> {
+    let d = f.table(f.span("COLR"))
+    if u16_at(d, 0) < 1 || d.len < 34 { return .None }
+    let base_list = u32_at(d, 14).to_u64()
+    let paint = colr_v1_find_paint(d, base_list, glyph) ?? { return .None }
+    let layer_list = u32_at(d, 18).to_u64()
+    let (var_map, var_store) = (off32(d, 0, 26), off32(d, 0, 30))
+    let inv_sx = if sx != 0.0f32 { 1.0f32 / sx } else { 1.0f32 }
+    let inv_sy = if sy != 0.0f32 { 1.0f32 / sy } else { 1.0f32 }
+
+    let bc = PaintCtx { bounded_only: true, sx, sy, inv_sx, inv_sy, glyphs_seen: [glyph], base_list, layer_list, var_map, var_store }
+    f.walk_paint(d, paint, mut bc)
+    if !bc.b_ok { return .Some(Extents {}) }
+
+    let ec = PaintCtx { bounded_only: false, sx, sy, inv_sx, inv_sy, glyphs_seen: [glyph], base_list, layer_list, var_map, var_store }
+    ec.push_transform(Affine { xx: sx, yy: sy })
+    f.walk_paint(d, paint, mut ec)
+    ec.pop_transform()
+    let e = ec.groups[ec.groups.len() - 1].r
+    if e.is_void() { return .Some(Extents {}) }
+    .Some(Extents { x: e.xmin.to_i32(), y: e.ymax.to_i32(), width: (e.xmax - e.xmin).to_i32(), height: (e.ymin - e.ymax).to_i32() })
 }

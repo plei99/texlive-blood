@@ -148,6 +148,82 @@ local fb=hb.Face.new_from_blob(bad,0) print("bad",fb:get_upem(),fb:get_glyph_cou
 '''
 
 
+def make_colrv1(path):
+    """Add a COLRv1 + CPAL table exercising paint-graph extents without clip boxes."""
+    data = fonts.read(path)
+    sfnt_ver, num_tables = struct.unpack('>IH', data[:6])
+    tables = {}
+    for i in range(num_tables):
+        tag, _, off, ln = struct.unpack('>4sIII', data[12 + i * 16:28 + i * 16])
+        tables[tag] = data[off:off + ln]
+    u24 = lambda v: struct.pack('>I', v)[1:]
+    f2d14 = lambda v: int(round(v * 16384))
+    f16d16 = lambda v: int(round(v * 65536))
+    tables[b'CPAL'] = struct.pack('>HHHHIH', 0, 2, 1, 2, 14, 0) + struct.pack('>BBBBBBBB', 0, 0, 255, 255, 255, 0, 0, 255)
+    cl = struct.pack('>BH', 0, 2) + struct.pack('>hHh', 0, 0, 16384) + struct.pack('>hHh', 16384, 1, 16384)
+    solid = struct.pack('>BHh', 2, 0, 16384)
+    pg = lambda g, p: struct.pack('>B', 10) + u24(6) + struct.pack('>H', g) + p
+    pA = pg(10, solid)
+    pB = struct.pack('>B', 14) + u24(8) + struct.pack('>hh', 200, 150) + pg(11, solid)
+    layers = [pA, pB]
+    ll = bytearray(struct.pack('>I', len(layers)))
+    lo = 4 + 4 * len(layers)
+    for lp in layers:
+        ll += struct.pack('>I', lo)
+        lo += len(lp)
+    for lp in layers:
+        ll += lp
+    entries = [
+        (20, pA),
+        (21, pg(10, struct.pack('>B', 4) + u24(16) + struct.pack('>hhhhhh', 0, 0, 500, 0, 0, 500) + cl)),
+        (22, struct.pack('>BBI', 1, 2, 0)),
+        (23, struct.pack('>B', 12) + u24(31) + u24(7) + struct.pack('>iiiiii', f16d16(1.25), f16d16(0.2), f16d16(-0.1), f16d16(0.8), f16d16(50), f16d16(-30)) + pA),
+        (24, struct.pack('>B', 18) + u24(12) + struct.pack('>hhhh', f2d14(1.5), f2d14(0.5), 200, 300) + pA),
+        (25, struct.pack('>B', 26) + u24(10) + struct.pack('>hhh', f2d14(0.5), 250, 350) + pA),
+        (26, struct.pack('>B', 30) + u24(12) + struct.pack('>hhhh', f2d14(0.15), f2d14(-0.1), 100, 200) + pA),
+        (27, struct.pack('>BH', 11, 22)),
+        (28, struct.pack('>BH', 11, 28)),
+        (29, struct.pack('>B', 32) + u24(8) + struct.pack('>B', 5) + u24(8 + len(pB)) + pB + pA),
+        (30, solid),
+        (31, struct.pack('>B', 15) + u24(12) + struct.pack('>hhI', 100, 50, 0) + pA),
+    ]
+    bgl = bytearray(struct.pack('>I', len(entries)))
+    bo = 4 + 6 * len(entries)
+    for gid, pb in entries:
+        bgl += struct.pack('>HI', gid, bo)
+        bo += len(pb)
+    for _, pb in entries:
+        bgl += pb
+    reg = struct.pack('>HHhhh', 1, 1, 0, 16384, 16384)
+    sub = struct.pack('>HHHHhh', 2, 1, 1, 0, 200, -100)
+    ivs = struct.pack('>HIHI', 1, 12, 1, 12 + len(reg)) + reg + sub
+    off = 34
+    bgl_off = off; off += len(bgl)
+    ll_off = off; off += len(ll)
+    ivs_off = off
+    tables[b'COLR'] = struct.pack('>HHIIHIIIII', 1, 0, 0, 0, 0, bgl_off, ll_off, 0, 0, ivs_off) + bgl + ll + ivs
+    tags = sorted(tables)
+    nt = len(tags)
+    sr, es = 1, 0
+    while sr * 2 <= nt:
+        sr *= 2; es += 1
+    out = bytearray(struct.pack('>IHHHH', sfnt_ver, nt, sr * 16, es, (nt - sr) * 16))
+    rec_off = 12 + nt * 16
+    body = bytearray()
+    for t in tags:
+        b = tables[t]
+        out += struct.pack('>4sIII', t, 0, rec_off + len(body), len(b))
+        body += b + bytes((4 - len(b) % 4) % 4)
+    return bytes(out + body)
+
+
+COLRV1_CODE = '''
+for _,v in ipairs{0,700} do if v>0 then font:set_variations(hb.Variation.new("wght="..v)) end
+  for _,z in ipairs{{1000,1000},{1234,-567},{-1000,1000},{0,0},{655360,655360}} do font:set_scale(z[1],z[2])
+    for g=20,31 do print(v,z[1],z[2],g,show(font:get_glyph_extents(g))) end end end
+'''
+
+
 def cases(which):
     web = font_files('web')
     for c in CLASSES:
@@ -155,6 +231,8 @@ def cases(which):
     df = make_dfont([web[1], web[0]])
     for i in (0, 1, 2):
         yield 'dfont-%d' % i, df, i, FACE + (DFONT_EXTRA if i == 0 else '')
+    stix = next(f for f in web if 'STIXTwoText' in f)
+    yield 'colrv1-extents', make_colrv1(stix), 0, COLRV1_CODE
     for f in font_files(which):
         n = os.path.basename(f)
         for kind, code in SCRIPTS.items():
