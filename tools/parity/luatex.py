@@ -231,12 +231,16 @@ def clean(data, *hidden):
     return re.sub(rb"(argument #0 to [^(]*\([^()]*got )[^)]*", rb"\1?", data)
 
 
+# around programs that read damaged files, for which the original may take any amount of memory
+LIMITED = [sys.executable, os.path.join(ROOT, 'tools/limited'), '-m', '4', '-f', '0.09']
+
+
 def limit():
     """A program that runs away must not fill the disk."""
     resource.setrlimit(resource.RLIMIT_FSIZE, (100 << 20, 100 << 20))
 
 
-def run(bin_dir, prog, files, args, times=1, formats=None, stdin=b'', after=None, seconds=60, more={}):
+def run(bin_dir, prog, files, args, times=1, formats=None, stdin=b'', after=None, seconds=60, more={}, limited=False):
     with tempfile.TemporaryDirectory() as top:
         d = os.path.realpath(top)
         for name, data in files.items():
@@ -255,7 +259,7 @@ def run(bin_dir, prog, files, args, times=1, formats=None, stdin=b'', after=None
         got = {'terminal': b''}
         for args in [args] * times + ([after] if after else []):
             try:
-                r = subprocess.run(command(bin_dir, prog) + args, cwd=d, env=e, input=stdin, capture_output=True, timeout=seconds, preexec_fn=limit)
+                r = subprocess.run((LIMITED if limited else []) + command(bin_dir, prog) + args, cwd=d, env=e, input=stdin, capture_output=True, timeout=seconds, preexec_fn=limit)
                 got['terminal'] += r.stdout + b'\n-- status %d --\n' % r.returncode + r.stderr
                 got['status'] = b'%d' % r.returncode
             except subprocess.TimeoutExpired:
@@ -276,7 +280,7 @@ def run(bin_dir, prog, files, args, times=1, formats=None, stdin=b'', after=None
 
 
 def ended_by_signal(got):
-    return got['status'] == b'timeout' or int(got['status']) < 0
+    return got['status'] == b'timeout' or int(got['status']) < 0 or int(got['status']) > 128  # as tools/limited says it
 
 
 # LuaJIT's own libraries and the others that need no TeX: `-k std-NAME`
@@ -486,7 +490,7 @@ def main():
         return name, a, run(new, prog, files, args, formats=os.path.join(top, 'new') + ':'), 0
     def made(case):
         name, files, args, stdin = case
-        a, b = (run(d, prog, files, args[0], formats=os.path.join(top, w) + ':', stdin=stdin, after=(args + [None])[1]) for d, w in ((RELEASE, 'release'), (new, 'new')))
+        a, b = (run(d, prog, files, args[0], formats=os.path.join(top, w) + ':', stdin=stdin, after=(args + [None])[1], limited=name.startswith(('pdfe-', 'image-'))) for d, w in ((RELEASE, 'release'), (new, 'new')))
         return (name, a, a, 1) if ended_by_signal(a) else (name, a, b, 0)
     def engine(case):
         name, prog, files, steps = case
