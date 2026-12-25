@@ -26,3 +26,5 @@ def cases():
     yield 'bad-opt', {'jis.tfm': rd('jis.tfm')}, ['-z', 'jis.tfm'], {}
     yield 'missing-file', {}, ['nosuch.dvi'], {}
     yield 'bad-dvi', {'b.dvi': b'\x00' * 30}, ['b.dvi'], {}
+    # Regression: non-UTF-8 raw bytes and NUL truncation in bad font_data_file error
+    yield 'bad-fontdata-raw', {'f.dat': b'1\xf4\x00rest\n', 'b.dvi': b'\x00' * 30}, ['-cf', 'f.dat', 'b.dvi'], {}

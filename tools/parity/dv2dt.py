@@ -22,3 +22,6 @@ def cases():
     yield 'missing-file', {}, ['nosuch.dvi'], {}
     yield 'bad-postpost-short', {'b.dvi': story[:-3]}, ['b.dvi'], {}
     yield 'bad-postpost-tail', {'b.dvi': story + b'\x01'}, ['b.dvi'], {}
+    # Regression: special4 with negative i32 length copies 0 bytes; EOF inside setseq reports pushback error
+    yield 'neg-special4', {'b.dvi': story[:100] + b'\xf2\x80\x00\x00\x00' + story[100:]}, ['b.dvi'], {}
+    yield 'eof-in-setseq', {'b.dvi': story[:60] + b'ABC'}, ['b.dvi'], {}

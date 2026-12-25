@@ -60,3 +60,5 @@ def cases():
     # Errors
     yield 'err-missing', {}, ['-d', 'nosuch.dvi'], {}
     yield 'err-bad-opt', {}, ['-Q', 'oldindep.dvi'], {}
+    # Regression: preserve previous command code and raw non-UTF-8 bytes in -x unknown-key error
+    yield 'err-prev-code-raw', {'bad.txt': b'pre 2 25400000 473628672 1000 0 \'\'\nbop 1 0 0 0 0 0 0 0 0 0 -1\npush\ne\xc2p\n'}, ['-x', 'bad.txt', 'out.dvi'], {}

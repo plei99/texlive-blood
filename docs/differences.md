@@ -41,7 +41,10 @@ these groups.
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |
 | `dvispc -d` | Keeps the stacks of `color` and `pdf:bcolor` in one buffer, where they overwrite each other. |
 | `dviconcat`, `dviselect` | A special of nearly 2^32 bytes makes them write a file of 1 GB. |
-| `dvilj*` | Characters above 255 index past the end of a font's table; missing Japanese fonts print uninitialised memory. |
+| `dvilj*` | Characters above 255 index past the end of a font's table; missing Japanese fonts print uninitialised memory; truncated PK packets read zero bytes past EOF in `pk_raster`. |
+| `disdvi` | Truncated DVI operands shift `getc() == EOF (-1)` into 64-bit `long` values (printing `282578783239935` or `"100FFFFFEFF`). |
+| `dvipos` | Damaged TFM files or incomplete `\pospxyplus` specials read uninitialised stack/heap values (`hafter`). |
+| `ps2pk` | Uses our Type 1 parser rather than X11 `type1`, so damaged `.pfb`/`.afm` files produce different error codes (`Type1OpenScalable error`). |
 | `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
 | `mpost` | Crashes on colour parts of an empty picture, SVG output with a missing glyph, `--no-kpathsea`, pens with corners in `decimal` and `tracingspecs` in `binary`; leaves gaps in `headerbyte` uninitialised; loses objects added after `addto … also glyph …`. With `-numbersystem=interval`, `uniformdeviate` gives back something that was never computed. For troff, calls the macro for lines `D` though it defines `_D`, takes the absolute value where it means to round down (so arcs with negative angles come out wrong), and crashes on characters made by a macro of `charlib`. In PNG files, a flat pen, a singular text matrix or an invalid dash pattern drops everything drawn after it, and text in a font that cannot be read leaves its transformation in force. |
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. The release's `mf-nowin` crashes when a trap test shows the screen before there is a log. |

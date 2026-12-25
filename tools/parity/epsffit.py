@@ -18,3 +18,5 @@ def cases():
     yield 'version', {}, ['-v'], {}
     yield 'too-few-args', {'plot.eps': plot}, ['0', '0', '100'], {}
     yield 'missing-file', {}, ['0', '0', '100', '100', 'nosuch.eps'], {}
+    # Regression: header-only file without non-comment body echoes last line (matching epsffit.c do-while)
+    yield 'header-only-no-bbox', {'n.eps': b'%!PS-Adobe-3.0\n'}, ['0', '0', '100', '100', 'n.eps'], {}

@@ -63,3 +63,5 @@ def cases():
     yield 'eof-after-magic', {'e.pbm': b'P4\n'}, ['e.pbm'], {}
     yield 'eof-after-size-p6', {'e.ppm': b'P6\n10 10\n'}, ['e.ppm'], {}
     yield 'missing-r-val', {'a.pbm': p4_simple}, ['-r'], {}
+    # Regression: P4 padding bits past width still advance x before loop break (matching bbox.c)
+    yield 'p4-padding-bit', {'a.pbm': b'P4\n10 2\n\x00\x00\x80\x20'}, ['a.pbm'], {}

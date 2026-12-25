@@ -20,3 +20,5 @@ def cases():
     yield 'no-args', {}, [], {}
     yield 'missing-file', {}, ['1:5', 'nosuch.dvi'], {}
     yield 'bad-spec', {'play.dvi': play}, ['1::2', 'play.dvi'], {}
+    # Regression: truncated bop counters fail with `unexpected EOF, help` before emitting bop
+    yield 'trunc-in-bop', {'play.dvi': play[:65]}, ['even', 'play.dvi', 'out.dvi'], {}
