@@ -30,6 +30,7 @@ these groups.
 | `mf` | `-file-line-error` prints a NUL for the name of the terminal. |
 | `dvips` | A message about a missing figure cuts its name off after 500 characters. |
 | `xdvipdfmx` | Fixed limits on the DVI and PostScript stacks, Type 1 stems and charstrings, ligatures, long names; vertical text in some fonts writes uninitialised memory; `-M` without a file crashes; a failed converter leaves temporary files and is not reported as one. |
+| `texprof` | Cannot make today's LaTeX format, as its list of open macro calls ends at 40,000; ours goes on, and counts calls deeper than 65,535 as made from there. `\special` writes nothing to the DVI file, and `\special shipout` ends the run. `\gluestretchorder` and `\glueshrinkorder` always give 140. `-pdf` spoils the name `\ifpdfprimitive`, and is forgotten by the format, so that `\meaning\pdfprimitive` says `\primitive`. `\strcmp` spoils the name of a control sequence that its second argument makes. After `\expanded` and `\input{…}`, a file that ends too early is not noticed. Some errors show the help of the error before. Quotes around a job name with spaces stay in the names of its files. More than 255 input files end the run; ours lists the rest as unknown. |
 | `texprofile` | Compares only 32 bits of the times, so commands and lines that took more than 4.29 seconds come at the wrong place. |
 | `xsqueeze`, `squeeze` | Never end if the last line is a comment without a line end. |
 | `histretch` | One case reads uninitialised memory. |

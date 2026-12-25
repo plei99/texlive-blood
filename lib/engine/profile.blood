@@ -1,0 +1,260 @@
+/// Where texprof's time goes. Each token knows the file and line it is from, each input level how deep in
+/// macro calls it is, and the time between two commands is noted together with both.
+namespace engine
+
+// Files that are none.
+const SYSTEM_FILE: u32 = 1 << 16
+const TERMINAL_FILE: u32 = 2 << 16
+// The lines of the system's file: what TeX is busy with.
+const AT_START: u32 = 1
+const AT_SHIP_OUT: u32 = 3
+const AT_LINE_BREAK: u32 = 4
+const AT_INIT_TRIE: u32 = 5
+const AT_BUILD_PAGE: u32 = 6
+const AT_INSERT: u32 = 8
+
+// Commands beyond TeX's own.
+const SYSTEM_WORK: u32 = 101
+const PROFILE_ON: u32 = 102
+const PROFILE_OFF: u32 = 103
+const ENTER_MACRO: u32 = 104
+const LEAVE_MACROS: u32 = 105
+const LEAVE_SOME: u32 = 106
+const LEAVE_FEW: u32 = 107
+/// Added to a command after which one macro is left.
+const LEAVE_ONE: u32 = 0x80
+
+/// Calls deeper than a file can tell count as made from there.
+const MOST_DEEP: u32 = 65535
+
+/// A macro and where it was defined.
+@derive(Copy) struct MacroCall { cs: u64, place: u32 }
+
+/// What the time that passes is spent on: a command, the file and line it is from (the file times 65536
+/// plus the line), and how deep it is in macro calls.
+@derive(Copy) struct Chore { command: u32 = 0, place: u32 = 0, depth: u32 = 0 }
+
+struct Profile {
+    /// Whether tokens and levels are followed, and whether time is taken.
+    follows: bool = false, on: bool = false
+    /// Where the token in each word of memory is from, and the one just read.
+    origins: Vec<u32> = [], here: u32 = 0
+    files: Vec<str> = [], read_files: [u32; 20] = [0; 20]
+    work: Chore = Chore {}
+    calls: Vec<MacroCall> = []
+    /// How deep the last note was, up to where the calls are the same since, and the most there was.
+    noted: u32 = 0, unchanged: u32 = 0, deepest: u32 = 0
+    /// What goes into the file, how many notes that is, and how deep a reader of it is by now.
+    notes: Vec<u8> = [], count: u32 = 0, reader: i64 = -1
+    /// The time of the last note, and of the last `\resettimer`, in nanoseconds.
+    time: u64 = 0, timer: u64 = 0
+}
+
+fn Profile.following(on: bool) -> Profile {
+    Profile { follows: true, on, files: ["unknown", "system", "terminal"], calls: [MacroCall { cs: 0, place: TERMINAL_FILE }] }
+}
+
+/// Gives a file its number; there are only 255.
+fn Profile.add_file(mut p: Profile, path: str) -> u32 {
+    if p.files.len() > 255 { return 0 }
+    p.files.push(path.clone())
+    (p.files.len() - 1).to_u32()
+}
+
+fn put_big(mut out: Vec<u8>, x: u64, bytes: u64) { for k in 0..bytes { out.push((x >> 8 * (bytes - 1 - k)).to_u8()) } }
+
+/// Notes that `n` macros were left.
+fn Profile.leave(mut p: Profile, n: u32) {
+    if n <= 10 { p.notes.push((LEAVE_FEW + n).to_u8()) }
+    else if n <= 255 { p.notes.push(LEAVE_SOME.to_u8()); p.notes.push(n.to_u8()) }
+    else { p.notes.push(LEAVE_MACROS.to_u8()); put_big(mut p.notes, n.to_u64(), 2) }
+    p.reader -= n.to_i64()
+}
+
+fn Profile.enter(mut p: Profile, depth: u32) {
+    let c = p.calls[depth.to_u64()]
+    if depth.to_i64() <= p.reader { p.leave((p.reader - depth.to_i64() + 1).to_u32()) }
+    put_big(mut p.notes, (ENTER_MACRO << 24 | c.place).to_u64(), 4)
+    put_big(mut p.notes, c.cs, 2)
+    p.reader = depth.to_i64()
+    p.count += 1
+}
+
+/// Notes the calls that led to the current work, as far as they are new.
+fn Profile.note_calls(mut p: Profile) {
+    if p.unchanged >= p.work.depth { return }
+    if p.noted > p.unchanged { p.count += 1 }
+    for d in p.unchanged + 1..p.work.depth + 1 { p.enter(d) }
+    p.noted = p.work.depth
+    p.unchanged = p.noted
+    p.deepest = std.num.max(p.deepest, p.noted)
+}
+
+/// Ends the current work at `now`, and notes how long it took.
+fn Profile.finish(mut p: Profile, now: u64) {
+    if p.noted > p.work.depth {
+        if p.noted == p.work.depth + 1 { p.work.command |= LEAVE_ONE; p.reader -= 1 } else { p.leave(p.noted - p.work.depth) }
+        p.count += 1
+        p.noted = p.work.depth
+        p.unchanged = p.noted
+    }
+    put_big(mut p.notes, (p.work.command << 24 | p.work.place).to_u64(), 4)
+    p.work.command &= LEAVE_ONE - 1
+    p.count += 1
+    put_big(mut p.notes, now.saturating_sub(p.time) & 0xFFFFFFFF, 4)
+    p.time = now
+}
+
+@inline fn Tex.follow_from(mut t: Tex, p: u64) { if t.prof.follows { t.prof.origins[p] = t.prof.here } }
+@inline fn Tex.follow_inserted(mut t: Tex, p: u64) { if t.prof.follows { t.prof.origins[p] = SYSTEM_FILE | AT_INSERT } }
+
+/// Notes where the next character of the line being read is from.
+fn Tex.follow_line(mut t: Tex) {
+    let i = t.input
+    t.prof.here = if i.name == 0 { TERMINAL_FILE } else if i.name <= 19 { t.prof.read_files[i.name - 1] << 16 }
+        else { t.sources[i.index].number << 16 | std.num.min(t.line, 65535).to_u32() }
+}
+
+/// Notes that the level now being read came about by the call of `cs`, defined at `place`, from a level
+/// that is `depth` deep.
+fn Tex.follow_call(mut t: Tex, cs: u64, place: u32, depth: u32) {
+    let d = std.num.min(depth + 1, MOST_DEEP)
+    t.input.depth = d
+    let c = MacroCall { cs, place }
+    if d.to_u64() == t.prof.calls.len() { t.prof.calls.push(c) } else { t.prof.calls[d.to_u64()] = c }
+    if d <= t.prof.unchanged { t.prof.unchanged = d - 1 }
+}
+
+fn Tex.start_profile(mut t: Tex) needs { Io } {
+    t.input.depth = 0
+    t.prof.enter(0)
+    t.prof.work = Chore { command: SYSTEM_WORK, place: SYSTEM_FILE | AT_START }
+    t.prof.time = host.thread_time()
+}
+
+/// Takes the time of the work that ends now.
+@inline fn Tex.end_work(mut t: Tex) needs { Io } { if t.prof.on { t.prof.finish(host.thread_time()) } }
+
+/// The command just read is what is worked on from now on.
+@inline fn Tex.start_work(mut t: Tex) { if t.prof.on { t.work_on(knuths_command(t.cur_cmd)) } }
+
+/// The number that TeX itself has for a command: there are none here of pdfTeX and the Japanese TeXs.
+fn knuths_command(c: u64) -> u32 {
+    (if c <= END_CS_NAME { c } else if c <= CHAR_GIVEN { 68 } else if c <= OMATH_GIVEN { 69 } else if c <= LAST_ITEM { 70 }
+        else if c <= ASSIGN_FONT_INT { c - 13 } else if c <= DEF_FONT { c - 16 } else { c - 18 }).to_u32()
+}
+
+fn Tex.work_on(mut t: Tex, command: u32) {
+    t.prof.work = Chore { command, place: t.prof.here, depth: t.input.depth }
+    t.prof.note_calls()
+}
+
+/// Has the time from now on count as the system's; what was worked on before is to be given to `charge_back`.
+@inline fn Tex.charge_system(mut t: Tex, line: u32) -> Chore needs { Io } {
+    if !t.prof.on { return Chore {} }
+    t.end_work()
+    let kept = t.prof.work
+    t.prof.work.place = SYSTEM_FILE | line
+    t.prof.work.command = SYSTEM_WORK
+    kept
+}
+
+@inline fn Tex.charge_back(mut t: Tex, kept: Chore) needs { Io } { if t.prof.on { t.end_work(); t.prof.work = kept } }
+
+/// `\profileon` and `\profileoff`.
+fn Tex.switch_profile(mut t: Tex, on: bool) needs { Io } {
+    if t.prof.on == on { return }
+    if on { t.prof.time = host.thread_time() }
+    t.work_on(if on { PROFILE_ON } else { PROFILE_OFF })
+    t.end_work()
+    t.prof.on = on
+}
+
+fn Tex.end_profile(mut t: Tex) needs { Io } {
+    t.prof.work = Chore { command: knuths_command(t.cur_cmd), place: t.prof.here }
+    t.prof.on = true
+    t.prof.time = host.thread_time()
+    t.end_work()
+}
+
+/// The 65536ths of a second between the last note and `\resettimer`.
+fn Profile.elapsed(p: Profile) -> i32 {
+    let ns = p.time.to_i64() - p.timer.to_i64()
+    std.num.clamp((ns.to_f64() / 1000000000.0 * 65536.0).to_i64(), 0 - INFINITY.to_i64(), INFINITY.to_i64()).to_i32()
+}
+
+/// The number that a control sequence has in the file, where the table of names is in one piece.
+fn Tex.profiled_name(t: Tex, cs: u64) -> u64 {
+    if cs < FROZEN { cs } else if cs > t.eqtb_end { cs - t.eqtb_end - 1 + FROZEN } else if cs >= FONT_ID_BASE { cs - FONT_ID_BASE + FIRST_OWN + 11 } else { FIRST_OWN + std.num.min(cs - FROZEN, 10) }
+}
+
+const PROFILE_MARK: str = "TEX PROF"
+
+/// Where the names begin that no one can type, and after them and those of fonts the token lists that
+/// have a call of their own.
+const FIRST_OWN: u64 = 45514
+const FIRST_LIST: u64 = FIRST_OWN + 268
+
+fn profiled_list(kind: u64) -> u64 { FIRST_LIST + (match kind { EVERY_EOF_TEXT => 15, WRITE_TEXT => 16, _ => kind }) }
+
+/// Writes the profile next to the output.
+fn Tex.write_profile(mut t: Tex) needs { Io } {
+    let files: Vec<u8> = []
+    for f in t.prof.files { files.push_bytes(to_bytes(f)); files.push(0) }
+    let names: Vec<u8> = []
+    let count: u64 = 0
+    for cs in HASH_BASE..t.cs_text.len() {
+        let s = t.cs_text[cs].to_u64()
+        if s == 0 || cs == FROZEN_SPECIAL || cs > FROZEN_PRIMITIVE && cs < FONT_ID_BASE || cs >= UNDEFINED_CONTROL && cs <= t.eqtb_end { continue }
+        put_big(mut names, t.profiled_name(cs), 2)
+        names.push_bytes(t.text(s))
+        names.push(0)
+        count += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(t.prof.notes.len() + names.len() + files.len() + 100)
+    out.push_bytes(PROFILE_MARK)
+    put_big(mut out, t.prof.files.len(), 2)
+    put_big(mut out, files.len(), 2)
+    put_big(mut out, t.prof.count.to_u64(), 4)
+    put_big(mut out, count, 2)
+    put_big(mut out, names.len() - 2 * count, 4)
+    put_big(mut out, t.prof.deepest.to_u64(), 2)
+    for part in [files, names, std.mem.take(mut t.prof.notes)] { out.push_bytes(PROFILE_MARK); out.push_bytes(part) }
+    out.push_bytes(PROFILE_MARK)
+    let name = "${std.text.from_utf8_lossy(t.text(t.job_name))}.tprof"
+    try { std.sys.Fs.write(name, out)? } catch { _ => { t.err("Unable to write the profile data\n") } }
+}
+
+/// Keeps in a format where its tokens are from, as runs with the same place.
+fn Tex.store_origins(mut t: Tex, mut out: Vec<u8>) needs { Io } {
+    let p = t.avail
+    while p != 0 { t.prof.origins[p] = 0; p = t.link(p) }
+    let size: u64 = 0
+    put(mut out, t.prof.files.len())
+    for f in t.prof.files { put_bytes(mut out, to_bytes(f)); size += f.len() + 1 }
+    let places = t.prof.origins[t.hi_mem..t.mem_end + 1]
+    let i: u64 = 0
+    while i < places.len {
+        let from = i
+        while i < places.len && places[i] == places[from] { i += 1 }
+        put(mut out, places[from].to_u64() | (i - from) << 32)
+    }
+    t.print_ln()
+    t.unum(t.prof.files.len() - 1)
+    t.say(" file names dumped; total size ")
+    t.unum((size + 7) / 8 * 8)
+    t.print_ln()
+    t.say("0 words of file/line information dumped.")
+}
+
+fn Tex.load_origins(mut t: Tex, mut l: Loader) {
+    let n = l.next()
+    t.prof.files = []
+    for _ in 0..n { t.prof.files.push(std.text.from_utf8_lossy(l.bytes(0))) }
+    let p = t.hi_mem
+    while p <= t.mem_end {
+        let x = l.next()
+        let end = p + (x >> 32)
+        while p < end { t.prof.origins[p] = x.to_u32(); p += 1 }
+    }
+}
