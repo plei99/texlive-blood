@@ -206,9 +206,9 @@ def run(bin_dir, files, code):
             os.makedirs(os.path.dirname(os.path.join(d, n)), exist_ok=True)
             with open(os.path.join(d, n), 'wb') as f:
                 f.write(b if isinstance(b, bytes) else b.encode())
-        env = dict(os.environ, **luatex.ENV, PATH=bin_dir + ':/usr/bin:/bin', TZ='UTC')
+        env = dict(os.environ, **luatex.ENV, PATH=bin_dir + ':' + os.path.join(luatex.BIN, 'universal-darwin') + ':/usr/bin:/bin', TZ='UTC')
         try:
-            r = subprocess.run([os.path.join(bin_dir, code), '-ini', '-interaction=scrollmode', 'x.tex'] if inside else [os.path.join(bin_dir, 'luatex'), '--luaonly', 'x.lua'], cwd=d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, preexec_fn=luatex.limit)
+            r = subprocess.run(luatex.command(bin_dir, code) + ['-ini', '-interaction=scrollmode', 'x.tex'] if inside else luatex.command(bin_dir, 'luatex') + ['--luaonly', 'x.lua'], cwd=d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, preexec_fn=luatex.limit)
         except subprocess.TimeoutExpired:
             return 'timeout', b''
         made = b''
@@ -230,8 +230,10 @@ def main():
     ap.add_argument('--lines', type=int, default=6)
     ap.add_argument('--width', type=int, default=200)
     ap.add_argument('-j', type=int, default=8)
+    luatex.engine_option(ap)
     a = ap.parse_args()
-    mine, release = os.path.join(luatex.ROOT, 'texlive-release/bin', a.bin), fonts.BINS[0]
+    luatex.use_engine(a.engine)
+    mine, release = os.path.join(luatex.BIN, a.bin), luatex.RELEASE
     todo = [c for c in cases() if a.k in c[0]]
     bad = crashed = 0
     with ThreadPoolExecutor(a.j) as pool:

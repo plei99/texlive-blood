@@ -280,7 +280,7 @@ def run(bin_dir, font, index, code):
         with open(os.path.join(d, 'x.lua'), 'w') as f:
             f.write('local FILE,INDEX=%s,%d\n' % ('"%s"' % font, index) + START + code)
         try:
-            r = subprocess.run([os.path.join(bin_dir, 'luahbtex'), '--luaonly', 'x.lua'], cwd=d, env=dict(os.environ, **luatex.ENV), stdin=subprocess.DEVNULL, capture_output=True, timeout=120, preexec_fn=luatex.limit)
+            r = subprocess.run(luatex.command(bin_dir, 'luahbtex') + ['--luaonly', 'x.lua'], cwd=d, env=dict(os.environ, **luatex.ENV), stdin=subprocess.DEVNULL, capture_output=True, timeout=120, preexec_fn=luatex.limit)
         except subprocess.TimeoutExpired:
             return 'timeout', b''
         return r.returncode, re.sub(rb'0x[0-9a-f]{6,}', b'PTR', r.stdout + r.stderr)
@@ -295,8 +295,10 @@ def main():
     ap.add_argument('--damaged', type=int, default=0, help='how many damaged copies of each font')
     ap.add_argument('--lines', type=int, default=6)
     ap.add_argument('-j', type=int, default=8)
+    luatex.engine_option(ap)
     a = ap.parse_args()
-    mine, release = os.path.join(luatex.ROOT, 'texlive-release/bin', a.bin), fonts.BINS[0]
+    luatex.use_engine(a.engine)
+    mine, release = os.path.join(luatex.BIN, a.bin), luatex.RELEASE
     todo = [c for c in cases(a.fonts) if a.k in c[0]]
     if a.damaged:
         todo = [('damaged-%s-%s-%d' % (k, os.path.basename(f), i), b, 0, c) for f in font_files(a.fonts) if os.path.getsize(f) < 600000

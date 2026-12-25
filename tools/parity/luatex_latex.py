@@ -22,9 +22,9 @@ def make_format(bin_dir, way):
     d = os.path.join(KEPT + bin_dir, way)
     out = os.path.join(d, name + '.fmt')
     os.makedirs(d, exist_ok=True)
-    if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(os.path.join(bin_dir, prog)):
+    if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(luatex.command(bin_dir, prog)[0]):
         env = dict(os.environ, **luatex.ENV)
-        r = subprocess.run([os.path.join(bin_dir, prog), '-ini', '-interaction=nonstopmode', '-jobname=' + name, '-progname=' + name, name + '.ini'],
+        r = subprocess.run(luatex.command(bin_dir, prog) + ['-ini', '-interaction=nonstopmode', '-jobname=' + name, '-progname=' + name, name + '.ini'],
                            cwd=d, env=env, stdin=subprocess.DEVNULL, capture_output=True, preexec_fn=luatex.limit)
         if r.returncode:
             sys.exit('%s: no format %s\n%s' % (bin_dir, name, r.stdout.decode('latin-1')[-2000:]))
@@ -61,7 +61,9 @@ def main():
     ap.add_argument('--with', dest='ways', default='dvi,tex,hb')
     ap.add_argument('--lines', type=int, default=14, help='how many lines to show of a difference')
     ap.add_argument('-j', type=int, default=6)
+    luatex.engine_option(ap)
     o = ap.parse_args()
+    luatex.use_engine(o.engine)
     bins = [luatex.RELEASE, os.path.join(luatex.BIN, o.bin)]
     ways = o.ways.split(',')
     bad = 0

@@ -182,7 +182,9 @@ def main():
     ap.add_argument('--odd', type=int, default=300, help='how many made-up fonts')
     ap.add_argument('--lines', type=int, default=8)
     ap.add_argument('--keep', help='a directory for the files of cases that differ')
+    luatex.engine_option(ap)
     o = ap.parse_args()
+    luatex.use_engine(o.engine)
     found = sorted(glob.glob(luatex_fonts.FONTS + 'type1/**/*.pf[ab]', recursive=True))[::o.step]
     todo = [('%s-%d-%s' % (kind, i, os.path.basename(p)[:-4]), kind, p, i) for i, p in enumerate(found) for kind in ('compact', 'plain')] + [('odd-%d' % i, 'odd', None, i) for i in range(o.odd)]
     todo = [c for c in todo if o.k in c[0]]

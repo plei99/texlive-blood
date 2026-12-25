@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """luatex and luahbtex against the release: DVI, PDF, log, terminal, exit code and every other file.
 
-`python3 tools/parity/luatex.py [-k SUBSTRING] [-v] [--bin DIR] [-j N] [--calls N]`
+`python3 tools/parity/luatex.py [-k SUBSTRING] [-v] [--bin DIR] [-j N] [--calls N] [--engine luajittex]`
+With `--engine luajittex` it is luajittex and luajithbtex against the native build in `bin/ref`, here and in the other suites called luatex_*.
 Every line of `luatex-docs/NAME.tex` after its line `%%` is a document of its own (cases `NAME-...`), with a format that each program made itself;
 `luatex_made.py` makes more of these: `vf-...` with virtual fonts and `callback-...`; `luatex_images.py` makes `image-...` `luatex_pdfe.py` `pdfe-...` and `luatex_fonts.py` `wide-...`.
 Every function of the Lua libraries gets good and bad arguments (cases `lib-...`), one process for each function.
@@ -18,6 +19,28 @@ RELEASE = os.path.join(BIN, 'universal-darwin')
 ENV = {'SOURCE_DATE_EPOCH': '1700000000', 'FORCE_SOURCE_DATE': '1', 'LC_ALL': 'C', 'max_print_line': '2000', 'VARTEXFONTS': './made'}
 sys.path.insert(0, HERE)
 import luatex_fonts, luatex_images, luatex_made, luatex_pdfe, tex
+
+LUAJIT = False
+
+
+def engine_option(ap):
+    ap.add_argument('--engine', default='luatex', choices=['luatex', 'luajittex'], help='luajittex: its programs stand for those of LuaTeX, and the native build for the release')
+
+
+def use_engine(name):
+    global LUAJIT, RELEASE
+    if name == 'luajittex':
+        LUAJIT, RELEASE = True, os.path.join(BIN, 'ref')
+
+
+def command(bin_dir, prog):
+    """How a program of LuaTeX is called, or what stands for it with LuaJIT, where all formats belong to one program."""
+    if not LUAJIT:
+        return [os.path.join(bin_dir, prog)]
+    if prog == 'luahbtex':
+        return [os.path.join(bin_dir, 'luajithbtex')]
+    return [os.path.join(bin_dir, 'luajittex'), '-progname=' + prog]
+
 
 INI = tex.INI_PRE + '\\directlua{tex.enableprimitives("",tex.extraprimitives())}\n'
 LIBS = 'tex token texio status callback lang node node.direct font vf pdf img pdfscanner sio fio'.split()
@@ -143,7 +166,7 @@ local function show(v, depth)
   end
   if t == "string" then return string.format("%q", v) end
   if t == "userdata" and token.is_token(v) then return "token " .. tostring(v.cmdname) .. " " .. tostring(v.csname) .. " " .. tostring(v.index) end
-  return (math.type(v) or t) .. ":" .. tostring(v)
+  return (math.type and math.type(v) or t) .. ":" .. tostring(v)
 end
 -- with too few arguments these give back what lies on the stack
 local least = ({["node.direct.insert_before"] = 3, ["node.direct.insert_after"] = 3, ["node.direct.setglue"] = 4})[name] or 0
@@ -182,7 +205,7 @@ def clean(data, *hidden):
     data = re.sub(rb"to '([sf]io\.read(cardinal|integer)1)le'", rb"to '\1'", data)
     data = data.replace(b"to 'os.kpsepopen'", b"to 'io.popen'")
     # the size of Lua's heap, and numbers that the release takes from its own machine code
-    data = re.sub(rb'(luastate_bytes|dvi_gone|dvi_ptr)=integer:-?\d+', rb'\1=N', data)
+    data = re.sub(rb'(luastate_bytes|dvi_gone|dvi_ptr)=(?:integer|number):-?\d+', rb'\1=N', data)
     # the subtype of such a node is never set
     data = re.sub(rb': attribute_list -?\d+>', b': attribute_list>', data)
     # characters and commands that don't exist get names and category codes from beyond the tables
@@ -194,7 +217,7 @@ def clean(data, *hidden):
     data = re.sub(rb'<img ([^\n>]+) : \d+ >', rb'<img \1 : N >', data)
     data = re.sub(rb'ref_count=\d+', b'ref_count=N', data)
     # where the formats are
-    data = re.sub(rb'(INPUT \S*/)(universal-darwin|luatex\w+|release|new)/', rb'\1BIN/', data)
+    data = re.sub(rb'(INPUT \S*/)(universal-darwin|luatex\w+|release|new|ref|jt\w*)/', rb'\1BIN/', data)
     # argument 0 is whatever lies on the stack
     return re.sub(rb"(argument #0 to [^(]*\([^()]*got )[^)]*", rb"\1?", data)
 
@@ -216,14 +239,14 @@ def run(bin_dir, prog, files, args, times=1, formats=None, stdin=b'', after=None
             with open(p, 'wb') as f:
                 f.write(data.encode('utf-8', 'surrogateescape') if isinstance(data, str) else data)
         e = {k: v for k, v in os.environ.items() if not k.startswith(('TEX', 'BIB', 'BST'))}
-        e.update(ENV, PATH=RELEASE + ':/usr/bin:/bin')
+        e.update(ENV, PATH=RELEASE + ':' + os.path.join(BIN, 'universal-darwin') + ':/usr/bin:/bin')
         e.update(more)
         if formats:
             e['TEXFORMATS'] = formats + '$SELFAUTOLOC'
         got = {'terminal': b''}
         for args in [args] * times + ([after] if after else []):
             try:
-                r = subprocess.run([os.path.join(bin_dir, prog)] + args, cwd=d, env=e, input=stdin, capture_output=True, timeout=seconds, preexec_fn=limit)
+                r = subprocess.run(command(bin_dir, prog) + args, cwd=d, env=e, input=stdin, capture_output=True, timeout=seconds, preexec_fn=limit)
                 got['terminal'] += r.stdout + b'\n-- status %d --\n' % r.returncode + r.stderr
                 got['status'] = b'%d' % r.returncode
             except subprocess.TimeoutExpired:
@@ -358,7 +381,7 @@ def shells():
     for name, options in (('usual', []), ('off', ['--no-shell-escape']), ('free', ['--shell-escape']), ('restricted', ['--shell-restricted']), ('safer', ['--safer']), ('free-safer', ['--shell-escape', '--safer'])):
         for i in range(1, 17):
             last = {1: 'print(os.exec("kpsewhich --version"))', 2: 'print(os.exec { [0] = "echo", "kpsewhich", "a" })'}.get(i, '')
-            cases.append(('shell-%s%d' % (name, i), {'a.lua': SHELL.replace('EXEC', last).replace('PART', str(i)), 'a.tex': '\\directlua{dofile("a.lua")}\\directlua{print(io.popen, os.execute)}\\end'}, [options + ['-interaction=nonstopmode', 'a.tex']], b''))
+            cases.append(('shell-%s%d' % (name, i), {'a.lua': (SHELL.replace('read("a")', 'read("*a")') if LUAJIT else SHELL).replace('EXEC', last).replace('PART', str(i)), 'a.tex': '\\directlua{dofile("a.lua")}\\directlua{print(io.popen, os.execute)}\\end'}, [options + ['-interaction=nonstopmode', 'a.tex']], b''))
     return cases
 
 
@@ -367,7 +390,7 @@ def make_formats(bin_dir, to):
     os.makedirs(to)
     e = dict(os.environ, **ENV)
     for name in 'dviluatex', 'luatex':
-        subprocess.run([os.path.join(bin_dir, name), '-ini', '-interaction=batchmode', name + '.ini'], cwd=to, env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        subprocess.run(command(bin_dir, name) + ['-ini', '-interaction=batchmode', name + '.ini'], cwd=to, env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
 
 
 def unpacked(data):
@@ -404,7 +427,9 @@ def main():
     ap.add_argument('--attr', action='store_true', help='run the documents with attributes set')
     ap.add_argument('--no-nodes', action='store_true', help='leave nodes out of the arguments')
     ap.add_argument('--lines', type=int, default=14, help='how many lines to show of a difference')
+    engine_option(ap)
     o = ap.parse_args()
+    use_engine(o.engine)
     new = os.path.join(BIN, o.bin)
     prog = 'luatex' if o.pdf else 'dviluatex'
 

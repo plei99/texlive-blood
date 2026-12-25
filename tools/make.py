@@ -34,16 +34,19 @@ NAMES = {
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
-    'luajit': '''texluajit texluajitc mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit'''.split(),
+    'luajit': '''mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit'''.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
+    'luajittex': 'luajithbtex texluajit texluajitc'.split(),
     'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev texlua texluac'.split(),
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
+# the same program as LuaTeX, with another Lua
+PACKAGE['luajittex'] = 'luatex_cmd'
 # binaries whose Lua machine also speaks LuaJIT's dialect
-JIT = {'luajit'}
+JIT = {'luajit', 'luajittex'}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'engine': '2', 'luatex': '2', 'metafont': '2', 'dvipic': '2', 'texttools': '2', 'fonttools': '2'}
+LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'dvipic': '2', 'texttools': '2', 'fonttools': '2'}
 # program, arguments, whether the run makes a format
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
