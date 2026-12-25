@@ -45,6 +45,8 @@ PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 PACKAGE['luajittex'] = 'luatex_cmd'
 # binaries whose Lua machine also speaks LuaJIT's dialect
 JIT = {'luajit', 'luajittex'}
+# those that speak no other
+ONLY_JIT = {'luajittex'}
 # programs that gain more from speed than from size; the others are built for size
 LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'dvipic': '2', 'texttools': '2', 'fonttools': '2'}
 # program, arguments, whether the run makes a format
@@ -149,6 +151,8 @@ def stage(name, where='new'):
         p = os.path.join(ws, 'lua', 'variant.blood')
         with open(p) as f:
             text = f.read().replace('WITH_JIT: bool = false', 'WITH_JIT: bool = true')
+        if name in ONLY_JIT:
+            text = text.replace('ONLY_JIT: bool = false', 'ONLY_JIT: bool = true')
         with open(p, 'w') as f:
             f.write(text)
     with open(os.path.join(ws, 'workspace.blood'), 'w') as f:
