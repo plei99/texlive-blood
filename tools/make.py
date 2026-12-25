@@ -165,6 +165,9 @@ def compile(ws, name, out, *options):
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if p.returncode:
         sys.exit('%s: build failed\n%s' % (name, p.stdout[-4000:]))
+    stale = re.search(r'pgo: ([1-9]\d*) stale fn', p.stdout)
+    if stale:       # the profile belongs to other code; both builds have to be made in the same workspace
+        print('%s: the profile does not fit %s functions' % (name, stale[1]))
 
 
 def install(out, where, names):
