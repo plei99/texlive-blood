@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 U=https://ftp.math.utah.edu/pub/tex/historic/systems/texlive/2026
 F=texlive-20260301-source.tar.xz
-mkdir -p vendor/dl vendor/cclog vendor/build-ref
+mkdir -p vendor/dl vendor/build-ref
 if [ ! -d "vendor/${F%.tar.xz}" ]; then
   (cd vendor/dl; curl -fsSO "$U/$F.sha512"; curl -fSO "$U/$F"; shasum -a 512 -c "$F.sha512")
   tar -xJf "vendor/dl/$F" -C vendor

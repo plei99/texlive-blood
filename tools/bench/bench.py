@@ -2,7 +2,7 @@
 """Time the Blood programs against native TeX Live binaries on the same inputs.
 
 usage: bench.py [-r REPS] [-o OUT.json] [-s SIDE[,SIDE]] [CASE...]
-Sides: new (hand-written, texlive-release/bin/new, from tools/make.py), blood (machine-translated, build/bin), release (the official 2026 binaries), ref (our own clang -O2 build of the
+Sides: new (ours, texlive-release/bin/new, from tools/make.py), release (the official 2026 binaries), ref (our own clang -O2 build of the
 same sources). The first side is the baseline for the ratio. Every run of a case starts from the same
 files in its own directory, and the outputs of all sides are compared byte for byte.
 """
@@ -39,7 +39,6 @@ def find_ref(n):
 
 SIDES = {
     'xe': lambda n: os.path.join(REL, 'bin', 'xe', n),
-    'blood': lambda n: os.path.join(ROOT, 'build', 'bin', n),
     'new': lambda n: os.path.join(REL, 'bin', 'new', n),
     'release': lambda n: os.path.join(REL, 'bin', 'universal-darwin', n),
     'ref': find_ref,
@@ -217,7 +216,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-r', type=int, default=5)
     ap.add_argument('-o')
-    ap.add_argument('-s', default='release,blood')
+    ap.add_argument('-s', default='release,new')
     ap.add_argument('case', nargs='*')
     a = ap.parse_args()
     a.o = a.o and os.path.abspath(a.o)

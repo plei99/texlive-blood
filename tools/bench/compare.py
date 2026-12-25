@@ -65,7 +65,7 @@ def main():
             h.write(t + '\n')
     for n in names:
         got = {}
-        for s in ('ref', 'blood'):
+        for s in ('ref', 'new'):
             d = os.path.join(b.WORK, 'cmp', 'side')         # one path: some outputs quote it
             shutil.rmtree(d, ignore_errors=True)
             shutil.copytree(IN, d, ignore=shutil.ignore_patterns('arxiv', 'done', '.*', 'plain.tex'))
@@ -90,7 +90,7 @@ def main():
             keep = os.path.join(b.WORK, 'cmp', n + '-' + s)
             shutil.rmtree(keep, ignore_errors=True)
             os.rename(d, keep)
-        (rs, r), (bs, o) = got['ref'], got['blood']
+        (rs, r), (bs, o) = got['ref'], got['new']
         diff = sorted(k for k in set(r) | set(o) if r.get(k) != o.get(k))
         bad += bool(diff or rs != bs)
         print('%-13s %-9s exit %s / %s, %d files %s' % (n, 'DIFFERS' if diff or rs != bs else 'same', rs, bs, len(r), diff[:6]), flush=True)

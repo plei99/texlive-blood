@@ -1,8 +1,7 @@
 #!/bin/bash
 # Installs natively built programs that the official release here lacks into texlive-release/bin/ref, to compare with.
 R=$(cd "$(dirname "$0")/../.." && pwd); O=$R/texlive-release/bin/ref; mkdir -p "$O"
-for p in "$R"/apps/*/; do
-  p=$(basename "$p")
+for p in $(python3 -c "import json,sys; print(*json.load(open(sys.argv[1])))" "$R/tools/programs.json"); do
   [ -e "$R/texlive-release/bin/universal-darwin/$p" ] || [ -e "$O/$p" ] && continue
   f=$(find "$R/vendor/build-ref" -name "$p" -type f -perm +111 | grep -v '\.libs/\|\.dSYM' | head -1)
   l=$(find "$R/vendor/build-ref" -path "*/.libs/$p" -type f -perm +111 | head -1)
