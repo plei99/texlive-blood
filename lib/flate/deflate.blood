@@ -95,12 +95,14 @@ pub fn Deflater.run(mut s: Deflater, data: [u8], level: u64, piece: u64) -> Vec<
     if level == 0 { s.store(data) }
     else {
         s.three.ensure()
-        if level > GREEDY {
+        if level <= GREEDY {
+            s.squeeze_greedy(data, EFFORTS[level], if piece == 0 { data.len } else { piece })
+        } else {
             s.four.ensure()
             s.long.ensure()
             if s.turn.is_empty() { s.turn = Vec.filled(WINDOW, 0) }
+            s.squeeze(data, EFFORTS[level], if piece == 0 { data.len } else { piece })
         }
-        s.squeeze(data, EFFORTS[level], level <= GREEDY, if piece == 0 { data.len } else { piece })
     }
     s.finish(data)
 }
@@ -437,12 +439,14 @@ fn longest(d: [u8], back: [u16], at: u64, from: u64, limit: u64, chain: u64, nic
         if cur <= limit + step || left == 0 { return (found << 16) | len }
         cur -= step
     }
-    // Only a match that agrees on the four bytes up to `len` can be longer.
+    // Only a match that agrees on the four bytes up to `len` and the first four bytes can be longer.
+    if len >= enough { return (found << 16) | len }
+    let head4 = std.bytes.load_u32_le(d, at)
     let off = len - 3
     let want = std.bytes.load_u32_le(d, at + off)
     loop {
-        if std.bytes.load_u32_le(d, cur + off) == want {
-            let n = common(d, cur, at, 0, most)
+        if std.bytes.load_u32_le(d, cur + off) == want && std.bytes.load_u32_le(d, cur) == head4 {
+            let n = common(d, cur, at, 4, most)
             if n > len {
                 len = n
                 found = cur
@@ -473,7 +477,78 @@ fn common(d: [u8], a: u64, b: u64, from: u64, most: u64) -> u64 {
 }
 
 @overflow(wrap)
-fn Deflater.squeeze(mut s: Deflater, d: [u8], e: Effort, greedy: bool, piece: u64) {
+fn Deflater.squeeze_greedy(mut s: Deflater, d: [u8], e: Effort, piece: u64) {
+    let size = d.len
+    let heads = std.mem.take(mut s.three.heads)
+    let back = std.mem.take(mut s.three.back)
+    if heads.len() == WINDOW && back.len() == WINDOW {
+        let at: u64 = 0
+        let base: u64 = 0
+        let filled: u64 = 0
+        let given = std.num.min(piece, size)
+        let start: u64 = 0
+        let count: u64 = 0
+        let mask = WINDOW - 1
+        loop {
+            if filled - at < AHEAD {
+                loop {
+                    if at - base >= WINDOW + REACH { base += WINDOW }
+                    if filled == given {
+                        if given == size { break }
+                        given = std.num.min(given + piece, size)
+                        continue
+                    }
+                    filled = std.num.min(given, base + 2 * WINDOW)
+                    if filled - at >= AHEAD { break }
+                }
+                if at == size { break }
+            }
+            let left = size - at
+            let last: u64 = 0
+            if left >= 3 {
+                let h = hash(d, at)
+                last = heads[h].to_u64()
+                let far = at - last
+                heads[h] = at.to_u32()
+                back[at & mask] = (if far > 65535 { 65535 } else { far }).to_u16()
+            }
+            let len: u64 = 2
+            let found: u64 = 0
+            if last > base && at - last <= REACH {
+                let limit = if at > base + REACH { at - REACH } else { base }
+                let r = longest(d, back, at, last, limit, e.chain, e.nice, 2)
+                len = r & 0xFFFF
+                found = r >> 16
+            }
+            if len >= 3 {
+                s.items[count] = (((at - found) << 16) | (len - 3)).to_u32()
+                let end = at + len
+                if len <= e.lazy && size - end >= 3 {
+                    at += 1
+                    while at < end {
+                        let h = hash(d, at)
+                        let prev = heads[h].to_u64()
+                        let far = at - prev
+                        heads[h] = at.to_u32()
+                        back[at & mask] = (if far > 65535 { 65535 } else { far }).to_u16()
+                        at += 1
+                    }
+                } else { at = end }
+            } else {
+                s.items[count] = d[at].to_u32()
+                at += 1
+            }
+            count += 1
+            if count == BLOCK { s.block(d[start..at], count, start >= base, false); start = at; count = 0 }
+        }
+        s.block(d[start..at], count, start >= base, true)
+    }
+    s.three.heads = move heads
+    s.three.back = move back
+}
+
+@overflow(wrap)
+fn Deflater.squeeze(mut s: Deflater, d: [u8], e: Effort, piece: u64) {
     let size = d.len
     let at: u64 = 0
     // Where zlib's window starts, how far it is filled, and how much of the input it has been given.
@@ -501,32 +576,9 @@ fn Deflater.squeeze(mut s: Deflater, d: [u8], e: Effort, greedy: bool, piece: u6
             if at == size { break }
         }
         let left = size - at
-        let last: u64 = 0
-        if left >= 3 { last = if greedy { s.three.link(hash(d, at), at) } else { s.enter(d, at) } }
+        let last: u64 = if left >= 3 { s.enter(d, at) } else { 0 }
         let reachable = last > base && at - last <= REACH
         let limit = if at > base + REACH { at - REACH } else { base }
-        if greedy {
-            if reachable {
-                let r = longest(d, s.three.back, at, last, limit, e.chain, e.nice, 2)
-                len = r & 0xFFFF
-                found = r >> 16
-            }
-            if len >= 3 {
-                s.items[count] = (((at - found) << 16) | (len - 3)).to_u32()
-                let end = at + len
-                if len <= e.lazy && size - end >= 3 {
-                    at += 1
-                    while at < end { let _ = s.three.link(hash(d, at), at); at += 1 }
-                } else { at = end }
-                len = 2
-            } else {
-                s.items[count] = d[at].to_u32()
-                at += 1
-            }
-            count += 1
-            if count == BLOCK { s.block(d[start..at], count, start >= base, false); start = at; count = 0 }
-            continue
-        }
         let before = len
         let before_at = found
         len = 2
