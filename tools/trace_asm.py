@@ -1,17 +1,17 @@
-"""trace_asm.py [-check]: the numbers of the machine code in lib/lua/trace/helpers.blood, from the text beside them.
+"""trace_asm.py [-check]: the numbers of the machine code in the files below, from the text beside them.
 
 A line `    0x..., // label: instruction` is one word; `// ...` marks the second word of a `.quad`. Constants of the package have their values.
 """
 import os, re, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILE = os.path.join(ROOT, 'lib/lua/trace/helpers.blood')
+FILES = ['lib/lua/trace/helpers.blood', 'lib/ccall/slots.blood']
 LINE = re.compile(r'^    (\w+), // (.*)$')
 
 
-def constants():
+def constants(where):
     k = {}
-    for d in ('lib/lua', 'lib/lua/trace'):
+    for d in [where, os.path.dirname(where)] if where != 'lib/ccall' else [where]:
         for f in sorted(os.listdir(os.path.join(ROOT, d))):
             if f.endswith('.blood'):
                 for m in re.finditer(r'^(?:pub )?const ([A-Z]\w*): \w+ = (\w+)$', open(os.path.join(ROOT, d, f)).read(), re.M):
@@ -34,9 +34,9 @@ def assemble(lines, k):
     return [int(w, 16) for l in out.splitlines() for w in l.split()[1:]]
 
 
-def main(argv):
-    k, out, group = constants(), [], []
-    old = open(FILE).read().split('\n')
+def renew(name, check):
+    k, out, group = constants(os.path.dirname(name)), [], []
+    old = open(os.path.join(ROOT, name)).read().split('\n')
 
     def close():
         if not group: return
@@ -52,8 +52,12 @@ def main(argv):
         m = LINE.match(l)
         if m: group.append((i, m[2]))
         elif l == ']': close()
-    if '-check' in argv: return out != old and print('helpers.blood: numbers are out of date') is None
-    open(FILE, 'w').write('\n'.join(out))
+    if out != old and check: print(name + ': numbers are out of date')
+    elif out != old: open(os.path.join(ROOT, name), 'w').write('\n'.join(out))
+    return out != old
 
 
-if __name__ == '__main__': sys.exit(main(sys.argv[1:]))
+if __name__ == '__main__':
+    check = '-check' in sys.argv
+    changed = [f for f in FILES if renew(f, check)]
+    sys.exit(check and bool(changed))
