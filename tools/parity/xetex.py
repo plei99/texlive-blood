@@ -8,6 +8,7 @@ Fonts of macOS are used, so both programs must run on the same machine.
 """
 import argparse, difflib, gzip, os, re, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from run import launch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -106,7 +107,7 @@ def run(bin_dir, files, args, env, typed, times):
         got = {'terminal': b''}
         for _ in range(times):
             try:
-                r = subprocess.run([os.path.join(bin_dir, 'xetex')] + args, cwd=d, env=e, input=typed, capture_output=True, timeout=120)
+                r = launch([os.path.join(bin_dir, 'xetex')] + args, 120, cwd=d, env=e, input=typed)
             except subprocess.TimeoutExpired:
                 return {'terminal': b'timeout'}
             got['terminal'] += r.stdout + b'\n-- status %d --\n' % r.returncode + r.stderr

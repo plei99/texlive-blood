@@ -11,6 +11,7 @@ Addresses of Lua objects are hidden, and the size of memory in a format's log.
 """
 import argparse, difflib, gzip, os, re, resource, subprocess, sys, tempfile, zlib
 from concurrent.futures import ThreadPoolExecutor
+from run import launch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -259,7 +260,7 @@ def run(bin_dir, prog, files, args, times=1, formats=None, stdin=b'', after=None
         got = {'terminal': b''}
         for args in [args] * times + ([after] if after else []):
             try:
-                r = subprocess.run((LIMITED if limited else []) + command(bin_dir, prog) + args, cwd=d, env=e, input=stdin, capture_output=True, timeout=seconds, preexec_fn=limit)
+                r = launch((LIMITED if limited else []) + command(bin_dir, prog) + args, seconds, 1 << 30, cwd=d, env=e, input=stdin, preexec_fn=limit)
                 errors = r.stderr
                 if limited and os.path.exists(os.path.join(d, '.errors')):
                     with open(os.path.join(d, '.errors'), 'rb') as f:

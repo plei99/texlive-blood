@@ -131,7 +131,7 @@ def job(program, bin_dir, formats, files, args):
         e.update(ENV, PATH=run.BINS[0] + ':/usr/bin:/bin', TEXFORMATS=formats + ':')
         limits = [sys.executable, os.path.join(ROOT, 'tools/limited'), '-m', '4', '-f', '0.09', '/bin/sh', '-c', 'exec "$@" 2>.errors', 'sh']
         try:
-            r = subprocess.run(limits + [os.path.join(bin_dir, program)] + args, cwd=d, env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            r = run.launch(limits + [os.path.join(bin_dir, program)] + args, 60, cwd=d, env=e)
         except subprocess.TimeoutExpired:
             return None
         if r.returncode < 0 or r.returncode > 128 or re.search(rb'Error \d\d? \(driver return code\)', r.stdout):  # or its driver

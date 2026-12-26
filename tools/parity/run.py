@@ -7,13 +7,65 @@ usage: run.py PROGRAM [-k SUBSTRING] [-v] [--bin DIR]
 tools/parity/PROGRAM.py lists the cases: `cases()` yields (name, {file: contents}, arguments, environment).
 `setup(binary, dir)`, if there is one, puts files that all cases need into a directory, and gives the environment for them.
 """
-import argparse, difflib, importlib, os, shutil, subprocess, sys, tempfile
+import argparse, difflib, importlib, os, shutil, signal, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BINS = [os.path.join(ROOT, 'texlive-release/bin', d) for d in ('universal-darwin', 'new')]
 sys.path.insert(0, HERE)
+
+
+def launch(args, timeout, most=64 << 20, input=None, **more):
+    """subprocess.run with the output captured, but a program that prints more than `most` bytes counts as one that takes too long,
+    and with it goes all that it started: a wrapper or a driver under it would otherwise run on for ever."""
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                         **({'stdin': subprocess.PIPE} if input is not None else {'stdin': subprocess.DEVNULL}), **more)
+    got, over = {}, []
+
+    def end():
+        over.append(True)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def read(name, f):
+        parts, size = [], 0
+        for part in iter(lambda: f.read1(1 << 16), b''):
+            parts.append(part)
+            size += len(part)
+            if size > most:
+                end()
+                break
+        got[name] = b''.join(parts)
+        f.close()
+
+    def write():
+        try:
+            p.stdin.write(input)
+            p.stdin.close()
+        except OSError:
+            pass
+
+    work = [threading.Thread(target=read, args=(n, f)) for n, f in (('stdout', p.stdout), ('stderr', p.stderr))]
+    work += [threading.Thread(target=write)] if input is not None else []
+    timer = threading.Timer(timeout, end)
+    timer.start()
+    try:
+        for t in work:
+            t.start()
+        for t in work:
+            t.join()
+        p.wait()
+    except BaseException:
+        end()
+        raise
+    finally:
+        timer.cancel()
+    if over:
+        raise subprocess.TimeoutExpired(args, timeout)
+    return subprocess.CompletedProcess(args, p.returncode, got['stdout'], got['stderr'])
 
 
 def run(bin_dir, program, files, args, env, more={}):
@@ -32,8 +84,7 @@ def run(bin_dir, program, files, args, env, more={}):
         e.update(more)
         e.update(env, PATH=bin_dir + ':/usr/bin:/bin')
         try:
-            r = subprocess.run([program] + args, cwd=d, env=e, stdin=subprocess.DEVNULL, capture_output=True,
-                               timeout=60, executable=os.path.join(bin_dir, program))
+            r = launch([program] + args, 60, cwd=d, env=e, executable=os.path.join(bin_dir, program))
             got = {'status': str(r.returncode).encode(), 'stdout': r.stdout, 'stderr': r.stderr}
         except subprocess.TimeoutExpired:
             got = {'status': b'timeout', 'stdout': b'', 'stderr': b''}

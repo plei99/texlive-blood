@@ -29,8 +29,7 @@ def cycles(bin_dir, program, files, args, env, more={}):
         e.update(more)
         e.update(env, PATH=bin_dir + ':/usr/bin:/bin')
         try:
-            r = subprocess.run(['/usr/bin/time', '-l', '-o', d + '.time', os.path.join(bin_dir, program)] + args, cwd=d, env=e, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            r = run.launch(['/usr/bin/time', '-l', '-o', d + '.time', os.path.join(bin_dir, program)] + args, 60, cwd=d, env=e)
             with open(d + '.time') as f:
                 m = re.search(r'(\d+)\s+cycles elapsed', f.read())
             return int(m[1]) if m and 0 <= r.returncode < 128 else None
