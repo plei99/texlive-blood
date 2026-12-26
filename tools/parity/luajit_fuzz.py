@@ -15,6 +15,7 @@ class Gen:
         self.r = random.Random(seed)
         self.out, self.depth, self.count = [], 0, 0
         self.nums, self.strs, self.tabs, self.objs, self.funcs, self.fixed = [], [], [], [], [], set()
+        self.longs, self.c = [], self.r.random() < .4
         self.level, self.budget, self.inside = 0, self.r.randint(8, 40), 0
 
     def name(self, p):
@@ -29,6 +30,8 @@ class Gen:
                          str(self.r.randint(-1000, 1000)), str(self.r.randint(1, 60)))
 
     def num(self, d=0):
+        if self.r.random() < .04: return self.pick('mod.a', 'mod.b', 'mod.c.d')
+        if self.c and self.r.random() < .12: return self.c_num(d)
         r = self.r.random()
         if d > 3 or r < .3 and self.nums: return self.r.choice(self.nums) if self.nums and self.r.random() < .8 else self.literal()
         if r < .4: return '(%s)' % self.literal()
@@ -51,6 +54,44 @@ class Gen:
             return '%s(%s)' % (f, ', '.join(self.num(d + 2) for _ in range(n)))
         if self.objs: return '%s:get(%s)' % (self.r.choice(self.objs), a)
         return '(%s and %s or %s)' % (self.cond(d + 1), a, self.num(d + 1))
+
+    def place(self, d=0): return 'floor(abs(%s)) %% 16' % self.num(d + 2) if self.r.random() < .7 else str(self.r.randint(0, 15))
+    def array(self): return self.pick('i8', 'u8', 'i16', 'u16', 'i32', 'i32', 'u32', 'f32', 'f64', 'f64')
+    def point(self): return self.pick('pt', 'pt.next', 'pts[%s]' % self.place(2), '(pts + %d)' % self.r.randint(0, 9), 'pp')
+
+    def c_num(self, d):
+        if d > 3: return 'pt.x'
+        return self.pick('%s[%s]' % (self.array(), self.place(d)), '%s.%s' % (self.point(), self.pick('x', 'y', 'n', 'b', 'at.x', 'at.y', 'v[%d]' % self.r.randint(0, 3))),
+                         'tonumber(%s %% %d)' % (self.long(d + 1), self.r.randint(2, 99999)), 'tonumber(%s)' % self.long(d + 1), 'tobit(%s)' % self.long(d + 1),
+                         'C.abs(%s)' % self.num(d + 1), 'C.fabs(%s)' % self.num(d + 1), 'tonumber(cast("int32_t", %s))' % self.num(d + 1),
+                         '(p32 + %d)[%d]' % (self.r.randint(0, 9), self.r.randint(0, 5)), '(%s and 1 or 2)' % self.c_cond(d + 1), '(pt.f and 1 or 0)', '(cast("int32_t *", i32 + %d) - i32)' % self.r.randint(0, 9))
+
+    def c_cond(self, d):
+        return self.pick('%s %s %s' % (self.long(d + 1), self.pick('<', '<=', '==', '~=', '>'), self.pick(self.long(d + 1), 'floor(%s)' % self.num(d + 2))),
+                         '%s.next %s nil' % (self.pick('pt', 'pts[%s]' % self.place(2)), self.pick('==', '~=')), 'pp %s pts + %d' % (self.pick('<', '==', '~=', '>='), self.r.randint(0, 15)), 'pt.f')
+
+    def long(self, d=0):
+        r = self.r.random()
+        if d > 3 or r < .3: return self.r.choice(self.longs) if self.longs and self.r.random() < .8 else self.pick('5LL', '-3LL', '0x123456789ULL', '1LL', '100000LL', '7ULL')
+        a = self.long(d + 1)
+        if r < .5: return '(%s %s %s)' % (a, self.pick('+', '-', '*'), self.pick(self.long(d + 1), 'floor(%s %% 1000)' % self.num(d + 2)))
+        if r < .56: return '(%s %s %s)' % (a, self.pick('/', '%'), self.pick('7', '-3', '16', '3LL', '5ULL', self.long(d + 1)))
+        if r < .6: return '(-%s)' % a
+        if r < .72: return '%s(%s, %s)' % (self.pick('band', 'bor', 'bxor'), a, self.pick(self.long(d + 1), 'tobit(%s)' % self.num(d + 2)))
+        if r < .82: return '%s(%s, %s)' % (self.pick('lshift', 'rshift', 'arshift', 'rol', 'ror'), a, self.pick(str(self.r.randint(0, 70)), self.num(d + 2)))
+        if r < .85: return '%s(%s)' % (self.pick('bnot', 'bswap'), a)
+        if r < .92: return '%s[%s]' % (self.pick('i64', 'u64'), self.place(d))
+        if r < .96: return 'cast("%s", %s)' % (self.pick('int64_t', 'uint64_t'), self.pick(a, 'floor(%s %% 1000)' % self.num(d + 2)))
+        return 'pt.l'
+
+    def c_statement(self):
+        own = [x for x in self.longs]
+        self.put(self.pick('%s[%s] = %s' % (self.array(), self.place(), self.num()), '%s[%s] = %s' % (self.pick('i64', 'u64'), self.place(), self.long()),
+                           '%s.%s = %s' % (self.point(), self.pick('x', 'y', 'n', 'b', 'at.x', 'v[%s %% 4]' % self.place()), self.num()), 'pt.f = %s' % self.cond(1), 'pt.l = %s' % self.long(),
+                           'pts[%s].next = %s' % (self.place(2), self.pick('nil', 'pt', 'pts + 3')), 'pt.next = %s' % self.pick('pts + %d' % self.r.randint(0, 9), 'pt'), 'pp = pts + %s' % self.place(), 'pp = pp + 1; if pp >= pts + 16 then pp = pts + 0 end',
+                           '%s = %s' % (self.r.choice(own), self.long()) if own else 'pt.n = 1', '%s = %s' % (self.r.choice(own), self.long()) if own else 'pt.x = 1',
+                           'emit(%s)' % self.long(), 'lt[%s] = %s' % (self.index(), self.long()), 'do local v = new_point(%s, %s); pt.x = v.x + v.y end' % (self.num(1), self.num(1)),
+                           'if %s then %s = %s end' % (self.c_cond(1), self.r.choice(self.settable()), self.num()) if self.settable() else 'pt.n = 2'))
 
     def index(self, d=0):
         return self.pick('floor(abs(%s)) %% 20' % self.num(d + 2), '%s %% 12 + 1' % self.num(d + 2), str(self.r.randint(0, 12)), self.r.choice(self.nums) if self.nums else '1')
@@ -92,6 +133,9 @@ class Gen:
         self.budget -= 1
         if self.budget < 0: r = r * .3
         own = self.settable()
+        if self.c and self.r.random() < .25: return self.c_statement()
+        if self.r.random() < .03: return self.put('mod.%s = %s' % (self.pick('a', 'b', 'c.d'), self.num()))
+        if self.r.random() < .02: return self.put('%s = %s + (thread(%s) or 0)' % (self.r.choice(own), self.r.choice(own), self.num(1)) if own else 'mod.a = 1')
         if r < .06 or not own:
             v = self.name('n'); self.put('local %s = %s' % (v, self.num())); self.nums.append(v)
         elif r < .24:
@@ -177,6 +221,9 @@ class Gen:
 
     def program(self):
         self.put(HEAD % (self.r.choice([1, 2, 3, 5]), self.r.choice([1, 2, 4])))
+        if self.c:
+            self.put(C_HEAD)
+            for i in range(2): self.put('local l%d = %s' % (i, self.pick('5LL', '7ULL', '-1LL', '0x7fffffffffffLL'))); self.longs.append('l%d' % i)
         for _ in range(self.r.randint(1, 3)):
             v = self.name('n'); self.put('local %s = %s' % (v, self.literal())); self.nums.append(v)
         self.put('local s0 = "abc"'); self.strs.append('s0')
@@ -188,6 +235,8 @@ class Gen:
         self.put('emit(%s)' % ', '.join(names))
         for t in self.tabs: self.put('dump(%s)' % t)
         for o in self.objs: self.put('emit(%s.x, %s.y, %s.z)' % (o, o, o))
+        if self.c: self.put('emit(%s) c_dump()' % ', '.join(self.longs))
+        self.put('emit(mod.a, mod.b, mod.c.d)')
         self.put('print(table.concat(out, "\\n"))')
         return '\n'.join(self.out) + '\n'
 
@@ -220,7 +269,24 @@ class.__eq = function(a, b) return a.x == b.x end
 function class:get(n) return self.x + n * self.y end
 function class:set(n) self.x = n %% 100; self.y = self.y + 1 end
 local function new(x, y) return setmetatable({x = x, y = y}, class) end
+local mod = {a = 1, b = 2.5, c = {d = 3}}
+local thread = coroutine.wrap(function(x) while true do x = coroutine.yield(x > 5 and x %% 7 or nil) end end)
 '''
+
+C_HEAD = '''local ffi = require "ffi"
+local cast, C = ffi.cast, ffi.C
+ffi.cdef[[int abs(int); double fabs(double); typedef struct point { double x, y; int32_t n; uint8_t b; bool f; struct { float x; int16_t y; } at; int v[4]; int64_t l; struct point *next; } point;]]
+local i8, u8, i16, u16, i32, u32 = ffi.new("int8_t[16]"), ffi.new("uint8_t[16]"), ffi.new("int16_t[16]"), ffi.new("uint16_t[16]"), ffi.new("int32_t[?]", 16), ffi.new("uint32_t[16]")
+local f32, f64, i64, u64, lt = ffi.new("float[16]"), ffi.new("double[?]", 16), ffi.new("int64_t[16]"), ffi.new("uint64_t[16]"), {}
+local pt, pts, p32 = ffi.new("point"), ffi.new("point[16]"), ffi.cast("int32_t *", i32)
+local new_point = ffi.metatype("struct { double x, y; }", {__index = {z = 1}})
+local pp = pts + 3
+pt.next = pt
+local function c_dump()
+  for i = 0, 15 do emit(i8[i], u8[i], i16[i], u16[i], i32[i], u32[i], f32[i], f64[i], i64[i], u64[i]) emit(pts[i].x, pts[i].y, pts[i].n, pts[i].b, pts[i].f, pts[i].at.x, pts[i].v[i % 4], pts[i].l) end
+  emit(pt.x, pt.y, pt.n, pt.b, pt.f, pt.at.x, pt.at.y, pt.v[2], pt.l, pp - pts)
+  dump(lt)
+end'''
 
 
 def command(p, f): p = p.split(':'); return [os.path.abspath(p[0])] + p[1:] + [f]
