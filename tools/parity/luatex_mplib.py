@@ -220,7 +220,7 @@ def run(bin_dir, files, code):
                     with open(p, 'rb') as f:
                         made += b'\n== %s ==\n' % os.path.relpath(p, d).encode() + f.read()
         # get_number is another name of get_numeric; which one an error gives depends on the addresses of the release
-        return r.returncode, re.sub(rb"0x[0-9a-f]{6,}|(?<='mplib\.get_)number(?=')", lambda m: b'PTR' if m[0][:1] == b'0' else b'numeric', mpost.mask(r.stdout + r.stderr + made, b'9,10' if luatex.LUAJIT else b'9')).replace(d.encode(), b'WORK')
+        return r.returncode, re.sub(rb"0x[0-9a-f]{6,}|(?<='mplib\.get_)number(?=')", lambda m: b'PTR' if m[0][:1] == b'0' else b'numeric', mpost.mask(r.stdout + r.stderr + made)).replace(d.encode(), b'WORK')
 
 
 def main():

@@ -97,6 +97,19 @@ left are messages about the inside of a file that is damaged beyond use:
   bytes on each: names that lie outside of the `name` table (zeros here), glyphs made of glyphs that the font doesn't have ("unexpected EOF" here).
 - XeTeX and `xdvipdfmx`: which damage in the outlines of an OpenType font is noticed first.
 
+## Unusual command lines
+
+Every program ran 300 command lines made by mixing the options of its tests. What is left:
+
+- A file named as both input and output: `dvicopy`, `odvicopy`, `dvidvi`, `tftopl` and `uppltotf` empty it before they read it. Here it is read first.
+- An option at the end of the line that misses its value: `dvipdfmx` and `gregorio` read the options twice, and the second time the option takes the input file as its
+  value (`dvipdfmx doc.dvi -o` writes the PDF over `doc.dvi`). Here it is only an error.
+- `synctex update` writes plain text to `.synctex.gz` files and packed text to `.synctex` files. Here each gets its own kind.
+- `pktest -c X` and `dt2dv -so -so` go on reading beyond an argument; `pstops` prints memory in its complaint about a page specification;
+  `t1unmac --raw` tries to seek to position -2 in a file that is too short; `prepmx` now and then complains about the number of voices, but not each time.
+- `dvispc -x` without an output file says "Write -1 byte" when the output is a pipe.
+- `dvipdfmx -S -v` asks for the passwords before it names the font maps, and `hishrink -d` has no lines of flex's own trace.
+
 ## Japanese TeXs (`ptex`, `eptex`, `uptex`, `euptex`, `platex`, `uplatex`)
 
 What the release does in these cases depends on stale or unrelated memory; here the value is the one it means to have.
