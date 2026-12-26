@@ -20,7 +20,7 @@ NAMES = {
     'tl': '''kpsewhich kpseaccess kpsestat kpsereadlink bibtex upbibtex pbibtex makeindex mendex tftopl ptftopl uptftopl
              vftovp pltotf ppltotf uppltotf vptovf tangle weave mft wovp2ovf gftype gftopk gftodvi pktype pktogf dvicopy
              updvitype pdvitype ptekf makejvf ttf2afm ttfdump t4ht synctex tex4ht dvips afm2tfm
-             xdvipsk hishrink histretch pdftosrc'''.split(),
+             hishrink histretch pdftosrc'''.split(),
     'dvitools': '''bbox chkdvifont disdvi dt2dv dv2dt dvi2tty dvibook dviconcat dvidvi dvilj dvilj2p dvilj4 dvilj4l
                  dvipos dviselect dvispc dvitodvi dvitype epsffit extconv gsftopk pk2bm ps2pk psbook psnup psresize
                  psselect pstops'''.split(),
@@ -34,7 +34,7 @@ NAMES = {
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
-    'luajit': '''mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit'''.split(),
+    'luajit': '''mflua mflua-nowin inimflua mfluajit mfluajit-nowin inimfluajit xdvipsk'''.split(),
     'engine': '''tex initex etex pdftex pdfetex latex pdflatex ptex eptex uptex euptex platex uplatex platex-dev
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
     'luajittex': 'luajithbtex texluajit texluajitc'.split(),
@@ -113,6 +113,8 @@ RUNS = {'engine': [
     ('mflua-nowin', ['-base=mf', '-progname=mf', r'\mode=ljfour; mag=2; batchmode; input cmr10']),
     ('mfluajit-nowin', ['-ini', r'\input mf; dump']),
     ('mfluajit-nowin', ['-base=mf', '-progname=mf', r'\mode=ljfour; mag=1; batchmode; input cmti10']),
+    ('xdvipsk', ['-q', 'pages.dvi', '-o', 'pages.ps']),
+    ('xdvipsk', ['-q', '-z', '-D', '600', '-V', 'pages.dvi', '-o', 'pages2.ps']),
 ], 'dvipic': [
     ('dvisvgm', ['-p-', 'pages.dvi']),
     ('dvisvgm', ['-n', '-p-', 'pages.dvi']),
