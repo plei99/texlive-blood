@@ -40,6 +40,7 @@ these groups.
 | `t1reencode`, `t1lint`, `t1testpage`, `t1rawafm` | Read behind the font when a charstring is longer than what is left of the file; `t1rawafm` prints the width of the glyph before for one that has none. |
 | `otfinfo` | Aborts with a C++ exception when a table points behind its end or has an unknown version; ours says `bounds error` or `format error`. |
 | `otftotfm` | Prints an uninitialised width for a glyph whose charstring fails before it sets one. |
+| `mmafm` | Names an uninitialised field number for an unknown command in the first line of an `.amcp` file, and warns for ever of an unknown part of a `PC` line; ours says `unknown command` once. |
 | `mmpfb` | Now and then drops an interpolated number (`ItalicAngle`, `BlueScale`) with `--minimize`, as it reads it again from text without an end; the warnings "didn't interpolate" come in the order of addresses in memory, ours in the order of the font. |
 | `detex -n` | Crashes on an empty `\includeonly{}`. |
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |
