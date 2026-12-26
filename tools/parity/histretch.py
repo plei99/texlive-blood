@@ -201,3 +201,8 @@ def cases():
     yield 'corrupt-tag', {'bad.hnt': bytes(corrupt)}, ['bad.hnt'], {}
     # Regression: valid banner followed by truncated directory still flushes stretched banner
     yield 'banner-then-trunc-dir', {'bad.hnt': rule_hnt[:34]}, ['bad.hnt'], {}
+    # Regressions: raw non-UTF-8 bytes in banner and zlib error text on damaged compressed section
+    yield 'banner-non-utf8', {'bad.hnt': b'hint 2.2 HiTe\xbb\xd7\n' + rule_hnt[rule_hnt.index(b'\n') + 1:]}, ['bad.hnt'], {}
+    bad_z = bytearray(rich_c_hnt)
+    bad_z[-1] ^= 0xFF
+    yield 'corrupt-zlib-adler', {'bad.hnt': bytes(bad_z)}, ['bad.hnt'], {}

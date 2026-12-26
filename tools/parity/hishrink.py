@@ -155,3 +155,7 @@ def cases():
             "<content\n (comment\n " + deep + "\n>\n"
         ).encode('utf-8')
     }, ['d.hint'], {}
+    # Regressions: Bison syntax error wording and signed-char unexpected byte
+    yield 'syntax-unexpected-section', {'b.hint': b'HINT 2.2 x\n<directory 2>\n<content>\n'}, ['b.hint'], {}
+    yield 'syntax-int-or-ref', {'b.hint': b'HINT 2.2 x\n<directory 2>\n<definitions <max> <int *1 >>\n<content>\n'}, ['b.hint'], {}
+    yield 'unexpected-high-byte', {'b.hint': b'HINT 2.2 x\n<\xff>\n'}, ['b.hint'], {}
