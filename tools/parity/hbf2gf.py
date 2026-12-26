@@ -91,3 +91,21 @@ min_char 0xA140
 output_name $MYOUT
 """
     yield ('env_expand', {'test.hbf': hbf, 'test.bm': bm, 'e.cfg': cfg_env}, ['e.cfg'], {'MYHBF': 'test.hbf', 'MYOUT': 'efont'})
+
+    def hbf_with(*pairs):
+        text = hbf
+        for a, b in pairs:
+            assert a in text
+            text = text.replace(a, b)
+        return {'test.hbf': text, 'test.bm': bm, 'tfont.cfg': cfg_basic}
+    for name, pairs in (
+            ('no_last_newline', [(b'HBF_END_FONT\n', b'HBF_END_FONT')]),
+            ('nul_and_long_lines', [(b'SIZE', b'\0x\nCOMMENT\nSIZE'), (b'ENDPROP', b'A' * 900 + b' "a""b"c\nB  c \0d\nENDPROP'), (b' Big5', b' Big\xff  5 ')]),
+            ('numbers', [(b'BOX 16 16 0 -2', b'BOX 0x10 +020 010 -0x'), (b'RANGE 0xA1', b'RANGE0xA1'), (b'0x40-0x7E', b'64- 0x7e;'), (b'test.bm 0', b'test.bm\t00 a s')]),
+            ('short_bitmap', [(b'test.bm 0', b'test.bm 0x81')]), ('huge_offset', [(b'test.bm 0', b'test.bm 99999999999999999999')]),
+            ('box', [(b'FONTBOUNDINGBOX 16', b'FONTBOUNDINGBOX -4294967280')]), ('overlap', [(b'HBF_END_CODE', b'HBF_CODE_RANGE 0xA150-0xA160 test.bm 0\nHBF_END_CODE')]),
+            ('start_code', [(b'0xA140-', b'0xA13F-')]), ('finish_code', [(b'0xA167', b'0xA17F')]), ('order', [(b'0xA140-', b'0xA168-')]),
+            ('more_ranges', [(b'HBF_END_BYTE', b'HBF_BYTE_2_RANGE 0x20-0x2f\nHBF_BYTE_2_RANGE 0xA1-0xfe\nHBF_END_BYTE')])):
+        yield ('hbf_' + name, hbf_with(*pairs), ['tfont.cfg'], {})
+    yield ('cfg_values', {**files, 'v.cfg': b'coxcomment not a comment\nxcoding no\nHBF_Header\t test.hbf\noutput_name ' + b'v\xe9\ncoding \xff\xfe\0hidden\ncomment ' + b'c' * 300
+                          + b'\njob_extension .123456789\nmin_char 0xa141x\nchecksum -1\ndesign_size .1e2pt\nnmb_files  +3\nrm_command $$rm ${HOMELESS}{x}\nmag_x 1e0'}, ['v'], {})
