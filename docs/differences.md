@@ -260,6 +260,27 @@ LuaJIT's library `ffi` works: any C function, libraries, callbacks, and structur
 - The order of names in `pairs` is random in LuaJIT, from run to run; so `--jithash` can only be seen in `status.luatex_hashtype`.
 - `--jiton` and `jit.on` only change what `jit.status` says: there is no compiler to machine code. Documents still take half to two thirds of the time.
 
+## TeX that goes on from its last run
+
+With `TEX_INSTANT=DIR` in the environment, TeX, e-TeX, pdfTeX and XeTeX keep in `DIR` what they had in memory at some points of a run. The next run of the
+same command in the same directory starts from the last point before the first change, typesets what is different, and takes the rest from the last run as
+soon as it comes to the same state again; several processes share what is left. Without the variable nothing is kept and all is as described elsewhere.
+
+Our `latexmk` sets it to `texlive-blood` in `$XDG_CACHE_HOME` or `~/Library/Caches`, which only you can read. A document takes a few hundred megabytes there.
+After each run `latexmk` removes what was not used for 30 days, and the oldest until 3 GB are left. An empty `TEX_INSTANT` turns all of this off, and the folder may be removed at any time.
+
+What it writes is what a run from the start would have written, as `tools/parity/again.py` checks with random changes to random documents, but for:
+
+- the log's statistics: strings, memory, stack, words of font info, and the size and numbers of objects of the PDF file.
+- the PDF file of pdfTeX after a change: objects and fonts may have other numbers and names and lie in another order, and `<image.png, id=N>` in the log shows such a number.
+  A first run writes the same bytes as without `TEX_INSTANT`.
+- DVI and XDV files: moves may be written in a shorter or longer form, and fonts may have other numbers.
+- `.synctex.gz` is compressed in pieces: other bytes, the same text.
+- `.fls` may name the files of fonts in another order, and some that only removed text needed.
+- `\pdfelapsedtime`, `\pdfuniformdeviate` and the like go on from where they were in the last run.
+
+It begins anew when the format, the engine, `texmf.cnf`, the command line or the date is another, and after a run that was cut short; and from no later than the first `\input|` of a document that reads from pipes.
+
 ## latexmk
 
 - Lists that the original gives in the random order of Perl's hashes (`-rules`, reasons for a rerun, one of several missing sources) are sorted.
