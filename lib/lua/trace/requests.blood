@@ -4,7 +4,8 @@
 /// still needs are in words too, or in what its shots hold.
 namespace lua
 
-/// A new table, with room for the numbers in `high`: items in the upper half, fields in the lower one.
+/// A new table, with room for the numbers in `high`: 24 bits for the fields, and 24 for the items. The bits above are the number of a
+/// table in `Tracer.shapes` that has all the keys already, or 0.
 const ASK_TABLE: u32 = 1
 /// Stores argument 2 under argument 1 in table `a`, and gives what is there.
 const ASK_PUT: u32 = 2
@@ -25,6 +26,8 @@ const ASK_ORDER: u32 = 9
 const ASK_ITEMS: u32 = 10
 /// The number that string argument 1 stands for, or nil.
 const ASK_NUMBER: u32 = 11
+/// The part of string argument 1 from its place argument 2 to argument 3.
+const ASK_PART: u32 = 12
 
 const MOST_ARGS: u64 = 32
 
@@ -48,7 +51,12 @@ enum Answer {
 fn State.fulfil(mut l: State, depth: u64, s: Step, way: Way, call: (mut State, u32, Call) -> u64) -> Answer needs { C } fails { Raise } {
     let table = (l.tracer.words[depth][W_ABOUT.to_u64()] & 0xFFFFFFFF).to_u32()
     match s.low.to_u32() {
-        ASK_TABLE => { let t = l.new_table((s.high >> 32).to_u64(), (s.high & 0xFFFFFFFF).to_u64()); l.put_answer(depth, 0, .Table(t)) }
+        ASK_TABLE => {
+            let shape = (s.high >> 48).to_u64()
+            let (items, fields) = ((s.high >> 24 & 0xFFFFFF).to_u64(), (s.high & 0xFFFFFF).to_u64())
+            let id = if shape == 0 { l.new_table(items, fields) } else { l.new_shaped(shape) }
+            l.put_answer(depth, 0, .Table(id))
+        }
         ASK_PUT => {
             let (k, v) = (l.answer_at(depth, 0), l.answer_at(depth, 1))
             if k is .Nil || k is .Float(f) && f != f { return .Refused }
@@ -56,6 +64,17 @@ fn State.fulfil(mut l: State, depth: u64, s: Step, way: Way, call: (mut State, u
         }
         ASK_GET => { let k = l.answer_at(depth, 0); let v = l.raw_get(table, k); l.put_answer(depth, 0, v) }
         ASK_LENGTH => { let n = l.tables[table.to_u64()].length(); l.put_answer(depth, 0, .Int(n)) }
+        ASK_PART => {
+            let w: [u64] = l.tracer.words[depth][W_ARGS.to_u64()..W_ARGS.to_u64() + 6]
+            let id = (w[1] & 0xFFFFFFFF).to_u32()
+            let n = l.strings.len(id)
+            let from = std.num.max(from_end(std.f64.from_bits(w[3]).to_i64(), n), 1)
+            let to = std.num.min(from_end(std.f64.from_bits(w[5]).to_i64(), n), n.to_i64())
+            let made = if from > to { l.strings.part(id, 0, 0) } else { l.strings.part(id, from.to_u64() - 1, to.to_u64()) }
+            let out = l.tracer.words[depth].slice_mut(W_ARGS.to_u64(), W_ARGS.to_u64() + 2)
+            out[0] = V_STR.to_u64()
+            out[1] = made.to_u64()
+        }
         ASK_ORDER => {
             let (x, y) = (l.answer_at(depth, 0), l.answer_at(depth, 1))
             let yes = if s.high == 2 { l.strings.same(x, y) } else { l.compare(x, y, s.high == 1) ?? false }
@@ -80,6 +99,72 @@ fn State.fulfil(mut l: State, depth: u64, s: Step, way: Way, call: (mut State, u
         _ => { return l.run_for(depth, s, way) }
     }
     .Done
+}
+
+/// A new table like number `n` of those that have only keys.
+fn State.new_shaped(mut l: State, n: u64) -> u32 {
+    let items = l.tracer.shapes[n].t.array.len()
+    let last_free = l.tracer.shapes[n].t.last_free
+    if l.take_idle(items, l.tracer.shapes[n].nodes.len()) is .Some(i) {
+        let nodes = l.tables[i.to_u64()].nodes.slice_mut(0, l.tracer.shapes[n].nodes.len())
+        let _ = nodes.copy_from(l.tracer.shapes[n].nodes)
+        l.tables[i.to_u64()].last_free = last_free
+        return i
+    }
+    let nodes: Vec<Node> = l.tracer.shapes[n].nodes[0..].to_vec()
+    l.spent += 96 + items * 16 + nodes.len() * 40
+    l.place_table(Table { array: Vec.filled(items, .Nil), nodes: move nodes, last_free, mark: l.strings.live, jit: true })
+}
+
+/// Gives the new table `x` of this trace, number `id` now, its field `name` from the start, as it stores that first. The place of the
+/// field's node.
+fn Recorder.shape_field(mut r: Recorder, mut l: State, x: u32, id: u32, name: u32) -> Option<u64> {
+    let s = r.t.at(x)
+    if !r.t.is_new(s) || r.t.is_changed(x) { return .None }
+    let ask = r.t.at(s.a)
+    let shape = (ask.high >> 48).to_u64()
+    if shape == 0 {
+        let t = id.to_u64()
+        for n in l.tables[t].nodes { if !(n.key is .Nil) { return .None } }
+        if l.tables[t].nodes.is_empty() || l.tracer.shapes.len() > 4000 { return .None }
+        shape = l.tracer.shapes.len()
+        l.tracer.shapes.push(KeySet { t: Table { array: Vec.filled(l.tables[t].array.len(), .Nil), nodes: Vec.filled(l.tables[t].nodes.len(), NO_NODE), last_free: l.tables[t].last_free, jit: true } })
+    }
+    // the others have to stay where they are
+    let before: Vec<Node> = l.tracer.shapes[shape].t.nodes[0..].to_vec()
+    let last_free = l.tracer.shapes[shape].t.last_free
+    let key: Value = .Str(name)
+    let _ = l.tracer.shapes[shape].t.jit_put(l.strings, key, .True)
+    let at = l.tracer.shapes[shape].t.find_name(name)
+    let good = at != NOWHERE && l.tracer.shapes[shape].t.nodes.len() == before.len() && before.len() == l.tables[id.to_u64()].nodes.len()
+    if !good {
+        l.tracer.shapes[shape].t.nodes = move before
+        l.tracer.shapes[shape].t.last_free = last_free
+        return .None
+    }
+    let nodes: Vec<Node> = l.tracer.shapes[shape].t.nodes[0..].to_vec()
+    for n in mut nodes { n.value = .Nil }
+    l.tracer.shapes[shape].nodes = move nodes
+    r.t.steps[s.a.to_u64()].high = ask.high & 0xFFFFFFFFFFFF | shape.to_i64() << 48
+    for i in 0..before.len() {
+        if i != at && l.tracer.shapes[shape].t.nodes[i].name != before[i].name {
+            // an earlier one has moved: the next try begins with all of them
+            let made = r.t.shots[ask.exit.to_u64()].pc
+            l.tracer.shapes_of.push((made, shape.to_u32()))
+            r.trouble = "fields of a new table move"
+            r.t.broken = true
+            break
+        }
+    }
+    .Some(at)
+}
+
+/// Whether anything but the stores of its first fields may have happened to the nodes of the new table `x`.
+fn Trace.is_changed(t: Trace, x: u32) -> bool {
+    if t.changed_at(Step { op: I_NLEN, ty: V_INT, a: x }) > t.at(x).a { return true }
+    let i = t.last[I_FIND.to_u64()]
+    while i > x { if t.table_of(i) == x { return true }; i = t.at(i).before }
+    false
 }
 
 /// The first register above everything that the trace of an exit uses.
