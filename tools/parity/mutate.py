@@ -58,7 +58,9 @@ def main():
     ap.add_argument('-j', type=int, default=6)
     ap.add_argument('-v', action='store_true')
     o = ap.parse_args()
-    resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+    size = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+    size = 64 << 20 if size == resource.RLIM_INFINITY else min(size, 64 << 20)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
     d = os.path.join(run.ROOT, 'texlive-release/bin')
     for p in o.programs:
         m = importlib.import_module(p)
