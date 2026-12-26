@@ -21,3 +21,5 @@ def cases():
     yield ('special_wrap', {'in.ps': b'{ab}[c]' * 60 + b'\n'}, ['in.ps'], {})
     yield ('string_wrap', {'in.ps': b'/a (some text) def ' * 30 + b'\n'}, ['in.ps'], {})
     yield ('unclosed_string', {'in.ps': b'a b (c d\n'}, ['in.ps'], {})
+    yield ('nul_in_string', {'in.ps': b'a (b\0c) d <\0e> \0 f' + b' (g\0' + b'h' * 80 + b')' * 9 + b'\n'}, ['in.ps'], {})
+    yield ('missed_byte', {'in.ps': b'a b\xe9\n'}, ['in.ps'], {})

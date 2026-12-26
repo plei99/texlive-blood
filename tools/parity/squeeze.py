@@ -18,3 +18,5 @@ def cases():
     yield ('too_many_args', {'a.ps': b'1\n'}, ['a.ps', 'b.ps', 'c.ps'], {})
     yield ('missed_case', {'bad.ps': b'1 ` 2\n'}, ['bad.ps'], {})
     yield ('overrun_string', {'big.ps': b'(' + b'a' * 1005 + b')\n'}, ['big.ps'], {})
+    yield ('nul_in_string', {'in.ps': b'a (b\0c) d <\0e> \0 f' + b' (g\0' + b'h' * 80 + b')' * 9 + b'\n'}, ['in.ps'], {})
+    yield ('missed_byte', {'in.ps': b'a b\xe9\n'}, ['in.ps'], {})
