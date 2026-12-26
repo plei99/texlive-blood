@@ -1,10 +1,17 @@
 """Parity cases for gregorio."""
 
 import pathlib
+import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GSRC = ROOT / "vendor/texlive-20260301-source/texk/gregorio/gregorio-src"
 TEX = GSRC / "tex"
+
+
+def mask(data):
+    # the name of the folder a case runs in, as point-and-click writes it
+    return re.sub(rb'\{/[^{}]*\\%[^{}]*/w/', lambda m: re.sub(rb'\\%(..)', lambda c: bytes.fromhex(c[1].decode()), m[0]), data)
+
 
 SYNTH_NEUMES = """name: Neume Test;
 annotation: Ant.;
@@ -55,6 +62,35 @@ oriscus-orientation: legacy;
 (c3@f4) Pri(h)ma(hi) (z0::c4) se(g)cún(gh)da(g+) (z+)
 tér(f)ti(gh)a(h) (z-) quar(g)ta(f[nocustos]) (Z+)
 quin(e)ta(f) (Z-) sex(g)ta(h) (cb3) sép(h)ti(g)ma.(f) (::)
+"""
+
+# what is wrong in a score, one part of the reader each
+DAMAGED = {
+    "syntax_error": b"name: s;\n%%\n(c4) a(f) (g) </i>)b(h) c(\n",
+    "unclosed_group": b"name: s;\n%%\n(c4) a([[fgh) b(ij]]) c(@[fg) d(h]) (::)\n",
+    "echoed_characters": b"name: s;\n%%\n(c4) a(f[ocba:1;1]g[ll:0]) b(h[qq]i\\j) (::)\n",
+    "raw_bytes": b"name: Alleluia \xe9\xff;\nannotation: \xe9;\n%%\n(c4) Al\xe9(f)l\xffe(g)lu\xc3(h[nv:\xe9]) <v>\xe9</v>(\xe9f) (::)\n",
+    "empty_notes": b"name: s;\n%%\n(c4) a() b(,) c(!) d(/) (z0) (::)\n",
+    "lowest_and_highest": b"name: s;\nstaff-lines: 5;\n%%\n(c5) a(p) b(ap) c(n@o@p) d(pr1) (::)\n",
+    "headers": b"name:;\nname: s;\nmode: 7a;\nmode: ;\nstaff-lines: 9;\ndef-m1:;\nannotation: A;\nannotation: B;\nannotation: C;\nauthor: x\n%%\n(c4) a(f[nm1]) (::)\n",
+    "elisions": b"name: s;\n%%\n(c4) <e>a(f)</e>b(g) <e>a<e>b</e></e>(h) </e>c(i) <e>{d}</e>(j) (::)\n",
+    "unfreed_texverbs": b"name: s;\n%%\n(c4) a(@[nv:x][fg[nv:y]h]) b(fvv[nv:z]) c(f[nv:t](\n",
+    "space_at_the_end": b"name: s;\n%%\n(c4) a(f!) b(g/0) c(h/!,) (::)\n",
+    "only_style_ends": b"name: s;\n%%\n(c4) a</sc>(f) b(g) <i></b>(h) (::)\n",
+    "nabc_without_line": b"name: s;\nnabc-lines: 1;\n%%\n(c4) a(f|vi) b(g|) c(h|vi|pe) (::)\n",
+}
+
+# a rule file of its own, with an alias, a syntax error and bytes which aren't UTF-8
+VOWELS = b"""# rules
+alias [xx] to [yy];
+language [yy];
+vowel aeiou\xe9;
+prefix q qu;
+suffix w;
+secondary y;
+language [zz];
+vowel xyz
+bogus k;
 """
 
 SYNTH_ERRORS = """author: No Name Header;
@@ -118,3 +154,11 @@ def cases():
     yield "synth_signs_dump", {"signs.gabc": SYNTH_SIGNS_MACROS.encode()}, ["-F", "dump", "-S", "signs.gabc"], env
     yield "synth_clefs_gtex", {"clefs.gabc": SYNTH_CLEFS_CUSTOS.encode()}, ["-W", "clefs.gabc"], env
     yield "synth_errors_log", {"err.gabc": SYNTH_ERRORS.encode()}, ["-W", "-l", "msg.log", "-o", "err.gtex", "err.gabc"], env
+    for name, score in DAMAGED.items():
+        for form in "gtex", "gabc", "dump":
+            yield f"{name}_{form}", {"d.gabc": score}, ["-W", "-F", form, "-S", "d.gabc"], env
+    yield "syntax_error_file", {"d.gabc": DAMAGED["syntax_error"]}, ["-W", "d.gabc"], env
+    yield "missing_input", {}, ["-W", "-o", "out.gtex", "none.gabc"], env
+    for language in b"xx", b"yy", b"zz", b"none":
+        score = b"name: s;\nlanguage: " + language + b";\n%%\n(c4) quew(f)strey(g) bl\xe9w(h)xyz(i) (::)\n"
+        yield f"vowels_{language.decode()}", {"v.gabc": score, "gregorio-vowels.dat": VOWELS}, ["-W", "-S", "v.gabc"], {}
