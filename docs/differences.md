@@ -28,6 +28,14 @@ these groups.
 | `t4ht` | A `<tag>` longer than 90 bytes in `tex4ht.env` overflows the stack buffer `cur_block[90]` and triggers `SIGSEGV` (`Illegal storage address`). |
 | `makeindex` | An unclosed string in a style file prints uninitialised stack bytes in `No closing delimiter`; a page number with more than 10 fields writes past `type_guess[10]`. |
 | `mendex` | A truncated multibyte UTF-8 sequence at the end of a line or before NUL reads past the line's NUL terminator in `copy_multibyte_char` and `convline`. |
+| `upmendex` | A line that ends inside a character, or right after the keyword, is read on into what an earlier and longer line left in the buffer. |
+| `chktex` | An empty user pattern, or an empty token before a comment, reads outside the string. |
+| `devnag` | A command that is still open at the end of the file reads memory that was never set. |
+| `scor2prt` | A score that ends inside a header, or in a comment, loops or reads old data. |
+| `prepmx` | Voices that the style does not define, more than 15 voices, and macros that play each other read or write outside the tables. |
+| `pmxab` | Setup data that ends early, note names with more than five octave marks and chord notes far outside the staff read outside the tables. |
+| `gregorio` | A style that ends without a beginning, and some notes with errors, are read after they were freed. |
+| `xml2pmx` | Loops at the end of a file without a last newline when a skipped record has 255 characters. |
 | `tftopl`, `ptftopl`, `uptftopl` | When the stated word count `lf` is smaller than the header table (`4 * lf < 24` for TFM or `< 28` for JFM/VFM), subfile sizes are read from uninitialised `xmalloc_array` memory. |
 | `kpsewhich -path=a:b` | Loses its place in the path when it reads `texmf.cnf`, which is during the first search: the first file is only looked for in `a`. |
 | `ttf2pk` | The release's arm64 binary leaves glyphs blank (`%` and `&` of Gentium at 100 dpi). The same source built locally draws them, and so does ours. |
