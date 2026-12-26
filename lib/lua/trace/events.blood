@@ -1,0 +1,198 @@
+/// What `jit.attach` tells a program about: traces that are begun, made or given up, the instructions that are followed, exits that are
+/// taken, and functions that are loaded.
+///
+/// None of this can call Lua where it happens, so it is written down, and told as soon as nothing is followed any more.
+namespace lua
+
+const HEARS_TRACE: u32 = 1
+const HEARS_RECORD: u32 = 2
+const HEARS_EXIT: u32 = 4
+const HEARS_CODE: u32 = 8
+/// The names of these events.
+const HEARD: str = "trace record texit bc"
+
+/// Something to tell.
+struct News {
+    of: u32
+    what: str = ""
+    trace: u32 = 0
+    /// The function, and the place of the compiler's instruction there. For an exit that is its number.
+    func: u32 = 0xFFFFFFFF
+    pc: u32 = 0
+    /// How that place is meant.
+    at: Spot = .Here
+    /// The trace and the exit that a side trace begins at, or how deep the calls are.
+    parent: u32 = 0
+    way: u32 = 0
+    why: str = ""
+}
+
+/// An instruction itself, the beginning of its function, or the end of the loop that begins there.
+@derive(Copy, Eq)
+enum Spot { Here, Start, Loop }
+
+@inline(always) fn State.hears(l: State, event: u32) -> bool { l.tracer.listening & event != 0 && !l.tracer.telling }
+
+/// Sets the function that is told of an event, or takes it off all if no event is given.
+pub fn State.listen(mut l: State, f: Value, event: Option<Vec<u8>>) {
+    for i in 0u32..4 {
+        if event is .Some(name) { if std.bytes.eq(name, std.bytes.of_str(word_at(HEARD, i))) { l.tracer.listeners[i.to_u64()] = f } }
+        else if l.same(l.tracer.listeners[i.to_u64()], f) { l.tracer.listeners[i.to_u64()] = .Nil }
+    }
+    l.tracer.listening = 0
+    for i in 0u32..4 { if !(l.tracer.listeners[i.to_u64()] is .Nil) { l.tracer.listening |= 1 << i } }
+}
+
+/// Where the compiler had what the machine has at `pc`, a place in the code of closure `f`.
+fn State.origin(l: State, f: u32, pc: u32) -> u32 {
+    let r: Ready = l.protos[l.closures[f.to_u64()].proto.to_u64()].ready
+    let i = (pc - r.entry).to_u64()
+    if pc >= r.entry && i < r.origins.len() { r.origins[i] } else { 0 }
+}
+
+/// Notes what happens with the trace that is being recorded, at `pc` of function `f`.
+fn State.note_trace(mut l: State, what: str, f: u32, pc: u32, at: Spot, way: u32, move why: str) {
+    let parent = if way == NO_EXIT || way.to_u64() >= l.tracer.ways.len() { 0 } else { l.tracer.ways[way.to_u64()].trace }
+    let n = News { of: HEARS_TRACE, what: what.clone(), trace: l.tracer.traces.len().to_u32() - if what == "stop" { 1 } else { 0 }, func: f, pc: l.origin(f, pc), at, parent, why }
+    if parent != 0 { n.way = way - l.tracer.traces[parent.to_u64()].first }
+    l.tracer.news.push(n)
+}
+
+/// Notes an instruction that is followed.
+fn State.note_step(mut l: State, r: Recorder, pc: u32) {
+    let f = l.frames[l.frames.len() - 1].closure
+    if f == NONE { return }
+    let whole = l.tracer.shadow[pc.to_u64()] & 127
+    if whole == M_FUNC || whole == M_LOOP || whole == M_TRACE { return }
+    let at = l.origin(f, pc)
+    // one of the compiler's may be several of the machine's
+    if l.tracer.news.len() > 0 {
+        let n = l.tracer.news[l.tracer.news.len() - 1]
+        if n.of == HEARS_RECORD && n.func == f && n.pc == at { return }
+    }
+    l.tracer.news.push(News { of: HEARS_RECORD, trace: l.tracer.traces.len().to_u32(), func: f, pc: at, way: r.calls.len().to_u32() - 1 })
+}
+
+/// Notes functions that were loaded.
+fn State.note_code(mut l: State, ids: Vec<u32>) {
+    if !l.hears(HEARS_CODE) { return }
+    for id in ids { let f = l.inspect(id); l.tracer.news.push(News { of: HEARS_CODE, func: f }) }
+}
+
+/// A closure of function `p` that is only to be looked at.
+fn State.inspect(mut l: State, p: u32) -> u32 {
+    let old = l.protos[p.to_u64()].last_closure
+    if old != NONE { return old }
+    let count = l.protos[p.to_u64()].upvals.len()
+    let r: Ready = l.protos[p.to_u64()].ready
+    let c = l.add_closure(Closure { proto: p, count: count.to_u32(), entry: r.entry, constants: r.constants, size: r.size, params: l.protos[p.to_u64()].params.to_u8(), vararg: l.protos[p.to_u64()].vararg, env: l.globals })
+    let links = l.closures[c.to_u64()].links.to_u64()
+    for i in 0..count { let cell = l.new_cell(.Nil); l.links[links + i] = cell }
+    c
+}
+
+/// Marks what is still to be told, and who hears it.
+fn State.mark_news(mut l: State) {
+    for v in l.tracer.listeners { l.mark(v) }
+    for i in 0..l.tracer.news.len() { if l.tracer.news[i].func != NONE { l.mark(.Func(l.tracer.news[i].func)) } }
+}
+
+/// Tells everything that has happened.
+@inline(never)
+fn State.tell_news(mut l: State, call: (mut State, u32, Call) -> u64) -> () needs { C } fails { Raise } {
+    if l.tracer.recorder.on || l.tracer.telling { return }
+    l.tracer.telling = true
+    let top = l.top
+    let i: u64 = 0
+    let known = NONE
+    let p = LjProto { }
+    while i < l.tracer.news.len() {
+        let n = l.tracer.news[i].clone()
+        i += 1
+        let f = l.tracer.listeners[n.of.trailing_zeros().to_u64()]
+        if f is .Nil { continue }
+        let args: Vec<Value> = []
+        if n.func != NONE && n.of != HEARS_CODE {
+            let id = l.closures[n.func.to_u64()].proto
+            if id != known { p = l.build_lj_proto(id); known = id }
+        }
+        if n.of == HEARS_TRACE { args.push(l.text_value(n.what)) }
+        if n.of != HEARS_CODE && n.func != NONE || n.of == HEARS_EXIT { args.push(count_value(n.trace)) }
+        if n.func != NONE { args.push(.Func(n.func)) }
+        if n.of == HEARS_EXIT { args.push(count_value(n.pc)); args.push(count_value(0)); args.push(count_value(0)) }
+        else if n.func != NONE && n.of != HEARS_CODE { args.push(count_value(p.place_of(n.pc, n.at))) }
+        if n.of == HEARS_RECORD { args.push(count_value(n.way)) }
+        if n.what == "start" && n.parent != 0 { args.push(count_value(n.parent)); args.push(count_value(n.way)) }
+        if n.what == "abort" {
+            let at = trouble_number(n.why)
+            args.push(if at < 99 { .Float(at.to_f64()) } else { l.text_value(n.why) })
+        }
+        let at = l.push_call(f, args)
+        if !l.call_protected(at, args.len(), 0, .Nil, call) {
+            if l.exit is .Some(_) { l.tracer.telling = false; fail Raise { } }
+            let m = std.bytes.of_str("VM handler failed: ")
+            if l.error is .Str(_) || is_number(l.error) { l.push_text(mut m, l.error) } else { m.push('?') }
+            m.push(10)
+            let _ = write_fully(2, m)
+            l.error = .Nil
+        }
+        l.top = top
+    }
+    l.tracer.news.clear()
+    l.tracer.telling = false
+}
+
+fn count_value(n: u32) -> Value { .Float(n.to_f64()) }
+
+/// The original's reasons to give up that are used here too, by their numbers.
+const TROUBLES: [str; 14] = ["", "trace too short", "trace too long", "trace too deep", "too many snapshots", "blacklisted", "retry recording", "-", "leaving loop in root trace", "inner loop in root trace",
+    "loop unroll limit reached", "bad argument type", "JIT compilation disabled for function", "call unroll limit reached"]
+
+fn trouble_number(why: str) -> u32 {
+    for i in 0u32..14 { if TROUBLES[i.to_u64()] == why { return i } }
+    99
+}
+
+/// The number of the instruction in the original's code that stands for one of the compiler's; the first is 1.
+fn LjProto.place_of(p: LjProto, pc: u32, at: Spot) -> u32 {
+    if at == .Start || pc.to_u64() >= p.places.len() { return 0 }
+    let to = p.places[pc.to_u64()].to_u64()
+    if at == .Loop && to < p.code.len() {
+        for i in to..p.code.len() {
+            if lj_op(p.code[i]) is LJ_BC_FORL | LJ_BC_ITERL && i.to_i64() + 1 + lj_j(p.code[i]) == to.to_i64() { return i.to_u32() + 1 }
+        }
+    }
+    to.to_u32() + 1
+}
+
+/// Has the traces of function `p` thrown away, or trace `n` if there is no such function: the machine doesn't go into them any more.
+fn State.leave_traces(mut l: State, p: u32, n: u64) {
+    for i in 1..l.tracer.traces.len() {
+        let (pc, was) = (l.tracer.traces[i].pc.to_u64(), l.tracer.traces[i].was)
+        if was == 0 || (if p == NONE { i != n } else { l.tracer.traces[i].proto != p }) { continue }
+        if l.code[pc] & 127 == M_TRACE { l.code[pc] = with_count(was, l.tracer.param[P_HOT_LOOP]) }
+        l.tracer.traces[i].was = 0
+    }
+}
+
+pub fn State.leave_trace(mut l: State, n: i64) { if n > 0 && !l.tracer.recorder.on { l.leave_traces(NONE, n.to_u64()) } }
+
+/// `jit.on` (0), `jit.off` (1) and `jit.flush` (2) for function `f`, and those that are made in it if `deep`; for only those without `own`.
+pub fn State.set_tracing(mut l: State, f: u32, how: u32, own: bool, deep: bool) {
+    let p = l.closures[f.to_u64()].proto
+    if p == NONE { return }
+    let open: Vec<u32> = []
+    if own { open.push(p) } else { for q in l.protos[p.to_u64()].protos { open.push(q) } }
+    let changed = false
+    while open.try_pop() is .Some(id) {
+        if deep { for q in l.protos[id.to_u64()].protos { open.push(q) } }
+        if how == 2 { if !l.tracer.recorder.on { l.leave_traces(id, 0) }; continue }
+        if l.protos[id.to_u64()].untraced != (how == 1) { l.protos[id.to_u64()].untraced = how == 1; if l.protos[id.to_u64()].ready.entry != NONE { changed = true } }
+    }
+    if changed && l.tracer.on { l.change_code(l.hooked) }
+}
+
+/// The function that called the native one that runs now, if it is one of Lua's.
+pub fn State.asking(l: State) -> Option<u32> {
+    if l.frame_at(1) is .Some(f) && f.kind == .Lua { .Some(f.closure) } else { .None }
+}
