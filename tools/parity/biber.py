@@ -12,6 +12,7 @@ Perl itself says about the original's source (`... at .../X.pm line N.`).
 """
 import argparse, difflib, hashlib, os, pickle, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from xml.etree import ElementTree
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, 'texlive-release/bin')
@@ -121,9 +122,23 @@ def tidy(name, data):
                 out += sorted(run) + [line]
                 run = []
         data = b'\n'.join(out + sorted(run))
+    if name.endswith('.bltxml'):
+        # options and the attributes made from them come in the order of hashes
+        data = re.sub(rb'(<bltx:options>)([^<]*)', lambda m: m[1] + b','.join(sorted(m[2].split(b','))), data)
+        data = re.sub(rb'(<bltx:names?)((?: \w+="[^"]*")+)', lambda m: m[1] + b''.join(sorted(re.findall(rb' \w+="[^"]*"', m[2]))), data)
     if name == 'stderr':
         data = b'\n'.join(l for l in data.split(b'\n') if not re.match(rb"(Use of uninit|Argument .* isn't numeric|Wide character|substr outside|splice\(\) offset)", l))
     return data
+
+
+def schema(data):
+    """a schema with the parts in a fixed order, as the original writes them in the order of its hashes; and its lines"""
+    def form(e):
+        return (e.tag, sorted(e.attrib.items()), (e.text or '').strip(), sorted(form(x) for x in e))
+    try:
+        return b'\n'.join([repr(form(ElementTree.fromstring(data))).encode()] + sorted(data.split(b'\n')))
+    except ElementTree.ParseError:
+        return data
 
 
 def run(case, program):
@@ -179,6 +194,10 @@ def compare(case, options):
         bad.append('status %s, not %s' % (got[0], want[0]))
     for n in sorted({*want[1], *got[1]}):
         a, b = want[1].get(n), got[1].get(n)
+        if a is not None and b is not None and n.endswith('.rng'):
+            a, b = schema(a), schema(b)
+        if a is not None and n.endswith('.bltxml'):
+            a = tidy(n, a)
         if a == b:
             continue
         bad.append(n if a is not None and b is not None else ('no ' if b is None else 'extra ') + n)

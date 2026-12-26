@@ -1,0 +1,406 @@
+/// Reading data in biblatex's own XML.
+namespace biber
+
+/// The entry at work while maps change it, with what was made on the way.
+struct TreeMapping { words: Mapping, made: Vec<(str, Tree)> = [] }
+
+/// Reads the entries for the keys in `keys` from a file; the keys that aren't there.
+fn Biber.read_bltxml(mut b: Biber, file: str, encoding: str, keys: Vec<str>) -> Vec<str> needs { World } {
+    let wanted = keys.clone()
+    let bytes = std.sys.Fs.read(file) ?? []
+    if bytes.len() == 0 { b.log.warn("Data source '$file' is empty, ignoring"); return wanted }
+    let sets: Vec<MapSet> = []
+    if b.cfg.sourcemaps is .Some(all) {
+        for level in ["user", "style"] { for s in all { if s.datatype == "biblatexml" && s.level == level { sets.push(s.clone()) } } }
+        for s in all { if s.datatype == "biblatexml" && s.level == "driver" { sets.push(s.clone()); break } }
+    }
+    b.log.info("biblatexml.pm:118", "Found BibLaTeXML data file '$file'")
+    let x = Xml.parse_mixed(bytes, true, true) catch { BadXml { line, message } => { b.log.die(":$line: parser error : $message"); return wanted } }
+    let entries: Vec<(str, u32)> = []
+    let unnamed: Vec<u64> = []
+    if x.name(ROOT) == "entries" { for n in x.kids(ROOT, "entry") { if x.attr(n, "id") is .Some(id) { entries.push((id, n)) } else { unnamed.push(entries.len()) } } }
+    if b.sections[b.now].all_keys {
+        let done: Vec<str> = []
+        for i in 0..entries.len() {
+            for u in unnamed { if u == i { b.log.warn("Invalid or undefined BibLaTeXML entry key in file '$file', skipping ...") } }
+            let key = entries[i].0.clone()
+            let t = Tree.of(x, entries[i].1)
+            if !b.note_names(t, key, file) { continue }
+            b.sections[b.now].source_of.insert(key.clone(), file.clone())
+            if b.create_from_tree(key, t, file, sets, mut wanted) { done.push(key) }
+        }
+        for u in unnamed { if u == entries.len() { b.log.warn("Invalid or undefined BibLaTeXML entry key in file '$file', skipping ...") } }
+        let s = std.mem.replace(mut b.sections[b.now], Section.new(""))
+        for k in done { s.add_key(k) }
+        b.sections[b.now] = s
+        return wanted
+    }
+    for k in keys {
+        let found: Vec<u32> = [e.1 for e in entries if e.0 == k]
+        if found.len() == 0 { continue }
+        if found.len() > 1 { let all: Vec<str> = []; for _ in found { all.push(k.clone()) }; b.log.warn("Found more than one entry for key '$k' in '$file': ${joined(all, ",")} - skipping duplicates ...") }
+        if !b.sections[b.now].index.contains(k) {
+            b.sections[b.now].source_of.insert(k.clone(), file.clone())
+            let _ = b.create_from_tree(k, Tree.of(x, found[0]), file, sets, mut wanted)
+        }
+        wanted.retain(|w| w != k)
+    }
+    wanted
+}
+
+/// Notes an entry's key and its other names. False if there is such an entry already.
+fn Biber.note_names(mut b: Biber, t: Tree, key: str, file: str) -> bool {
+    let s = std.mem.replace(mut b.sections[b.now], Section.new(""))
+    if s.aliases.contains(key) { b.log.warn("Citekey alias '$key' is also a real entry key, skipping ...") }
+    for n in t.find(0, "./bltx:ids/bltx:key") {
+        let id = t.value(n)
+        if s.every.contains(id) { b.log.warn("Citekey alias '$id' is also a real entry key, skipping ..."); continue }
+        if s.aliases.lookup(id) is .Some(other) { if other != key { b.log.warn("Citekey alias '$id' already has an alias '$other', skipping ...") } } else { s.aliases.insert(id, key.clone()) }
+    }
+    if s.other_case(key) is .Some(o) { b.log.warn("Possible typo (case mismatch): '$key' and '$o' in file '$file', skipping '$key' ...") }
+    let new = !s.every.contains(key)
+    if new { s.note_every(key) } else { b.log.warn("Duplicate entry key: '$key' in file '$file', skipping ...") }
+    b.sections[b.now] = s
+    new
+}
+
+fn Biber.create_from_tree(mut b: Biber, key: str, move t: Tree, file: str, sets: [MapSet], mut wanted: Vec<str>) -> bool needs { World } {
+    let m = TreeMapping { words: Mapping { key: key.clone() } }
+    let section = b.sections[b.now].number.clone()
+    for set in sets {
+        for map in set.maps {
+            let kind = t.attr_or_empty(0, "entrytype")
+            if !map.wants(section, file, kind) { continue }
+            let overwrite = is_on(if map.overwrite is .Some(_) { map.overwrite.clone() } else { set.overwrite.clone() })
+            let state = MapState { level: set.level.clone(), overwrite, last_type: kind, last_field: .None, last_value: .None }
+            m.words.matched = []
+            let over = map.foreach ?? ""
+            let rounds: Vec<Option<str>> = [.None]
+            if truthy(over) {
+                let path = if over.contains("/") { over } else { "./bltx:$over" }
+                if t.exists(path) { rounds = [.Some(x.clone()) for x in split_commas(t.find_text(path))] }
+            }
+            let ended = false
+            for r in rounds {
+                m.words.round = r.clone()
+                for s in map.steps {
+                    if s.drops { return false }
+                    if !b.tree_step(s, mut state, mut m, mut t, mut wanted) && s.is_final { ended = true; break }
+                }
+                if ended { break }
+            }
+        }
+    }
+    b.make_from_tree(t, t)
+    for (_, n) in m.made { b.make_from_tree(n, t) }
+    true
+}
+
+/// Does one step of a map. False if a condition of it isn't met.
+fn Biber.tree_step(mut b: Biber, s: Step, mut st: MapState, mut m: TreeMapping, mut t: Tree, mut wanted: Vec<str>) -> bool needs { World } {
+    let key = m.words.key.clone()
+    if b.looped_word(s.new_key, m.words) is .Some(k) {
+        let .Some(kind) = b.looped_word(s.new_type, m.words) else {
+            b.log.warn("Source mapping (type=${st.level}, key=$key): Missing type for new entry '$k', skipping step ...")
+            return true
+        }
+        b.note_made(k, false, mut wanted)
+        m.made.retain(|x| x.0 != k)
+        m.made.push((k.clone(), Tree { nodes: [TreeNode { name: "entry", attrs: [("id", k.clone()), ("entrytype", kind)] }] }))
+    }
+    if b.looped_word(s.clone_key, m.words) is .Some(k) { b.note_made("$k$key", false, mut wanted) }
+    if b.looped_word(s.entry, m.words) is .Some(k) {
+        let .Some(i) = m.made.find_index(|x| x.0 == k) else {
+            b.log.warn("Source mapping (type=${st.level}, key=$key): Dynamically created entry target '$k' does not exist skipping step ...")
+            return true
+        }
+        let u = std.mem.replace(mut m.made[i].1, Tree { nodes: [] })
+        let r = b.map_tree(s, mut st, mut m.words, mut u, k)
+        m.made[i].1 = u
+        return r
+    }
+    b.map_tree(s, mut st, mut m.words, mut t, key)
+}
+
+fn Biber.map_tree(mut b: Biber, s: Step, mut st: MapState, mut m: Mapping, mut t: Tree, target: str) -> bool needs { World } {
+    if b.looped_word(s.type_from, m) is .Some(k) {
+        if t.attr_or_empty(0, "entrytype") != bibread.fold(k) { return false }
+        st.last_type = t.attr_or_empty(0, "entrytype")
+        if b.looped(s.type_to, m) is .Some(to) { t.set_attr(0, "entrytype", bibread.nfc(bibread.fold(to))) }
+    }
+    if b.looped_word(s.not_field, m) is .Some(f) { if t.exists(b.path_of(f)) { return false } }
+    if !b.is_cited_as(s, m.key) { return false }
+    if b.looped_word(s.from, m) is .Some(f) {
+        let from = b.path_of(f)
+        let found = t.find(0, from)
+        if found.len() == 0 { return false }
+        st.last_field = .Some(match found[0] { .Node(n) => if t.nodes[n].name == "" { "text" } else { "bltx:${t.nodes[n].name}" }, .Attr(_, a) => a.clone() })
+        let value = t.find_text(from)
+        st.last_value = .Some(value.clone())
+        if truthy(s.values) {
+            let old = split_commas(s.values)
+            let new = split_commas(s.replacement ?? "")
+            if old.len() != new.len() { return true }
+            for i in 0..old.len() { if value == old[i] || s.values_any_case && bibread.fold(value) == bibread.fold(old[i]) { let _ = b.change_node(mut t, from, new[i]) } }
+        }
+        if s.pattern != "" { if b.looped_word(.Some(s.pattern.clone()), m) is .Some(p) {
+            if s.replacement is .Some(_) {
+                if bibread.lower(from) == "./@id" { return true }
+                let by = b.looped(s.replacement, m) ?? ""
+                let _ = b.change_node(mut t, from, b.replaced(value, p, by, s.any_case))
+            } else {
+                let c = b.caught(m.fill(p, true, true), false, value)
+                let hit = c is .Some(_)
+                m.matched = if s.negated { if hit { [] } else { [""] } } else { c.clone() ?? [] }
+                if hit == s.negated { return false }
+            }
+        } }
+        if b.looped_word(s.to, m) is .Some(g) {
+            let to = b.path_of(g)
+            if bibread.lower(to) == "./@id" { return true }
+            if t.exists(to) && !st.overwrite { return true }
+            let wrong = b.change_node(mut t, to, from)
+            if wrong != "" { b.log.warn("Source mapping (type=${st.level}, key=${m.key}): $wrong") }
+            let left = t.find(0, from)
+            if left.len() > 0 { t.drop(left[0]) }
+        }
+    }
+    let path = b.path_of(b.looped_word(s.set, m) ?? return true)
+    if s.deletes { let found = t.find(0, path); if found.len() > 0 { t.drop(found[0]) }; return true }
+    if t.exists(path) && !st.overwrite { return false }
+    let before = if s.appends || s.appends_strictly { t.find_text(path) } else { "" }
+    if !truthy(before) { before = "" }
+    let more = ""
+    let where = target.clone()
+    if s.old_type { more = st.last_type.clone(); if !truthy(more) { return true }; where = m.key.clone() } else if s.old_value { more = st.last_value.clone() ?? ""; if !truthy(more) { return true } } else if s.old_field {
+        more = st.last_field.clone() ?? ""
+        if !truthy(more) { return true }
+    } else { more = m.fill(b.looped(.Some(s.value.clone()), m) ?? "", false, false); where = m.key.clone() }
+    let wrong = b.change_node(mut t, path, if s.appends_strictly && before == "" { "" } else { "$before$more" })
+    if wrong != "" { b.log.warn("Source mapping (type=${st.level}, key=$where): $wrong") }
+    true
+}
+
+/// The path that a map means by the name of a field.
+fn Biber.path_of(b: Biber, s: str) -> str {
+    if s.contains("/") || !b.model.is_field(s, b.cfg) { return s.clone() }
+    if b.model.is(s, "list", "name") { "./bltx:names[@type='$s']" } else { "./bltx:$s" }
+}
+
+/// Puts a text, or what a path leads to, where another path leads; what is missing on the way is made. What is wrong with that, or "".
+fn Biber.change_node(mut b: Biber, mut t: Tree, target: str, value: str) -> str {
+    let v = if b.model.is_field(value, b.cfg) && b.model.is(value, "list", "name") { b.path_of(value) } else { value.clone() }
+    let source: Option<Tree> = .None
+    let plain = bibread.nfc(v)
+    if v.contains("/") {
+        for s in t.find(0, v) { match s {
+            .Node(n) => if t.nodes[n].name != "" { let u = Tree { nodes: [TreeNode { name: t.nodes[n].name.clone(), attrs: t.nodes[n].attrs.clone() }] }; u.copy_kids(0, t, n); source = .Some(u) } else { plain = t.text(n) }
+            .Attr(_, _) => { plain = t.value(s) }
+        }; break }
+    }
+    let found = t.find(0, target)
+    if found.len() > 0 {
+        match found[0] {
+            .Attr(n, a) => { if source is .Some(_) { return "Tried to replace '$target' Attribute node with complex data" }; t.set_attr(n, a, plain) }
+            .Node(n) => if t.nodes[n].name == "" {
+                if source is .Some(_) { return "Tried to replace '$target' Text node with complex data" }
+                t.nodes[n].text = plain
+            } else if source is .Some(u) { t.nodes[n].kids = []; t.copy_kids(n, u, 0) } else {
+                let texts = t.kids(n, "")
+                if texts.len() > 0 { t.nodes[texts[0]].text = plain } else { let _ = t.add(n, TreeNode { name: "", text: plain.clone() }) }
+            }
+        }
+        return ""
+    }
+    let steps = path_steps(target)
+    steps.retain(|s| s != ".")
+    let at: u64 = 0
+    for i in 0..steps.len() {
+        let last = i + 1 == steps.len()
+        let here = t.find(at, steps[i])
+        if here.len() > 0 { if here[0] is .Node(n) { at = n; continue } }
+        let (name, tests) = step_parts(steps[i])
+        if name.starts_with("@") { if last { t.set_attr(at, name[1..].clone(), plain) }; continue }
+        if name == "text()" { if last { let _ = t.add(at, TreeNode { name: "", text: plain.clone() }) }; continue }
+        if !name.starts_with("bltx:") { continue }
+        let field = name[5..].clone()
+        if field == "names" && tests.len() > 0 && tests[0].starts_with("@type") { field = unquoted(trimmed(tests[0][(tests[0].find("=") ?? 0) + 1..])) }
+        if b.model.is(field, "list", "name") {
+            let n = t.add(at, TreeNode { name: "names", attrs: [("type", field)] })
+            if last { if source is .Some(u) { t.copy_kids(n, u, 0) } else { return "Tried to map to complex target '$target' with string value" } }
+            at = n
+        } else {
+            let n = t.add(at, TreeNode { name: name[5..].clone() })
+            if last { let _ = t.add(n, TreeNode { name: "", text: if source is .Some(u) { u.markup(0) } else { plain } }) }
+            at = n
+        }
+    }
+    ""
+}
+
+/// An element as it is written.
+fn Tree.markup(t: Tree, n: u64) -> str {
+    let e = t.nodes[n]
+    if e.name == "" { return xml_text(e.text) }
+    let out = "<bltx:${e.name}"
+    for (k, v) in e.attrs { out.push(" $k=\"${xml_text(v)}\"") }
+    if e.kids.len() == 0 { out.push("/>"); return out }
+    out.push(">")
+    for k in e.kids { out.push(t.markup(k)) }
+    out.push("</bltx:${e.name}>")
+    out
+}
+
+/// Turns an element into an entry. Options come from the entry that is being read, also for those that maps have made.
+fn Biber.make_from_tree(mut b: Biber, t: Tree, main: Tree) needs { World } {
+    let key = t.attr_or_empty(0, "id")
+    let e = Entry.new(key, t.attr_or_empty(0, "entrytype"))
+    e.foreign = true
+    let done: Set<str> = Set.new()
+    for n in t.nodes[0].kids {
+        let element = t.nodes[n].name.clone()
+        if element == "" { continue }
+        let field = bibread.lower(if element == "names" { t.attr_or_empty(n, "type") } else { element.clone() })
+        if !done.insert(field.clone()) { continue }
+        if field == "options" { if main.kid(0, "options") is .Some(o) { b.set_entry_options(key, split_commas(main.text(o))) } }
+        if !b.model.is_field(field, b.cfg) { continue }
+        match field {
+            "related" => { b.read_related(mut e, t, n); continue }
+            "annotation" => { for k in t.kids(0, element) { b.read_annotation(mut e, t, k) }; continue }
+            _ => {}
+        }
+        let f = b.model.fields.lookup(field) ?? continue
+        if f.kind == "list" {
+            if f.datatype == "name" { let l = b.names_from(mut e, t, n, field); e.set(field, Value.Names(l)) } else { let l = b.list_from(mut e, t, n, field, true); e.set(field, Value.List(l)) }
+        } else if f.format == "xsv" {
+            let l = b.list_from(mut e, t, n, field, field != "xdata")
+            if field == "xdata" { e.xdata.push(XdataRef { field: "xdata", place: 0, entries: l.clone(), source: .None, source_place: .None }); e.has_xdata = true }
+            e.set(field, Value.List(l))
+        } else if f.datatype == "date" { for k in t.kids(0, element) { b.date_from(mut e, t, k) } } else {
+            if b.xdata_from(mut e, t, n, field, .None) is .Some(r) { e.set(field, if f.datatype == "range" { Value.List([r]) } else { Value.Text(r) }); continue }
+            match f.datatype {
+                "range" => {
+                    let items = t.find(n, "./bltx:list/bltx:item")
+                    if items.len() == 0 { continue }
+                    let out: Vec<(str, Option<str>)> = []
+                    for s in items { if s is .Node(i) { out.push((if t.kid(i, "start") is .Some(a) { t.text(a) } else { "" }, .Some(if t.kid(i, "end") is .Some(z) { t.text(z) } else { "" }))) } }
+                    e.set(field, Value.Ranges(out))
+                }
+                "uri" => { let u = t.text(n); e.set_text(field, if u.contains("%") { u } else { escape_uri(u) }) }
+                _ => e.set_text(field, t.text(n))
+            }
+        }
+    }
+    b.sections[b.now].add_entry(e)
+}
+
+/// The reference that an element has instead of data, noted for later; in the form that it has in .bib files.
+fn Biber.xdata_from(mut b: Biber, mut e: Entry, t: Tree, n: u64, field: str, place: Option<u64>) -> Option<str> {
+    let r = t.attr_or_empty(n, "xdata")
+    if !truthy(r) { return .None }
+    r = "${b.cfg.get("xdatamarker")}${b.cfg.get("xnamesep")}$r"
+    let _ = b.xdata_ref(mut e, field, r, place)
+    .Some(r)
+}
+
+fn Biber.list_from(mut b: Biber, mut e: Entry, t: Tree, n: u64, field: str, noted: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in t.find(n, "./bltx:list/bltx:item") {
+        if s is .Node(i) {
+            let r = t.attr_or_empty(i, "xdata")
+            if !truthy(r) { out.push(t.text(i)); continue }
+            if noted { out.push(b.xdata_from(mut e, t, i, field, .Some(out.len())) ?? "") } else { out.push("${b.cfg.get("xdatamarker")}${b.cfg.get("xnamesep")}$r") }
+        }
+    }
+    if out.len() == 0 { [t.text(n)] } else { out }
+}
+
+fn Biber.read_related(mut b: Biber, mut e: Entry, t: Tree, n: u64) {
+    for s in t.find(n, "./bltx:list/bltx:item") {
+        if s is .Node(i) {
+            e.set("related", Value.List(b.cfg.split_list(t.attr_or_empty(i, "ids"))))
+            if t.attr(i, "type") is .Some(k) { e.set_text("relatedtype", k) }
+            let w = t.attr_or_empty(i, "string")
+            if truthy(w) { e.set_text("relatedstring", w) }
+            if truthy(t.attr_or_empty(i, "options")) { e.set("relatedoptions", Value.List(b.cfg.split_list(t.attr_or_empty(i, "relatedoptions")))) }
+        }
+    }
+}
+
+fn Biber.read_annotation(mut b: Biber, mut e: Entry, t: Tree, n: u64) {
+    let field = t.attr_or_empty(n, "field")
+    if !truthy(field) { e.set_text("annotation", t.text(n)); return }
+    let name = t.attr_or_empty(n, "name")
+    let part = t.attr_or_empty(n, "part")
+    let item = t.attr_or_empty(n, "item")
+    let scope: Scope = if truthy(part) { .Part } else if truthy(item) { .Item } else { .Field }
+    b.notes.set(e.key, Note { scope, field, name: if truthy(name) { name } else { "default" }, count: if scope == .Field { 0 } else { number(item).to_u64() }, part: if scope == .Part { part } else { "" }, value: t.text(n), literal: truthy(t.attr_or_empty(n, "literal")) })
+}
+
+fn Biber.date_from(mut b: Biber, mut e: Entry, t: Tree, n: u64) {
+    let kind = t.attr_or_empty(n, "type")
+    let ds = b.sections[b.now].source_of.lookup(e.key) ?? ""
+    e.derive("${kind}datesplit", "1")
+    let ends = t.kid(n, "start")
+    let text = t.text(ends ?? n)
+    let r = b.read_dates(text)
+    if r.unspecified != "" { e.derive("${kind}dateunspecified", r.unspecified) }
+    match r.start {
+        .Bad => b.warn_at(mut e, "${if ends is .Some(_) { "Datamodel: " } else { "" }}${e.kind} entry '${e.key}' ($ds): Invalid format '$text' of date field 'bltx:date'${if ends is .Some(_) { " range start" } else { "" }} - ignoring")
+        .Open => e.set_text("${kind}year", "")
+        .Date(m) => e.put_marked(kind, "", m)
+    }
+    if ends is .None { return }
+    let end = if t.kid(n, "end") is .Some(z) { t.text(z) } else { "" }
+    match b.read_moment(end) {
+        .Bad => b.warn_at(mut e, "${e.kind} entry '${e.key}' ($ds): Invalid format '$end' of date field 'bltx:date' range end - ignoring")
+        .Open => e.set_text("${kind}endyear", "")
+        .Date(m) => e.put_marked(kind, "end", m)
+    }
+}
+
+fn Entry.put_marked(mut e: Entry, kind: str, end: str, m: Moment) {
+    if m.julian { e.derive("$kind${end}datejulian", "1") }
+    if m.approximate { e.derive("$kind${end}dateapproximate", "1") }
+    if m.uncertain { e.derive("$kind${end}dateuncertain", "1") }
+    e.put_moment(kind, end, m)
+}
+
+fn Biber.names_from(mut b: Biber, mut e: Entry, t: Tree, n: u64, field: str) -> Names {
+    let out = Names { id: b.ids.list(), kind: field.clone(), more: truthy(t.attr_or_empty(n, "morenames")) }
+    for (a, v) in t.nodes[n].attrs { if b.cfg.scopes(a) & NAMELIST != 0 { for (k, w) in b.cfg.expand(a, .Some(v.clone()), NAMELIST) { set_opt(mut out.opts, k, w) } } }
+    let i: u64 = 0
+    for k in t.kids(n, "name") {
+        let before = e.xdata.len()
+        if b.xdata_from(mut e, t, k, field, .Some(i)) is .Some(r) { if e.xdata.len() > before { out.names.push(Name { id: b.ids.name(), xdata: r }); i += 1; continue } }
+        out.names.push(b.name_from(t, k))
+        i += 1
+    }
+    out
+}
+
+fn Biber.name_from(mut b: Biber, t: Tree, n: u64) -> Name {
+    let out = Name { id: b.ids.name(), gender: t.attr(n, "gender"), hash_id: t.attr_or_empty(n, "id") }
+    let own = t.attr_or_empty(n, "initial")
+    for part in b.model.name_parts.clone() {
+        for k in t.kids(n, "namepart") {
+            if t.attr_or_empty(k, "type") != part { continue }
+            let inner = t.kids(k, "namepart")
+            let p = NamePart { part: part.clone(), text: "", inits: [] }
+            if inner.len() > 0 {
+                p.text = join_parts([t.text(x) for x in inner])
+                for x in inner { let i = t.attr_or_empty(x, "initial"); p.inits.push(if truthy(i) { i } else { initial(t.text(x)) }) }
+            } else {
+                p.text = t.text(k)
+                if !truthy(p.text) { break }
+                p.inits = [if truthy(own) { own.clone() } else { initial(p.text) }]
+            }
+            b.sections[b.now].note_width(part, p.text)
+            b.sections[b.now].note_width("$part-i", joined(p.inits, ""))
+            out.parts.push(p)
+            break
+        }
+    }
+    for (a, v) in t.nodes[n].attrs { if b.cfg.scopes(a) & NAME != 0 { for (k, w) in b.cfg.expand(a, .Some(v.clone()), NAME) { set_opt(mut out.opts, k, w) } } }
+    out
+}
