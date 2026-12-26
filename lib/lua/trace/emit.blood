@@ -5,19 +5,21 @@ fn Machine.step(mut m: Machine, t: Trace, i: u32) {
     let s = t.at(i)
     m.at = i
     m.locked = 0
+    if s.kept != 0 {
+        // where the trace before left it
+        let p = s.kept - 1
+        if p < IN_WORD { m.settle_in(i, p); if s.half && m.full[i.to_u64()] { m.put(two(A_SXTW, p, p)) } } else {
+            while m.owner.len() <= (p - IN_WORD).to_u64() { m.owner.push(0) }
+            m.owner[(p - IN_WORD).to_u64()] = i
+            m.word[i.to_u64()] = p - IN_WORD + 1
+            if s.half && m.full[i.to_u64()] { m.word_op(true, X_PASS, p - IN_WORD); m.put(two(A_SXTW, X_PASS, X_PASS)); m.word_op(false, X_PASS, p - IN_WORD) }
+        }
+        return
+    }
     match s.op {
         I_NOP | I_K => { return }
         I_LOOP => { m.begin_loop(t); return }
         I_SLOT => { m.read_value(t, s, X_BASE, from_field(s.a).to_i64() * 16); return }
-        I_KEPT => {
-            // where the trace before left it
-            if s.b < IN_WORD { m.settle_in(i, s.b) } else {
-                while m.owner.len() <= (s.b - IN_WORD).to_u64() { m.owner.push(0) }
-                m.owner[(s.b - IN_WORD).to_u64()] = i
-                m.word[i.to_u64()] = s.b - IN_WORD + 1
-            }
-            return
-        }
         I_FADD | I_FSUB | I_FMUL | I_FDIV => {
             let (x, y) = m.two_of(t, s)
             let d = m.make_near(t, s.a)
@@ -51,7 +53,7 @@ fn Machine.step(mut m: Machine, t: Trace, i: u32) {
             let x = m.get(t, s.a)
             m.done_with(t, s)
             let d = m.make(t)
-            m.put(two(A_SCVTF, d & 31, x))
+            m.put(two(if t.in_32(s.a) { A_SCVTF_32 } else { A_SCVTF }, d & 31, x))
         }
         I_F2I => {
             let x = m.get(t, s.a)
@@ -62,12 +64,25 @@ fn Machine.step(mut m: Machine, t: Trace, i: u32) {
             let d = m.make(t)
             m.put(two(A_SXTW, d, X_PASS))
         }
+        I_F2W => {
+            let x = m.get(t, s.a) & 31
+            m.put(two(A_FCVTZS, X_PASS, x))
+            // sbfx for the bits, and both comparisons for one jump
+            m.put(0x93400000 | (WIDE_BITS.to_u32() - 1) << 10 | X_PASS << 5 | X_OTHER)
+            m.put(two(A_SCVTF, D_PASS, X_PASS))
+            m.put(0x1E602000 | x << 16 | D_PASS << 5)
+            m.put(0xFA400000 | X_OTHER << 16 | IS << 12 | X_PASS << 5)
+            m.leave_unless(t, IS, s.exit)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.put(0xAA0003E0 | X_PASS << 16 | d)
+        }
         I_BITS => {
             let (x, y) = m.two_of(t, s)
             m.put(three(A_FADD, D_PASS, x & 31, y & 31))
             let d = m.make(t)
             m.put(two(A_FMOV_OUT_32, d, D_PASS))
-            m.put(two(A_SXTW, d, d))
+            if m.full[i.to_u64()] { m.put(two(A_SXTW, d, d)) }
         }
         I_ADD | I_SUB | I_MUL => {
             if s.op == I_ADD && t.is_k(s.b) && t.at(s.b).low.unsigned_abs() < 1 << 24 {
@@ -91,12 +106,13 @@ fn Machine.step(mut m: Machine, t: Trace, i: u32) {
         I_AND | I_OR | I_XOR | I_SHL | I_SHR | I_SAR | I_ROL | I_ROR | I_NOT | I_SWAP | I_LOW => { m.bits(t, s) }
         I_CHECK => {
             let k = t.at(s.b)
+            let width: u32 = if m.is_half(t, s.a) || m.is_half(t, s.b) { 0x80000000 } else { 0 }
             if k.op == I_K && k.low.unsigned_abs() < 4096 {
                 let x = m.get(t, s.a)
-                m.put((if k.low < 0 { 0xB100001Fu32 } else { 0xF100001F }) | k.low.unsigned_abs().to_u32() << 10 | x << 5)
+                m.put(((if k.low < 0 { 0xB100001Fu32 } else { 0xF100001F }) ^ width) | k.low.unsigned_abs().to_u32() << 10 | x << 5)
             } else {
                 let (x, y) = (m.get(t, s.a), m.get(t, s.b))
-                m.put(three(A_SUBS, X_ZERO, x, y))
+                m.put(three(A_SUBS ^ width, X_ZERO, x, y))
             }
             m.leave_unless(t, s.c, s.exit)
             m.done_with(t, s)
@@ -343,6 +359,19 @@ fn Machine.remainder(mut m: Machine, t: Trace, s: Step) {
 fn Machine.bits(mut m: Machine, t: Trace, s: Step) {
     let plain = s.low >= 0
     let one = s.op >= I_NOT
+    // with the signs of both in all 64 bits already, the result has it too
+    let full = m.full[m.at.to_u64()]
+    if full && (!plain && s.op <= I_XOR && t.in_32(s.a) && t.in_32(s.b) && !m.is_half(t, s.b) || s.op == I_NOT && t.in_32(s.a)) && !m.is_half(t, s.a) {
+        let fields: Option<u32> = if s.op != I_NOT && t.is_k(s.b) { mask_fields_64(t.at(s.b).low.to_u64()) } else { .None }
+        let x = m.get(t, s.a)
+        let y = if s.op == I_NOT || fields is .Some(_) { x } else { m.get(t, s.b) }
+        m.done_with(t, s)
+        let d = m.make_near(t, s.a)
+        let op = match s.op { I_AND => A_AND_32, I_OR => A_OR_32, I_XOR => A_XOR_32, _ => 0x2A2003E0 }
+        m.put(if fields is .Some(f) { (match s.op { I_AND => 0x92000000u32, I_OR => 0xB2000000, _ => 0xD2000000 }) | f | x << 5 | d }
+            else if s.op == I_NOT { 0xAA2003E0 | x << 16 | d } else { three(op | 0x80000000, d, x, y) })
+        return
+    }
     if !one && t.is_k(s.b) {
         let k = t.at(s.b).low.to_u32()
         let f: Option<u32> = if s.op <= I_XOR { mask_fields(k) } else { .Some(0) }
@@ -361,7 +390,7 @@ fn Machine.bits(mut m: Machine, t: Trace, s: Step) {
                 I_SAR => 0x93400000 | n << 16 | 31 << 10 | x << 5 | d
                 _ => 0x13800000 | x << 16 | n << 10 | x << 5 | d
             })
-            if !plain && s.op != I_SHL && s.op != I_SAR { m.put(two(A_SXTW, d, d)) }
+            if full && !plain && s.op != I_SHL && s.op != I_SAR { m.put(two(A_SXTW, d, d)) }
             return
         }
     }
@@ -381,9 +410,9 @@ fn Machine.bits(mut m: Machine, t: Trace, s: Step) {
         I_ROL | I_ROR => three(A_ROR_32, d, x, y)
         I_NOT => 0x2A2003E0 | x << 16 | d
         I_SWAP => two(A_REV_32, d, x)
-        _ => two(A_SXTW, d, x)
+        _ => if full { two(A_SXTW, d, x) } else { 0x2A0003E0 | x << 16 | d }
     })
-    if !plain && s.op != I_LOW { m.put(two(A_SXTW, d, d)) }
+    if full && !plain && s.op != I_LOW { m.put(two(A_SXTW, d, d)) }
 }
 
 /// Follows the chain of nodes for a name. `b` is not 0.
