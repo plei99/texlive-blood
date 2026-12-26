@@ -98,3 +98,11 @@ def cases():
     yield 'err-missing', {}, ['missing'], {}
     yield 'err-npages0', {'z.pmx': '1 1 4 4 4 4 0 0\n0 2 20 0\nVln\nt\n./\nc44 d e f /\n'}, ['z'], {}
     yield 'err-an-col', {'a.pmx': '2 2 4 4 4 4 0 0\n1 1 20 0\nA\nB\ntt\n./\nc44 AN1"x" d e f /\ng44 a b c /\n'}, ['a'], {}
+    head = '1 1 4 4 4 4 0 0\n1 2 20 0\nVln\nt\n./\n'
+    yield 'no-newline-at-end', {'a.pmx': head + 'c44 d e f /\ng44 a b'}, ['a'], {}
+    yield 'carriage-returns', {'a.pmx': (head + 'c44 d e f /\n').replace('\n', '\r\n').replace('20 0\r', '20 0 ')}, ['a'], {}
+    yield 'odd-numbers', {'a.pmx': '1 1 4 4 40-1 + -.5 0\n1 2 20 125-3\nVln\nt\n./\nc44 d e f /\n'}, ['a'], {}
+    yield 'odd-meters', {'a.pmx': '1 1 64 0 4 4 0 0\n1 2 20 0\n\nt\n./\nc44 r0 /\nm2/4/2/4\nr2 /\nr /\nm//4/0/0\nr4 /\nr4 /\nd /\n'}, ['a'], {}
+    yield 'macro-after-notes', {'a.pmx': head + 'c44 MS1 d e\nf M g a b c d e f g /\n'}, ['a'], {}
+    yield 'missing-quote', {'a.pmx': head + 'V1 D"abc \\x c44 d e f /\n'}, ['a'], {}
+    yield 'latin1', {'a.pmx': head.encode() + b'P1c"\xe9 \xe8 c44 d /\nTi\nCl\xe9 \\\n'}, ['a'], {}
