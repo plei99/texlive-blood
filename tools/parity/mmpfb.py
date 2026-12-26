@@ -242,3 +242,6 @@ def cases():
             ('twice', [(b'/BlueShift 7 def', b'/BlueShift 7 def\n/BlueValues [-15 0 500 510] def')]),
             ('no_name', [(b'/FontName /SynthMM def\n', b'')])):
         yield (name, {'mm.pfa': make_mm_pfa(change=change)}, ['-a', '-w', '500', 'mm.pfa', '-o', 'out.pfa'], {})
+    resources = {'d/mm.pfa': MM_PFA, 'd/x.upr': 'PS-Resources-1.0\nFontOutline\n.\nFontOutline\nSynthMM=mm.pfa\nGone=gone.pfa\n.\n'}
+    for name, args in (('font', ['-w', '300', 'SynthMM']), ('instance', ['SynthMM_640']), ('gone', ['Gone']), ('unknown', ['Synth_3'])):
+        yield ('psres_' + name, resources, ['-a', '-o', 'out.pfa'] + args, {'PSRESOURCEPATH': 'd'})

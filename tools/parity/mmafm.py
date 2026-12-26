@@ -125,3 +125,53 @@ def cases():
     yield ('bad_axis', MASTER_FILES, ['--style', '50', '-w', '500', '-W', '500', 'TestMM.amfm'], {})
     yield ('output_file', MASTER_FILES, ['-w', '400', '-W', '500', '-o', 'out.afm', 'TestMM.amfm'], {})
     yield ('explicit_afms', MASTER_FILES, ['-w', '500', '-W', '500', 'TestMM-M0.afm', 'TestMM-M1.afm', 'TestMM-M2.afm', 'TestMM-M3.afm', 'TestMM.amfm'], {})
+
+    font = ['-w', '500', '-W', '500', 'TestMM.amfm']
+    m1, amfm = MASTER_FILES['TestMM-M1.afm'], MASTER_FILES['TestMM.amfm']
+    explicit = ['-w', '500', '-W', '500', 'TestMM-M1.afm', 'TestMM.amfm']
+
+    def changed(name, *pairs):
+        text = MASTER_FILES[name]
+        for old, new in pairs:
+            assert old in text
+            text = text.replace(old, new)
+        return {**MASTER_FILES, name: text}
+    for name, pairs in (
+            ('char_lines', [('C 65 ;', 'C 1 ; WX 5 ; N x ; B 1 2 3 ; Foo 1\nCH <42> ; W0X 7 ; N y ; L y V ; L y none ;\nC 9 ; WX 3 ;\nC 65 ;')]),
+            ('y_widths', [('C 65 ; WX 680', '\n'.join('C %d ; W 5 1 ; N g%d ;' % (i, i) for i in range(1, 45)) + '\nC 65 ; W1X 3 ; WX 680')]),
+            ('kern_lines', [('KPX A V', 'KPX A nope 3\nKP A f 5 0\nKPY A f 1\nKPH <41> <42> 1 2\nKPX A V x\nTrackKern 1 2 3 4 5\nKPX A V')]),
+            ('composites', [('StartKernData', 'StartComposites 1\nCC Aacute 2 ; PCC A 0 0 ;\nBad\nEndComposites\nStartKernData')]),
+            ('header_lines', [('CapHeight', 'IsBaseFont false\nIsFixedV maybe\nMetricsSets 2\nAscender\nZoo 1\nFontBBox 1 2 3\nCapHeight')]),
+            ('many_strange', [('FontName', 'Strange line\n' * 40 + 'FontName')]),
+            ('twice', [('C 86 ;', 'C 85 ; WX 1 ; N A ;\nC 86 ;')]),
+            ('bytes', [('Notice Copyright', 'Notice \xa9\0 cut'), (' N V ;', ' N V\xff ;')]),
+            ('returns', [('\n', '\r')])):
+        files = changed('TestMM-M1.afm', *pairs)
+        files = {k: v.encode('latin-1') for k, v in files.items()}
+        yield ('afm_' + name, files, explicit, {})
+        yield ('master_' + name, files, font, {})
+    yield ('master_family', changed('TestMM-M1.afm', ('FamilyName Test MM', 'FamilyName Other')), font, {})
+    yield ('no_kerns', {k: v.split('StartKernData')[0] if 'KPX' in v else v for k, v in MASTER_FILES.items()}, font, {})
+    yield ('partly_unknown', changed('TestMM-M1.afm', ('CapHeight 710\n', '')), ['-w', '350', '-W', '500', 'TestMM.amfm'], {})
+    for name, pairs in (
+            ('positions', [('[[0 0] [1 0] [0 1] [1 1]]', '[[0 0] [1 0] [0 1]]')]),
+            ('map', [('[300 0]', '[300 0 1]')]),
+            ('few_masters', [('Masters 4', 'Masters 3')]),
+            ('many_masters', [('Masters 4', 'Masters 6')]),
+            ('late_weights', [('StartPrimaryFonts 2', 'WeightVector [1 0]\nStartPrimaryFonts 2')]),
+            ('primary', [('PC 200 300', 'PC 500 500 ; PL ( Mi ) (Dl)\nPC 200 300')]),
+            ('three_axes', [('StartPrimaryFonts', 'StartAxis\nAxisType Third\nEndAxis\nStartPrimaryFonts')]),
+            ('intermediate', [('[0 1] [1 1]]', '[0 0.5] [1 1]]')]),
+            ('strange', [('Masters 4', 'Mast\xe9rs 4\nMasters 4 5\nMasters 4')])):
+        yield ('amfm_' + name, {k: v.encode('latin-1') for k, v in changed('TestMM.amfm', *pairs).items()}, font, {})
+    # weights of 1/4 each: `0.5 0.5 0.5 0.5' into the vector of weights
+    program = 'StartConversionPrograms 1 9\nNDV <0b>\nNDV <0>\nCDV <%s>\nEndConversionPrograms\n'
+    middle = changed('TestMM.amfm', ('[0 1] [1 1]]', '[0 0.5] [1 1]]'))
+    for name, text in (('cut', program % '8b'), ('none', 'Comment nothing\nFoo\n'), ('empty', '')):
+        yield ('amcp_' + name, {**middle, 'TestMM.amcp': text}, font, {})
+
+    upr = 'PS-Resources-1.0\nFontAMFM\nFontAFM\nFontOutline\n.\nFontAMFM\nTest\\MM=TestMM.a\\\nmfm % here\n.\nFontAFM\nOther=/none\nTestMM-M0==TestMM-M0.afm\n.\n'
+    resources = {**{'fonts/' + k: v for k, v in MASTER_FILES.items()}, 'fonts/test.upr': upr}
+    for name, args in (('font', ['-w', '500', '-W', '500', 'TestMM']), ('instance', ['TestMM_300_400_']), ('unknown', ['Other_1_2']),
+                       ('master', ['TestMM-M0', '-w', '200', '-W', '300', 'TestMM'])):
+        yield ('psres_' + name, resources, args, {'PSRESOURCEPATH': 'nothing::fonts'})
