@@ -42,22 +42,37 @@ fn Findings.new(output: str) -> Findings {
     Findings { files: Map.new(), indexes: Set.new(), logged: Set.new(), written: Set.new(), read: Set.new(), reread: Set.new(), output: output.clone(), conversions: Map.new() }
 }
 
-/// A pattern with a piece of text that is in everything that fits it.
-struct Pattern { regex: Regex, piece: Vec<u8>, letters: [u64; 2] }
+/// A pattern with a piece of text that is in everything that fits it, and what everything that fits it begins with.
+struct Pattern { regex: Regex, start: Vec<u8>, piece: Vec<u8>, letters: [u64; 2] }
 
 fn Pattern.new(text: str) -> Option<Pattern> {
     let r = Regex.parse(text, "") ?? return .None
     let piece = longest_piece(text)
     let letters: [u64; 2] = [0, 0]
     for x in piece { if x < 128 { letters[(x >> 6).to_u64()] = letters[(x >> 6).to_u64()] | 1u64 << (x & 63).to_u64() } }
-    .Some(Pattern { regex: r, piece, letters })
+    .Some(Pattern { regex: r, start: fixed_start(text), piece, letters })
 }
 
 /// `letters` are the ones in `line`.
 fn Pattern.find(p: Pattern, line: [u8], letters: [u64; 2]) -> Option<Match> {
+    if !line.starts_with(p.start) { return .None }
     if p.letters[0] & ~letters[0] != 0 || p.letters[1] & ~letters[1] != 0 { return .None }
     if p.piece.len() > 0 && std.bytes.find(line, 0, line.len, p.piece) == line.len { return .None }
     p.regex.find(line, 0)
+}
+
+fn fixed_start(pattern: [u8]) -> Vec<u8> {
+    let start: Vec<u8> = []
+    if pattern.len == 0 || pattern[0] != '^' || std.bytes.find_byte(pattern, 0, pattern.len, '|') < pattern.len { return start }
+    let i: u64 = 1
+    while i < pattern.len {
+        if pattern[i] == '\\' && i + 1 < pattern.len && !is_word(pattern[i + 1]) { i += 1 } else if is_one_of(pattern[i], "\\^$$.[(*?{+") { break }
+        start.push(pattern[i])
+        i += 1
+    }
+    // what may be there several times or not at all
+    if i < pattern.len && is_one_of(pattern[i], "*?{+") && start.len() > 0 { start.truncate(start.len() - 1) }
+    start
 }
 
 fn longest_piece(pattern: [u8]) -> Vec<u8> {
@@ -119,6 +134,8 @@ struct LogReader {
     /// Names that were tried as files, and what they are called from here if they exist.
     tried: Map<str, Option<str>>
     quiet: bool
+    /// Names of files in all lines count.
+    names: bool
     bad: bool = false
     /// Numbers of unknown references, labels with several places, and so on.
     references: u64 = 0
@@ -161,7 +178,7 @@ fn Mk.read_log(mut m: Mk, bytes: [u8], mut f: Findings) needs { World } {
     let r = LogReader {
         missing: patterns(m.vars.list("file_not_found")), serious: patterns(m.vars.list("bad_warnings")), warnings: patterns([w.clone() for w in LOG_WARNINGS]),
         natbib: Regex.parse(r"^Package natbib Warning: (Citation[^\x01]*undefined on input line .*)\.", "") ?? return, output: Regex.parse(r"^Output written on\s+(.*)\s+\(\d+\s+page", "") ?? return,
-        conversions: std.OrderedMap.new(), tried: Map.new(), quiet: silent || m.vars.flag("silence_logfile_warnings")
+        conversions: std.OrderedMap.new(), tried: Map.new(), quiet: silent || m.vars.flag("silence_logfile_warnings"), names: !f.listed || m.vars.flag("analyze_input_log_always")
     }
     m.warnings.clear()
     let engine = cased(f.engine, false, false)
@@ -172,7 +189,7 @@ fn Mk.read_log(mut m: Mk, bytes: [u8], mut f: Findings) needs { World } {
     let most = 1 + if wrap == 0 { 1 } else { m.vars.whole("max_log_construct").to_u64() / wrap }
     let clean = m.vars.flag("conv_hathat")
 
-    let held: Vec<(u64, u64)> = []
+    let held: Vec<Part> = []
     let at: u64 = 0
     let first = true
     while at < bytes.len && !r.bad {
@@ -181,15 +198,15 @@ fn Mk.read_log(mut m: Mk, bytes: [u8], mut f: Findings) needs { World } {
         let n = to - at
         if characters && n >= wrap { n = 0; for x in bytes[at..to] { if x & 0xc0 != 0x80 { n += 1 } } }
         let broken = !first && (n == wrap || lua && n + 2 >= wrap && n <= wrap + 1)
-        if broken || held.len() > 0 { held.push((at, to)) }
-        else { m.log_line(mut r, mut f, bytes[at..to], clean) }
+        if broken || held.len() > 0 { held.push(Part { from: at, to, letters: letters_in(bytes[at..to]) }) }
+        else { m.log_line(mut r, mut f, bytes[at..to], letters_in(bytes[at..to]), clean) }
         if !broken && held.len() > 0 { m.log_joined(mut r, mut f, bytes, held, most, clean); held.clear() }
         first = false
         at = end + 1
     }
     if held.len() > 0 { m.log_joined(mut r, mut f, bytes, held, most, clean) }
     if r.bad { return }
-    m.log_line(mut r, mut f, "", clean)
+    m.log_line(mut r, mut f, "", [0, 0], clean)
     m.log_files(mut f, r.conversions)
 
     m.summary.clear()
@@ -199,14 +216,20 @@ fn Mk.read_log(mut m: Mk, bytes: [u8], mut f: Findings) needs { World } {
     if r.citations > 0 { m.summary.push("Latex failed to resolve ${r.citations} citation(s)") }
 }
 
-fn Mk.log_joined(mut m: Mk, mut r: LogReader, mut f: Findings, bytes: [u8], held: Vec<(u64, u64)>, most: u64, clean: bool) needs { World } {
+/// A piece of a line that may have been broken.
+@derive(Copy) struct Part { from: u64, to: u64, letters: [u64; 2] }
+
+fn Mk.log_joined(mut m: Mk, mut r: LogReader, mut f: Findings, bytes: [u8], held: Vec<Part>, most: u64, clean: bool) needs { World } {
     let line: Vec<u8> = []
     for i in 0..held.len() {
         line.clear()
+        let letters: [u64; 2] = [0, 0]
         for j in i..std.num.min(held.len(), i + most + 1) {
             if r.bad { return }
-            line.push_bytes(bytes[held[j].0..held[j].1])
-            m.log_line(mut r, mut f, line, clean)
+            let p = held[j]
+            line.push_bytes(bytes[p.from..p.to])
+            letters = [letters[0] | p.letters[0], letters[1] | p.letters[1]]
+            m.log_line(mut r, mut f, line, letters, clean)
         }
     }
 }
@@ -229,16 +252,24 @@ fn has(line: [u8], text: [u8]) -> bool { std.bytes.find(line, 0, line.len, text)
 /// A line with what comes before and behind it.
 fn Mk.warn_line(mut m: Mk, before: str, line: [u8], behind: str) { m.con.warn(before); m.con.warn(line); m.con.warn(behind) }
 
-fn Mk.log_line(mut m: Mk, mut r: LogReader, mut f: Findings, given: [u8], clean: bool) needs { World } {
-    // most lines have nothing of interest, which the letters in them tell
-    let letters: [u64; 4] = [0, 0, 0, 0]
-    for x in given { letters[(x >> 6).to_u64()] = letters[(x >> 6).to_u64()] | 1u64 << (x & 63).to_u64() }
+/// Which ASCII characters are in a line, one bit for each. Most lines have nothing of interest, and this tells it.
+fn letters_in(line: [u8]) -> [u64; 2] {
+    let low: u64 = 0
+    let high: u64 = 0
+    for x in line {
+        let bit = 1u64 << (x & 63).to_u64()
+        low = low | if x < 64 { bit } else { 0 }
+        high = high | if x >= 64 && x < 128 { bit } else { 0 }
+    }
+    [low, high]
+}
+
+fn Mk.log_line(mut m: Mk, mut r: LogReader, mut f: Findings, given: [u8], letters: [u64; 2], clean: bool) needs { World } {
     if clean && letters[1] & 1u64 << 30 != 0 && has(given, "^^") {
         let better = without_hats(given)
-        if better.len() < given.len { m.log_line(mut r, mut f, better, false); return }
+        if better.len() < given.len { m.log_line(mut r, mut f, better, letters_in(better), false); return }
     }
     let line = given
-    let known: [u64; 2] = [letters[0], letters[1]]
     r.lines += 1
     if r.lines == 1 {
         if line.starts_with("This is ") { return }
@@ -276,14 +307,14 @@ fn Mk.log_line(mut m: Mk, mut r: LogReader, mut f: Findings, given: [u8], clean:
     if line.len == 0 { return }
 
     if letters[1] & 1u64 << 18 != 0 && has(line, "Rerun to get") && !r.quiet { m.tell("References changed.") }
-    let taken = m.log_message(mut r, mut f, line, known)
+    let taken = m.log_message(mut r, mut f, line, letters)
     if taken { return }
     for p in r.missing {
-        if p.find(line, known) is .Some(found) { m.log_missing(r, mut f, unquoted(found.group(line, 1) ?? ""), line); return }
+        if p.find(line, letters) is .Some(found) { m.log_missing(r, mut f, unquoted(found.group(line, 1) ?? ""), line); return }
     }
     if line.starts_with("Package ") && has(line, " Warning: The required recorder file (.fls) was not found") { f.files.insert(m.names.fls.clone(), MISSING) }
     for p in r.serious {
-        if p.find(line, known) is .Some(_) {
+        if p.find(line, letters) is .Some(_) {
             f.bad_warning = true
             if !m.silent() { m.warn_line("Latexmk: Important warning:\n  ", line, "\n") }
         }
@@ -295,8 +326,7 @@ fn Mk.log_line(mut m: Mk, mut r: LogReader, mut f: Findings, given: [u8], clean:
     }
     if line.starts_with("Package: ") || line.starts_with("! LaTeX Error: ") { return }
     if letters[0] & 1u64 << 39 != 0 && has(line, " I can't write on file `") { m.log_unwritten(mut f, line) }
-    if f.listed && !m.vars.flag("analyze_input_log_always") { return }
-    if letters[0] & (1u64 << 40 | 1u64 << 60) != 0 { m.log_names(mut r, mut f, line) }
+    if r.names && letters[0] & (1u64 << 40 | 1u64 << 60) != 0 { m.log_names(mut r, mut f, line) }
 }
 
 /// The document's name behind a parenthesis tells the directory that LaTeX was started in.
@@ -317,11 +347,11 @@ fn LogReader.see_start(mut r: LogReader, line: [u8]) {
 }
 
 /// Sees to the lines with fixed beginnings. Says whether nothing else can be in this one.
-fn Mk.log_message(mut m: Mk, mut r: LogReader, mut f: Findings, line: [u8], known: [u64; 2]) -> bool needs { World } {
+fn Mk.log_message(mut m: Mk, mut r: LogReader, mut f: Findings, line: [u8], letters: [u64; 2]) -> bool needs { World } {
     let x = line[0]
     if x == 'L' && line.starts_with("LaTeX Warning: ") || x == 'p' && line.starts_with("pdfTeX warning (dest)") || x == 'w' && line.starts_with("warning  (") {
         for i in 0..r.warnings.len() {
-            let Option.Some(found) = r.warnings[i].find(line, known) else { continue }
+            let Option.Some(found) = r.warnings[i].find(line, letters) else { continue }
             let (from, to) = found.spans[1]
             m.warnings.push(copied(line[from..to]))
             if i < 3 { r.references += 1 } else if i == 3 { r.labels += 1 } else { r.citations += 1 }
@@ -368,7 +398,7 @@ fn Mk.log_message(mut m: Mk, mut r: LogReader, mut f: Findings, line: [u8], know
     }
     if x == '\\' && line.starts_with("\\openout") { return m.log_opened(mut f, line) }
     let writing: [u8] = "Writing index file "
-    let i = if known[1] & 1u64 << 23 != 0 { std.bytes.find(line, 0, line.len, writing) } else { line.len }
+    let i = if letters[1] & 1u64 << 23 != 0 { std.bytes.find(line, 0, line.len, writing) } else { line.len }
     if i < line.len {
         let end = line.len
         let form = i == 0 || line[..i] == std.bytes.of_str("index.sty> ")
