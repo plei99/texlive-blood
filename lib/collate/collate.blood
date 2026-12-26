@@ -1,0 +1,1521 @@
+/// Unicode Collation Algorithm matching Perl's Unicode::Collate 1.31 and Unicode::Collate::Locale 1.31
+/// (DUCET 13.0.0, UCA 43), as shipped with biber 2.24.
+namespace collate
+
+const MIN_LEVEL: u8 = 1
+const MAX_LEVEL: u8 = 4
+const MIN2_WT: u16 = 0x0020
+const MIN3_WT: u16 = 0x0002
+const SHIFT4_WT: u16 = 0xFFFF
+const REMOVED_CP: u32 = 0xFFFFFFFF
+
+const HANGUL_S_INI: u32 = 0xAC00
+const HANGUL_S_FIN: u32 = 0xD7A3
+const HANGUL_N_COUNT: u32 = 588
+const HANGUL_T_COUNT: u32 = 28
+const HANGUL_L_BASE: u32 = 0x1100
+const HANGUL_V_BASE: u32 = 0x1161
+const HANGUL_T_BASE: u32 = 0x11A7
+
+/// Variable weighting mode (UTS #10 §3.2.2).
+@derive(Copy, Eq)
+pub enum Variable {
+    Blanked,
+    NonIgnorable,
+    Shifted,
+    ShiftTrimmed,
+}
+
+/// Normalization applied before collation (or `Prenormalized` / `None`).
+@derive(Copy, Eq)
+pub enum Normalization {
+    Nfd,
+    Nfc,
+    Nfkd,
+    Nfkc,
+    Prenormalized,
+    None,
+}
+
+/// Base collation element table.
+pub enum Table {
+    Ducet,
+    Empty,
+    Custom(str),
+}
+
+/// CJK unified ideograph weight override.
+@derive(Copy, Eq)
+pub enum CjkOverride {
+    /// Use the locale's CJK override if any, otherwise default UCA derived weights.
+    LocaleDefault,
+    /// Disable any CJK override (for UCA 8, behaves like Perl `overrideCJK => undef`).
+    Disabled,
+    /// Explicitly reset to default derived weights (`overrideCJK => 0`).
+    None,
+    /// Ignore all CJK unified ideographs (`overrideCJK => sub { () }`).
+    Ignore,
+    Big5,
+    Gb2312,
+    JisX0208,
+    Korean,
+    Pinyin,
+    Stroke,
+    Zhuyin,
+}
+
+/// Hangul syllable handling override.
+@derive(Copy, Eq)
+pub enum HangulOverride {
+    /// Standard decomposition into conjoining Jamo.
+    Decompose,
+    /// Treat Hangul syllables as derived weights (`overrideHangul => undef`).
+    Derived,
+    /// Ignore Hangul syllables (`overrideHangul => sub { () }`).
+    Ignore,
+}
+
+/// Configuration options for `Collator.new` and `Collator.change`.
+/// `Option` fields default to the locale/table setting when `.None`, and override it when `.Some`.
+pub struct Options {
+    pub level: Option<u8> = .None,
+    pub variable: Option<Variable> = .None,
+    pub upper_before_lower: Option<bool> = .None,
+    pub katakana_before_hiragana: Option<bool> = .None,
+    pub ignore_level2: Option<bool> = .None,
+    /// Bitmask of reversed levels: bit `k` (1 << k) reverses level `k` (e.g. `1 << 2` for French level 2).
+    pub backwards: Option<u8> = .None,
+    pub normalization: Option<Normalization> = .None,
+    pub uca_version: Option<u8> = .None,
+    pub identical: Option<bool> = .None,
+    pub highest_ffff: Option<bool> = .None,
+    pub minimal_fffe: Option<bool> = .None,
+    pub hangul_terminator: Option<u16> = .None,
+    pub long_contraction: Option<bool> = .None,
+    pub rearrange: Option<Vec<u32>> = .None,
+    pub suppress: Vec<u32> = [],
+    pub entry: str = "",
+    pub table: Table = .Ducet,
+    pub override_cjk: CjkOverride = .LocaleDefault,
+    pub override_hangul: Option<HangulOverride> = .None,
+}
+
+pub fn Options.default() -> Options { Options {} }
+
+/// Helper to build a `backwards` bitmask for a single level (1..=4).
+pub fn backwards_level(level: u8) -> u8 { 1u8 << level }
+
+/// One collation element: variable flag + four 16-bit level weights.
+@derive(Copy, Eq)
+struct Vce {
+    var: bool,
+    w1: u16,
+    w2: u16,
+    w3: u16,
+    w4: u16,
+}
+
+struct Overlay {
+    ce_pool: Vec<Vce>,
+    singles: Map<u32, u64>,
+    contrs: Map<Vec<u32>, u64>,
+    maxlen: Map<u32, u8>,
+    prefixes: Set<Vec<u32>>,
+    suppress: Vec<u32>,
+}
+
+fn Overlay.new() -> Overlay {
+    Overlay {
+        ce_pool: [],
+        singles: Map.new(),
+        contrs: Map.new(),
+        maxlen: Map.new(),
+        prefixes: Set.new(),
+        suppress: [],
+    }
+}
+
+fn Overlay.is_suppressed(ov: Overlay, cp: u32) -> bool {
+    for s in ov.suppress {
+        if s == cp { return true }
+    }
+    false
+}
+
+fn Overlay.put_entry(mut ov: Overlay, cps: Vec<u32>, ce_start: u64, ce_len: u64) {
+    let packed = (ce_len << 32) | ce_start
+    if cps.len() == 1 {
+        ov.singles.insert(cps[0], packed)
+    } else if cps.len() > 1 {
+        let first = cps[0]
+        let n = cps.len().to_u8()
+        let prev = ov.maxlen.lookup(first) ?? 0
+        if n > prev { ov.maxlen.insert(first, n) }
+        let k = cps.len()
+        while k > 2 {
+            k -= 1
+            let pref: Vec<u32> = Vec.with_capacity(k)
+            for j in 0..k { pref.push(cps[j]) }
+            let _ = ov.prefixes.insert(move pref)
+        }
+        ov.contrs.insert(cps.clone(), packed)
+    }
+}
+
+struct CjkData {
+    kind: u8,
+    weights: Map<u32, u16>,
+    korean: Map<u32, u64>,
+}
+
+/// Compiled Unicode collator for a chosen locale and options.
+pub struct Collator {
+    resolved_locale: str,
+    table_version: str,
+    biber_tailored: bool,
+    use_ducet: bool,
+    has_overlay: bool,
+    overlay: Overlay,
+    cjk: CjkData,
+    cjk_mode: CjkOverride,
+    hangul_mode: HangulOverride,
+
+    level: u8,
+    variable: Variable,
+    upper_before_lower: bool,
+    katakana_before_hiragana: bool,
+    ignore_level2: bool,
+    backwards_flag: u8,
+    normalization: Normalization,
+    uca_version: u8,
+    identical: bool,
+    highest_ffff: bool,
+    minimal_fffe: bool,
+    hangul_terminator: u16,
+    long_contraction: bool,
+    rearrange: Vec<u32>,
+
+    // Fast path cache for plain ASCII strings.
+    ascii_fast: bool,
+    ascii_kind: [u8; 128],
+    ascii_vce: [Vce; 128],
+}
+
+/// Creates a collator matching `Unicode::Collate::Locale->new(locale => $locale, ...)`.
+/// Explicit options override locale defaults (as in `new()->change(...)`).
+pub fn Collator.new(locale: str, opts: Options) -> Collator {
+    build_collator(locale, opts, false)
+}
+
+/// Creates a collator matching `Biber::UCollate->new($locale, ...)`, including Biber's
+/// extra tailorings (such as Western Frisian `fy`) when Unicode::Collate::Locale has none.
+pub fn Collator.new_biber(locale: str, opts: Options) -> Collator {
+    build_collator(locale, opts, true)
+}
+
+/// Creates a level-1 collator for Biber sortinit hashes (`Biber::UCollate->new_sortinit`).
+pub fn Collator.new_sortinit(locale: str) -> Collator {
+    let opts = Options { level: .Some(1), ..Options.default() }
+    build_collator(locale, opts, true)
+}
+
+fn build_collator(locale: str, opts: Options, with_biber_tailorings: bool) -> Collator {
+    let resolved = resolve_locale(locale)
+    let loc_file: Option<u64> = if resolved == "default" { .None } else { find_locale_key(resolved) }
+
+    let use_ducet = match opts.table {
+        .Ducet => true
+        .Empty => false
+        .Custom(_) => false
+    }
+    let table_version = if use_ducet { DUCET_VERSION } else { "unknown" }
+
+    let ov = Overlay.new()
+    for cp in opts.suppress {
+        if !ov.is_suppressed(cp) { ov.suppress.push(cp) }
+    }
+
+    let loc_flags: u8 = 0
+    if loc_file is .Some(fi) {
+        loc_flags = LOCALE_FLAGS[fi]
+        if (loc_flags & FLAG_SUPPRESS_CYRL) != 0 {
+            if !ov.is_suppressed(0x0418) { ov.suppress.push(0x0418) }
+            if !ov.is_suppressed(0x0438) { ov.suppress.push(0x0438) }
+        }
+    }
+
+    let tbl_var: Option<Variable> = .None
+    let tbl_back: u8 = 0
+    let tbl_rearrange: Vec<u32> = []
+    let has_tbl_rearrange = false
+
+    // Parse custom table if provided.
+    if opts.table is .Custom(text) {
+        let meta = parse_table_text(text, mut ov, false)
+        if !meta.version.is_empty() { table_version = meta.version }
+        tbl_var = meta.variable
+        tbl_back = meta.backwards
+        if meta.has_rearrange {
+            tbl_rearrange = meta.rearrange
+            has_tbl_rearrange = true
+        }
+    }
+
+    // Load locale tailoring entries lazily for the chosen locale only.
+    if loc_file is .Some(fi) {
+        load_locale_entries(fi, mut ov)
+    }
+
+    // Biber's own tailorings (e.g. `fy`), applied before user `entry`.
+    let biber_tailored = false
+    if with_biber_tailorings {
+        let bt = biber_tailoring(locale)
+        if !bt.is_empty() {
+            let _ = parse_table_text(bt, mut ov, true)
+            biber_tailored = true
+        }
+    }
+
+    // Parse user `entry` tailoring lines.
+    if !opts.entry.is_empty() {
+        let _ = parse_table_text(opts.entry, mut ov, true)
+    }
+
+    let uca_version = opts.uca_version ?? 43
+    let level = clamp_level(opts.level ?? MAX_LEVEL)
+
+    let def_var: Variable = if (loc_flags & FLAG_SHIFTED) != 0 {
+        .Shifted
+    } else if tbl_var is .Some(tv) {
+        tv
+    } else {
+        .Shifted
+    }
+    let variable = opts.variable ?? def_var
+
+    let def_upper = (loc_flags & FLAG_UPPER) != 0
+    let upper_before_lower = opts.upper_before_lower ?? def_upper
+
+    let def_back: u8 = if (loc_flags & FLAG_BACK2) != 0 { 1u8 << 2 } else { tbl_back }
+    let backwards_flag = opts.backwards ?? def_back
+
+    let katakana_before_hiragana = opts.katakana_before_hiragana ?? false
+    let ignore_level2 = opts.ignore_level2 ?? false
+    let normalization = opts.normalization ?? .Nfd
+    let identical = opts.identical ?? false
+    let highest_ffff = opts.highest_ffff ?? false
+    let minimal_fffe = opts.minimal_fffe ?? false
+    let hangul_terminator = opts.hangul_terminator ?? 0
+    let long_contraction = opts.long_contraction ?? (uca_version >= 22 && uca_version <= 24)
+
+    let rearrange: Vec<u32> = if opts.rearrange is .Some(r) {
+        r.clone()
+    } else if has_tbl_rearrange {
+        tbl_rearrange
+    } else if uca_version <= 11 {
+        [0x0E40, 0x0E41, 0x0E42, 0x0E43, 0x0E44, 0x0EC0, 0x0EC1, 0x0EC2, 0x0EC3, 0x0EC4]
+    } else {
+        []
+    }
+
+    let loc_cjk_id = loc_flags >> 4
+    let eff_cjk_mode = resolve_cjk_mode(opts.override_cjk, loc_cjk_id)
+    let cjk = load_cjk_table(cjk_id_of(eff_cjk_mode))
+
+    let has_overlay = !ov.singles.is_empty() || !ov.contrs.is_empty() || !ov.suppress.is_empty()
+
+    let zero_vce = Vce { var: false, w1: 0, w2: 0, w3: 0, w4: 0 }
+    let c = Collator {
+        resolved_locale: resolved,
+        table_version,
+        biber_tailored,
+        use_ducet,
+        has_overlay,
+        overlay: ov,
+        cjk,
+        cjk_mode: eff_cjk_mode,
+        hangul_mode: opts.override_hangul ?? .Decompose,
+        level,
+        variable,
+        upper_before_lower,
+        katakana_before_hiragana,
+        ignore_level2,
+        backwards_flag,
+        normalization,
+        uca_version,
+        identical,
+        highest_ffff,
+        minimal_fffe,
+        hangul_terminator,
+        long_contraction,
+        rearrange,
+        ascii_fast: false,
+        ascii_kind: [0u8; 128],
+        ascii_vce: [zero_vce; 128],
+    }
+    c.refresh_ascii_cache()
+    c
+}
+
+/// Applies `@ChangeOK` option updates in place (fast, without reloading locale/DUCET tables).
+pub fn Collator.change(mut c: Collator, opts: Options) {
+    if opts.level is .Some(l) { c.level = clamp_level(l) }
+    if opts.variable is .Some(v) { c.variable = v }
+    if opts.upper_before_lower is .Some(u) { c.upper_before_lower = u }
+    if opts.katakana_before_hiragana is .Some(k) { c.katakana_before_hiragana = k }
+    if opts.ignore_level2 is .Some(ig) { c.ignore_level2 = ig }
+    if opts.backwards is .Some(b) { c.backwards_flag = b }
+    if opts.normalization is .Some(n) { c.normalization = n }
+    if opts.uca_version is .Some(v) { c.uca_version = v }
+    if opts.identical is .Some(id) { c.identical = id }
+    if opts.highest_ffff is .Some(hf) { c.highest_ffff = hf }
+    if opts.minimal_fffe is .Some(mf) { c.minimal_fffe = mf }
+    if opts.hangul_terminator is .Some(ht) { c.hangul_terminator = ht }
+    if opts.long_contraction is .Some(lc) { c.long_contraction = lc }
+    if opts.rearrange is .Some(r) { c.rearrange = r.clone() }
+    if !(opts.override_cjk is .LocaleDefault) {
+        let new_id = cjk_id_of(opts.override_cjk)
+        if new_id != c.cjk.kind {
+            c.cjk = load_cjk_table(new_id)
+        }
+        c.cjk_mode = opts.override_cjk
+    }
+    if opts.override_hangul is .Some(h) {
+        c.hangul_mode = h
+    }
+    c.refresh_ascii_cache()
+}
+
+pub fn Collator.set_level(mut c: Collator, level: u8) {
+    c.level = clamp_level(level)
+}
+
+pub fn Collator.set_upper_before_lower(mut c: Collator, upper: bool) {
+    if c.upper_before_lower != upper {
+        c.upper_before_lower = upper
+        c.refresh_ascii_cache()
+    }
+}
+
+/// Returns the resolved canonical locale name (matching `$Collator->getlocale`).
+pub fn Collator.locale(c: Collator) -> str { c.resolved_locale.clone() }
+
+/// Returns the table `@version` string (`"13.0.0"` for DUCET, or `"unknown"`).
+pub fn Collator.version(c: Collator) -> str { c.table_version.clone() }
+
+/// Whether this collator has a tailoring (either from Unicode::Collate::Locale or Biber).
+pub fn Collator.is_tailored(c: Collator) -> bool {
+    c.biber_tailored || c.resolved_locale != "default"
+}
+
+fn clamp_level(l: u8) -> u8 {
+    if l < MIN_LEVEL { MIN_LEVEL } else if l > MAX_LEVEL { MAX_LEVEL } else { l }
+}
+
+fn resolve_cjk_mode(opt: CjkOverride, loc_cjk_id: u8) -> CjkOverride {
+    if !(opt is .LocaleDefault) { return opt }
+    match loc_cjk_id {
+        1 => .Big5
+        2 => .Gb2312
+        3 => .JisX0208
+        4 => .Korean
+        5 => .Pinyin
+        6 => .Stroke
+        7 => .Zhuyin
+        _ => .None
+    }
+}
+
+fn cjk_id_of(mode: CjkOverride) -> u8 {
+    match mode {
+        .Big5 => 1
+        .Gb2312 => 2
+        .JisX0208 => 3
+        .Korean => 4
+        .Pinyin => 5
+        .Stroke => 6
+        .Zhuyin => 7
+        _ => 0
+    }
+}
+
+// ---- Table / entry parser
+
+struct TableMeta {
+    version: str,
+    variable: Option<Variable>,
+    backwards: u8,
+    has_rearrange: bool,
+    rearrange: Vec<u32>,
+}
+
+fn parse_table_text(text: str, mut ov: Overlay, tailoring: bool) -> TableMeta {
+    let meta = TableMeta { version: "", variable: .None, backwards: 0, has_rearrange: false, rearrange: [] }
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len {
+        let end = std.bytes.find_byte(d, at, d.len, '\n')
+        let line_start = at
+        at = end + 1
+        let line_end = end
+        if line_end > line_start && d[line_end - 1] == '\r' { line_end -= 1 }
+        // Skip leading whitespace.
+        let p = line_start
+        while p < line_end && (d[p] == ' ' || d[p] == '\t') { p += 1 }
+        if p >= line_end || d[p] == '#' || d[p] == '%' { continue }
+        if d[p] == '@' {
+            parse_atmark(d[p + 1..line_end], mut meta)
+            continue
+        }
+        if !is_hex(d[p]) { continue }
+        // Strip comment starting at '#' or '%'.
+        let body_end = p
+        while body_end < line_end && d[body_end] != '#' && d[body_end] != '%' { body_end += 1 }
+        let semi = std.bytes.find_byte(d, p, body_end, ';')
+        if semi >= body_end { continue }
+        let cps = parse_hex_array(d[p..semi])
+        if cps.is_empty() { continue }
+        if cps.len() > 1 && !tailoring && ov.is_suppressed(cps[0]) { continue }
+
+        let ce_start = ov.ce_pool.len()
+        let is_l3_ignorable = true
+        let q = semi + 1
+        while q < body_end {
+            if d[q] != '[' { q += 1; continue }
+            let close = std.bytes.find_byte(d, q + 1, body_end, ']')
+            if close >= body_end { break }
+            let var = false
+            for k in q + 1..close {
+                if d[k] == '*' { var = true; break }
+            }
+            let wts = parse_hex_array(d[q + 1..close])
+            let w1: u16 = if wts.len() > 0 { (wts[0] & 0xFFFF).to_u16() } else { 0 }
+            let w2: u16 = if wts.len() > 1 { (wts[1] & 0xFFFF).to_u16() } else { 0 }
+            let w3: u16 = if wts.len() > 2 { (wts[2] & 0xFFFF).to_u16() } else { 0 }
+            let w4: u16 = if wts.len() > 3 { (wts[3] & 0xFFFF).to_u16() } else { 0 }
+            if w1 != 0 || w2 != 0 || w3 != 0 { is_l3_ignorable = false }
+            ov.ce_pool.push(Vce { var, w1, w2, w3, w4 })
+            q = close + 1
+        }
+        if is_l3_ignorable {
+            ov.ce_pool.truncate(ce_start)
+            ov.put_entry(cps, ce_start, 0)
+        } else {
+            ov.put_entry(cps, ce_start, ov.ce_pool.len() - ce_start)
+        }
+    }
+    meta
+}
+
+fn parse_atmark(line: [u8], mut meta: TableMeta) {
+    let s = line.to_str() ?? ""
+    let parts = s.split(" ")
+    let toks: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() { toks.push(t) }
+    }
+    if toks.is_empty() { return }
+    let key = toks[0].clone()
+    if key == "version" && toks.len() > 1 && meta.version.is_empty() {
+        meta.version = toks[1].clone()
+    } else if (key == "variable" || key == "alternate") && toks.len() > 1 && meta.variable is .None {
+        meta.variable = parse_variable_name(toks[1])
+    } else if key == "backwards" && toks.len() > 1 {
+        let lv = std.num.parse_u64(toks[1]) catch { _ => 0 }
+        if lv >= 1 && lv <= 4 { meta.backwards = meta.backwards | (1u8 << lv.to_u8()) }
+    } else if key == "rearrange" {
+        let rest_start = std.bytes.find_byte(line, 0, line.len, ' ')
+        if rest_start < line.len {
+            let nums = parse_hex_array(line[rest_start..line.len])
+            for n in nums { meta.rearrange.push(n) }
+            meta.has_rearrange = true
+        }
+    }
+}
+
+fn parse_variable_name(s: str) -> Option<Variable> {
+    let b: [u8] = s
+    let low = std.bytes.Bytes.with_capacity(b.len)
+    for c in b { low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    let ls = low.to_str() ?? ""
+    match ls {
+        "blanked" => .Some(.Blanked)
+        "non-ignorable" => .Some(.NonIgnorable)
+        "shifted" => .Some(.Shifted)
+        "shift-trimmed" => .Some(.ShiftTrimmed)
+        _ => .None
+    }
+}
+
+@inline fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
+@inline fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
+    else { (b - 'a' + 10).to_u32() }
+}
+
+fn parse_hex_array(d: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < d.len {
+        if !is_hex(d[i]) { i += 1; continue }
+        let v: u32 = 0
+        while i < d.len && is_hex(d[i]) {
+            v = (v << 4) | hex_val(d[i])
+            i += 1
+        }
+        out.push(v)
+    }
+    out
+}
+
+// ---- DUCET constant table lookups
+
+const NOT_FOUND_PACKED: u32 = 0x80000000
+const IGNORABLE_PACKED: u32 = 0x80000001
+
+@inline fn unpack_ce(p: u32) -> Vce {
+    Vce {
+        var: (p & 0x40000000) != 0,
+        w1: (p & 0xFFFF).to_u16(),
+        w2: L2_TABLE[((p >> 16) & 0xFF).to_u64()],
+        w3: L3_TABLE[((p >> 25) & 0x1F).to_u64()],
+        w4: 0,
+    }
+}
+
+@inline fn ducet_single(cp: u32) -> u32 {
+    if cp < 512 { return DUCET_LATIN[cp.to_u64()] }
+    if cp > 0xE01EF { return NOT_FOUND_PACKED }
+    let lo: u64 = 0
+    let hi = DUCET_RUN_HEAD.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let head = DUCET_RUN_HEAD[mid]
+        let start = head >> 12
+        if cp < start {
+            hi = mid
+        } else {
+            let len_m1 = head & 0x3FF
+            if cp <= start + len_m1 {
+                let step = (head >> 10) & 3
+                let base = DUCET_RUN_VAL[mid]
+                return if step == 1 { base + (cp - start) } else { base }
+            }
+            lo = mid + 1
+        }
+    }
+    NOT_FOUND_PACKED
+}
+
+fn ducet_contr(cps: [u32]) -> u32 {
+    if cps.len < 2 || cps.len > 3 { return NOT_FOUND_PACKED }
+    let c0 = cps[0].to_u64()
+    let c1 = cps[1].to_u64()
+    let c2: u64 = if cps.len == 3 { cps[2].to_u64() } else { 0 }
+    let key = (c0 << 42) | (c1 << 21) | c2
+    let lo: u64 = 0
+    let hi = DUCET_CONTR_KEY.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = DUCET_CONTR_KEY[mid]
+        if k == key { return DUCET_CONTR_VAL[mid] }
+        if k < key { lo = mid + 1 } else { hi = mid }
+    }
+    NOT_FOUND_PACKED
+}
+
+fn ducet_maxlen(cp: u32) -> u8 {
+    let lo: u64 = 0
+    let hi = DUCET_MAXLEN_CP.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = DUCET_MAXLEN_CP[mid]
+        if x == cp { return DUCET_MAXLEN_V[mid] }
+        if x < cp { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+fn ducet_has_prefix(c0: u32, c1: u32) -> bool {
+    let key = (c0.to_u64() << 21) | c1.to_u64()
+    let lo: u64 = 0
+    let hi = DUCET_PREFIX.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = DUCET_PREFIX[mid]
+        if k == key { return true }
+        if k < key { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+// ---- Combined overlay + DUCET queries
+
+fn Collator.entry_maxlen(c: Collator, cp: u32) -> u8 {
+    let m: u8 = 0
+    if c.has_overlay {
+        if c.overlay.maxlen.lookup(cp) is .Some(om) { m = om }
+    }
+    if c.use_ducet && (!c.has_overlay || !c.overlay.is_suppressed(cp)) {
+        let dm = ducet_maxlen(cp)
+        if dm > m { m = dm }
+    }
+    m
+}
+
+fn Collator.has_contr(c: Collator, cps: Vec<u32>) -> bool {
+    if c.has_overlay && c.overlay.contrs.contains(cps) { return true }
+    if c.use_ducet && cps.len() >= 2 && cps.len() <= 3 && (!c.has_overlay || !c.overlay.is_suppressed(cps[0])) {
+        return ducet_contr(cps) != NOT_FOUND_PACKED
+    }
+    false
+}
+
+fn Collator.has_contr_prefix(c: Collator, cps: Vec<u32>) -> bool {
+    if c.has_overlay && c.overlay.prefixes.contains(cps) { return true }
+    if c.use_ducet && cps.len() == 2 && (!c.has_overlay || !c.overlay.is_suppressed(cps[0])) {
+        return ducet_has_prefix(cps[0], cps[1])
+    }
+    false
+}
+
+fn Collator.is_completely_ignorable_single(c: Collator, cp: u32) -> bool {
+    if c.has_overlay {
+        if c.overlay.singles.lookup(cp) is .Some(packed) {
+            return (packed >> 32) == 0
+        }
+    }
+    if c.use_ducet {
+        return ducet_single(cp) == IGNORABLE_PACKED
+    }
+    false
+}
+
+fn Collator.is_completely_ignorable_seq(c: Collator, cps: Vec<u32>) -> bool {
+    if cps.len() == 1 { return c.is_completely_ignorable_single(cps[0]) }
+    if c.has_overlay {
+        if c.overlay.contrs.lookup(cps) is .Some(packed) {
+            return (packed >> 32) == 0
+        }
+    }
+    if c.use_ducet && cps.len() <= 3 && (!c.has_overlay || !c.overlay.is_suppressed(cps[0])) {
+        return ducet_contr(cps) == IGNORABLE_PACKED
+    }
+    false
+}
+
+// ---- VCE variable weighting and tertiary transforms (exact Collate.xs)
+
+@inline fn Collator.var_ce(c: Collator, ce: Vce) -> Vce {
+    let w1 = ce.w1
+    let w2 = ce.w2
+    let w3 = ce.w3
+    let w4 = ce.w4
+
+    if c.ignore_level2 && w1 == 0 && w2 != 0 {
+        w2 = 0
+        w3 = 0
+    }
+
+    match c.variable {
+        .NonIgnorable => {}
+        .Blanked => {
+            if ce.var {
+                w1 = 0; w2 = 0; w3 = 0
+            }
+        }
+        .Shifted => {
+            if ce.var {
+                w4 = w1
+                w1 = 0; w2 = 0; w3 = 0
+            } else if w1 != 0 || w2 != 0 || w3 != 0 {
+                if w1 == 1 {
+                    w4 = 1
+                } else if c.uca_version >= 36 && w2 == 0 && w3 == 0 {
+                    w4 = 0
+                } else {
+                    w4 = SHIFT4_WT
+                }
+            } else {
+                w4 = 0
+            }
+        }
+        .ShiftTrimmed => {
+            if ce.var {
+                w4 = w1
+                w1 = 0; w2 = 0; w3 = 0
+            } else {
+                w4 = 0
+            }
+        }
+    }
+    Vce { var: ce.var, w1, w2, w3, w4 }
+}
+
+@inline fn Collator.adjust_tertiary(c: Collator, w3: u16) -> u16 {
+    if w3 >= 256 { return w3 }
+    let t = w3
+    if c.upper_before_lower {
+        if t >= 0x08 && t <= 0x0C { t -= 6 }
+        else if t >= 0x02 && t <= 0x06 { t += 6 }
+        else if t == 0x1C { t = 0x1D }
+        else if t == 0x1D { t = 0x1C }
+    }
+    if c.katakana_before_hiragana {
+        if t >= 0x0F && t <= 0x13 { t -= 2 }
+        else if t >= 0x0D && t <= 0x0E { t += 5 }
+    }
+    t
+}
+
+fn Collator.refresh_ascii_cache(mut c: Collator) {
+    c.ascii_fast = c.rearrange.is_empty() && c.hangul_terminator == 0 && c.uca_version >= 22 && !c.identical
+    if !c.ascii_fast { return }
+    for b in 0u64..128 {
+        let cp = b.to_u32()
+        // If overlay defines a contraction starting with this ASCII byte, mark non-simple.
+        if c.has_overlay && c.overlay.maxlen.contains(cp) {
+            c.ascii_kind[b] = 0
+            continue
+        }
+        let vces: Vec<Vce> = []
+        if c.has_overlay && c.overlay.singles.lookup(cp) is .Some(packed) {
+            let len = packed >> 32
+            let off = packed & 0xFFFFFFFF
+            for j in 0..len { vces.push(c.overlay.ce_pool[off + j]) }
+        } else if c.use_ducet {
+            let p = ducet_single(cp)
+            if p == NOT_FOUND_PACKED {
+                c.ascii_kind[b] = 0
+                continue
+            } else if p == IGNORABLE_PACKED {
+                // 0 CEs
+            } else if (p & 0x80000000) == 0 {
+                vces.push(unpack_ce(p))
+            } else {
+                c.ascii_kind[b] = 0
+                continue
+            }
+        } else {
+            c.ascii_kind[b] = 0
+            continue
+        }
+        if vces.is_empty() {
+            c.ascii_kind[b] = 1
+        } else if vces.len() == 1 {
+            let v = c.var_ce(vces[0])
+            let w3 = c.adjust_tertiary(v.w3)
+            c.ascii_kind[b] = 2
+            c.ascii_vce[b] = Vce { var: v.var, w1: v.w1, w2: v.w2, w3, w4: v.w4 }
+        } else {
+            c.ascii_kind[b] = 0
+        }
+    }
+}
+
+// ---- Derived weights, CJK ranges, Hangul helpers (exact Collate.xs)
+
+const UNIFIED_COMPAT: [u8; 28] = [
+    1,1,0,1,0,1,1,0,0,0,0,0,0,0,0,0,0,1,0,1,0,1,1,0,0,1,1,1,
+]
+
+fn is_basic_unified(code: u32, uca_vers: u8) -> bool {
+    if code < 0x4E00 || code > 0xFA29 { return false }
+    if code >= 0xFA0E { return UNIFIED_COMPAT[(code - 0xFA0E).to_u64()] != 0 }
+    if uca_vers >= 43 { code <= 0x9FFC }
+    else if uca_vers >= 38 { code <= 0x9FEF }
+    else if uca_vers >= 36 { code <= 0x9FEA }
+    else if uca_vers >= 32 { code <= 0x9FD5 }
+    else if uca_vers >= 24 { code <= 0x9FCC }
+    else if uca_vers >= 20 { code <= 0x9FCB }
+    else if uca_vers >= 18 { code <= 0x9FC3 }
+    else if uca_vers >= 14 { code <= 0x9FBB }
+    else { code <= 0x9FA5 }
+}
+
+fn is_uideo(code: u32, uca_vers: u8) -> bool {
+    if is_basic_unified(code, uca_vers) { return true }
+    if code >= 0x3400 && code <= 0x4DB5 { return true }
+    if uca_vers >= 43 && code >= 0x3400 && code <= 0x4DBF { return true }
+    if uca_vers >= 8 && code >= 0x20000 && code <= 0x2A6D6 { return true }
+    if uca_vers >= 43 && code >= 0x20000 && code <= 0x2A6DD { return true }
+    if uca_vers >= 20 && code >= 0x2A700 && code <= 0x2B734 { return true }
+    if uca_vers >= 22 && code >= 0x2B740 && code <= 0x2B81D { return true }
+    if uca_vers >= 32 && code >= 0x2B820 && code <= 0x2CEA1 { return true }
+    if uca_vers >= 36 && code >= 0x2CEB0 && code <= 0x2EBE0 { return true }
+    if uca_vers >= 43 && code >= 0x30000 && code <= 0x3134A { return true }
+    false
+}
+
+fn is_illegal(uv: u32) -> bool {
+    uv > 0x10FFFF || (uv & 0xFFFE) == 0xFFFE || (uv >= 0xD800 && uv <= 0xDFFF) || (uv >= 0xFDD0 && uv <= 0xFDEF)
+}
+
+fn push_deriv_ce(code: u32, uca_vers: u8, mut out: Vec<Vce>) {
+    if uca_vers == 8 {
+        let aaaa = (0xFF80u32 + (code >> 15)).to_u16()
+        let bbbb = ((code & 0x7FFF) | 0x8000).to_u16()
+        let w4 = (code & 0xFFFF).to_u16()
+        out.push(Vce { var: false, w1: aaaa, w2: 0x0002, w3: 0x0001, w4 })
+        out.push(Vce { var: false, w1: bbbb, w2: 0, w3: 0, w4 })
+        return
+    }
+    let basic_unified = is_basic_unified(code, uca_vers)
+    let tangut = false
+    let nushu = false
+    let khitan = false
+    if !basic_unified {
+        if uca_vers >= 34 {
+            tangut = if uca_vers >= 43 {
+                (code >= 0x17000 && code <= 0x187F7) || (code >= 0x18800 && code <= 0x18AFF) || (code >= 0x18D00 && code <= 0x18D08)
+            } else if uca_vers >= 40 {
+                (code >= 0x17000 && code <= 0x187F7) || (code >= 0x18800 && code <= 0x18AF2)
+            } else if uca_vers >= 38 {
+                (code >= 0x17000 && code <= 0x187F1) || (code >= 0x18800 && code <= 0x18AF2)
+            } else {
+                (code >= 0x17000 && code <= 0x187EC) || (code >= 0x18800 && code <= 0x18AF2)
+            }
+        }
+        if uca_vers >= 36 && code >= 0x1B170 && code <= 0x1B2FB { nushu = true }
+        if uca_vers >= 43 && code >= 0x18B00 && code <= 0x18CD5 { khitan = true }
+    }
+    let is_ext = (if uca_vers >= 43 { code >= 0x3400 && code <= 0x4DBF } else { code >= 0x3400 && code <= 0x4DB5 }) ||
+        (if uca_vers >= 43 { code >= 0x20000 && code <= 0x2A6DD } else { code >= 0x20000 && code <= 0x2A6D6 }) ||
+        (uca_vers >= 20 && code >= 0x2A700 && code <= 0x2B734) ||
+        (uca_vers >= 22 && code >= 0x2B740 && code <= 0x2B81D) ||
+        (uca_vers >= 32 && code >= 0x2B820 && code <= 0x2CEA1) ||
+        (uca_vers >= 36 && code >= 0x2CEB0 && code <= 0x2EBE0) ||
+        (uca_vers >= 43 && code >= 0x30000 && code <= 0x3134A)
+
+    let base: u32 = if tangut { 0xFB00 }
+        else if nushu { 0xFB01 }
+        else if khitan { 0xFB02 }
+        else if basic_unified { 0xFB40 }
+        else if is_ext { 0xFB80 }
+        else { 0xFBC0 }
+
+    let aaaa = (if tangut || nushu || khitan { base } else { base + (code >> 15) }).to_u16()
+    let bbbb = ((if tangut { code - 0x17000 }
+        else if nushu { code - 0x1B170 }
+        else if khitan { code - 0x18B00 }
+        else { code & 0x7FFF }) | 0x8000).to_u16()
+    let w4 = (code & 0xFFFF).to_u16()
+    out.push(Vce { var: false, w1: aaaa, w2: MIN2_WT, w3: MIN3_WT, w4 })
+    out.push(Vce { var: false, w1: bbbb, w2: 0, w3: 0, w4 })
+}
+
+fn push_packed_ducet(p: u32, mut out: Vec<Vce>) {
+    if p == IGNORABLE_PACKED || p == NOT_FOUND_PACKED { return }
+    if (p & 0x80000000) == 0 {
+        out.push(unpack_ce(p))
+    } else {
+        let count = ((p >> 16) & 0xFF).to_u64()
+        let off = (p & 0xFFFF).to_u64()
+        for i in 0..count {
+            out.push(unpack_ce(DUCET_EXP[off + i]))
+        }
+    }
+}
+
+fn Collator.push_raw_single_or_deriv(c: Collator, cp: u32, mut out: Vec<Vce>) {
+    if c.has_overlay {
+        if c.overlay.singles.lookup(cp) is .Some(packed) {
+            let len = packed >> 32
+            let off = packed & 0xFFFFFFFF
+            for i in 0..len { out.push(c.overlay.ce_pool[off + i]) }
+            return
+        }
+    }
+    if c.use_ducet {
+        let p = ducet_single(cp)
+        if p != NOT_FOUND_PACKED {
+            push_packed_ducet(p, mut out)
+            return
+        }
+    }
+    push_deriv_ce(cp, c.uca_version, mut out)
+}
+
+fn Collator.push_raw_contr(c: Collator, cps: Vec<u32>, mut out: Vec<Vce>) -> bool {
+    if c.has_overlay {
+        if c.overlay.contrs.lookup(cps) is .Some(packed) {
+            let len = packed >> 32
+            let off = packed & 0xFFFFFFFF
+            for i in 0..len { out.push(c.overlay.ce_pool[off + i]) }
+            return true
+        }
+    }
+    if c.use_ducet && cps.len() <= 3 && (!c.has_overlay || !c.overlay.is_suppressed(cps[0])) {
+        let p = ducet_contr(cps)
+        if p != NOT_FOUND_PACKED {
+            push_packed_ducet(p, mut out)
+            return true
+        }
+    }
+    false
+}
+
+/// Appends `var_ce`-transformed VCEs for one sequence (single codepoint or contraction).
+fn Collator.push_wt(c: Collator, seq: Vec<u32>, mut out: Vec<Vce>) {
+    let raw: Vec<Vce> = []
+    if seq.len() > 1 {
+        let _ = c.push_raw_contr(seq, mut raw)
+    } else {
+        let u = seq[0]
+        if u == 0xFFFF && c.highest_ffff {
+            out.push(c.var_ce(Vce { var: false, w1: 0xFFFE, w2: 0x0020, w3: 0x0005, w4: 0xFFFF }))
+            return
+        }
+        if u == 0xFFFE && c.minimal_fffe {
+            out.push(c.var_ce(Vce { var: false, w1: 0x0001, w2: 0x0020, w3: 0x0005, w4: 0xFFFE }))
+            return
+        }
+        let cp = if u > 0x10FFFF { 0xFFFD } else { u }
+
+        let found = false
+        if c.has_overlay {
+            if c.overlay.singles.lookup(cp) is .Some(packed) {
+                let len = packed >> 32
+                let off = packed & 0xFFFFFFFF
+                for i in 0..len { raw.push(c.overlay.ce_pool[off + i]) }
+                found = true
+            }
+        }
+        if !found && c.use_ducet {
+            let p = ducet_single(cp)
+            if p != NOT_FOUND_PACKED {
+                push_packed_ducet(p, mut raw)
+                found = true
+            }
+        }
+        if !found {
+            if cp >= HANGUL_S_INI && cp <= HANGUL_S_FIN {
+                match c.hangul_mode {
+                    .Derived => push_deriv_ce(cp, c.uca_version, mut raw)
+                    .Ignore => {}
+                    .Decompose => c.push_hangul_raw(cp, mut raw)
+                }
+            } else if !(c.cjk_mode is .None | .Disabled | .LocaleDefault) && is_uideo(cp, c.uca_version) {
+                c.push_cjk_override(cp, mut raw)
+            } else if c.uca_version == 8 && !(c.cjk_mode is .Disabled) && is_uideo(cp, 0) {
+                let w = (cp & 0xFFFF).to_u16()
+                raw.push(Vce { var: false, w1: w, w2: MIN2_WT, w3: MIN3_WT, w4: w })
+            } else {
+                push_deriv_ce(cp, c.uca_version, mut raw)
+            }
+        }
+    }
+    for ce in raw {
+        out.push(c.var_ce(ce))
+    }
+}
+
+fn Collator.push_hangul_raw(c: Collator, cp: u32, mut raw: Vec<Vce>) {
+    let s = cp - HANGUL_S_INI
+    let l = HANGUL_L_BASE + s / HANGUL_N_COUNT
+    let v = HANGUL_V_BASE + (s % HANGUL_N_COUNT) / HANGUL_T_COUNT
+    let t_idx = s % HANGUL_T_COUNT
+    if t_idx == 0 {
+        let lv: Vec<u32> = [l, v]
+        if !c.push_raw_contr(lv, mut raw) {
+            c.push_raw_single_or_deriv(l, mut raw)
+            c.push_raw_single_or_deriv(v, mut raw)
+        }
+        return
+    }
+    let t = HANGUL_T_BASE + t_idx
+    if c.entry_maxlen(l) > 1 {
+        let lvt: Vec<u32> = [l, v, t]
+        if c.push_raw_contr(lvt, mut raw) { return }
+        let lv: Vec<u32> = [l, v]
+        if c.push_raw_contr(lv, mut raw) {
+            c.push_raw_single_or_deriv(t, mut raw)
+            return
+        }
+    }
+    if c.entry_maxlen(v) > 1 {
+        let vt: Vec<u32> = [v, t]
+        if c.has_contr(vt) {
+            c.push_raw_single_or_deriv(l, mut raw)
+            let vt2: Vec<u32> = [v, t]
+            let _ = c.push_raw_contr(vt2, mut raw)
+            return
+        }
+    }
+    c.push_raw_single_or_deriv(l, mut raw)
+    c.push_raw_single_or_deriv(v, mut raw)
+    c.push_raw_single_or_deriv(t, mut raw)
+}
+
+fn Collator.push_cjk_override(c: Collator, cp: u32, mut raw: Vec<Vce>) {
+    if c.cjk_mode is .Ignore { return }
+    let w4 = (cp & 0xFFFF).to_u16()
+    if c.cjk.kind == 4 {
+        // Korean
+        if c.cjk.korean.lookup(cp) is .Some(packed) {
+            let sec = ((packed >> 48) & 0xFFFF).to_u16()
+            let p0 = ((packed >> 32) & 0xFFFF).to_u16()
+            let p1 = ((packed >> 16) & 0xFFFF).to_u16()
+            let p2 = (packed & 0xFFFF).to_u16()
+            raw.push(Vce { var: false, w1: p0, w2: sec, w3: MIN3_WT, w4 })
+            raw.push(Vce { var: false, w1: p1, w2: MIN2_WT, w3: MIN3_WT, w4 })
+            if p2 != 0 {
+                raw.push(Vce { var: false, w1: p2, w2: MIN2_WT, w3: MIN3_WT, w4 })
+            }
+            return
+        }
+    } else if c.cjk.kind != 0 {
+        if c.cjk.weights.lookup(cp) is .Some(wt) {
+            raw.push(Vce { var: false, w1: wt, w2: MIN2_WT, w3: MIN3_WT, w4 })
+            return
+        }
+    }
+    push_deriv_ce(cp, c.uca_version, mut raw)
+}
+
+// Hangul Syllable Type codes for hangul_terminator: 0=none, 1=L, 2=V, 3=T, 4=LV, 5=LVT.
+fn hst_of_cp(code: u32, uca_vers: u8) -> u8 {
+    if code >= HANGUL_S_INI && code <= HANGUL_S_FIN {
+        return if (code - HANGUL_S_INI) % HANGUL_T_COUNT != 0 { 5 } else { 4 }
+    }
+    if uca_vers < 20 {
+        if (code >= 0x1100 && code <= 0x1159) || code == 0x115F { return 1 }
+        if code >= 0x1160 && code <= 0x11A2 { return 2 }
+        if code >= 0x11A8 && code <= 0x11F9 { return 3 }
+        return 0
+    }
+    if (code >= 0x1100 && code <= 0x115F) || (code >= 0xA960 && code <= 0xA97C) { return 1 }
+    if (code >= 0x1160 && code <= 0x11A7) || (code >= 0xD7B0 && code <= 0xD7C6) { return 2 }
+    if (code >= 0x11A8 && code <= 0x11FF) || (code >= 0xD7CB && code <= 0xD7FB) { return 3 }
+    0
+}
+
+fn seq_hst_ends(seq: Vec<u32>, uca_vers: u8) -> (u8, u8) {
+    // Returns (first_char_of_hst, last_char_of_hst) where 'L'=1, 'V'=2, 'T'=3, empty=0.
+    let first: u8 = 0
+    let last: u8 = 0
+    for cp in seq {
+        let h = hst_of_cp(cp, uca_vers)
+        if h == 0 { continue }
+        let f: u8 = match h { 1 => 1, 2 => 2, 3 => 3, 4 => 1, _ => 1 }
+        let l: u8 = match h { 1 => 1, 2 => 2, 3 => 3, 4 => 2, _ => 3 }
+        if first == 0 { first = f }
+        last = l
+    }
+    (first, last)
+}
+
+// ---- Public key generation, visualization, and comparison
+
+/// Computes the exact `Unicode::Collate::getSortKey` byte sequence for `s`.
+pub fn Collator.key(c: Collator, s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.key_into(s, mut out)
+    out
+}
+
+/// Computes the sort key after applying a caller-provided preprocessing function.
+pub fn Collator.key_with(c: Collator, s: str, preprocess: str -> str from { preprocess }) -> Vec<u8> {
+    c.key(preprocess(s))
+}
+
+/// Appends the sort key bytes of `s` into `out` (clears `out` first).
+pub fn Collator.key_into(c: Collator, s: str, mut out: Vec<u8>) {
+    out.clear()
+    let raw: [u8] = s
+    if c.ascii_fast && c.try_ascii_key(raw, mut out) {
+        return
+    }
+    c.general_key(s, mut out)
+}
+
+/// Compares `a` and `b` using their sort keys.
+pub fn Collator.compare(c: Collator, a: str, b: str) -> std.Ordering {
+    let ka = c.key(a)
+    let kb = c.key(b)
+    compare_bytes(ka, kb)
+}
+
+/// Compares `a` and `b` returning -1, 0, or 1 (like Perl's `$Collator->cmp`).
+pub fn Collator.cmp(c: Collator, a: str, b: str) -> i32 {
+    match c.compare(a, b) {
+        .Less => -1
+        .Equal => 0
+        .Greater => 1
+    }
+}
+
+/// Returns the human-readable sort key string matching `Unicode::Collate::viewSortKey`.
+pub fn Collator.view_key(c: Collator, s: str) -> str {
+    let k = c.key(s)
+    c.visualize_key(k)
+}
+
+/// Formats a sort key byte slice exactly like `Unicode::Collate::visualizeSortKey`.
+pub fn Collator.visualize_key(c: Collator, key: [u8]) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity((key.len / 2) * 5 + 10)
+    out.push_byte('[')
+    let sep: u8 = 0
+    let i: u64 = 0
+    let last: u8 = '['
+    while i + 1 < key.len {
+        let b0 = key[i]
+        let b1 = key[i + 1]
+        i += 2
+        if b0 != 0 || b1 != 0 || sep >= MAX_LEVEL {
+            if last != '[' && (c.uca_version >= 9 || last != '|') {
+                out.push_byte(' ')
+            }
+            out.push_byte(hex[(b0 >> 4).to_u64()])
+            out.push_byte(hex[(b0 & 0x0F).to_u64()])
+            out.push_byte(hex[(b1 >> 4).to_u64()])
+            out.push_byte(hex[(b1 & 0x0F).to_u64()])
+            last = hex[(b1 & 0x0F).to_u64()]
+        } else {
+            if c.uca_version >= 9 && last != '[' {
+                out.push_byte(' ')
+            }
+            out.push_byte('|')
+            last = '|'
+            sep += 1
+        }
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+fn compare_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min(a.len, b.len)
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { .Less } else { .Greater }
+        }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+// ---- Fast path for plain ASCII strings
+
+fn Collator.try_ascii_key(c: Collator, raw: [u8], mut out: Vec<u8>) -> bool {
+    for b in raw {
+        if b >= 128 || c.ascii_kind[b.to_u64()] == 0 {
+            return false
+        }
+    }
+    let level = c.level
+    let l1: Vec<u16> = Vec.with_capacity(raw.len)
+    let l2: Vec<u16> = if level >= 2 { Vec.with_capacity(raw.len) } else { [] }
+    let l3: Vec<u16> = if level >= 3 { Vec.with_capacity(raw.len) } else { [] }
+    let l4: Vec<u16> = if level >= 4 { Vec.with_capacity(raw.len) } else { [] }
+
+    let v2i = !(c.variable is .NonIgnorable)
+    let last_is_var = false
+    let count: u64 = 0
+
+    for b in raw {
+        let kind = c.ascii_kind[b.to_u64()]
+        if kind == 1 { continue }
+        count += 1
+        let ce = c.ascii_vce[b.to_u64()]
+        if v2i {
+            if ce.var {
+                last_is_var = true
+            } else if ce.w1 != 0 {
+                last_is_var = false
+            } else if last_is_var {
+                continue
+            }
+        }
+        if ce.w1 != 0 { l1.push(ce.w1) }
+        if level >= 2 && ce.w2 != 0 { l2.push(ce.w2) }
+        if level >= 3 && ce.w3 != 0 { l3.push(ce.w3) }
+        if level >= 4 && ce.w4 != 0 { l4.push(ce.w4) }
+    }
+
+    if count == 0 {
+        for _ in 0..6 { out.push(0) }
+        if c.uca_version >= 26 && level == MAX_LEVEL {
+            out.push(0); out.push(0)
+        }
+        return true
+    }
+
+    emit_levels(l1, l2, l3, l4, level, c.backwards_flag, c.uca_version, false, [], mut out)
+    true
+}
+
+// ---- General UCA pipeline
+
+fn Collator.general_key(c: Collator, s: str, mut out: Vec<u8>) {
+    // 1. Decode UTF-8 into codepoints and normalize.
+    let raw_cps: Vec<u32> = Vec.with_capacity(s.len())
+    decode_utf8(s, mut raw_cps)
+
+    let src: Vec<u32> = match c.normalization {
+        .Nfd => { let v: Vec<u32> = Vec.with_capacity(raw_cps.len()); ucd.normalize(raw_cps, .Nfd, mut v); v }
+        .Nfc => { let v: Vec<u32> = Vec.with_capacity(raw_cps.len()); ucd.normalize(raw_cps, .Nfc, mut v); v }
+        .Nfkd => { let v: Vec<u32> = Vec.with_capacity(raw_cps.len()); ucd.normalize(raw_cps, .Nfkd, mut v); v }
+        .Nfkc => { let v: Vec<u32> = Vec.with_capacity(raw_cps.len()); ucd.normalize(raw_cps, .Nfkc, mut v); v }
+        .Prenormalized | .None => raw_cps
+    }
+
+    // Keep copy for tie-breaker when identical=true.
+    let tie_cps: Vec<u32> = if c.identical { src.clone() } else { [] }
+
+    // 2. Rearrangement (if any).
+    if !c.rearrange.is_empty() {
+        let i: u64 = 0
+        while i + 1 < src.len() {
+            if vec_contains_u32(c.rearrange, src[i]) {
+                let tmp = src[i]
+                src[i] = src[i + 1]
+                src[i + 1] = tmp
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    // 3. Remove illegal (UCA <= 20) or completely ignorable (UCA 9..11) codepoints.
+    let ver9 = c.uca_version >= 9 && c.uca_version <= 11
+    if c.uca_version <= 20 {
+        for i in 0..src.len() {
+            if is_illegal(src[i]) {
+                src[i] = REMOVED_CP
+            } else if ver9 && c.is_completely_ignorable_single(src[i]) {
+                src[i] = REMOVED_CP
+            }
+        }
+    }
+
+    // 4. splitEnt + getWt (+ optional hangul_terminator).
+    let do_discontig = !(c.normalization is .None)
+    let buf: Vec<Vce> = Vec.with_capacity(src.len())
+    let term_ce = if c.hangul_terminator != 0 {
+        c.var_ce(Vce { var: false, w1: c.hangul_terminator, w2: 0, w3: 0, w4: 0 })
+    } else {
+        Vce { var: false, w1: 0, w2: 0, w3: 0, w4: 0 }
+    }
+    let pre_hst_last: u8 = 0
+
+    let i: u64 = 0
+    while i < src.len() {
+        let cp0 = src[i]
+        if cp0 == REMOVED_CP { i += 1; continue }
+
+        let jcps: Vec<u32> = [cp0]
+        let max_len = c.entry_maxlen(cp0).to_u64()
+        if max_len > 1 {
+            // Contiguous contractions.
+            let temp: Vec<u32> = [cp0]
+            let p = i + 1
+            while temp.len() < max_len && p < src.len() {
+                if src[p] == REMOVED_CP { p += 1; continue }
+                temp.push(src[p])
+                if c.has_contr(temp.clone()) {
+                    jcps = temp.clone()
+                    i = p
+                }
+                p += 1
+            }
+
+            // Discontiguous contractions with combining characters (UTS #10 S2.1).
+            if do_discontig {
+                let pre_cc: u8 = 0
+                let pre_cc_uc: u8 = 0
+                let jcps_uc = jcps.clone()
+                let out_pos: Vec<u64> = []
+                let out_uc: Vec<u64> = []
+
+                let q = i + 1
+                while q < src.len() {
+                    let cpq = src[q]
+                    if cpq == REMOVED_CP { q += 1; continue }
+                    let cur_cc = ucd.combining(cpq)
+                    if cur_cc == 0 { break }
+
+                    let cand = jcps.clone()
+                    cand.push(cpq)
+                    if pre_cc != cur_cc && c.has_contr(cand.clone()) {
+                        jcps = cand
+                        out_pos.push(q)
+                    } else {
+                        pre_cc = cur_cc
+                    }
+
+                    if c.long_contraction {
+                        let cand_uc = jcps_uc.clone()
+                        cand_uc.push(cpq)
+                        if pre_cc_uc != cur_cc && (c.has_contr(cand_uc.clone()) || c.has_contr_prefix(cand_uc.clone())) {
+                            jcps_uc = cand_uc
+                            out_uc.push(q)
+                        } else {
+                            pre_cc_uc = cur_cc
+                        }
+                    }
+                    q += 1
+                }
+
+                if !out_uc.is_empty() && c.has_contr(jcps_uc.clone()) {
+                    jcps = jcps_uc
+                    for idx in out_uc { src[idx] = REMOVED_CP }
+                } else {
+                    for idx in out_pos { src[idx] = REMOVED_CP }
+                }
+            }
+        }
+
+        i += 1
+        if c.is_completely_ignorable_seq(jcps.clone()) { continue }
+
+        if c.hangul_terminator != 0 {
+            let (cur_first, cur_last) = seq_hst_ends(jcps.clone(), c.uca_version)
+            if (pre_hst_last != 0 && cur_first == 0) ||
+               (pre_hst_last == 1 && cur_first == 3) ||
+               (pre_hst_last == 2 && cur_first == 1) ||
+               (pre_hst_last == 3 && (cur_first == 1 || cur_first == 2)) {
+                buf.push(term_ce)
+            }
+            pre_hst_last = cur_last
+        }
+
+        c.push_wt(jcps, mut buf)
+    }
+
+    if c.hangul_terminator != 0 && pre_hst_last != 0 {
+        buf.push(term_ce)
+    }
+
+    // 5. mk_SortKey + optional tie-breaker.
+    if buf.is_empty() {
+        for _ in 0..6 { out.push(0) }
+        if c.identical || (c.uca_version >= 26 && c.level == MAX_LEVEL) {
+            out.push(0); out.push(0)
+            if c.identical {
+                for cp in tie_cps {
+                    out.push(((cp >> 24) & 0xFF).to_u8())
+                    out.push(((cp >> 16) & 0xFF).to_u8())
+                    out.push(((cp >> 8) & 0xFF).to_u8())
+                    out.push((cp & 0xFF).to_u8())
+                }
+            }
+        }
+        return
+    }
+
+    let level = c.level
+    let l1: Vec<u16> = Vec.with_capacity(buf.len())
+    let l2: Vec<u16> = if level >= 2 { Vec.with_capacity(buf.len()) } else { [] }
+    let l3: Vec<u16> = if level >= 3 { Vec.with_capacity(buf.len()) } else { [] }
+    let l4: Vec<u16> = if level >= 4 { Vec.with_capacity(buf.len()) } else { [] }
+
+    let v2i = c.uca_version >= 9 && !(c.variable is .NonIgnorable)
+    let last_is_var = false
+
+    for ce in buf {
+        if v2i {
+            if ce.var {
+                last_is_var = true
+            } else if ce.w1 != 0 {
+                last_is_var = false
+            } else if last_is_var {
+                continue
+            }
+        }
+        let w3 = c.adjust_tertiary(ce.w3)
+        if ce.w1 != 0 { l1.push(ce.w1) }
+        if level >= 2 && ce.w2 != 0 { l2.push(ce.w2) }
+        if level >= 3 && w3 != 0 { l3.push(w3) }
+        if level >= 4 && ce.w4 != 0 { l4.push(ce.w4) }
+    }
+
+    emit_levels(l1, l2, l3, l4, level, c.backwards_flag, c.uca_version, c.identical, tie_cps, mut out)
+}
+
+fn emit_level(xs: [u16], backwards: bool, mut out: Vec<u8>) {
+    if backwards {
+        let i = xs.len
+        while i > 0 {
+            i -= 1
+            let w = xs[i]
+            out.push((w >> 8).to_u8())
+            out.push((w & 0xFF).to_u8())
+        }
+    } else {
+        for w in xs {
+            out.push((w >> 8).to_u8())
+            out.push((w & 0xFF).to_u8())
+        }
+    }
+}
+
+fn emit_levels(
+    l1: [u16], l2: [u16], l3: [u16], l4: [u16],
+    level: u8, backwards_flag: u8, uca_version: u8,
+    identical: bool, tie_cps: [u32],
+    mut out: Vec<u8>,
+) {
+    let cap = (l1.len + l2.len + l3.len + l4.len) * 2 + 8 + if identical { tie_cps.len * 4 } else { 0 }
+    out.reserve(cap)
+
+    emit_level(l1, (backwards_flag & (1u8 << 1)) != 0, mut out)
+    out.push(0); out.push(0)
+    if level >= 2 { emit_level(l2, (backwards_flag & (1u8 << 2)) != 0, mut out) }
+    out.push(0); out.push(0)
+    if level >= 3 { emit_level(l3, (backwards_flag & (1u8 << 3)) != 0, mut out) }
+    out.push(0); out.push(0)
+    if level >= 4 { emit_level(l4, (backwards_flag & (1u8 << 4)) != 0, mut out) }
+
+    if identical || (uca_version >= 26 && level == MAX_LEVEL) {
+        out.push(0); out.push(0)
+        if identical {
+            for cp in tie_cps {
+                out.push(((cp >> 24) & 0xFF).to_u8())
+                out.push(((cp >> 16) & 0xFF).to_u8())
+                out.push(((cp >> 8) & 0xFF).to_u8())
+                out.push((cp & 0xFF).to_u8())
+            }
+        }
+    }
+}
+
+fn vec_contains_u32(xs: [u32], v: u32) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+fn decode_utf8(s: str, mut out: Vec<u32>) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        let b0 = b[i]
+        if b0 < 0x80 {
+            out.push(b0.to_u32())
+            i += 1
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < b.len {
+            let cp = ((b0 & 0x1F).to_u32() << 6) | (b[i + 1] & 0x3F).to_u32()
+            out.push(cp)
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < b.len {
+            let cp = ((b0 & 0x0F).to_u32() << 12) | ((b[i + 1] & 0x3F).to_u32() << 6) | (b[i + 2] & 0x3F).to_u32()
+            out.push(cp)
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < b.len {
+            let cp = ((b0 & 0x07).to_u32() << 18) | ((b[i + 1] & 0x3F).to_u32() << 12) | ((b[i + 2] & 0x3F).to_u32() << 6) | (b[i + 3] & 0x3F).to_u32()
+            out.push(cp)
+            i += 4
+        } else {
+            out.push(0xFFFD)
+            i += 1
+        }
+    }
+}

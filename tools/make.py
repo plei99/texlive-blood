@@ -39,8 +39,10 @@ NAMES = {
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
     'luajittex': 'luajithbtex texluajit texluajitc'.split(),
     'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev texlua texluac'.split(),
+    'collate_test': ['collate_cmd'],
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
+PACKAGE['collate_test'] = 'collate_cmd'
 # the same program as LuaTeX, with another Lua
 PACKAGE['luajittex'] = 'luatex_cmd'
 # binaries whose Lua machine also speaks LuaJIT's dialect
@@ -244,7 +246,7 @@ def main(argv):
         i = argv.index('--bin')
         where = argv[i + 1]
         argv = argv[:i] + argv[i + 2:]
-    names = [a for a in argv if not a.startswith('-')] or list(NAMES)
+    names = [a for a in argv if not a.startswith('-')] or [n for n in NAMES if not n.endswith('_test')]
     for name in names:
         ws = stage(name, where)
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as tmp:
