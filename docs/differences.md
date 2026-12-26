@@ -71,7 +71,10 @@ left are messages about the inside of a file that is damaged beyond use:
 
 - `pdftex`, `pdftosrc`: the text and the place in a complaint of xpdf when a compressed stream of an included or input PDF file is damaged, as its reader goes on with
   bytes of an earlier read. A virtual font whose packets are cut off prints part of the packet in place of the font's name.
-- `luatex`: writes the unused rest of its buffer after the damaged stream of an included PDF file.
+- `luatex`: writes the unused rest of its buffer after the damaged stream of an included PDF file. Lines of a font map end after 1024 bytes there.
+  A control sequence of one character that isn't UTF-8 is complained about when it is printed, but not when `\detokenize` or Lua turn it into text.
+- `pdftex` and `luatex`: a damaged TrueType font makes the release read outside of its tables, so that it crashes on some runs or writes other
+  bytes on each: names that lie outside of the `name` table (zeros here), glyphs made of glyphs that the font doesn't have ("unexpected EOF" here).
 - XeTeX and `xdvipdfmx`: which damage in the outlines of an OpenType font is noticed first.
 
 ## Japanese TeXs (`ptex`, `eptex`, `uptex`, `euptex`, `platex`, `uplatex`)
@@ -159,7 +162,7 @@ Files that hold the same but are made in another way: formats have a layout of t
 | A fatal error in the middle of a PDF file | Leaves half of the file. |
 | `pdf.settypeonewidemode(1)`: glyph numbers beyond the font, parts of accented glyphs | Reads memory that is not its own, and stops or crashes. Ours keeps the parts and leaves out what is not there. |
 | `-recorder` without a job | Calls the list `luatexPID.fls`; ours is `luatex.fls`. |
-| `luaharfbuzz`: `set_scale` or new coordinates of a variable font that has been used for vertical text | HarfBuzz keeps the old origins of glyphs; ours are those of a new font. |
+| `luaharfbuzz`: `Buffer:add_utf8` with an offset or a length beyond the text | Goes on in the memory before or behind the text; ours takes what lies inside. |
 | `luaharfbuzz`: shaping a buffer twice, adding codepoints after text | Ends with an assertion. |
 | `mplib`: endless recursion ("input stack overflow") | Ends the whole program; ours ends the instance, with status 3. |
 | `mplib`: `math_mode="binary"`, `get_string` and `get_boolean` for a command or an internal quantity, dash patterns of copied figures | Crashes, or shows unset memory. |

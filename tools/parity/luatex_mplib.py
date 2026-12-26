@@ -206,7 +206,8 @@ def run(bin_dir, files, code):
             os.makedirs(os.path.dirname(os.path.join(d, n)), exist_ok=True)
             with open(os.path.join(d, n), 'wb') as f:
                 f.write(b if isinstance(b, bytes) else b.encode())
-        env = dict(os.environ, **luatex.ENV, PATH=bin_dir + ':' + os.path.join(luatex.BIN, 'universal-darwin') + ':/usr/bin:/bin', TZ='UTC')
+        # the other allocator of macOS gives longer addresses, and lines that show them break elsewhere
+        env = dict(os.environ, **luatex.ENV, MallocNanoZone='0', PATH=bin_dir + ':' + os.path.join(luatex.BIN, 'universal-darwin') + ':/usr/bin:/bin', TZ='UTC')
         try:
             r = subprocess.run(luatex.command(bin_dir, code) + ['-ini', '-interaction=scrollmode', 'x.tex'] if inside else luatex.command(bin_dir, 'luatex') + ['--luaonly', 'x.lua'], cwd=d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, preexec_fn=luatex.limit)
         except subprocess.TimeoutExpired:

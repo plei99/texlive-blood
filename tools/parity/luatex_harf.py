@@ -291,6 +291,31 @@ def run(bin_dir, font, index, code):
         return r.returncode, re.sub(rb'0x[0-9a-f]{6,}', b'PTR', r.stdout + r.stderr)
 
 
+def chance(want, got):
+    """Whether all that differs is what the release does by chance or by crashing, as docs/differences.md lists it."""
+    w, g = want[1].split(b'\n'), got[1].split(b'\n')
+    if want[0] != got[0]:
+        # an assertion ended the release; what it wrote until then counts
+        stop = next((i for i, x in enumerate(w) if x.startswith(b'Assertion failed')), None)
+        if want[0] != -6 or stop is None or got[0] != 0:
+            return False
+        w, g = w[:stop], g[:stop]
+    if len(w) != len(g):
+        return False
+    for x, y in zip(w, g):
+        if x == y:
+            continue
+        # `add_utf8` with a range beyond the text goes on in the memory behind it; inside the text both must agree
+        m = re.match(rb'(\d+)\t(-?\d+)\t(-?\d+)\ttrue\tnil\t', x)
+        if not m:
+            return False
+        size, at, count = map(int, m.groups())
+        inside = 0 <= at and at + count <= size
+        if inside or not y.startswith(m[0]) or at >= 0 and not x.startswith(y) or at < 0 and y != m[0]:
+            return False
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-k', default='')
@@ -312,7 +337,7 @@ def main():
 
     def one(c):
         return c[0], run(release, *c[1:]), run(mine, *c[1:])
-    bad = crashed = 0
+    bad = crashed = by_chance = 0
     with ThreadPoolExecutor(a.j) as pool:
         for name, want, got in pool.map(one, todo):
             if isinstance(want[0], int) and want[0] < 0 or want[0] == 'timeout':
@@ -322,7 +347,11 @@ def main():
                     k = want[1].rfind(b'\n') + 1
                     if got[1][:k] == want[1][:k]:
                         continue
-            if want != got:
+            if want != got and chance(want, got):
+                by_chance += 1
+                if a.v:
+                    print('CHANCE %s (%s, %s)' % (name, want[0], got[0]))
+            elif want != got:
                 bad += 1
                 print('DIFF %s (%s, %s)' % (name, want[0], got[0]))
                 w, g = want[1].split(b'\n'), got[1].split(b'\n')
@@ -337,7 +366,7 @@ def main():
                             s = max(0, at - 60)
                             print('  %d: %s\n  %s  %s' % (i + 1, x[s:s + 200].decode('latin-1'), ' ' * len(str(i + 1)), y[s:s + 200].decode('latin-1')))
                 print('  %d lines of %d' % (n, len(w)))
-    print('%d cases, %d differ%s' % (len(todo), bad, ', the release crashes in %d' % crashed if crashed else ''))
+    print('%d cases, %d differ%s%s' % (len(todo), bad, ', %d only where the release reads foreign memory' % by_chance if by_chance else '', ', the release crashes in %d' % crashed if crashed else ''))
     sys.exit(bad > 0)
 
 

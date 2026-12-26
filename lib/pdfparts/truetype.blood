@@ -48,8 +48,16 @@ fn Sfnt.seek(mut s: Sfnt, name: str, from: u64, mut out: Output) -> Table fails 
     t
 }
 
+/// Fails if the file ends before `n` more bytes.
+fn Sfnt.expect(s: Sfnt, n: u64) fails { Stop } { if s.at + n > s.d.len() { fail Stop.Fatal } }
+
+/// `n` bytes at `from`, or as many as the file has.
+fn Sfnt.piece(s: Sfnt, from: u64, n: u64) -> [u8] from { s } { let end = std.num.min(from + n, s.d.len()); s.d[std.num.min(from, end)..end] }
+
 /// A length in thousandths of the font's size.
-fn Sfnt.thousandths(mut s: Sfnt) -> i32 fails { Stop } { let n = s.i16()?; (n / s.units * 1000 + n % s.units * 1000 / s.units).to_i32() }
+fn Sfnt.thousandths(mut s: Sfnt) -> i32 fails { Stop } { let n = s.i16()?; s.scaled(n) }
+
+fn Sfnt.scaled(s: Sfnt, n: i64) -> i32 { if s.units == 0 { 0 } else { (n / s.units * 1000 + n % s.units * 1000 / s.units).to_i32() } }
 
 fn Sfnt.read_tables(mut s: Sfnt) fails { Stop } {
     s.at += 4
@@ -67,7 +75,7 @@ fn Sfnt.read_tables(mut s: Sfnt) fails { Stop } {
 fn Sfnt.measure(mut s: Sfnt, mut dims: Dims, all: bool, mut out: Output) fails { Stop } {
     if all || s.table("head") is .Some(_) {
         let _ = s.seek("head", 18, mut out)?
-        s.units = std.num.max(s.u16()?.to_i64(), 1)
+        s.units = s.u16()?.to_i64()
         s.at += 16
         for i in 0u64..4 { dims.set(BOX + i, s.thousandths()?) }
         s.at += 6
@@ -80,12 +88,20 @@ fn Sfnt.measure(mut s: Sfnt, mut dims: Dims, all: bool, mut out: Output) fails {
     }
     if s.table("PCLT") is .Some(_) {
         let _ = s.seek("PCLT", 10, mut out)?
-        let units = s.units.to_u64()
-        let x = s.u16()?
-        dims.set(X_HEIGHT, (x / units * 1000 + x % units * 1000 / units).to_i32())
+        let x = s.u16()?.to_i64()
+        dims.set(X_HEIGHT, s.scaled(x))
         s.at += 4
-        let h = s.u16()?
-        dims.set(CAP_HEIGHT, (h / units * 1000 + h % units * 1000 / units).to_i32())
+        let h = s.u16()?.to_i64()
+        dims.set(CAP_HEIGHT, s.scaled(h))
+    }
+    if all {
+        // pdfTeX reads all widths here, and complains if the file ends in them
+        let _ = s.seek("maxp", 4, mut out)?
+        let count = s.u16()?
+        let _ = s.seek("hhea", 34, mut out)?
+        let wide = s.u16()?
+        let _ = s.seek("hmtx", 0, mut out)?
+        s.expect(4 * wide + 2 * count.saturating_sub(wide))?
     }
     if all || s.table("post") is .Some(_) {
         let _ = s.seek("post", 4, mut out)?
@@ -98,6 +114,9 @@ fn Sfnt.measure(mut s: Sfnt, mut dims: Dims, all: bool, mut out: Output) fails {
         dims.set(ITALIC, (if low { -n } else { n }).to_i32())
     }
 }
+
+/// The tables a subset takes over as they are.
+const COPIED: [str; 4] = ["PCLT", "fpgm", "cvt ", "prep"]
 
 /// A TrueType font being written.
 struct TrueType {
@@ -172,11 +191,13 @@ fn Parts.make_truetype(mut p: Parts, mut t: TrueType, mut f: Descriptor, e: Entr
     t.font.measure(mut f.dims, true, mut out)?
     let _ = t.font.seek("hhea", 34, mut out)?
     t.metrics = std.num.min(t.font.u16()?, t.count)
-    let _ = t.font.seek("hmtx", 0, mut out)?
     t.read_post(f.encoding is .Some(_), mut out)?
     let _ = t.font.seek("loca", 0, mut out)?
+    t.font.expect((t.count + 1) * if t.font.long_places { 4 } else { 2 })?
     t.read_name(mut f, mut out)?
     if !e.subset { t.copy_whole(mut out)?; return }
+    // these are copied before anything is said about glyphs
+    for name in COPIED { if t.font.table(name) is .Some(x) { t.font.at = x.offset; t.font.expect(x.length)? } }
     t.numbers = Vec.filled(t.count, -1)
     let wanted: Vec<i32> = Vec.filled(256, -1)
     if f.encoding is .Some(i) {
@@ -209,13 +230,24 @@ fn Parts.make_truetype(mut p: Parts, mut t: TrueType, mut f: Descriptor, e: Entr
 fn TrueType.read_post(mut t: TrueType, needed: bool, mut out: Output) fails { Stop } {
     let post = t.font.seek("post", 0, mut out)?
     t.post = t.font.u32()?
+    // what the original skips it also reads
+    t.font.expect(28)?
     if t.post != 0x10000 && t.post != 0x20000 && t.post != 0x30000 {
         let m = std.bytes.of_str("unsupported format (")
         push_hex(mut m, t.post, 8)
         m.push_str(") of `post' table, assuming 3.0")
         out.warn(m)
     }
-    if !needed { return }
+    if !needed {
+        // the names have to be there even so
+        if t.post != 0x20000 { return }
+        t.font.at = post.offset + 32
+        let n = t.font.u16()?
+        t.font.expect(2 * n)?
+        t.font.at += 2 * n
+        while t.font.at < post.offset + post.length { let size = t.font.take(1)?[0].to_u64(); t.font.expect(size)?; t.font.at += size }
+        return
+    }
     for i in 0u64..MAC_NAMES {
         let from = t.name_text.len()
         t.name_text.push_str(sfnt.MAC_GLYPH_NAMES[i])
@@ -251,6 +283,8 @@ fn TrueType.read_name(mut t: TrueType, mut f: Descriptor, mut out: Output) fails
     let table = t.font.seek("name", 2, mut out)?
     let n = t.font.u16()?
     let texts = table.offset + 6 + 12 * n
+    t.font.at = table.offset + 6
+    t.font.expect(std.num.max(12 * n, table.length.saturating_sub(6)))?
     for mac in [true, false] {
         t.font.at = table.offset + 6
         for _ in 0..n {
@@ -261,10 +295,9 @@ fn TrueType.read_name(mut t: TrueType, mut f: Descriptor, mut out: Output) fails
             let length = t.font.u16()?
             let from = t.font.u16()?
             if id != 6 || (if mac { pid != 1 || eid != 0 } else { pid != 3 || eid > 1 }) { continue }
-            t.font.at = texts + from
             let name: Vec<u8> = []
             let i: u64 = if mac { 0 } else { 1 }
-            for c in t.font.take(length)? {
+            for c in t.font.piece(texts + from, length) {
                 if i % 2 == 0 || mac { if c == 0 { break }; if !blank(c) && std.bytes.find_byte("()<>[]{}/%", 0, 10, c) == 10 { name.push(c) } }
                 i += 1
             }
@@ -540,9 +573,9 @@ fn TrueType.write_head(mut t: TrueType, subset: bool, mut out: Output) fails { S
 
 fn TrueType.write_subset(mut t: TrueType, f: Descriptor, mut out: Output) fails { Stop } {
     let n: u64 = 10
-    for name in ["PCLT", "fpgm", "cvt ", "prep"] { if t.font.table(name) is .Some(_) { n += 1 } }
+    for name in COPIED { if t.font.table(name) is .Some(_) { n += 1 } }
     t.begin(n)
-    for name in ["PCLT", "fpgm", "cvt ", "prep"] { t.copy_table(tag_of(name))? }
+    for name in COPIED { t.copy_table(tag_of(name))? }
     t.write_glyphs(mut out)?
     t.write_places()
     t.write_os2(mut out)?
@@ -561,6 +594,7 @@ fn TrueType.write_subset(mut t: TrueType, f: Descriptor, mut out: Output) fails 
     t.end_table(tag_of("maxp"), from)
     t.write_names(f.tag, mut out)?
     t.write_post(f.encoding is .Some(_), mut out)?
+    let _ = t.font.seek("cmap", 0, mut out)?
     t.write_char_maps()
     t.finish(true)
 }
@@ -605,6 +639,8 @@ fn TrueType.write_glyphs(mut t: TrueType, mut out: Output) fails { Stop } {
         }
     }
     t.places.push(t.made.len() - from)
+    // the first two glyphs are copied again if others are made of them, and then only the copies count
+    for i in 0u64..std.num.min(2, t.count) { if t.numbers[i] >= 0 { t.places[i] = t.places[t.numbers[i].to_u64()] } }
     t.end_table(tag_of("glyf"), from)
 }
 
@@ -645,9 +681,8 @@ fn TrueType.write_widths(mut t: TrueType, mut out: Output) fails { Stop } {
     for i in 0..t.glyphs.len() {
         let g = t.glyphs[i]
         if g < t.metrics { let _ = t.font.seek("hmtx", 4 * g, mut out)?; t.font.copy_to(4, mut t.made)?; continue }
-        let _ = t.font.seek("hmtx", 4 * std.num.max(t.metrics, 1) - 4, mut out)?
-        t.font.copy_to(2, mut t.made)?
-        t.font.at += 2 + 2 * (g - t.metrics)
+        if t.metrics == 0 { t.made.push_u16_be(0) } else { let _ = t.font.seek("hmtx", 4 * t.metrics - 4, mut out)?; t.font.copy_to(2, mut t.made)? }
+        let _ = t.font.seek("hmtx", 4 * t.metrics + 2 * (g - t.metrics), mut out)?
         t.font.copy_to(2, mut t.made)?
     }
     t.end_table(tag_of("hmtx"), from)
@@ -679,8 +714,10 @@ fn TrueType.write_names(mut t: TrueType, tag: [u8], mut out: Output) fails { Sto
             if pid == 3 { text.push(0) }
             text.push('+')
         }
-        t.font.at = texts + place
-        t.font.copy_to(length, mut text)?
+        // a text that isn't in the file is whatever the original finds in its memory
+        let had = text.len() + length
+        text.push_bytes(t.font.piece(texts + place, length))
+        while text.len() < had { text.push(0) }
         t.made.push_u16_be((text.len() - at).to_u16())
         t.made.push_u16_be(at.to_u16())
     }
