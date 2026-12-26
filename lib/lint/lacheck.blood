@@ -46,7 +46,12 @@ struct LcCtx {
     out: Vec<u8>
     err: Vec<u8>
     fatal: u8
+    put_back: bool // the character at `cur_pos` was read before and put back: `^` does not match here
+    ended: bool
 }
+
+/// Included files that can be open at a time: 256 descriptors less the standard ones and the main file.
+const LC_MAX_INPUT: u64 = 252
 
 fn lc_is_u_letter(b: u8) -> bool {
     (b >= 'A' && b <= 'Z') || b == 0xC6 || b == 0xD8 || b == 0xC5
@@ -153,6 +158,15 @@ fn lc_match_non_par_ws(d: [u8], pos: u64) -> Option<u64> {
     let h2: u64 = 0
     while p < d.len && (d[p] == ' ' || d[p] == '\t') { p += 1; h2 += 1 }
     if h1 > 0 || has_nl || h2 > 0 { .Some(p) } else { .None }
+}
+
+// \\?.
+fn lc_match_delimiter(d: [u8], pos: u64) -> Option<u64> {
+    if pos + 1 < d.len && d[pos] == '\\' && d[pos + 1] != '\n' { return .Some(pos + 2) }
+    if pos < d.len && d[pos] != '\n' { return .Some(pos + 1) }
+    // At the end of the file the last blank is the delimiter.
+    if pos == d.len && d[pos - 1] != '\n' && lc_match_ws(d, pos - 1) is .Some(_) { return .Some(pos) }
+    .None
 }
 
 // c_bin = "-"|"+"|"\\cdot"|"\\oplus"|"\\otimes"|"\\times"
@@ -423,34 +437,49 @@ fn LcCtx.f_checkend(mut ctx: LcCtx, name: str) {
     }
 }
 
-fn LcCtx.input_file(mut ctx: LcCtx, fname: str) needs { std.sys.Fs } {
-    let with_tex = "$fname.tex"
-    let chosen_name = ""
-    let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(with_tex)?) } catch { _ => .None }
-    if data_opt is .Some(_) {
-        chosen_name = with_tex
-    } else {
-        data_opt = try { .Some(std.sys.Fs.read(fname)?) } catch { _ => .None }
-        if data_opt is .Some(_) {
-            chosen_name = fname.clone()
-        }
+struct LcSource {
+    name: str
+    data: Option<Vec<u8>> // .None for a directory, which can be opened but not read
+}
+
+/// The file `name.tex` or else `name`.
+fn lc_open(name: str) -> Option<LcSource> needs { std.sys.Fs } {
+    for file in ["$name.tex", name.clone()] {
+        let path = std.text.from_utf8_lossy(bytes_of(file))
+        let found = std.sys.Fs.stat(path) catch { _ => continue }
+        if found.kind == .Dir { return .Some(LcSource { name: file.clone(), data: .None }) }
+        let data = std.sys.Fs.read(path) catch { _ => continue }
+        return .Some(LcSource { name: file.clone(), data: .Some(data) })
     }
-    match data_opt {
-        .Some(new_data) => {
-            let old_data: Vec<u8> = []
-            // Move current buffer onto istack
-            old_data.push_bytes(ctx.cur_data)
+    .None
+}
+
+/// Starts to read `source`, whose name goes on the stack.
+fn LcCtx.enter(mut ctx: LcCtx, move source: LcSource) {
+    match source.data {
+        .Some(data) => ctx.cur_data = move data,
+        .None => {
+            ctx.err.push_str("input in flex scanner failed\n")
+            ctx.fatal = 2
+        },
+    }
+    ctx.cur_pos = 0
+    ctx.file_name = move source.name
+    ctx.push(ctx.file_name.clone(), 3, 1)
+    ctx.line_count = 1
+}
+
+fn LcCtx.input_file(mut ctx: LcCtx, fname: str) needs { std.sys.Fs } {
+    let source: Option<LcSource> = if ctx.istack.len() < LC_MAX_INPUT { lc_open(fname) } else { .None }
+    match source {
+        .Some(found) => {
             ctx.istack.push(LcInput {
-                data: move old_data,
+                data: std.mem.take(mut ctx.cur_data),
                 pos: ctx.cur_pos,
                 name: ctx.file_name.clone(),
                 lineno: ctx.line_count,
             })
-            ctx.cur_data = move new_data
-            ctx.cur_pos = 0
-            ctx.file_name = chosen_name.clone()
-            ctx.push(chosen_name, 3, 1)
-            ctx.line_count = 1
+            ctx.enter(move found)
         },
         .None => {
             ctx.out.push_str("\"${ctx.file_name}\", line ${ctx.line_count}: Could not open \"$fname\"\n")
@@ -468,7 +497,8 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
     let is_init = st == .Initial
     let is_icor = st == .Icor
     let is_geticor = st == .GetIcor
-    let at_bol = pos == 0 || d[pos - 1] == '\n'
+    let at_bol = (pos == 0 || d[pos - 1] == '\n') && !ctx.put_back
+    ctx.put_back = false
 
     // Track best match: (total_len, rule_id, consume_len)
     let best_total: u64 = 0
@@ -533,7 +563,7 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
                 continue
             } else if b == '\n' && p + 1 < n {
                 let nb = d[p + 1]
-                if nb == '\\' && (p + 2 >= n || (d[p + 2] != 'r' && d[p + 2] != 'f' && lc_match_font_spec(d, p + 2) is .None)) {
+                if nb == '\\' && (p + 2 >= n || (d[p + 2] != 'r' && d[p + 2] != 'f' && d[p + 2] != 's' && lc_match_font_spec(d, p + 2) is .None)) {
                     ctx.line_count += 1
                     p += 1
                     continue
@@ -563,10 +593,10 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
     if is_init {
         if c == '$' && (pos + 1 >= n || (d[pos + 1] != '$' && d[pos + 1] != ',' && d[pos + 1] != '\\')) {
             ctx.cur_pos = pos + 1
-            if ctx.cg_type() == 4 {
-                ctx.pop()
-            } else {
-                ctx.push("$", 4, ctx.line_count)
+            match ctx.cg_type() {
+                4 => ctx.e_checkend(4, "$"),
+                5 => ctx.print_bad_match("$", 4),
+                _ => ctx.push("$", 4, ctx.line_count),
             }
             return
         }
@@ -825,7 +855,7 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
         // Rule 42: <ICOR,INITIAL,GETICOR>\\verb\*?.
         if lc_starts(d, pos, "\\verb") {
             let p = pos + 5
-            if p < n && d[p] == '*' { p += 1 }
+            if p + 1 < n && d[p] == '*' && d[p + 1] != '\n' { p += 1 }
             if p < n && d[p] != '\n' {
                 let l = (p + 1) - pos
                 if l > best_total { best_total = l; best_rule = 42; best_cons = l }
@@ -933,7 +963,7 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
             if p3 + 1 < n && d[p3] != '\\' && d[p3 + 1] == ',' {
                 let l = (p3 + 2) - pos
                 if l > best_total { best_total = l; best_rule = 50; best_cons = l }
-            } else if p3 > p2 + 6 && p3 < n && d[p3] == ',' && d[p3 - 1] != '\\' {
+            } else if p3 > p2 + 6 && p3 < n && d[p3] == ',' && lc_match_ws(d, p3 - 1) is .Some(_) {
                 let l = (p3 + 1) - pos
                 if l > best_total { best_total = l; best_rule = 50; best_cons = l }
             }
@@ -944,7 +974,7 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
             if p3 + 1 < n && d[p3] != '\\' && d[p3 + 1] == ',' {
                 let l = (p3 + 2) - pos
                 if l > best_total { best_total = l; best_rule = 52; best_cons = l }
-            } else if p3 > p_dot && p3 < n && d[p3] == ',' && d[p3 - 1] != '\\' {
+            } else if p3 < n && d[p3] == ',' && (if p3 == p_dot { p_dot > p2 + 1 } else { lc_match_ws(d, p3 - 1) is .Some(_) }) {
                 let l = (p3 + 1) - pos
                 if l > best_total { best_total = l; best_rule = 52; best_cons = l }
             }
@@ -999,18 +1029,14 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
     // Rules 59, 60: <INITIAL>\\left{ws}*\\?. and \\right{ws}*\\?.
     if is_init && c == '\\' {
         if lc_starts(d, pos, "\\left") {
-            let p = lc_match_ws_star(d, pos + 5)
-            if p < n && d[p] == '\\' { p += 1 }
-            if p < n && d[p] != '\n' {
-                let l = (p + 1) - pos
+            if lc_match_delimiter(d, lc_match_ws_star(d, pos + 5)) is .Some(p) {
+                let l = p - pos
                 if l > best_total { best_total = l; best_rule = 59; best_cons = l }
             }
         }
         if lc_starts(d, pos, "\\right") {
-            let p = lc_match_ws_star(d, pos + 6)
-            if p < n && d[p] == '\\' { p += 1 }
-            if p < n && d[p] != '\n' {
-                let l = (p + 1) - pos
+            if lc_match_delimiter(d, lc_match_ws_star(d, pos + 6)) is .Some(p) {
+                let l = p - pos
                 if l > best_total { best_total = l; best_rule = 60; best_cons = l }
             }
         }
@@ -1103,40 +1129,8 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
         ctx.line_count += 1
         return
     }
-    if best_rule == 45 {
-        let k = pos
-        let end_k = pos + best_cons
-        while k < end_k {
-            if d[k] == '\n' { ctx.line_count += 1 }
-            k += 1
-        }
-        ctx.out.push('"')
-        ctx.out.push_str(ctx.file_name)
-        ctx.out.push_str("\", line ")
-        ctx.out.push_i64(ctx.line_count.to_i64())
-        ctx.out.push_str(": missing `\\ ' after \"")
-        ctx.out.push_bytes(d[pos + 1..end_k])
-        ctx.out.push_str("\"\n")
-        ctx.warn_count += 1
-        ctx.state = .Initial
-        return
-    }
-    if best_rule == 46 {
-        ctx.out.push('"')
-        ctx.out.push_str(ctx.file_name)
-        ctx.out.push_str("\", line ")
-        ctx.out.push_i64(ctx.line_count.to_i64())
-        ctx.out.push_str(": missing `\\ ' after \"")
-        ctx.out.push_bytes(d[pos..pos + best_cons])
-        ctx.out.push_str("\"\n")
-        ctx.warn_count += 1
-        ctx.state = .Initial
-        return
-    }
-
-    let tok_bytes: Vec<u8> = []
-    tok_bytes.push_bytes(d[pos..pos + best_cons])
-    let tok = std.text.from_utf8_lossy(tok_bytes)
+    let tok_bytes: Vec<u8> = d[pos..pos + best_cons].to_vec()
+    let tok = text_of(tok_bytes)
 
     match best_rule {
         1 | 2 | 5 | 6 | 7 | 25 | 26 | 69 => {},
@@ -1216,6 +1210,7 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
         },
         27 => {
             ctx.cur_pos = pos // unput
+            ctx.put_back = true
             ctx.state = .Initial
         },
         28 | 29 => {
@@ -1268,7 +1263,7 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
         },
         45 => {
             ctx.linecount_slice(tok_bytes)
-            let sub = std.text.from_utf8_lossy(tok_bytes[1..])
+            let sub = text_of(tok_bytes[1..])
             ctx.out.push_str("\"${ctx.file_name}\", line ${ctx.line_count}: missing `\\ ' after \"$sub\"\n")
             ctx.warn_count += 1
             ctx.state = .Initial
@@ -1327,13 +1322,13 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
         },
         56 => {
             ctx.linecount_slice(tok_bytes)
-            let sub = std.text.from_utf8_lossy(tok_bytes[1..])
+            let sub = text_of(tok_bytes[1..])
             ctx.out.push_str("\"${ctx.file_name}\", line ${ctx.line_count}: perhaps you should insert a `~' before \"$sub\"\n")
             ctx.state = .Initial
         },
         57 => {
             ctx.linecount_slice(tok_bytes)
-            let sub = std.text.from_utf8_lossy(tok_bytes[1..])
+            let sub = text_of(tok_bytes[1..])
             ctx.out.push_str("\"${ctx.file_name}\", line ${ctx.line_count}: whitespace before footnote in \"$sub\"\n")
             ctx.state = .Initial
         },
@@ -1373,7 +1368,7 @@ fn LcCtx.step_main(mut ctx: LcCtx) needs { std.sys.Fs } {
         67 => { ctx.state = .Include },
         68 => {
             // Trigger EOF action
-            if ctx.handle_eof() { ctx.cur_pos = ctx.cur_data.len() }
+            ctx.ended = ctx.handle_eof()
         },
         _ => {},
     }
@@ -1405,14 +1400,15 @@ pub struct LacheckResult {
     pub status: u8
 }
 
-pub fn run_lacheck(file_name: str, move data: Vec<u8>) -> LacheckResult needs { std.sys.Fs } {
+/// The messages about `name.tex` or `name`, or nothing if there is no such file.
+pub fn run_lacheck(name: str) -> Option<LacheckResult> needs { std.sys.Fs } {
     let ctx = LcCtx {
         state: .Initial,
         gstack: [],
         istack: [],
-        cur_data: move data,
+        cur_data: [],
         cur_pos: 0,
-        file_name: file_name.clone(),
+        file_name: "",
         line_count: 1,
         warn_count: 0,
         def_count: 0,
@@ -1420,10 +1416,12 @@ pub fn run_lacheck(file_name: str, move data: Vec<u8>) -> LacheckResult needs { 
         out: [],
         err: [],
         fatal: 0,
+        put_back: false,
+        ended: false,
     }
-    ctx.push(file_name, 3, 1)
+    ctx.enter(lc_open(text_of(name))?)
 
-    while ctx.fatal == 0 {
+    while ctx.fatal == 0 && !ctx.ended {
         if ctx.cur_pos >= ctx.cur_data.len() {
             if ctx.handle_eof() { break }
             continue
@@ -1480,17 +1478,18 @@ pub fn run_lacheck(file_name: str, move data: Vec<u8>) -> LacheckResult needs { 
                     ctx.state = .Initial
                 } else {
                     // unput and switch to Initial
+                    ctx.put_back = c != '\n'
                     ctx.state = .Initial
                 }
             },
             .BEnv => {
                 let c = d[pos]
-                if c == '\\' && pos + 1 < n && d[pos + 1] == '\\' {
-                    ctx.cur_pos = pos + 2
-                } else if c != '}' && c != '\n' {
-                    let p = pos
-                    while p < n && d[p] != '}' && d[p] != '\n' { p += 1 }
-                    let env = std.text.from_utf8_lossy(d[pos..p])
+                let p = pos
+                while p < n && d[p] != '}' && d[p] != '\n' { p += 1 }
+                if p == pos + 2 && lc_starts(d, pos, "\\\\") {
+                    ctx.cur_pos = p
+                } else if p > pos {
+                    let env = text_of(d[pos..p])
                     ctx.cur_pos = if p < n { p + 1 } else { p } // +1 for input()
                     if env == "verbatim" {
                         ctx.state = .Verbatim
@@ -1545,12 +1544,12 @@ pub fn run_lacheck(file_name: str, move data: Vec<u8>) -> LacheckResult needs { 
             },
             .EEnv => {
                 let c = d[pos]
-                if c == '\\' && pos + 1 < n && d[pos + 1] == '\\' {
-                    ctx.cur_pos = pos + 2
-                } else if c != '}' && c != '\n' {
-                    let p = pos
-                    while p < n && d[p] != '}' && d[p] != '\n' { p += 1 }
-                    let env = std.text.from_utf8_lossy(d[pos..p])
+                let p = pos
+                while p < n && d[p] != '}' && d[p] != '\n' { p += 1 }
+                if p == pos + 2 && lc_starts(d, pos, "\\\\") {
+                    ctx.cur_pos = p
+                } else if p > pos {
+                    let env = text_of(d[pos..p])
                     ctx.cur_pos = if p < n { p + 1 } else { p }
                     ctx.e_checkend(2, env)
                     ctx.state = .Initial
@@ -1573,12 +1572,12 @@ pub fn run_lacheck(file_name: str, move data: Vec<u8>) -> LacheckResult needs { 
             },
             .Include => {
                 let c = d[pos]
-                if c == '\\' && pos + 1 < n && d[pos + 1] == '\\' {
-                    ctx.cur_pos = pos + 2
-                } else if c != '}' && c != '\n' {
-                    let p = pos
-                    while p < n && d[p] != '}' && d[p] != '\n' { p += 1 }
-                    let inc = std.text.from_utf8_lossy(d[pos..p])
+                let p = pos
+                while p < n && d[p] != '}' && d[p] != '\n' { p += 1 }
+                if p == pos + 2 && lc_starts(d, pos, "\\\\") {
+                    ctx.cur_pos = p
+                } else if p > pos {
+                    let inc = text_of(d[pos..p])
                     ctx.cur_pos = p
                     if !inc.contains(".sty") {
                         ctx.out.push_str("** $inc:\n")
@@ -1599,5 +1598,5 @@ pub fn run_lacheck(file_name: str, move data: Vec<u8>) -> LacheckResult needs { 
     if ctx.fatal == 0 {
         ctx.f_checkend(ctx.file_name.clone())
     }
-    LacheckResult { out: ctx.out, err: ctx.err, status: ctx.fatal }
+    .Some(LacheckResult { out: bytes_of(ctx.out), err: ctx.err, status: ctx.fatal })
 }

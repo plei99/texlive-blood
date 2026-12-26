@@ -26,6 +26,18 @@ def cases():
         'v.tex': b'\\begin{verbatim}\n\ttab here\n\\end{verbatim}\n\\verb|line1\nline2|\n',
     }, ['v.tex'], {})
 
+    yield ('math_mismatch', {
+        'm.tex': b'$$x $ y.$ \\(z$ $a\\) x,...,y \\cdots\\;, \\verb*\nq*\n\\ \n\\space \\left \\\n',
+    }, ['m'], {})
+    yield ('bytes', {
+        'b.tex': b'\\begin{caf\xe9}\\end{caf\xc3\xa9} \xe6i.e. x\n\\foo@\x00 a\xe6`\xff.$\x00 ~\\input{\xe9}\n\\bgroup ~\n',
+    }, ['b'], {})
+    yield ('directory', {}, ['.'], {})
+    yield ('endinput_in_definition', {
+        'a.tex': b'\\def\\a{\\input{b}\n}\\input{b}!\\input{b}\n',
+        'b.tex': b'\\newcommand{\\b}{{{\n',
+    }, ['a'], {})
+
     yield ('math_and_italic', {
         'm.tex': b'{\\it hello} world {\\it foo\\/} bar. {\\em x\\/}, foo\\/ bar.\n$$x = 1$$. $y.$ \\begin{x}\\end{y}\n',
     }, ['m.tex'], {})
