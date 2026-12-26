@@ -77,11 +77,20 @@ fn JitLibs.plan(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> u64 needs { O
     let list: Option<Vec<i64>> = .None
     match (l.to_real(l.arg(c, 1)) ?? 0.0).to_u32() {
         lua.PLAN_GET => { let p = jl.ffi.plan_place(mut l, c, v, w, .None)?; value = p.0; list = .Some(p.1.clone()) }
-        lua.PLAN_SET => { let p = jl.ffi.plan_place(mut l, c, v, w, .Some(l.arg(c, 4)))?; list = .Some(p.1.clone()) }
-        lua.PLAN_COMPUTE => list = jl.ffi.plan_operator(mut l, (l.to_real(v) ?? 0.0).to_u32(), w, l.arg(c, 4))
-        lua.PLAN_CALL => list = jl.plan_call(mut l, c, v)
+        lua.PLAN_SET => { let p = jl.ffi.plan_place(mut l, c, v, w, .Some(l.arg(c, 4)))?; value = p.0; list = .Some(p.1.clone()) }
+        lua.PLAN_COMPUTE => {
+            let event = (l.to_real(v) ?? 0.0).to_u32()
+            if event != V_LEN && event != V_CONCAT { list = jl.ffi.plan_operator(mut l, event, w, l.arg(c, 4)) }
+            if list is .None { value = jl.ffi.plan_event(mut l, event, [w, l.arg(c, 4)]) }
+            if !(value is .Nil) { list = .Some([lua.P_META]) }
+        }
+        lua.PLAN_CALL => {
+            value = jl.plan_meta_call(mut l, v)
+            list = if value is .Nil { jl.plan_call(mut l, c, v) } else { .Some([lua.P_META]) }
+        }
+        lua.PLAN_NEW => { if jl.ffi.plan_type(mut l, v)? is .Some(id) { list = jl.ffi.plan_new(mut l, c, id) } }
         lua.PLAN_NUMBER => list = .Some(jl.ffi.plan_number(l, v))
-        _ => list = jl.ffi.plan_cast(mut l, w, l.arg(c, 4), v is .True)?
+        _ => list = jl.ffi.plan_cast(mut l, v, w)?
     }
     if list is .Some(p) { if !p.is_empty() { return answer_plan(mut l, c, value, p) } }
     answer_plan(mut l, c, .Nil, [lua.P_NONE])
@@ -200,15 +209,74 @@ fn FfiState.plan_made(mut f: FfiState, l: lua.State, id: u32, v: lua.Value, how:
     .Some([lua.P_PLAIN, kind, head.to_i64(), r.by, r.kind])
 }
 
-/// The answer for `ffi.cast`, or for `ffi.new` with one value.
-fn FfiState.plan_cast(mut f: FfiState, mut l: lua.State, kind: lua.Value, v: lua.Value, new: bool) -> Option<Vec<i64>> fails { lua.Raise } {
-    let id: u32 = 0
+/// The type that the first argument of `ffi.cast` or `ffi.new` says.
+fn FfiState.plan_type(mut f: FfiState, mut l: lua.State, kind: lua.Value) -> Option<u32> fails { lua.Raise } {
     if kind is .Str(_) {
         let p = CParser { src: l.text(kind).to_vec(), params: [], mode: M_ABSTRACT | M_KNOWN_ONLY }
-        id = f.parse(mut p) catch { BadC { .. } => return .None }
-    } else if type_in(l, kind) == CT_TYPE { id = named_type_in(l, kind) } else { return .None }
-    if !new && type_in(l, v) == id { return .Some([lua.P_SAME]) }
-    f.plan_made(l, id, v, if new { 0 } else { TO_CAST })
+        return .Some(f.parse(mut p) catch { BadC { .. } => return .None })
+    }
+    if type_in(l, kind) == CT_TYPE { .Some(named_type_in(l, kind)) } else { .None }
+}
+
+/// The answer for `ffi.cast`.
+fn FfiState.plan_cast(mut f: FfiState, mut l: lua.State, kind: lua.Value, v: lua.Value) -> Option<Vec<i64>> fails { lua.Raise } {
+    let id = f.plan_type(mut l, kind)? ?? return .None
+    if type_in(l, v) == id { return .Some([lua.P_SAME]) }
+    f.plan_made(l, id, v, TO_CAST)
+}
+
+/// The answer for a new object of type `id` with the values from argument 3 on: as `new_object` makes it.
+fn FfiState.plan_new(mut f: FfiState, mut l: lua.State, c: lua.Call, id: u32) -> Option<Vec<i64>> {
+    if c.count == 3 && f.plan_made(l, id, l.arg(c, 3), 0) is .Some(p) { return .Some(p) }
+    let i = f.raw(id)
+    let t = f.get(i)
+    let (info, size) = f.info_of(id)
+    if t.sort() != T_STRUCT && !t.is_plain_array() || info & F_VLA != 0 || (info >> 16 & 15) > 3 || size > 1024 { return .None }
+    if f.metas.lookup(id) is .Some(m) { if !(l.get_name(m, "__gc") is .Nil) { return .None } }
+    let out: Vec<i64> = [lua.P_MADE, id.to_i64() | size.to_i64() << 32]
+    let n: u64 = 3
+    if n > c.count { return .Some(out) }
+    if t.sort() != T_STRUCT || t.info & F_UNION != 0 { return .None }
+    let next = t.sib
+    while next != 0 && n <= c.count {
+        let field = f.get(next)
+        next = field.sib
+        if field.is_attrib(A_SUBTYPE) || field.sort() == T_BITFIELD { return .None }
+        if field.sort() != T_FIELD || field.name == 0 { continue }
+        let d = f.raw(field.child())
+        let u = f.get(d)
+        let v = l.arg(c, n)
+        // a structure may be the whole
+        if n == 3 && c.count == 3 && l.is_cdata(v) { return .None }
+        let (kind, _) = f.kind_of(d)?
+        let r = f.way_to(l, if u.sort() == T_ENUM { u.child() } else { d }, v, 0)?
+        for x in [field.size.to_i64(), kind, r.by, r.kind] { out.push(x) }
+        n += 1
+    }
+    if n <= c.count { .None } else { .Some(out) }
+}
+
+/// The metamethod for an operator that C has nothing to say to.
+fn FfiState.plan_event(mut f: FfiState, mut l: lua.State, event: u32, v: [lua.Value; 2]) -> lua.Value needs { Libc } {
+    if v[0] is .Str(_) || v[1] is .Str(_) { return .Nil }
+    let (o, good) = f.operands(mut l, v, event == V_EQ)
+    if good && event != V_LEN && event != V_CONCAT && f.compute(mut l, event, o) is .Some(_) { return .Nil }
+    for x in v {
+        if !l.is_cdata(x) { continue }
+        let m = f.event_of(mut l, type_in(l, x), event_name(event))
+        if !(m is .Nil) { return m }
+    }
+    .Nil
+}
+
+/// The metamethod for a call of `v`, which gets the same arguments.
+fn JitLibs.plan_meta_call(mut jl: JitLibs, mut l: lua.State, v: lua.Value) -> lua.Value {
+    if !l.is_cdata(v) { return .Nil }
+    let id = type_in(l, v)
+    if id == CT_TYPE { return jl.ffi.meta_field(mut l, jl.ffi.behind(named_type_in(l, v)), "__new") }
+    let i = jl.ffi.raw(id)
+    if jl.ffi.get(i).sort() == T_PTR { i = jl.ffi.raw_child(i) }
+    if jl.ffi.get(i).sort() == T_FUNC { .Nil } else { jl.ffi.meta_field(mut l, jl.ffi.behind(id), "__call") }
 }
 
 /// The answer for a call of `v` with the arguments behind it.
@@ -217,9 +285,7 @@ fn JitLibs.plan_call(mut jl: JitLibs, mut l: lua.State, c: lua.Call, v: lua.Valu
     let id = type_in(l, v)
     if id == CT_TYPE {
         id = named_type_in(l, v)
-        if !(jl.ffi.meta_field(mut l, jl.ffi.behind(id), "__new") is .Nil) { return .None }
-        if c.count == 3 { if jl.ffi.plan_made(l, id, l.arg(c, 3), 0) is .Some(p) { return .Some(p) } }
-        return .Some([lua.P_NEW])
+        return .Some(jl.ffi.plan_new(mut l, c, id) ?? [lua.P_NEW])
     }
     let i = jl.ffi.raw(id)
     if jl.ffi.get(i).sort() == T_PTR { i = jl.ffi.raw_child(i) }

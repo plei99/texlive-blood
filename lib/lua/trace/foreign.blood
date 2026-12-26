@@ -11,17 +11,19 @@ const FFI_NEW: u32 = 8201
 const FFI_CAST: u32 = 8202
 
 /// Questions: what `x[k]` is, what `x[k] = v` does, an operator (a metamethod's number, and two values), a call, what a number is made of,
-/// and what a cast (or with a third value a new object) makes.
+/// what a cast makes, and what a type with values makes.
 pub const PLAN_GET: u32 = 1
 pub const PLAN_SET: u32 = 2
 pub const PLAN_COMPUTE: u32 = 3
 pub const PLAN_CALL: u32 = 4
 pub const PLAN_NUMBER: u32 = 5
 pub const PLAN_CAST: u32 = 6
+pub const PLAN_NEW: u32 = 7
 
 /// What the first number of an answer says: nothing is known; for memory `way kind head scale offset`, and for storing what `Source` tells;
 /// the value is a constant; it is that of a metamethod; what there was to do was described by the numbers that follow; an address and
-/// a number to go on; the difference of two addresses; a new object, as `ffi.new` makes it; the value itself.
+/// a number to go on; the difference of two addresses; a new object, as `ffi.new` makes it; the value itself; a new object with the
+/// first word `head`, and `offset kind way kind` for each value that is stored in it.
 pub const P_NONE: i64 = 0
 pub const P_MEMORY: i64 = 1
 pub const P_VALUE: i64 = 2
@@ -31,6 +33,7 @@ pub const P_POINTER: i64 = 5
 pub const P_APART: i64 = 6
 pub const P_NEW: i64 = 7
 pub const P_SAME: i64 = 8
+pub const P_MADE: i64 = 9
 
 /// How memory or a number is reached: it is the Lua value itself, the object's word, or its place; or the address is known.
 pub const BY_VALUE: i64 = 0
@@ -233,7 +236,29 @@ fn Recorder.solid(mut r: Recorder, mut l: State, x: u32) -> u32 {
     y
 }
 
+/// A new object of C with `x` in it, as an answer has it; 0 if that isn't done here.
+fn Recorder.object(mut r: Recorder, mut l: State, p: [i64], x: [u32], values: [Value]) -> u32 needs { C } {
+    let list: Vec<u32> = []
+    for j in 0..x.len {
+        let y = r.converted(mut l, x[j], values[j], p[4 + j * 4], p[5 + j * 4], p[3 + j * 4])
+        if y == 0 { return 0 }
+        list.push(y)
+    }
+    let e = r.now(mut l)
+    let ask = r.t.add(Step { op: I_ASK, ty: V_NONE, exit: e, low: ASK_OBJECT.to_i64(), high: p[1] | OBJECT })
+    let y = r.t.add(Step { op: I_GIVEN, ty: V_USER, a: ask, c: 1 })
+    let at = r.t.emit(I_PLACE, V_INT, y, 0, 8)
+    for j in 0..x.len { let _ = r.t.emit_step(Step { op: I_STORE, ty: V_NONE, a: at, c: list[j], exit: r.t.lay(Lay { offset: p[2 + j * 4], scale: 0, kind: p[3 + j * 4] }) }) }
+    y
+}
+
 // ---- What Lua does with them ----
+
+/// Calls the metamethod `m` of a type for `x`, which are `values` now.
+fn Recorder.foreign_event(mut r: Recorder, mut l: State, m: Value, x: [u32], values: [Value], after: After, to: u64) -> Course needs { C } {
+    for i in 0..x.len { if l.is_cdata(values[i]) { let _ = r.opened(mut l, x[i], values[i]) } }
+    r.call_event(mut l, r.constant(m), m, x, values, after, to)
+}
 
 /// The number behind a key.
 fn Recorder.index_of(mut r: Recorder, mut l: State, y: u32, k: Value) -> u32 needs { C } {
@@ -290,7 +315,10 @@ fn Recorder.foreign_index(mut r: Recorder, mut l: State, x: u32, v: Value, y: u3
             if !r.t.is_k(y) { r.check(mut l, y, IS, r.t.k_value(k)) }
             r.set(a, r.constant(value))
         }
-        P_META if value is .Table(_) => {
+        P_META => {
+            // another name may be that of a field
+            if k is .Str(_) { r.fixed(mut l, y, k) }
+            if is_function(value) { return r.foreign_event(mut l, value, [x, y], [v, k], .Register, a) }
             let _ = r.opened(mut l, x, v)
             return r.index(mut l, r.constant(value), value, y, k, a)
         }
@@ -304,6 +332,13 @@ fn Recorder.foreign_store(mut r: Recorder, mut l: State, x: u32, v: Value, y: u3
     let .User(_) = v else { return r.fail("storing in something else") }
     let i = r.planned(l, PLAN_SET, [v, k, value]) ?? return r.unanswered()
     let p = r.plans[i].list.clone()
+    let m = r.plans[i].value
+    if p[0] == P_META {
+        if k is .Str(_) { r.fixed(mut l, y, k) }
+        if is_function(m) { return r.foreign_event(mut l, m, [x, y, z], [v, k, value], .Nothing, 0) }
+        let _ = r.opened(mut l, x, v)
+        return r.set_index(mut l, r.constant(m), m, y, k, z, value)
+    }
     if p[0] != P_MEMORY || p[2] & K_HERE != 0 { return r.fail("storing in a value of C") }
     let s = r.reached(mut l, x, v, y, k, p)
     s.c = r.converted(mut l, z, value, p[6], p[7], p[2])
@@ -315,11 +350,16 @@ fn Recorder.foreign_store(mut r: Recorder, mut l: State, x: u32, v: Value, y: u3
     .Next
 }
 
+/// Two more operators for `foreign_compute`.
+const U_LEN: u32 = 100
+const U_CONCAT: u32 = 101
+
 /// Register `a` = `x op y`, where one of them is a value of C.
 fn Recorder.foreign_compute(mut r: Recorder, mut l: State, op: u32, x: u32, y: u32, v: Value, w: Value, a: u64) -> Course needs { C } {
-    let event = match op { B_ADD => 8.0, B_SUB => 9.0, B_MUL => 10.0, B_DIV => 11.0, B_MOD => 12.0, B_POW => 13.0, _ => 14.0 }
+    let event = match op { B_ADD => 8.0, B_SUB => 9.0, B_MUL => 10.0, B_DIV => 11.0, B_MOD => 12.0, B_POW => 13.0, A_UNM => 14.0, U_LEN => 3.0, _ => 6.0 }
     let i = r.planned(l, PLAN_COMPUTE, [.Float(event), v, w]) ?? return r.unanswered()
     let p = r.plans[i].list.clone()
+    if p[0] == P_META { return r.foreign_event(mut l, r.plans[i].value, [x, y], [v, w], .Register, a) }
     if p[0] != P_PLAIN && p[0] != P_POINTER && p[0] != P_APART { return r.fail("arithmetic on a value of C") }
     let to = if p[1] == HEAD_U64 { 3 | K_UNSIGNED } else { 3i64 }
     let m = r.converted(mut l, x, v, p[3], p[4], to)
@@ -360,6 +400,7 @@ fn Recorder.foreign_compute(mut r: Recorder, mut l: State, op: u32, x: u32, y: u
 fn Recorder.foreign_compare(mut r: Recorder, mut l: State, op: u64, x: u32, y: u32, v: Value, w: Value, sense: bool, pc: u32, i: u64) -> Course needs { C } {
     let at = r.planned(l, PLAN_COMPUTE, [.Float(match op { M_EQ => 2.0, M_LT => 4.0, _ => 5.0 }), v, w]) ?? return r.unanswered()
     let p = r.plans[at].list.clone()
+    if p[0] == P_META { return r.foreign_event(mut l, r.plans[at].value, [x, y], [v, w], .Test, 0) }
     if p[0] != P_PLAIN { return r.fail("comparison of a value of C") }
     let unsigned = p[1] == HEAD_U64
     let to = if unsigned { 3 | K_UNSIGNED } else { 3i64 }
@@ -390,6 +431,15 @@ fn Recorder.foreign_call(mut r: Recorder, mut l: State, x: u32, v: Value, func: 
         let y = r.converted(mut l, args[0], values[1], p[3], p[4], p[1])
         if y == 0 { return r.fail("conversion") }
         return r.results(func, want, [r.box(y, p[2])])
+    }
+    if p[0] == P_META {
+        let _ = r.opened(mut l, x, v)
+        return r.call_through(mut l, r.constant(r.plans[at].value), r.plans[at].value, func, values, want, n)
+    }
+    if p[0] == P_MADE {
+        let _ = r.opened(mut l, x, v)
+        let y = r.object(mut l, p, args, values[1..])
+        return if y == 0 { r.fail("conversion") } else { r.results(func, want, [y]) }
     }
     if p[0] == P_NEW {
         let list: Vec<u32> = [r.t.k(V_NATIVE, FFI_NEW.to_i64()), x]
@@ -463,13 +513,13 @@ fn Recorder.foreign_number(mut r: Recorder, mut l: State, x: u32, v: Value) -> O
 
 /// The functions of `ffi` that need no request.
 fn Recorder.foreign_native(mut r: Recorder, mut l: State, id: u32, x: [u32], values: [Value]) -> Option<Vec<u32>> needs { C } {
-    if id != FFI_CAST && id != FFI_NEW || x.len != 2 { return .None }
-    let how: Value = if id == FFI_NEW { .True } else { .False }
-    let at = r.planned(l, PLAN_CAST, [how, values[0], values[1]])?
+    if id != FFI_NEW && (id != FFI_CAST || x.len != 2) { return .None }
+    let at = r.planned(l, if id == FFI_NEW { PLAN_NEW } else { PLAN_CAST }, values)?
     let p = r.plans[at].list.clone()
-    if p[0] != P_PLAIN && p[0] != P_SAME { return .None }
+    if p[0] != P_PLAIN && p[0] != P_SAME && p[0] != P_MADE { return .None }
     if values[0] is .Str(_) { r.fixed(mut l, x[0], values[0]) } else { let _ = r.opened(mut l, x[0], values[0]) }
     if p[0] == P_SAME { let _ = r.opened(mut l, x[1], values[1]); return .Some([x[1]]) }
+    if p[0] == P_MADE { let y = r.object(mut l, p, x[1..], values[1..]); return if y == 0 { .None } else { .Some([y]) } }
     let y = r.converted(mut l, x[1], values[1], p[3], p[4], p[1])
     if y == 0 { return .None }
     .Some([r.box(y, p[2])])
@@ -480,11 +530,13 @@ fn Recorder.foreign_native(mut r: Recorder, mut l: State, id: u32, x: [u32], val
 /// What a shot holds of step `x`: for an object that was only thought of what is in it.
 @inline(always) fn Trace.inside(t: Trace, x: u32) -> u32 { if t.op(x) == I_BOX { t.at(x).a } else { x } }
 
-/// The word before the number of an object that this trace made, and the number.
+/// The word before the number of an object that this trace made, and the number, or 0 if that is in memory.
 fn Trace.box_of(t: Trace, x: u32) -> Option<(i64, u32)> {
     let s = t.at(x)
     if s.op == I_BOX { return .Some((s.low, s.a)) }
-    if s.op != I_GIVEN || s.c != 1 || s.a == 0 || t.op(s.a) != I_ASK || t.at(s.a).low != ASK_BOX.to_i64() { return .None }
+    if s.op != I_GIVEN || s.c != 1 || s.a == 0 || t.op(s.a) != I_ASK { return .None }
+    if t.at(s.a).low == ASK_OBJECT.to_i64() { return .Some((t.at(s.a).high ^ OBJECT, 0)) }
+    if t.at(s.a).low != ASK_BOX.to_i64() { return .None }
     .Some((t.at(s.a).high, t.at(s.a - 1).b))
 }
 
@@ -519,11 +571,11 @@ fn Trace.fold_foreign(mut t: Trace, mut s: Step) -> Option<u32> {
             step_within(mut s, 0, 0xFFFFFFFF)
         }
         I_WORD => {
-            if t.box_of(s.a) is .Some((_, n)) { return .Some(n) }
+            if t.box_of(s.a) is .Some((_, n)) && n != 0 { return .Some(n) }
             step_within(mut s, LEAST_64, MOST_64)
         }
         I_PLACE => {
-            if t.box_of(s.a) is .Some(_) { t.broken = true; return .Some(t.k_int(0)) }
+            if t.box_of(s.a) is .Some((_, n)) && n != 0 { t.broken = true; return .Some(t.k_int(0)) }
             step_within(mut s, LEAST_64, MOST_64)
         }
         I_LOAD | I_STORE => {
