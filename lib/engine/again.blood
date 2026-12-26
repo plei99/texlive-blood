@@ -157,14 +157,19 @@ fn Tex.quick_marks(t: Tex) -> Marks { Marks { strings: t.starts.len(), chars: t.
     settings: Vec<(str, Stamp)> = []
     asked: Vec<(str, str)> = []
     seen: Vec<kpath.Seen> = []
+    proof: kpath.Proof = kpath.Proof {}
     written: Vec<Written> = []
     points: Vec<Point> = []
     fixes: Vec<Fix> = []
     /// The text for SyncTeX, which goes to its file only at the end.
     sync: Written = Written {}
+    /// Its pieces in the compressed file.
+    pieces: Vec<Piece> = []
     shown: Vec<u8> = []
     starts: Vec<u64> = []
     log_time: u64 = 0
+    /// The files of native fonts, and the name of a font of the system, to be opened while other things are done.
+    faces: Vec<(str, u32)> = [], font: str = ""
     /// The number of the file that holds what was written.
     texts: u64 = 0
     next: u64 = 1
@@ -185,7 +190,7 @@ struct Again {
     /// Whether other programs were run, whose work can't be had again: there are no more points.
     sealed: bool = false
     /// The text for SyncTeX, once it is done.
-    synced: Vec<u8> = []
+    synced: Vec<u8> = [], packed: Vec<u8> = []
     /// Whether that failed when it was too late to begin as usual.
     lost: bool = false
     /// When the next point is due.
@@ -264,11 +269,22 @@ fn Again.keep_table<T: Cell + Copy>(mut a: Again, k: u64, xs: [T], first: u64, m
 }
 
 /// Fills `xs` with a saved table.
-fn Again.fill<T: Cell + Copy>(a: Again, t: Table, mut xs: [T]) {
+fn Again.fill<T: Cell + Copy + std.Portable>(a: Again, t: Table, mut xs: [T]) needs { std.tasks.Tasks } {
+    let per = BLOCK / Cell.size<T>()
+    // the first block may be cut off
+    let head = std.num.min(per - t.first % per, t.len)
+    if t.len == 0 { return }
+    a.fill_part(t.blocks[..1], mut xs[..head])
+    if t.blocks.len() == 1 { return }
+    let rest: [u64] = t.blocks[1..]
+    std.tasks.par_for_chunks_mut(mut xs[head..t.len], per * 256, |i: u64, mut part: [T]| { a.fill_part(rest[i * 256..std.num.min(i * 256 + 256, rest.len)], mut part) })
+}
+
+fn Again.fill_part<T: Cell + Copy>(a: Again, blocks: [u64], mut xs: [T]) {
     let per = BLOCK / Cell.size<T>()
     let at: u64 = 0
-    for r in t.blocks {
-        let end = std.num.min(((t.first + at) / per + 1) * per - t.first, t.len)
+    for r in blocks {
+        let end = std.num.min(at + per, xs.len)
         let from: [u8] = a.stores[r >> 32].bytes()
         let p = (r & 0xFFFFFFFF) * BLOCK
         take_block(mut xs[at..end], from[p..p + BLOCK])
@@ -356,7 +372,7 @@ fn Tex.may_keep_point(mut t: Tex) needs { Io } {
     for k in 0..16 { if t.read_open[k] != READ_CLOSED && !t.can_have_again(t.read_files[k]) { return } }
     let s = t.sources[t.input.index]
     let must = false
-    if t.input.index == 1 && s.at + 16 <= s.text.len() && s.text[s.at] == '\\' { must = std.bytes.eq(s.text[s.at..s.at + 16], std.bytes.of_str("\\begin{document}")) }
+    if t.input.index == 1 { let l: [u8] = s.text[s.at..]; must = std.bytes.starts_with(l, "\\begin{document}") || std.bytes.starts_with(l, "\\end{document}") }
     if t.again.edit is .Some(e) {
         if s.seen != 0 && t.kpse.seen[s.seen - 1].path == t.again.edit_path && s.at <= e.at && std.bytes.find_byte(s.text, s.at, s.text.len(), '\n') >= e.at { must = true; t.again.edit = .None }
     }
@@ -402,6 +418,8 @@ fn hex(b: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for c in b { for d in [c >> 
 /// Whether to tell what is done and why not more.
 fn why() -> bool needs { std.sys.Env } { std.sys.Env.var("TEX_INSTANT_WHY") is .Some(_) }
 
+fn Tex.tell(t: Tex, what: str) needs { Io } { if why() { std.sys.Stdio.eprintln("${(std.sys.Clock.now() - t.timer) / 1000} us: $what") } }
+
 /// Goes to the last point of the last run that is still right. False if there is none.
 fn Tex.go_on(mut t: Tex) -> bool needs { Io } {
     if !t.again.on { return false }
@@ -422,8 +440,37 @@ fn Tex.go_on(mut t: Tex) -> bool needs { Io } {
     if old.engine != t.again.j.engine || old.day != t.again.j.day || old.settings.len() != t.again.j.settings.len() { return false }
     for k in 0..old.settings.len() { if old.settings[k].0 != t.again.j.settings[k].0 || old.settings[k].1 != t.again.j.settings[k].1 { return false } }
     for v in old.asked { if (std.sys.Env.var(v.0) ?? "") != v.1 { return false } }
-    t.kpse.stop_watching()
+    t.tell("journal read")
+    if !t.xetex { return t.go_on_from(move old) && t.fonts_again([]) }
+    // to open fonts takes long enough to do it at the same time
+    let (faces, font) = (old.faces.clone(), old.font.clone())
+    scope {
+        let first = fork { if !font.is_empty() { let _ = mac.font_called(font) } }
+        let others = fork { open_faces(faces) }
+        let ok = t.go_on_from(move old)
+        first.join_ok()
+        let fonts = others.join_ok()
+        ok && t.fonts_again(move fonts)
+    }
+}
+
+/// Opens the fonts of the state that was loaded, some of which may be open already.
+fn Tex.fonts_again(mut t: Tex, move faces: Vec<FontFace>) -> bool needs { Io } {
+    if !t.xetex { return true }
+    t.xe.faces = faces
+    if !t.reopen_fonts([]) {
+        // nothing is left of the state before, so all begins anew
+        t.again.lost = true
+        std.sys.Fs.remove("${t.again.dir}/journal") catch { _ => () }
+    }
+    t.tell("fonts open")
+    true
+}
+
+fn Tex.go_on_from(mut t: Tex, move old: Journal) -> bool needs { Io } {
+    t.kpse.pause()
     let changes = t.changes(mut old)
+    t.tell("changes known")
     t.kpse.watch()
     if why() { for c in changes { std.sys.Stdio.eprintln("changed: ${old.seen[c.seen].path} ${c.first} ${c.last}") } }
     let k = old.points.len()
@@ -449,17 +496,28 @@ fn Tex.changes(mut t: Tex, mut old: Journal) -> Vec<Change> needs { Io } {
     let out: Vec<Change> = []
     let n = old.points.len()
     if n == 0 { return out }
+    let moved = old.proof.fails()
+    let same = moved is .None
+    t.tell(moved ?? "files where they were")
+    if same { t.kpse.proof = std.mem.take(mut old.proof) }
+    let looked: Map<str, u64> = Map.new()
     for i in 0..old.points[n - 1].seen {
-        let s = old.seen[i].clone()
+        let s: view kpath.Seen = old.seen[i]
+        if same && !s.path.is_empty() {
+            let j = looked.get(s.path) ?? i
+            if j != i && s.own == old.seen[j].own && s.inode == old.seen[j].inode && s.modified == old.seen[j].modified && s.len == old.seen[j].len { continue }
+            looked.insert(s.path.clone(), i)
+        }
         if s.own || !s.path.is_empty() && out.any({ c => old.seen[c.seen].path == s.path }) { continue }
         let c = Change { seen: i }
-        if t.kpse.find_again(s) == s.path {
+        if same || t.kpse.find_again(s) == s.path {
             if s.path.is_empty() { continue }
             if kpath.Seen.look(s.path) is .Some(now) {
                 if now == (s.len, s.modified, s.inode) { continue }
-                if s.text is .Some(before) {
-                    if read_file(s.path) is .Some(text) {
-                        for j in i..old.seen.len() { if old.seen[j].path == s.path && !old.seen[j].own { old.seen[j].len = now.0; old.seen[j].modified = now.1; old.seen[j].inode = now.2; old.seen[j].text = .Some(text.clone()) } }
+                let path = s.path.clone()
+                if s.text.clone() is .Some(before) {
+                    if read_file(path) is .Some(text) {
+                        for j in i..old.seen.len() { if old.seen[j].path == path && !old.seen[j].own { old.seen[j].len = now.0; old.seen[j].modified = now.1; old.seen[j].inode = now.2; old.seen[j].text = .Some(text.clone()) } }
                         if before == text { continue }
                         c.len = before.len()
                         c.now = text.len()
@@ -535,30 +593,50 @@ fn Again.open_point(mut a: Again, p: Point) -> Option<Vec<Table>> needs { std.sy
     .Some(tables)
 }
 
-/// Brings `t` into the state that the tables have. False if a font can't be had.
-fn Tex.load_state(mut t: Tex, a: Again, tables: [Table], fonts: bool) -> bool needs { Io } {
+/// A table that was loaded.
+enum Loaded { None, Words(Vec<Word>), Numbers(Vec<u32>), Slots(Vec<Slot>), Bytes(Vec<u8>), Lengths(Vec<i32>), Metrics(Vec<Metric>), Pairs(Vec<u64>), Trie(Vec<TrieSlot>) }
+
+/// Brings `t` into the state that the tables have, but for the fonts that `reopen_fonts` opens.
+fn Tex.load_state(mut t: Tex, a: Again, tables: [Table]) needs { Io } {
     let rest = a.table<u8>(tables[13], 0)
     let at: u64 = 0
+    // all but the memory, which is filled in place
+    let parts: Vec<u64> = [2, 3, 4, 5, 6, 7, 8, 9, 14]
+    let got = std.tasks.par_map_dynamic(parts, 1, |k: u64| -> Loaded {
+        let x = tables[k].clone()
+        match k {
+            2 => .Words(a.table(x, 20000))
+            3 | 6 => .Numbers(a.table(x, 100000))
+            4 => .Slots(a.table(x, 0))
+            5 => .Bytes(a.table(x, 1000000))
+            7 => .Lengths(a.table(x, 50000))
+            8 => .Metrics(a.table(x, 20000))
+            9 => .Pairs(a.table(x, 10000))
+            _ => .Trie(a.table(x, 0))
+        }
+    })
+    for i in 0..parts.len() {
+        match move std.mem.replace(mut got[i], .None) {
+            .Words(v) => t.eqtb = v
+            .Numbers(v) => if parts[i] == 3 { t.cs_text = v } else { t.starts = v }
+            .Slots(v) => t.slots = v
+            .Bytes(v) => t.pool = v
+            .Lengths(v) => t.font_info = v
+            .Metrics(v) => t.chars = v
+            .Pairs(v) => t.pairs = v
+            .Trie(v) => t.trie = v
+            .None => ()
+        }
+    }
     keep.Renew.renew(mut t, rest, mut at)
     t.sources = keep.Keep.again(rest, mut at)
     t.read_files = keep.Keep.again(rest, mut at)
     t.mem = Vec.filled(t.mem_max + 1, Word {})
     a.fill(tables[0], mut t.mem.slice_mut(0, tables[0].len))
     a.fill(tables[1], mut t.mem.slice_mut(tables[1].first, tables[1].first + tables[1].len))
-    t.eqtb = a.table(tables[2], 20000)
-    t.cs_text = a.table(tables[3], 20000)
-    t.slots = a.table(tables[4], 0)
-    t.pool = a.table(tables[5], 1000000)
-    t.starts = a.table(tables[6], 100000)
-    t.font_info = a.table(tables[7], 50000)
-    t.chars = a.table(tables[8], 20000)
-    t.pairs = a.table(tables[9], 10000)
     t.code_tables = a.table(tables[10], 0)
     a.fill(tables[11], mut t.buffer.slice_mut(0, tables[11].len))
-    t.trie = a.table(tables[14], 0)
-    if !t.xetex || !fonts { return true }
-    let faces: Vec<(str, u32)> = keep.Keep.again(rest, mut at)
-    t.reopen_fonts(faces)
+    if t.xetex { t.xe.needed = keep.Keep.again(rest, mut at) }
 }
 
 fn Tex.load_point(mut t: Tex, move old: Journal, k: u64) -> bool needs { Io } {
@@ -567,7 +645,9 @@ fn Tex.load_point(mut t: Tex, move old: Journal, k: u64) -> bool needs { Io } {
     a.j.fixes = old.fixes.clone()
     let texts = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${a.dir}/w${old.texts}")) catch { _ => { t.put_back(move a); return false } }
     a.tables = a.open_point(p) ?? { (move texts).close() catch { _ => () }; t.put_back(move a); return false }
-    let fine = t.load_state(a, a.tables, true)
+    t.tell("files open")
+    t.load_state(a, a.tables)
+    t.tell("state loaded")
     t.mend(p, a.j.fixes)
     t.kpse.seen = old.seen[..p.seen].to_vec()
     t.kpse.watch()
@@ -612,12 +692,10 @@ fn Tex.load_point(mut t: Tex, move old: Journal, k: u64) -> bool needs { Io } {
     a.j.asked = old.asked.clone()
     a.was = move old
     a.resumed = true
-    // a font is gone: nothing is left of the state before, so all begins anew
-    a.lost = !fine
-    if !fine { std.sys.Fs.remove("${a.dir}/journal") catch { _ => () } }
     t.put_back(move a)
     t.watch_names()
     t.history = 0
+    t.tell("ready")
     true
 }
 
@@ -653,6 +731,7 @@ fn Tex.set_log_time(t: Tex, mut log: Vec<u8>, at: u64) {
 /// Saves what the next run needs to know of this one.
 fn Tex.save_again(mut t: Tex) needs { Io } {
     if !t.again.on { return }
+    t.tell("saving")
     t.again.on = false
     let a = std.mem.replace(mut t.again, new_again())
     t.log.hand_over(mut a)
@@ -667,9 +746,16 @@ fn Tex.save_again(mut t: Tex) needs { Io } {
     a.j.next += 1
     a.j.starts = t.pdf.file.starts.clone()
     a.j.sync = Written { start: texts.len(), len: a.synced.len() }
+    for p in mut a.j.pieces { p.at += texts.len(); p.packed += texts.len() + a.synced.len() }
     texts.push_bytes(a.synced)
+    texts.push_bytes(a.packed)
     a.j.seen = std.mem.take(mut t.kpse.seen)
+    a.j.proof = std.mem.take(mut t.kpse.proof)
     a.j.asked = t.kpse.all_asked()
+    if t.xetex {
+        a.j.faces = [(f.path.clone(), f.index) for f in t.xe.faces]
+        for f in t.xe.fonts { if !f.asked.is_empty() { a.j.font = t.xe.host.fonts[f.host].postscript.clone(); break } }
+    }
     a.j.shown.push_bytes(t.term)
     let out: Vec<u8> = Vec.with_capacity(2000000)
     keep.Keep.keep(a.j.engine, mut out)

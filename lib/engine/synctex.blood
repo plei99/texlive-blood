@@ -82,8 +82,8 @@ fn Tex.synctex_str(t: Tex, id: u64) -> str {
 }
 
 /// Compresses `raw` as a gzip stream identical to zlib's `gzopen(..., "wb")` on macOS.
-fn synctex_gzip(raw: [u8]) -> Vec<u8> {
-    let z = flate.deflate(raw, 6)
+fn synctex_gzip(raw: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let z = flate.deflate_wide(raw, 6, 0)
     let out: Vec<u8> = Vec.with_capacity(z.len() + 12)
     out.push_bytes([0x1Fu8, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13])
     out.push_bytes(z[2..z.len() - 4])
@@ -91,6 +91,71 @@ fn synctex_gzip(raw: [u8]) -> Vec<u8> {
     out.push_u32_le((raw.len & 0xFFFFFFFF).to_u32())
     out
 }
+
+/// A part of the text for SyncTeX that is compressed by itself: where it is among what was written, and its form in the
+/// stream, which is there too.
+@derive(Copy, keep.Keep) struct Piece { at: u64, len: u64, packed: u64, packed_len: u64 }
+
+/// How many pages make a piece.
+const PIECE_PAGES: u64 = 2
+
+/// Where a new piece of the text begins at or after `from`: at a page with a number that `PIECE_PAGES` divides.
+fn next_piece(text: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        at = std.bytes.find_byte(text, at, text.len, '{')
+        if at >= text.len { return text.len }
+        if at > from && text[at - 1] == '\n' {
+            let (i, n) = (at + 1, 0u64)
+            while i < text.len && text[i] >= '0' && text[i] <= '9' { n = 10 * n + (text[i] - '0').to_u64(); i += 1 }
+            if n % PIECE_PAGES == 0 { return at }
+        }
+        at += 1
+    }
+}
+
+/// The text compressed as gzip, though not to the bytes that zlib would give: the pages the last run had too are taken from
+/// there as they are.
+fn Tex.pieced_gzip(mut t: Tex) -> Vec<u8> needs { std.tasks.Tasks } {
+    let text: [u8] = t.synctex.buf
+    let was: [u8] = if t.again.texts is .Some(m) { m.view_of() } else { [] }
+    let old: view Journal = t.again.was
+    let parts: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len { let to = next_piece(text, at + 1); parts.push((at, to)); at = to }
+    // the pieces of the last run by how their pages are called
+    let known: Map<str, u64> = Map.new()
+    for i in 0..old.pieces.len() { let p = old.pieces[i]; known.insert(piece_name(was[p.at..p.at + p.len]), i) }
+    let same: Vec<u64> = Vec.filled(parts.len(), NO_PIECE)
+    for i in 0..parts.len() {
+        let part: [u8] = text[parts[i].0..parts[i].1]
+        let k = known.get(piece_name(part)) ?? { continue }
+        let o = old.pieces[k]
+        if std.bytes.eq(was[o.at..o.at + o.len], part) { same[i] = k }
+    }
+    let work: Vec<u64> = [i for i in 0..parts.len() if same[i] == NO_PIECE]
+    let made = std.tasks.par_map_dynamic(work, 1, |i: u64| -> Vec<u8> { flate.deflate_piece(text[parts[i].0..parts[i].1], 6) })
+    let out: Vec<u8> = Vec.with_capacity(text.len / 3 + 1000)
+    out.push_bytes([0x1Fu8, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13])
+    let pieces: Vec<Piece> = []
+    let next: u64 = 0
+    for i in 0..parts.len() {
+        let start = out.len()
+        if same[i] == NO_PIECE { out.push_bytes(made[next]); next += 1 } else { let o = old.pieces[same[i]]; out.push_bytes(was[o.packed..o.packed + o.packed_len]) }
+        pieces.push(Piece { at: parts[i].0, len: parts[i].1 - parts[i].0, packed: start, packed_len: out.len() - start })
+    }
+    out.push_bytes(flate.PIECES_END)
+    out.push_u32_le(std.hash.crc32_from(0u32, text))
+    out.push_u32_le((text.len & 0xFFFFFFFF).to_u32())
+    t.again.j.pieces = move pieces
+    t.again.packed = out.clone()
+    out
+}
+
+const NO_PIECE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The first line of a piece.
+fn piece_name(text: [u8]) -> str { std.text.from_utf8_lossy(text[..std.bytes.find_byte(text, 0, text.len, '\n')]) }
 
 /// Reads `-synctex` once and initializes `\synctex`.
 @overflow(wrap) fn Tex.synctex_read_option(mut t: Tex) {
@@ -697,7 +762,7 @@ fn Tex.synctex_end(mut t: Tex) needs { Io } {
                         try { std.sys.Fs.write_all(fd, t.synctex.buf)? } catch { _ => () }
                     }
                 } else {
-                    let gz = synctex_gzip(t.synctex.buf)
+                    let gz = if t.again.on { t.pieced_gzip() } else { synctex_gzip(t.synctex.buf) }
                     if t.synctex.busy.fd is .Some(fd) {
                         try { std.sys.Fs.write_all(fd, gz)? } catch { _ => () }
                     }
