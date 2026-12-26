@@ -104,6 +104,48 @@ def suite_cases():
             yield Case('tool checked ' + n, ['--tool', '--validate-datamodel', '--isbn-normalise', '--isbn13', '--fixinits', '--output-encoding=latin1', '--sortcase=false', *kind, n], suite=True)
 
 
+# arguments for a run on some of the test suite's files; `-` is put in front of words that begin with it and `--` of the others
+ARGUMENTS = """
+| -v | -h | nosuch | nosuch names | -nosuch names | o names | sort names | debugg names | output_file names --output-file | logfile= names | names.bcf | names.bib | ./names | names xdata | -- names
+q names | -q -q names | quiet --quiet names | nolog names | onlylog names | logfile=other names | logfile=sub/other.blg names | logfile other names | output-file=x.bbl names | output-file=x names | O=y names
+output-file=- names | output-file=- quiet names | output-directory=sub names | output-directory=missing names | output-directory=sub output-file=z.bbl names | input-directory=sub names | input-directory=missing names
+nodieonerror names | dieondatamodel validate-datamodel dm-constraints | validate-datamodel dm-constraints | dieonwarning names | dieonwarning full-bbl | V full-bbl | sortdebug names | sortdebug output-format=bblxml names
+w names | w=40 full-bbl | wraplines full-bbl | wraplines=20 full-bbl | wraplines=x names | wraplines=0 names | mincrossrefs=1 crossrefs | m=1 crossrefs | mincrossrefs=x crossrefs | u names | U names | u U names
+e=latin1 names | e=ascii names | e=nosuch names | e=UTF-16 names | input-encoding=latin2 encoding1 | output-encoding=ascii names | E=latin1 names | E=latin2 encoding1 | E=UTF-16 names | E=nosuch names | E=x-ascii names | E=applemac names
+output-safechars names | output-safechars output-safecharsset=full encoding1 | output-safechars output-safecharsset=null encoding1 | output-safechars output-safecharsset=nosuch encoding1 | bblsafechars names | bblsafecharsset=full bblsafechars names
+decodecharsset=full encoding6 | decodecharsset=null encoding6 | decodecharsset=nosuch encoding6 | noremove-tmp-dir names | show-tmp-dir names | no-default-datamodel names | noxname names_x | noxname names | xsvsep=; keyalias | xsvsep=[a] keyalias
+namesep=und names | namesep=& names | listsep=and names | others-string=etal names | others-string=OTHERS names | c level=1 sort-names | collate-options=level=1 names | collate-options level=1 collate-options=table=x names | c names | c x names | c 1=2 names
+c normalization=NFC names | c upper_before_lower=1 names | c backwards=2 names | c nosuch=1 names | l=sv names | l=de__phonebook names | l=nosuch names | sortlocale=xx names | l=english names | l=C names | sortcase=false names | sortcase=x names | sortupper=0 names
+bblencoding=latin1 names | bibencoding=latin1 names | annotation-marker=~~ annotations | named-annotation-marker=; annotations | strip-comments names | isbn10 basic-misc | isbn13 basic-misc | isbn10 isbn13 basic-misc | isbn-normalise basic-misc
+isbn-normalise isbn10 basic-misc | isbn-normalise isbn13 basic-misc | fixinits names | nostdmacros names | clrmacros names | recodedata=x names | noskipduplicates skips | noskipduplicates bibtex-output | nouri-encode names | fastsort names | f names
+validate-control names | no-bblxml-schema output-format=bblxml names | output-format=nosuch names | output-format=biblatexml names | output-format=BBL names | output-format=dot dot-include= names | dot-include=field names | output-format=dot dot-include=nosuch names
+output-format=dot dot-include=field full-dot | output-format=dot dot-include=section,field,crossref,xref,xdata,related full-dot | output-format=dot dot-include=section,field,crossref,xref,xdata,related related
+output-format=dot dot-include=related,xref related | output-format=dot dot-include=field,xdata xdata | output-format=dot dot-include=section output-file=- names | output-format=dot dot-include section dot-include xref names | output-format=dot output-directory=sub names
+output-format=bblxml output-indent=4 names | output-format=bblxml output-file=- names | output-format=bblxml output-directory=sub names | output-format=bblxml output-file=x names | output-format=bblxml sortdebug names | output-format=bblxml E=latin1 names
+xdatamarker=xx xdata | xdatasep=: xdata | xnamesep=: names_x | winunicode names | ssl-noverify-host names | tool-align names | tool names.bib | tool | tool nosuch.bib | tool output-format=bbl names.bib | tool output-format=dot names.bib | tool names.bib xdata.bib
+tool names.bltxml | tool input-format=nosuch names.bib | input-format=bibtex names | tool input-format=biblatexml names.bib | tool output-file=- names.bib | tool output-file=- quiet names.bib | tool output-file=- output-format=biblatexml names.bib
+tool output-directory=sub names.bib | tool output-directory=sub output-format=biblatexml names.bib | tool no-bltxml-schema output-format=biblatexml names.bib | tool output-format=bibtex output-indent=2t names.bib | tool output-indent=x names.bib | tool output-indent=0 names.bib
+tool output-align output-indent=3 names.bib | tool wraplines=50 output-align examples.bib | tool wraplines examples.bib | tool output-fieldcase=nosuch names.bib | tool output-fieldcase=TITLE names.bib | tool output-listsep=; output-namesep=und names.bib
+tool output-xname output-xnamesep=: names_x.bib | tool output-annotation-marker=@@ output-named-annotation-marker=@ annotations.bib | tool output-xdatamarker=XX output-xdatasep=; output-xnamesep=: xdata.bib | tool output-legacy-dates dateformats.bib
+tool output-field-order=nosuch,title,names,lists,dates,author names.bib | tool output-field-replace=title names.bib | tool output-field-replace=title:t,author:a names.bib | tool output-macro-fields=month names.bib | tool output-no-macrodefs names.bib | tool output-all-macrodefs names.bib
+tool output-resolve-sets sets.bib | tool output-resolve-crossrefs crossrefs.bib | tool output-resolve-xdata xdata.bib | tool noskipduplicates examples.bib | tool nostdmacros examples.bib | tool strip-comments examples.bib | tool E=latin1 examples.bib | tool E=ascii output-safecharsset=full examples.bib
+tool e=latin1 encoding1.bib | tool l=de names.bib | tool sortdebug names.bib | tool nolog names.bib | tool logfile=x names.bib | tool onlylog names.bib | tool isbn-normalise isbn13 examples.bib | tool validate-datamodel dm-constraints.bib | tool nodieonerror validate-datamodel examples.bib
+tool configfile=tool-test.conf tool.bib | tool configfile=tool-testsort.conf tool.bib | tool configfile=tool-testconfig.conf tool.bib | tool g=tool-test.conf output-format=biblatexml output-resolve tool.bib | configfile=biber-test.conf names | configfile=biber-test.conf general | g=nosuch.conf names
+g=biber-test.conf noconf names | noconf names | validate-config g=biber-test.conf names | tool g=tool-testsort.conf output-align examples.bib | tool g=biber-test.conf examples.bib | g=tool-test.conf names
+"""
+
+
+def argument_cases():
+    for row in ARGUMENTS.strip().split('\n'):
+        for words in row.split('|'):
+            args = []
+            for w in words.split():
+                bare = w in ('level=1', 'x', '1=2', 'normalization=NFC', 'upper_before_lower=1', 'backwards=2', 'nosuch=1', 'other', 'section', 'xref', 'nosuch', 'o', 'sort') and args and args[-1] in ('-c', '--logfile', '--dot-include', '--collate-options')
+                file = w == 'names' or w == words.split()[-1] and '=' not in w and w not in ('nosuch', 'tool', 'quiet')
+                args.append(w if bare or file or w.startswith('-') else ('-' if len(w.split('=')[0]) == 1 else '--') + w)
+            yield Case('args ' + (' '.join(args) or 'none'), args, files={'sub/names.bib': b'@book{Doe1, author={Doe, John}, title={In a folder}}\n'}, suite=True)
+
+
 def documents(options):
     """documents with all styles there are, and with many options and settings: name, options of the package, what comes before the text, the text"""
     cites = r'\nocite{*}\cite{aksin,angenendt,companion,knuth:ct:a}\printbibliography'
@@ -211,6 +253,7 @@ def typeset(tex, options):
 
 def cases(options):
     yield from suite_cases()
+    yield from argument_cases()
     for name in sorted(os.listdir(os.path.join(options.styles, 'doc'))) if options.styles else []:
         # the data that comes with a package, by its styles and others; named PACKAGE--FILE.bib
         folder = os.path.join(options.styles, 'tex/latex', name.split('--')[0])
