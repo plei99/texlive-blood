@@ -46,14 +46,14 @@ enum DetexState {
 struct DetexBuf {
     data: Vec<u8>
     pos: u64
-    filename: str
+    filename: Vec<u8>
     lineno: i32
 }
 
 struct DetexCtx {
     opts: DetexOpts
     env_ignore: Vec<str>
-    inc_list: Vec<str>
+    inc_list: Vec<Vec<u8>>
     cur_ignored_env: str
 
     state: DetexState
@@ -181,8 +181,17 @@ fn match_verbsymbol(data: [u8], pos: u64) -> u64 {
     0
 }
 
-fn DetexCtx.warning(mut ctx: DetexCtx, sb1: str, sb2: str) {
-    ctx.err.push_str("${ctx.opts.prog_name}: warning: $sb1 $sb2\n")
+fn DetexCtx.warning(mut ctx: DetexCtx, sb1: str, sb2: [u8]) {
+    ctx.err.push_str("${ctx.opts.prog_name}: warning: $sb1 ")
+    ctx.err.push_bytes(sb2)
+    ctx.err.push('\n')
+}
+
+/// Writes the messages so far, before those of kpathsea.
+fn DetexCtx.flush_messages(mut ctx: DetexCtx) needs { host.Darwin } {
+    if ctx.err.is_empty() { return }
+    let _ = host.Darwin.write(2, ctx.err)
+    ctx.err.clear()
 }
 
 fn DetexCtx.error_exit(mut ctx: DetexCtx, msg: str) {
@@ -193,7 +202,8 @@ fn DetexCtx.error_exit(mut ctx: DetexCtx, msg: str) {
 fn DetexCtx.print_prefix(mut ctx: DetexCtx) {
     if ctx.opts.f_srcloc && ctx.is_col0 && !ctx.stack.is_empty() {
         let top = ctx.stack.len() - 1
-        ctx.out.push_str("${ctx.stack[top].filename}:${ctx.stack[top].lineno}: ")
+        ctx.out.push_bytes(ctx.stack[top].filename)
+        ctx.out.push_str(":${ctx.stack[top].lineno}: ")
         ctx.is_col0 = false
     }
 }
@@ -253,9 +263,10 @@ fn DetexCtx.begin_env_slice(mut ctx: DetexCtx, pos: u64, end: u64) -> bool {
     false
 }
 
+/// Writes the text up to a NUL, as C's `%s` does.
 fn DetexCtx.echo(mut ctx: DetexCtx, slice: [u8]) {
     ctx.print_prefix()
-    ctx.out.push_bytes(slice)
+    ctx.out.push_bytes(slice[..std.bytes.find_byte(slice, 0, slice.len, 0)])
 }
 
 fn DetexCtx.linebreak(mut ctx: DetexCtx) {
@@ -299,33 +310,48 @@ fn DetexCtx.end_env(ctx: DetexCtx, name: str) -> bool {
     name == ctx.cur_ignored_env
 }
 
-fn DetexCtx.in_inc_list(ctx: DetexCtx, file: str) -> bool {
+fn DetexCtx.in_inc_list(ctx: DetexCtx, file: [u8]) -> bool {
     if ctx.inc_list.is_empty() { return true }
-    let base = match std.bytes.rfind_byte(file, '.') {
-        .Some(dot) => file[..dot].clone(),
-        .None => file.clone(),
-    }
+    let base = file[..std.bytes.rfind_byte(file, '.') ?? file.len]
     for inc in ctx.inc_list {
-        if inc == base { return true }
+        if std.bytes.eq(inc, base) { return true }
     }
     false
 }
 
-fn DetexCtx.push_file(mut ctx: DetexCtx, mut k: kpath.Kpse, file: str, is_include: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+fn DetexCtx.push_file(mut ctx: DetexCtx, mut k: kpath.Kpse, name: [u8], is_include: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     if !ctx.opts.f_follow { return }
+    let file: Vec<u8> = name[..std.bytes.find_byte(name, 0, name.len, 0)].to_vec()
     if is_include && !ctx.in_inc_list(file) { return }
-    let path_opt = k.find(file, .Tex, false)
+    let failed = if is_include { "can't open \\include file" } else { "can't open \\input file" }
+    ctx.flush_messages()
+    // A file that includes itself does so until no more files can be open: 256 less the standard ones.
+    let path_opt: Option<str> = if ctx.stack.len() < 253 { k.find(std.text.from_utf8_lossy(file), .Tex, false) } else { .None }
     let .Some(path) = path_opt else {
-        ctx.warning(if is_include { "can't open \\include file" } else { "can't open \\input file" }, file)
+        ctx.warning(failed, file)
         return
     }
     let data = std.sys.Fs.read(path) catch {
         _ => {
-            ctx.warning(if is_include { "can't open \\include file" } else { "can't open \\input file" }, file)
+            ctx.warning(failed, file)
             return
         },
     }
-    ctx.stack.push(DetexBuf { data: move data, pos: 0, filename: file.clone(), lineno: 1 })
+    ctx.stack.push(DetexBuf { data: move data, pos: 0, filename: move file, lineno: 1 })
+}
+
+/// The next byte of the input, which goes on in the including file at the end of an included one; 0 at the end of all.
+fn DetexCtx.next_byte(mut ctx: DetexCtx) -> u8 {
+    loop {
+        let top = ctx.stack.len() - 1
+        let at = ctx.stack[top].pos
+        if at < ctx.stack[top].data.len() {
+            ctx.stack[top].pos = at + 1
+            return ctx.stack[top].data[at]
+        }
+        if top == 0 { return 0 }
+        let _ = ctx.stack.pop() ?? return 0
+    }
 }
 
 fn DetexCtx.la_begin(mut ctx: DetexCtx, st: DetexState) {
@@ -633,20 +659,13 @@ fn DetexCtx.step_normal(mut ctx: DetexCtx, mut k: kpath.Kpse) needs { std.sys.Fs
                 if detex_eq(data, pos, cs_end, "\\verb") {
                     ctx.stack[top].pos = cs_end
                     if ctx.opts.f_latex {
-                        let p = cs_end
-                        if p >= n || data[p] < ' ' {
-                            ctx.error_exit("\\verb not complete before eof"); return
+                        let delimiter = ctx.next_byte()
+                        let c = ctx.next_byte()
+                        while delimiter >= ' ' && c != delimiter && c != '\n' && c != 0 {
+                            ctx.out.push(c)
+                            c = ctx.next_byte()
                         }
-                        let vc = data[p]
-                        p += 1
-                        while p < n && data[p] != vc && data[p] != '\n' && data[p] != 0 {
-                            ctx.out.push(data[p])
-                            p += 1
-                        }
-                        if p >= n || data[p] != vc {
-                            ctx.error_exit("\\verb not complete before eof"); return
-                        }
-                        ctx.stack[top].pos = p + 1
+                        if delimiter < ' ' || c != delimiter { ctx.error_exit("\\verb not complete before eof") }
                     }
                     return
                 }
@@ -850,7 +869,7 @@ fn DetexCtx.step_normal(mut ctx: DetexCtx, mut k: kpath.Kpse) needs { std.sys.Fs
     ctx.stack[top].pos = pos + 1
     if !ctx.opts.f_word {
         if ctx.opts.f_srcloc && ctx.is_col0 { ctx.print_prefix() }
-        ctx.out.push(c)
+        if c != 0 { ctx.out.push(c) }
     }
 }
 
@@ -1103,7 +1122,7 @@ fn DetexCtx.step(mut ctx: DetexCtx, mut k: kpath.Kpse) needs { std.sys.Fs, std.s
             } else if c != '{' && c != '}' && c != ' ' && c != '\t' {
                 let p = pos
                 while p < n && data[p] != '{' && data[p] != '}' && data[p] != ' ' && data[p] != '\t' && data[p] != '\n' { p += 1 }
-                let fname = std.text.from_utf8_lossy(data[pos..p])
+                let fname = data[pos..p].to_vec()
                 ctx.stack[top].pos = p
                 ctx.state = .Normal
                 ctx.push_file(mut k, fname, true)
@@ -1116,7 +1135,7 @@ fn DetexCtx.step(mut ctx: DetexCtx, mut k: kpath.Kpse) needs { std.sys.Fs, std.s
             let c = data[pos]
             if c == '}' {
                 ctx.stack[top].pos = pos + 1
-                if ctx.inc_list.is_empty() { ctx.inc_list.push("") }
+                if ctx.inc_list.is_empty() { ctx.inc_list.push([]) }
                 ctx.state = .Normal
             } else if c == '\n' {
                 let p = pos
@@ -1126,9 +1145,10 @@ fn DetexCtx.step(mut ctx: DetexCtx, mut k: kpath.Kpse) needs { std.sys.Fs, std.s
             } else if c != '{' && c != ' ' && c != '\t' && c != ',' {
                 let p = pos
                 while p < n && data[p] != '{' && data[p] != '}' && data[p] != ' ' && data[p] != '\t' && data[p] != ',' && data[p] != '\n' { p += 1 }
-                let fname = std.text.from_utf8_lossy(data[pos..p])
+                let fname = data[pos..p].to_vec()
                 ctx.stack[top].pos = p
                 if ctx.opts.f_follow {
+                    fname.truncate(std.bytes.find_byte(fname, 0, fname.len(), 0))
                     if ctx.inc_list.len() >= DETEX_MAX_INCLIST {
                         ctx.warning("\\includeonly list is too long, ignoring", fname)
                     }
@@ -1149,7 +1169,7 @@ fn DetexCtx.step(mut ctx: DetexCtx, mut k: kpath.Kpse) needs { std.sys.Fs, std.s
             } else if c != '{' && c != '}' && c != ' ' && c != '\t' {
                 let p = pos
                 while p < n && data[p] != '{' && data[p] != '}' && data[p] != ' ' && data[p] != '\t' && data[p] != '\n' { p += 1 }
-                let fname = std.text.from_utf8_lossy(data[pos..p])
+                let fname = data[pos..p].to_vec()
                 ctx.stack[top].pos = p
                 ctx.state = .Normal
                 ctx.push_file(mut k, fname, false)
@@ -1337,7 +1357,7 @@ pub fn run_detex(me: str, opts: DetexOpts, files: Vec<str>, move stdin_data: Vec
     }
 
     if files.is_empty() {
-        ctx.stack.push(DetexBuf { data: move stdin_data, pos: 0, filename: "", lineno: 1 })
+        ctx.stack.push(DetexBuf { data: move stdin_data, pos: 0, filename: [], lineno: 1 })
         ctx.state = .Normal
         while !ctx.stack.is_empty() && !ctx.failed {
             let top = ctx.stack.len() - 1
@@ -1349,6 +1369,7 @@ pub fn run_detex(me: str, opts: DetexOpts, files: Vec<str>, move stdin_data: Vec
         }
     } else {
         for f in files {
+            ctx.flush_messages()
             let path_opt = k.find(f, .Tex, false)
             let .Some(path) = path_opt else {
                 ctx.warning("can't open file", f)
@@ -1360,7 +1381,7 @@ pub fn run_detex(me: str, opts: DetexOpts, files: Vec<str>, move stdin_data: Vec
                     continue
                 },
             }
-            ctx.stack.push(DetexBuf { data: move data, pos: 0, filename: f.clone(), lineno: 1 })
+            ctx.stack.push(DetexBuf { data: move data, pos: 0, filename: std.bytes.of_str(f), lineno: 1 })
             ctx.state = .Normal
             while !ctx.stack.is_empty() && !ctx.failed {
                 let top = ctx.stack.len() - 1

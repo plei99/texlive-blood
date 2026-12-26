@@ -53,4 +53,7 @@ Math $x = y \\leq z$ and $$a \\in b$$ and \\(c \\sim d\\) and \\[e \\neq f\\].
     yield ('full_srcloc', files, ['-1', 'main.tex'], {})
     yield ('full_cite_space', files, ['-c', '-s', 'main.tex'], {})
     yield ('full_word', files, ['-w', 'main.tex'], {})
+    files = {'a.tex': b"\\begin{document}a\0b\0\n\\input{b}|\\input{\xe9\0x}\\includeonly{\xe9,b}\\include{\xe9.tex}\\include{c}\n"
+                      b"\\begin{verbatim}a\0b\nc\\\0d\\end{verbatim}\\verb+a\0", 'b.tex': b"\\verb|in b"}
+    yield ('bytes_and_included_verb', files, ['-1', 'a'], {})
     yield ('full_verb_eof', {'v.tex': b'\\documentclass{a}\\begin{document}\\verb|unclosed\n'}, ['v.tex'], {})
