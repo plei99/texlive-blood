@@ -1,0 +1,504 @@
+/// The numbers of the objects of a PDF file, from run to run. A run that goes on from a point of the last one gives a page,
+/// destination, font or image the number that it had there, and what has no name one that is not used any more. So
+/// the objects of both can lie side by side, and what one of them wrote can stand in the file of the other.
+namespace engine
+
+/// The place of a number that no object has.
+const BLANK: i64 = -3
+
+/// How numbers are given out, and what was done with objects since the last point.
+@derive(Default) struct Numbers {
+    /// Whether this is told to the points, and whether the last run is to be followed.
+    log: bool = false, on: bool = false
+    /// What had a number in the last run.
+    known: Map<Vec<u8>, u32> = Map.new()
+    /// Numbers that are free, from place `at` on, and after those `top` and every `step`th after it.
+    spare: Vec<u32> = [], at: u64 = 0, top: u64 = 0, step: u64 = 1
+    /// What objects without names are made for just now, and how many there were.
+    tag: Vec<u8> = [], tagged: u64 = 0
+    /// All that were made since the last point.
+    fresh: Vec<u32> = []
+    notes: ObjectNotes = ObjectNotes {}
+    /// The object of `\pdfinfo`.
+    info: u64 = 0
+}
+
+/// What the last run did with objects between two of its points.
+@derive(Default, keep.Keep) struct ObjectNotes {
+    /// The numbers that named objects were given.
+    made: Vec<(Vec<u8>, u32)> = []
+    /// Nameless objects that were written, and object streams with their places.
+    written: Vec<u32> = [], packs: Vec<(u32, i64)> = []
+    /// Destinations and the like that were asked for by name, and those that were written; 0 stands for `\pdflastlink` and `\pdflastannot`.
+    asked: Vec<u32> = [], defined: Vec<u32> = []
+    /// Whether there were outlines.
+    outlined: bool = false
+}
+
+fn highest_number(x: Vec<u32>) -> u64 { let m: u32 = 0; for n in x { m = std.num.max(m, n) }; m.to_u64() }
+fn highest_object(x: Vec<NewObject>) -> u64 { let m: u32 = 0; for o in x { m = std.num.max(m, o.n) }; m.to_u64() }
+
+fn sorted(x: Vec<u32>) -> Vec<u32> {
+    let all = x.clone()
+    all.sort()
+    let out: Vec<u32> = []
+    for n in all { if out.is_empty() || out[out.len() - 1] != n { out.push(n) } }
+    out
+}
+
+/// The notes since this was asked last.
+fn Pdf.notes(mut p: Pdf) -> ObjectNotes {
+    p.numbers.fresh.clear()
+    let n = std.mem.take(mut p.numbers.notes)
+    n.asked = sorted(n.asked)
+    n
+}
+
+/// What both did, one after the other.
+fn ObjectNotes.join(p: ObjectNotes, q: ObjectNotes) -> ObjectNotes {
+    let out = p.clone()
+    for x in q.made { out.made.push(x.clone()) }
+    for x in q.written { out.written.push(x) }
+    for x in q.packs { out.packs.push(x) }
+    for x in q.asked { out.asked.push(x) }
+    for x in q.defined { out.defined.push(x) }
+    out.asked = sorted(out.asked)
+    out.outlined = out.outlined || q.outlined
+    out
+}
+
+@inline fn Pdf.is_blank(p: Pdf, n: u64) -> bool { n >= p.objects.len() || p.objects[n].offset == BLANK }
+
+/// Whether there is an object with this number.
+fn Pdf.has_object(p: Pdf, n: u64) -> bool { if p.numbers.on { !p.is_blank(n) } else { n <= p.latest } }
+
+/// Whether there may be links to an object by its name or number before it is there.
+fn ObjectKind.is_target(k: ObjectKind) -> bool { k == .Dest || k == .StructDest || k == .Page || k == .Thread }
+
+/// The key of the next object of those with the same tag.
+fn Numbers.tag_key(n: Numbers, i: u64) -> Vec<u8> { let k: Vec<u8> = [255]; k.push_bytes(n.tag); k.push(0); k.push_u64(i); k }
+
+/// A number for a new object; `key` is what it is known by, or nothing.
+fn Pdf.free_number(mut p: Pdf, key: Vec<u8>) -> u64 {
+    if !p.numbers.on { return p.objects.len() }
+    if !key.is_empty() { if p.numbers.known.lookup(key) is .Some(n) { if p.is_blank(n.to_u64()) { return n.to_u64() } } }
+    while p.numbers.at < p.numbers.spare.len() {
+        let n = p.numbers.spare[p.numbers.at].to_u64()
+        p.numbers.at += 1
+        if p.is_blank(n) { return n }
+    }
+    loop {
+        let n = p.numbers.top
+        p.numbers.top += p.numbers.step
+        if p.is_blank(n) { return n }
+    }
+}
+
+/// Makes `o` object `n`.
+fn Pdf.set_object(mut p: Pdf, n: u64, o: PdfObject) {
+    while p.objects.len() <= n { p.objects.push(PdfObject { offset: BLANK }) }
+    p.objects[n] = o
+}
+
+/// The same for a new object that is known by `key`.
+fn Pdf.add_object(mut p: Pdf, n: u64, o: PdfObject, key: Vec<u8>) {
+    p.set_object(n, o)
+    if !p.numbers.log { return }
+    p.numbers.fresh.push(n.to_u32())
+    if !key.is_empty() { p.numbers.notes.made.push((key.clone(), n.to_u32())) }
+}
+
+/// Notes that object `n` is written.
+fn Pdf.note_object(mut p: Pdf, n: u64) {
+    if !p.numbers.log { return }
+    if p.objects[n].kind.is_target() { p.numbers.notes.defined.push(n.to_u32()) } else if p.objects[n].kind == .Other { p.numbers.notes.written.push(n.to_u32()) }
+}
+
+/// Has the lists of objects of a kind anew, and that of the names of destinations.
+fn Pdf.relink(mut p: Pdf) {
+    p.heads = [0; 11]
+    p.dest_names.clear()
+    let kept: [Vec<(u64, u64)>; 2] = [[], []]
+    for n in 1..p.objects.len() {
+        let o = p.objects[n]
+        if o.kind == .Other { continue }
+        if o.kind == .Page { kept[0].push((o.info.to_u32().to_u64(), n)); continue }
+        if o.kind == .Pages { kept[1].push((o.aux, n)); continue }
+        p.link_object(n)
+        if o.kind == .Dest && o.info < 0 { p.dest_names.push(DestName { name: (0 - o.info).to_u64(), object: n }) }
+    }
+    for i in 0u64..2 { kept[i].sort(); for x in kept[i].clone() { p.link_object(x.1) } }
+}
+
+fn Pdf.link_object(mut p: Pdf, n: u64) { let k = p.objects[n].kind.place(); p.objects[n].next = p.heads[k]; p.heads[k] = n }
+
+/// Follows the last run in giving numbers.
+fn Pdf.follow(mut p: Pdf, old: Journal) {
+    p.numbers.on = true
+    p.numbers.known = Map.new()
+    for q in old.points { for x in q.objects.made { p.numbers.known.insert(x.0.clone(), x.1) } }
+    p.numbers.spare = old.holes.clone()
+    p.numbers.at = 0
+    p.numbers.top = std.num.max(old.objects, p.objects.len())
+    p.numbers.step = 1
+}
+
+/// The last run's numbers for nameless objects between two of its points are free again.
+fn Pdf.release(mut p: Pdf, old: Journal, from: u64, to: u64) {
+    if !p.numbers.on { return }
+    for j in from + 1..to + 1 { for n in old.points[j].objects.written { p.numbers.spare.push(n) } }
+}
+
+/// The numbers that a run that goes on from its last point can have again.
+fn Pdf.holes(p: Pdf) -> Vec<u32> {
+    let out = p.numbers.fresh.clone()
+    for n in 1..p.objects.len() { if p.objects[n].offset == BLANK { out.push(n.to_u32()) } }
+    out.sort()
+    out
+}
+
+/// An object that is not as it was; `over` tells that it was written before, so that a later state can't have changed it.
+@derive(keep.Keep) struct NewObject { n: u32, now: PdfObject, name: Vec<u8>, over: bool }
+
+/// The outlines, whose attributes are lists of tokens.
+@derive(Default, keep.Keep) struct Outlines { list: Vec<Outline> = [], attributes: Vec<Vec<u32>> = [], ends: [u64; 3] = [0; 3] }
+
+/// What a run has in its PDF file otherwise than the last one, at the same point.
+@derive(Default, keep.Keep) struct ObjectFix {
+    /// Whether the file is told of, or only `gone`.
+    on: bool = false
+    /// The part of the file that was being made, how long it was, and which it is now with its text.
+    part: u64 = 0, was: u64 = 0, to: u64 = 0, text: Vec<u8> = []
+    /// The same for the object stream, with the number of its objects, and what it has now.
+    pack: u64 = 0, pack_was: u64 = 0, pack_count: u64 = 0, pack_to: u64 = 0, pack_text: Vec<u8> = [], packed: Vec<(u64, u64)> = []
+    objects: Vec<NewObject> = []
+    /// Numbers of what was written then and isn't there now, those that others may have links to first.
+    lost: Vec<u32> = [], dead: Vec<u32> = []
+    /// Objects that only links had asked for, with the lengths of their names; -1 for a number.
+    gone: Vec<(u32, i64)> = []
+    outlines: Option<Outlines> = .None
+    /// Whether `\pdflastlink` and the like differ.
+    last: bool = false
+    words: i64 = 0, packs: i64 = 0, packed_count: i64 = 0
+}
+
+/// Whether nothing is to be put right.
+fn ObjectFix.is_empty(f: ObjectFix) -> bool {
+    if !f.on { return f.gone.is_empty() }
+    f.part == f.to && f.was == f.text.len() && f.pack == f.pack_to && f.pack_was == f.pack_text.len() && f.objects.is_empty() && f.lost.is_empty() && f.dead.is_empty() && f.gone.is_empty() && f.outlines is .None && f.words == 0 && f.packs == 0 && f.packed_count == 0
+}
+
+fn Tex.object_name(t: Tex, o: PdfObject) -> Vec<u8> { if o.info < 0 && o.kind != .Outline { t.text((0 - o.info).to_u64()).to_vec() } else { [] } }
+
+fn PdfObject.key(o: PdfObject, name: Vec<u8>) -> Vec<u8> { if name.is_empty() { object_key(o.kind, number_key(o.info)) } else { object_key(o.kind, name) } }
+
+/// What the outlines are, without the places of their attributes in memory.
+fn Tex.outlines_now(t: Tex) -> Outlines {
+    let out = Outlines { ends: [t.pdf.first_outline, t.pdf.last_outline, t.pdf.parent_outline] }
+    for o in t.pdf.outlines { out.list.push(Outline { attr: 0, ..o }); out.attributes.push(t.counted_tokens(o.attr) ?? []) }
+    out
+}
+
+/// What object `n` is in the state `t`.
+fn Tex.object_at(t: Tex, n: u64) -> PdfObject { if n < t.pdf.objects.len() { t.pdf.objects[n] } else { PdfObject { offset: BLANK } } }
+
+/// What `t` has otherwise than `b`, the last run at this point; adds to `why` what cannot be put right.
+fn Tex.objects_from(t: Tex, b: Tex, common: u64, mut why: Vec<str>) -> ObjectFix {
+    let f = ObjectFix {}
+    if !t.pdf_mode { return f }
+    f.on = true
+    let (x, y) = (t.pdf.file.texts(), b.pdf.file.texts())
+    f.part = b.pdf.file.count
+    f.to = t.pdf.file.count_parts()
+    f.was = y.0.len
+    f.text = x.0.to_vec()
+    if (b.pdf.file.pack == 0) != (t.pdf.file.pack == 0) { why.push("object stream") }
+    if b.pdf.file.pack != 0 {
+        f.pack = b.pdf.file.pack
+        f.pack_to = t.pdf.file.pack
+        f.pack_was = y.1.len
+        f.pack_count = b.pdf.file.packed.len()
+        f.pack_text = x.1.to_vec()
+        f.packed = t.pdf.file.packed.clone()
+    }
+    for n in 1..std.num.max(t.pdf.objects.len(), b.pdf.objects.len()) {
+        let (now, was) = (t.object_at(n), b.object_at(n))
+        if now.kind == was.kind && now.offset == was.offset && now.index == was.index && now.aux == was.aux && (now.info == was.info || now.info < 0 && was.info < 0 && now.kind != .Outline) {
+            if now.info >= 0 || now.kind == .Outline || same_string(b, (0 - was.info).to_u64(), t, (0 - now.info).to_u64(), common) { continue }
+        }
+        let (here, there) = (now.offset != BLANK, was.offset != BLANK)
+        let over = was.offset >= 0
+        if !here || now.kind == .Other && now.offset < 0 {
+            // nodes that wait for a page have those of the last run
+            if over { if was.kind.is_target() { f.lost.push(n.to_u32()) } else { f.dead.push(n.to_u32()) } }
+            else if there && was.kind.is_target() { f.gone.push((n.to_u32(), if was.info < 0 { b.length((0 - was.info).to_u64()).to_i64() } else { -1 })) }
+            else if there && was.kind == .Outline { f.dead.push(n.to_u32()) }
+            else if there && was.kind != .Other { why.push("an object of kind ${was.kind.place()} is gone") }
+            continue
+        }
+        if there && !over && now.kind != was.kind { why.push("object $n is something else"); continue }
+        if now.kind == .Font && !there { why.push("a font has an object"); continue }
+        if (now.kind == .Object || now.kind == .Form || now.kind == .Image) && (now.aux != was.aux || !there) { why.push("object $n") }
+        let name = t.object_name(now)
+        f.objects.push(NewObject { n: n.to_u32(), now: PdfObject { next: 0, info: if name.is_empty() { now.info } else { 0 }, ..now }, name, over })
+    }
+    for x in [("info", t.pdf.info, b.pdf.info), ("catalog", t.pdf.catalog, b.pdf.catalog), ("names", t.pdf.names, b.pdf.names), ("trailer", t.pdf.trailer, b.pdf.trailer), ("trailer_id", t.pdf.trailer_id, b.pdf.trailer_id)] { if !same_counted(t, x.1, b, x.2) { why.push(x.0.clone()) } }
+    if !same_raw(t, b) { why.push("objects, forms or images") }
+    let (o, p) = (t.outlines_now(), b.outlines_now())
+    let (r, s): (Vec<u8>, Vec<u8>) = ([], [])
+    keep.Keep.keep(o, mut r)
+    keep.Keep.keep(p, mut s)
+    if r != s { f.outlines = .Some(o) }
+    f.last = t.pdf.last_link != b.pdf.last_link || t.pdf.last_annot != b.pdf.last_annot
+    f.words = t.pdf.words.to_i64() - b.pdf.words.to_i64()
+    f.packs = t.pdf.file.packs.to_i64() - b.pdf.file.packs.to_i64()
+    f.packed_count = t.pdf.file.packed_count.to_i64() - b.pdf.file.packed_count.to_i64()
+    f
+}
+
+/// Whether the objects, forms and images that were given have the same texts and boxes.
+fn same_raw(a: Tex, b: Tex) -> bool {
+    if a.pdf.raw.len() != b.pdf.raw.len() || a.pdf.forms.len() != b.pdf.forms.len() || a.pdf.images.len() != b.pdf.images.len() { return false }
+    for i in 0..a.pdf.raw.len() { let (x, y) = (a.pdf.raw[i], b.pdf.raw[i]); if x.stream != y.stream || x.file != y.file || !same_counted(a, x.data, b, y.data) || !same_counted(a, x.attr, b, y.attr) { return false } }
+    for i in 0..a.pdf.forms.len() { let (x, y) = (a.pdf.forms[i], b.pdf.forms[i]); if x.width != y.width || x.height != y.height || x.depth != y.depth || !same_nodes(a, x.box, b, y.box) || !same_counted(a, x.attr, b, y.attr) || !same_counted(a, x.resources, b, y.resources) { return false } }
+    for i in 0..a.pdf.images.len() { let (x, y) = (a.pdf.images[i], b.pdf.images[i]); if x.width != y.width || x.height != y.height || x.depth != y.depth || x.data != y.data || !same_counted(a, x.attr, b, y.attr) { return false } }
+    true
+}
+
+/// Begins an object stream or ends the one in hand, so that there is one if `b` has one.
+fn Tex.match_pack(mut t: Tex, b: Tex) needs { Io } {
+    if !t.pdf_mode { return }
+    if b.pdf.file.pack == 0 { t.write_pack() } else if t.pdf.file.pack == 0 { t.begin_pack() }
+}
+
+/// Where the place `at`, which is after the changes, is now.
+fn ObjectFix.place(f: ObjectFix, at: i64) -> i64 {
+    let (part, i) = (at.to_u64() >> 36, at.to_u64() & 0xFFFFFFFFF)
+    if part == f.part && i >= f.was { (f.to << 36 | i - f.was + f.text.len()).to_i64() } else if part > f.part { (part - f.part + f.to << 36 | i).to_i64() } else { at }
+}
+
+/// Puts the PDF file of a state right.
+fn Tex.mend_objects(mut t: Tex, f: ObjectFix) needs { Io } {
+    for x in f.gone { t.drop_object(x.0.to_u64()) }
+    if !f.on { t.pdf.relink(); return }
+    let more = f.packed.len().to_i64() - f.pack_count.to_i64()
+    for i in 1..t.pdf.objects.len() {
+        let o = t.pdf.objects[i]
+        if o.offset < 0 { continue }
+        if o.index == -1 { t.pdf.objects[i].offset = f.place(o.offset) }
+        else if f.pack != 0 && o.offset.to_u64() == f.pack && o.index.to_i64() >= f.pack_count.to_i64() { t.pdf.objects[i].offset = f.pack_to.to_i64(); t.pdf.objects[i].index = (o.index.to_i64() + more).to_i32() }
+    }
+    if f.pack != f.pack_to { let o = t.object_at(f.pack); t.drop_object(f.pack); t.pdf.set_object(f.pack_to, o) }
+    for n in f.dead { if n.to_u64() != f.pack_to { t.drop_object(n.to_u64()) } }
+    for n in f.lost { t.drop_object(n.to_u64()) }
+    for x in f.objects {
+        let n = x.n.to_u64()
+        if n == f.pack_to || x.now.offset < 0 && !x.over && x.now.kind != .Outline && !t.pdf.is_blank(n) { continue }
+        if !t.pdf.is_blank(n) { t.drop_object(n) }
+        let o = x.now
+        if !x.name.is_empty() { o.info = 0 - t.string_of(x.name).to_i32() }
+        t.pdf.set_object(n, o)
+        if o.kind != .Other && o.kind != .Outline && o.kind != .Pages { t.pdf.places.insert(o.key(x.name), n) }
+    }
+    let parts = t.pdf.file.count
+    if parts == f.part {
+        if t.pdf.file.packing { new_start(mut t.pdf.file.other, f.was, f.text) } else { new_start(mut t.pdf.file.out, f.was, f.text) }
+        t.pdf.file.count = f.to
+    } else { t.pdf.file.count = parts - f.part + f.to }
+    if f.pack != 0 && t.pdf.file.pack == f.pack {
+        if t.pdf.file.packing { new_start(mut t.pdf.file.out, f.pack_was, f.pack_text) } else { new_start(mut t.pdf.file.other, f.pack_was, f.pack_text) }
+        t.pdf.file.packed = f.mend_places(t.pdf.file.packed)
+        t.pdf.file.pack = f.pack_to
+    }
+    if f.outlines is .Some(o) {
+        t.pdf.outlines = [Outline { attr: if o.attributes[i].is_empty() { 0 } else { t.new_counted(o.attributes[i]) }, ..o.list[i] } for i in 0..o.list.len()]
+        t.pdf.first_outline = o.ends[0]
+        t.pdf.last_outline = o.ends[1]
+        t.pdf.parent_outline = o.ends[2]
+    }
+    t.pdf.words = (t.pdf.words.to_i64() + f.words).to_u64()
+    t.pdf.file.packs = (t.pdf.file.packs.to_i64() + f.packs).to_u64()
+    t.pdf.file.packed_count = (t.pdf.file.packed_count.to_i64() + f.packed_count).to_u64()
+    t.pdf.relink()
+}
+
+/// Has no object with the number `n` any more.
+fn Tex.drop_object(mut t: Tex, n: u64) {
+    if t.pdf.is_blank(n) { return }
+    let o = t.pdf.objects[n]
+    if o.kind != .Other && o.kind != .Outline && o.kind != .Pages {
+        let key = o.key(t.object_name(o))
+        if t.pdf.places.lookup(key) is .Some(m) { if m == n { let _ = t.pdf.places.remove(key) } }
+    }
+    t.pdf.objects[n] = PdfObject { offset: BLANK }
+}
+
+/// The objects of the stream that was in hand, as they are now.
+fn ObjectFix.mend_places(f: ObjectFix, packed: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out = f.packed.clone()
+    for i in f.pack_count..packed.len() { out.push((packed[i].0, packed[i].1 + f.pack_text.len() - f.pack_was)) }
+    out
+}
+
+/// What may keep a stretch of the last run from being the same after `f`: its marks for each number.
+const IS_LOST: u8 = 1
+const IS_THERE: u8 = 2
+const IS_GONE: u8 = 4
+const IS_NAMED: u8 = 8
+
+/// From point `j` on there is an object that was not there after the changes, or is only one that was; and how many strings and characters in them that makes.
+@derive(Copy) struct Later { n: u32 = 0, j: u64, strings: i64 = 0, chars: i64 = 0 }
+
+/// The name in the key of an object is not needed twice.
+fn once(key: Vec<u8>, j: u64) -> Later { if key.len() > 1 && key[1] == 0 { Later { j } } else { Later { j, strings: -1, chars: 1 - key.len().to_i64() } } }
+
+/// Leaves out objects that are `kept` from some point on.
+fn ObjectFix.keep_from(mut f: ObjectFix, kept: Vec<Later>) { if kept.len() != 0 { f.gone = [n for n in f.gone if !kept.any({ x => x.n == n.0 })] } }
+
+fn ObjectFix.marks(f: ObjectFix) -> Vec<u8> {
+    let most: u64 = 1
+    most = std.num.max(most, std.num.max(highest_number(f.lost), highest_number([x.0 for x in f.gone])) + 1)
+    for x in f.objects { most = std.num.max(most, x.n.to_u64() + 1) }
+    let out: Vec<u8> = Vec.filled(most, 0)
+    for n in f.lost { out[n.to_u64()] = IS_LOST }
+    for x in f.gone { out[x.0.to_u64()] = IS_GONE }
+    for x in f.objects { if x.now.kind.is_target() && (x.now.offset < 0) == x.over { out[x.n.to_u64()] = if x.over { IS_LOST } else { IS_THERE } } }
+    for x in f.objects { if !x.over && !x.name.is_empty() { out[x.n.to_u64()] |= IS_NAMED } }
+    if f.last { out[0] = IS_LOST }
+    out
+}
+
+/// Whether what the last run did with objects before its point `j` holds now; objects that it asked for itself go to `kept`.
+fn ObjectNotes.pass(q: ObjectNotes, f: ObjectFix, mut marks: Vec<u8>, mut kept: Vec<Later>, j: u64) -> Option<str> {
+    if q.outlined && f.outlines is .Some(_) { return .Some("outlines") }
+    for n in q.asked {
+        if n.to_u64() >= marks.len() { continue }
+        let m = marks[n.to_u64()]
+        if m & IS_LOST != 0 { return .Some("object $n is not there any more") }
+        if m & IS_GONE != 0 {
+            for x in f.gone { if x.0 == n { kept.push(if x.1 < 0 { Later { n, j } } else { Later { n, j, strings: 1, chars: x.1 } }) } }
+            marks[n.to_u64()] = 0
+        }
+    }
+    for x in q.made { if x.1.to_u64() < marks.len() && marks[x.1.to_u64()] & IS_NAMED != 0 { kept.push(once(x.0, j)) } }
+    for n in q.defined { if n.to_u64() < marks.len() && marks[n.to_u64()] & IS_THERE != 0 { return .Some("object $n is there twice") } }
+    .None
+}
+
+/// Tells these notes in the numbers and places that are right after `f`.
+fn ObjectNotes.mend(mut q: ObjectNotes, f: ObjectFix) {
+    if !f.on { return }
+    for i in 0..q.packs.len() { if q.packs[i].0.to_u64() == f.pack { q.packs[i].0 = f.pack_to.to_u32() }; q.packs[i].1 = f.place(q.packs[i].1) }
+    for i in 0..q.written.len() { if q.written[i].to_u64() == f.pack { q.written[i] = f.pack_to.to_u32() } }
+}
+
+/// What `t` has written since its objects were `before`, each with what it is now.
+fn Tex.objects_since(t: Tex, before: Vec<PdfObject>) -> Vec<NewObject> {
+    let out: Vec<NewObject> = []
+    for n in 1..t.pdf.objects.len() {
+        let now = t.pdf.objects[n]
+        if now.offset < 0 || n < before.len() && before[n].offset == now.offset && before[n].index == now.index { continue }
+        let name = t.object_name(now)
+        out.push(NewObject { n: n.to_u32(), now: PdfObject { next: 0, info: if name.is_empty() { now.info } else { 0 }, ..now }, name, over: false })
+    }
+    out
+}
+
+/// What is new at the end of a stretch that began with `f` as what was new, if `last` is what is new at its end when it begins as before.
+/// It wrote these objects, and `notes` tells what it asked for.
+fn ObjectFix.after(f: ObjectFix, last: ObjectFix, wrote: Vec<NewObject>, notes: Vec<ObjectNotes>) -> ObjectFix {
+    let most: u64 = 1
+    most = std.num.max(std.num.max(highest_object(f.objects), highest_object(wrote)), highest_object(last.objects)) + 1
+    most = std.num.max(most, std.num.max(highest_number(f.lost), highest_number([x.0 for x in f.gone])) + 1)
+    let (met, there, gone): (Vec<bool>, Vec<bool>, Vec<bool>) = (Vec.filled(most, false), Vec.filled(most, false), Vec.filled(most, false))
+    for q in notes { for x in q.made { if x.1.to_u64() < most { met[x.1.to_u64()] = true } }; for n in q.asked { if n.to_u64() < most { met[n.to_u64()] = true } } }
+    let out = ObjectFix { on: true, part: last.part, was: last.was, text: last.text.clone(), to: last.to - f.part + f.to, pack: last.pack, pack_was: last.pack_was, pack_count: last.pack_count, pack_to: last.pack_to, pack_text: last.pack_text.clone(), packed: last.packed.clone(), lost: last.lost.clone(), dead: last.dead.clone(), last: f.last || last.last, words: f.words + last.words, packs: f.packs + last.packs, packed_count: f.packed_count + last.packed_count }
+    out.outlines = if last.outlines is .None { f.outlines.clone() } else { last.outlines.clone() }
+    let more = f.packed.len().to_i64() - f.pack_count.to_i64()
+    for x in wrote {
+        let y = x.clone()
+        if y.now.index == -1 { y.now.offset = f.place(y.now.offset) }
+        else if f.pack != 0 && y.now.offset.to_u64() == f.pack && y.now.index.to_i64() >= f.pack_count.to_i64() { y.now.offset = f.pack_to.to_i64(); y.now.index = (y.now.index.to_i64() + more).to_i32() }
+        if y.n.to_u64() == f.pack && f.pack != f.pack_to { out.dead.push(y.n); y.n = f.pack_to.to_u32() }
+        there[x.n.to_u64()] = true
+        out.objects.push(move y)
+    }
+    for x in f.objects {
+        let n = x.n.to_u64()
+        // what was only asked for may have been asked for or written there too
+        if there[n] || x.now.offset < 0 && !x.over && met[n] { continue }
+        there[n] = true
+        out.objects.push(x.clone())
+    }
+    for n in f.dead { out.dead.push(n) }
+    for n in f.lost { out.lost.push(n) }
+    for x in f.gone { let n = x.0.to_u64(); if !met[n] && !there[n] { gone[n] = true } }
+    for x in last.objects {
+        let n = x.n.to_u64()
+        if x.now.offset >= 0 || there[n] { continue }
+        if gone[n] { out.lost.push(x.n); gone[n] = false } else { out.objects.push(x.clone()) }
+    }
+    for x in f.gone { if gone[x.0.to_u64()] { out.gone.push(x) } }
+    for x in last.gone { let n = x.0.to_u64(); if n >= most || !gone[n] && !there[n] { out.gone.push(x) } }
+    // the part and the object stream in hand may still be the ones from before
+    if last.to == f.part { out.text = f.text.clone(); out.text.push_bytes(last.text[f.was..]) }
+    if f.pack != 0 && last.pack_to == f.pack {
+        out.pack_to = f.pack_to
+        out.pack_text = f.pack_text.clone()
+        out.pack_text.push_bytes(last.pack_text[f.pack_was..])
+        out.packed = f.mend_places(last.packed)
+    }
+    out
+}
+
+/// Settles objects that both this run and a stretch of another process made, under other numbers: one that is not written yet goes away.
+/// Gives those of the stretch that do, or nothing if both were written.
+fn ObjectFix.settle(mut f: ObjectFix, wrote: Vec<NewObject>, notes: Vec<ObjectNotes>, mut kept: Vec<Later>) -> Option<Vec<u32>> {
+    let ours: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..f.objects.len() { let x: view NewObject = f.objects[i]; if !x.over && !x.name.is_empty() { ours.insert(x.now.key(x.name), i) } }
+    let (out, away): (Vec<u32>, Vec<u64>) = ([], [])
+    if ours.len() == 0 { return .Some(out) }
+    for j in 0..notes.len() { for x in notes[j].made { if ours.lookup(x.0) is .Some(i) {
+        if f.objects[i].n == x.1 { continue }
+        kept.push(once(x.0, j + 1))
+        if f.objects[i].now.offset < 0 { away.push(i) } else if wrote.any({ y => y.n == x.1 }) { return .None } else { out.push(x.1) }
+    } } }
+    if away.len() != 0 { f.objects = [f.objects[i].clone() for i in 0..f.objects.len() if !away.contains(i)] }
+    .Some(out)
+}
+
+/// Adds the parts of the PDF file that `old` wrote between two of its points; `f` tells how the first begins now.
+fn Tex.add_parts(mut t: Tex, old: Journal, f: ObjectFix, from: u64, to: u64, was: [u8]) {
+    let (first, end) = (old.points[from].parts, old.points[to].parts)
+    let base: u64 = 0
+    for w in old.written { if w.path.ends_with(".pdf") { base = w.start.wrapping_sub(w.from) } }
+    // the object stream that was in hand has been written since, and has to be made anew
+    let pack: Option<i64> = .None
+    if f.pack != 0 && (f.pack != f.pack_to || f.pack_count != 0 || f.packed.len() != 0) { for j in from + 1..to + 1 { for x in old.points[j].objects.packs { if x.0.to_u64() == f.pack { pack = .Some(x.1) } } } }
+    let (part, at) = if pack is .Some(p) { (p.to_u64() >> 36, f.place(p).to_u64() & 0xFFFFFFFFF) } else { (0xFFFFFFFFu64, 0u64) }
+    for k in first..end {
+        let raw: [u8] = was[base.wrapping_add(old.starts[k])..base.wrapping_add(old.starts[k + 1])]
+        let data = if k == first { let d = f.text.clone(); d.push_bytes(raw[f.was..]); d } else { raw.to_vec() }
+        if k == part + 1 {
+            let level = std.num.clamp(t.par(PDFCOMPRESSLEVEL), 1, 9).to_u8()
+            let last = t.pdf.file.parts.len() - 1
+            let body = f.mend_pack(flate.inflate(raw).data, mut t.pdf.file.parts[last].data, at)
+            t.pdf.file.add_stream(move body, level)
+        } else { t.pdf.file.parts.push(Part { data, level: 0 }) }
+    }
+}
+
+/// An object stream with the start that it has now, and in `text` its dictionary, which is at `at`.
+fn ObjectFix.mend_pack(f: ObjectFix, body: Vec<u8>, mut text: Vec<u8>, at: u64) -> Vec<u8> {
+    let packed: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let count = count_in(text[at..], "/N ")
+    for _ in 0..count { let n = next_number(body, mut i); packed.push((n, next_number(body, mut i))) }
+    let now = f.mend_places(packed)
+    let out = pack_head(now)
+    text.truncate(at)
+    text.push_str("${f.pack_to} 0 obj\n<<\n/Type /ObjStm\n/N ${now.len()}\n/First ${out.len()}\n$LENGTH/Filter /FlateDecode\n>>\nstream\n")
+    out.push_bytes(f.pack_text)
+    out.push_bytes(body[i + f.pack_was..])
+    out
+}
