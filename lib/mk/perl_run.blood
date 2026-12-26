@@ -8,11 +8,18 @@ struct Frame {
     file: u64
     scopes: Vec<Scope> = []
     /// `local` variables' old values, with the depth of the block that ends them.
-    saved: Vec<(u64, str, Option<str>)> = []
+    saved: Vec<(u64, str, Option<str>, bool)> = []
 }
 
 struct Interpreter {
     subs: Map<str, Sub>
+    /// The `END` blocks, to be run from the last to the first.
+    endings: Vec<str> = []
+    handles: Vec<Handle> = []
+    /// The line that is running, in the present frame's file.
+    line: u64 = 1
+    /// How many files have been opened.
+    opened: u64 = 0
     /// The `my` variables of each piece of configuration.
     files: Vec<Scope> = []
     frames: Vec<Frame> = []
@@ -135,7 +142,7 @@ fn drop_last<T>(mut v: Vec<T>) { if v.len() > 0 { v.truncate(v.len() - 1) } }
 
 /// Runs a configuration file's code. `Exit` and `Die` come back; the rest ends the file.
 fn Mk.run_script(mut m: Mk, move s: Script, file: u64) needs { World } fails { Way } {
-    for d in move s.subs { let name = d.name.clone(); m.perl.subs.insert(move name, move d) }
+    for d in move s.subs { let name = d.name.clone(); if name.starts_with(ENDING) { m.perl.endings.push(name.clone()) }; m.perl.subs.insert(move name, move d) }
     while m.perl.files.len() <= file { m.perl.files.push(new_scope()) }
     m.perl.frames.push(Frame { file })
     let ended: Option<Way> = try { m.run_all(s.body)?; .None } catch { e => .Some(e) }
@@ -162,11 +169,11 @@ fn Mk.call_sub(mut m: Mk, name: str, args: Vec<str>) -> Vec<str> needs { World }
 }
 
 /// Gives back the values that `local` hid in blocks at least this deep.
-fn Mk.restore(mut m: Mk, depth: u64) {
+fn Mk.restore(mut m: Mk, depth: u64) needs { Os } {
     let f = m.top_frame()
     while !m.perl.frames[f].saved.is_empty() && m.perl.frames[f].saved[m.perl.frames[f].saved.len() - 1].0 >= depth {
-        let (_, name, was) = m.perl.frames[f].saved.pop() ?? return
-        put_text(mut m.vars, name, was)
+        let (_, name, was, environment) = m.perl.frames[f].saved.pop() ?? return
+        if !environment { put_text(mut m.vars, name, was) } else if was is .Some(t) { set_variable(name, t) } else { unset_variable(name) }
     }
 }
 
@@ -193,7 +200,7 @@ fn Mk.run_block(mut m: Mk, body: Vec<Statement>) -> Vec<str> needs { World } fai
 
 fn Mk.run(mut m: Mk, s: Statement) -> Vec<str> needs { World } fails { Way } {
     match s {
-        .Run(e) => { return m.items(e)? }
+        .Run { what, line } => { m.perl.line = line; return m.items(what)? }
         .If(ways) => {
             for w in ways { if m.truth(w.0)? { return m.run_block(w.1)? } }
             []
@@ -253,9 +260,16 @@ fn Mk.defined(mut m: Mk, e: Expr) -> bool needs { World } fails { Way } {
         .Array(n) => !m.array(n).is_empty()
         .Item { array, at } => { let i = m.index(array, at.view())?; i < m.array(array).len() }
         .Entry { hash, key } => { let k = m.value(key.view())?; m.entry(hash, k).is_some() }
+        .Assign { to, .. } => {
+            let _ = m.value(e)?
+            let into: Expr = to.get()
+            if into is .Declare { what, .. } { m.defined(what[0])? } else { m.defined(into)? }
+        }
+        .Unary { op, of } => if op == "-M" { exists(m.value(of.view())?) } else { true }
         .Call { name, args } => {
             if name == "shift" || name == "pop" { return !m.array(array_name(args)).is_empty() }
             if name == "undef" { return false }
+            if name == "readline" { return !m.at_file_end(m.value(args[0])?) }
             if name.starts_with("&") { return m.perl.subs.contains(name[1..].clone()) }
             true
         }
@@ -337,6 +351,7 @@ fn Mk.value(mut m: Mk, e: Expr) -> str needs { World } fails { Way } {
             let all = m.call(name, args, false)?
             if all.is_empty() { "" } else { all[all.len() - 1].clone() }
         }
+        .Through { how, by, over } => { let all = m.through(how, by, over.view())?; if how == "sort" { "" } else { "${all.len()}" } }
         .Do(body) => { let all = m.run_block(body)?; if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
         .Declare { own, all, what } => {
             m.declare(own, what)
@@ -365,6 +380,7 @@ fn Mk.items(mut m: Mk, e: Expr) -> Vec<str> needs { World } fails { Way } {
         .Choose { cond, yes, no } => if m.truth(cond.view())? { m.items(yes.view())? } else { m.items(no.view())? }
         .Call { name, args } => m.call(name, args, true)?
         .Do(body) => m.run_block(body)?
+        .Through { how, by, over } => m.through(how, by, over.view())?
         .Declare { own, all, what } => {
             m.declare(own, what)
             let _ = all
@@ -416,13 +432,59 @@ fn Mk.items(mut m: Mk, e: Expr) -> Vec<str> needs { World } fails { Way } {
     }
 }
 
+/// `map`, `grep` and `sort` with code of their own.
+fn Mk.through(mut m: Mk, how: str, by: Vec<Statement>, over: Expr) -> Vec<str> needs { World } fails { Way } {
+    let items = m.items(over)?
+    let f = m.top_frame()
+    let scope = new_scope()
+    let names: Vec<str> = if how == "sort" { ["$$a", "$$b"] } else { ["$$_"] }
+    for v in move names { let _ = scope.own.insert(move v) }
+    m.perl.frames[f].scopes.push(move scope)
+    let made: Vec<str> = []
+    let list: Option<str> = .None
+    let ended: Option<Way> = try {
+        if how == "sort" { made = m.sort_by(by, items)? } else {
+            for i in 0..items.len() {
+                m.set_scalar("_", .Some(items[i].clone()))
+                let got = m.run_block(by)?
+                // changing `$_` changes the item itself
+                items[i] = m.scalar("_") ?? ""
+                if how == "map" { made.append_move(move got) } else if !got.is_empty() && is_true(got[got.len() - 1]) { made.push(items[i].clone()) }
+            }
+            if over is .Array(n) { list = .Some(n.clone()) }
+        }
+        .None
+    } catch { e => .Some(e) }
+    drop_last(mut m.perl.frames[f].scopes)
+    if ended is .Some(w) { fail w }
+    if list is .Some(n) { m.set_array(n, move items) }
+    made
+}
+
+/// Puts the items into the order that a comparison of `$a` and `$b` says; equal ones stay as they are.
+fn Mk.sort_by(mut m: Mk, by: Vec<Statement>, items: Vec<str>) -> Vec<str> needs { World } fails { Way } {
+    let made: Vec<str> = []
+    for x in items {
+        let i = made.len()
+        while i > 0 {
+            m.set_scalar("a", .Some(made[i - 1].clone()))
+            m.set_scalar("b", .Some(x.clone()))
+            let got = m.run_block(by)?
+            if got.is_empty() || number_in(got[got.len() - 1]) <= 0.0 { break }
+            i -= 1
+        }
+        let _ = made.insert(i, x.clone()) ?? {}
+    }
+    made
+}
+
 fn Mk.current(mut m: Mk, what: Vec<Expr>) -> Vec<str> needs { World } fails { Way } {
     let all: Vec<str> = []
     for w in what { all.append_move(m.items(w)?) }
     all
 }
 
-fn Mk.declare(mut m: Mk, own: bool, what: Vec<Expr>) {
+fn Mk.declare(mut m: Mk, own: bool, what: Vec<Expr>) needs { std.sys.Env } {
     let f = m.top_frame()
     let depth = m.perl.frames[f].scopes.len()
     for w in what {
@@ -433,8 +495,11 @@ fn Mk.declare(mut m: Mk, own: bool, what: Vec<Expr>) {
                 let _ = m.perl.files[file].own.insert(name)
             } else { let _ = m.perl.frames[f].scopes[depth - 1].own.insert(name) }
         } else if w is .Scalar(n) {
-            m.perl.frames[f].saved.push((depth, n.clone(), m.vars.texts.get_cloned(n)))
+            m.perl.frames[f].saved.push((depth, n.clone(), m.vars.texts.get_cloned(n), false))
             let _ = m.vars.texts.remove(n)
+        }
+        else if w is .Entry { hash, key } {
+            if hash == "ENV" { let e: Expr = key.get(); if e is .Text(k) { m.perl.frames[f].saved.push((depth, k.clone(), std.sys.Env.var(k), true)) } }
         }
     }
 }
@@ -525,6 +590,7 @@ fn Mk.unary(mut m: Mk, op: str, of: Expr) -> str needs { World } fails { Way } {
     let path = m.value(of)?
     if op == "-l" { return if is_link(path) { "1" } else { "" } }
     let Option.Some(n) = node(path) else { return "" }
+    if op == "-M" { return number((m.began - n.time.floor()) / 86400.0) }
     if op == "-s" { return if n.size > 0 { "${n.size}" } else { "" } }
     let yes = if op == "-d" { n.dir } else if op == "-f" { n.file } else if op == "-x" { n.executable } else if op == "-r" { host.may_read(path) } else if op == "-z" { n.size == 0 } else { true }
     if yes { "1" } else { "" }
