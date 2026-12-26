@@ -68,8 +68,8 @@ PDF output, `dvipng` and `xdvipdfmx` use several threads, so they gain more by t
 The small programs were measured in CPU cycles on the cases of their tests and on larger documents (`tools/bench/sweep.py`,
 `tools/bench/large.py`): 113 of 146 are at least twice as fast. For most of the others a run is nearly all start-up, which takes 0.2 ms more than
 the original's; `cfftot1`, `autosp` and the Type 1 tools stay below that on real work too, at 1.2 to 1.9 times.
-LuajitTeX runs LaTeX at 1.7 to 1.8 times the speed of a native build, but it has no compiler to machine code: loops that LuaJIT would
-compile are slower here.
+LuajitTeX runs LaTeX at 1.7 to 1.8 times the speed of a native build. With `--jiton` it compiles loops to machine code as LuaJIT does: on 30
+benchmarks (`tools/bench/luajit.py`) it takes 1.04 times as long as the original on average, 0.4 to 1.7 times on single ones.
 
 ## Size
 
@@ -79,18 +79,18 @@ Apple silicon part of each binary, without symbols. Programs that the release la
 |---|---|---|---|---|
 | `texttools` | bibtexu, upmendex, checkers, MusiXTeX tools, gregorio, TeX4ht | 52.61 MB | 4.93 MB | 9% |
 | `engine` | TeX, e-TeX, pdfTeX, XeTeX, HiTeX, Aleph, the Japanese TeXs, texprof | 35.14 MB | 4.41 MB | 13% |
-| `luajit` | mflua, mfluajit, xdvipsk | 9.97 MB | 3.61 MB | 36% |
+| `luajit` | mflua, mfluajit, xdvipsk | 9.97 MB | 3.90 MB | 39% |
 | `fonttools` | LCDF Typetools, t1utils | 5.95 MB | 2.52 MB | 42% |
 | `dvipic` | dvipng, dvisvgm | 4.62 MB | 2.12 MB | 46% |
 | `dvitools` | DVI and PostScript tools | 2.99 MB | 1.39 MB | 47% |
 | `tl` | BibTeX, makeindex, dvips, HINT, SyncTeX, font and kpathsea tools | 7.75 MB | 3.61 MB | 47% |
 | `metafont` | METAFONT, MetaPost and its Japanese versions, xdvipdfmx | 9.21 MB | 4.54 MB | 49% |
 | `luatex` | LuaTeX, LuaHBTeX | 14.88 MB | 7.39 MB | 50% |
-| `luajittex` | LuajitTeX, LuajitHBTeX | 14.90 MB | 7.44 MB | 50% |
+| `luajittex` | LuajitTeX, LuajitHBTeX | 14.90 MB | 7.73 MB | 52% |
 | `webtools` | WEB, CWEB and Omega font tools, patgen | 2.82 MB | 1.41 MB | 50% |
-| all | | 160.9 MB | 43.4 MB | 27% |
+| all | | 160.9 MB | 44.0 MB | 27% |
 
-`mflua-nowin` and `mfluajit-nowin` count as originals of their own here, as `mf-nowin` does; counted once with `mflua` and `mfluajit`, `luajit` is at 55%.
+`mflua-nowin` and `mfluajit-nowin` count as originals of their own here, as `mf-nowin` does; counted once with `mflua` and `mfluajit`, `luajit` is at 59%.
 The native `bibtexu`, `upmendex` and XeTeX each carry a copy of ICU and its data; the programs here use the system's.
 
 ## Not here

@@ -256,7 +256,8 @@ LuaJIT's library `ffi` works: any C function, libraries, callbacks, and structur
 
 - The order of names in `pairs` is random in LuaJIT, from run to run; so `--jithash` can only be seen in `status.luatex_hashtype`.
 - Which numbers LuaJIT keeps as integers shows in few places, where ours go by the value: `0 * x` is `0` in ours for each whole negative `x` of 32
-  bits, but `-0` in LuaJIT if `x` came about as a float, as `-2^31` in `{-2^31}`; and `string.buffer` writes `-2^31` as an integer.
+  bits, but `-0` in LuaJIT if `x` came about as a float, as `-2^31` in `{-2^31}`; so is `-x` for an `x` that arithmetic on floats made `0`, as
+  `1e15 % 1000`; and `string.buffer` writes `-2^31` as an integer.
 - `#t` of a table with holes may be another of its borders, and a table that lost its names may give the rest in another order.
 - Operands of `<` and `>` may change places in "attempt to compare nil with number".
 
