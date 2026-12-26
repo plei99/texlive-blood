@@ -53,7 +53,7 @@ JIT = {'luajit', 'luajittex'}
 ONLY_JIT = {'luajittex'}
 # programs that gain more from speed than from size; the others are built for size
 LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'texttools': '2', 'fonttools': '2', 'biber': '2'}
-# program, arguments, whether the run makes a format
+# program, arguments; with a third element the run is kept and goes on from the last one like it, after a word more in that line
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
     ('pdftex', ['-ini', '-etex', '-progname=latex', '-jobname=latex', 'latex.ini']),
@@ -66,6 +66,7 @@ RUNS = {'engine': [
     ('pdftex', ['-fmt=pdfplain', '-output-format=pdf', 'prose']),
     ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'article']),
     ('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', 'report']),
+    *[('pdftex', ['-progname=pdflatex', '-fmt=latex', '-output-format=pdf', '-synctex=1', 'report'], n) for n in (0, 400, 900)],
     ('platex', ['-ini', '-etex', '-jobname=platex', 'platex.ini']),
     ('uplatex', ['-ini', '-etex', '-jobname=uplatex', 'uplatex.ini']),
     ('platex', ['-fmt=platex', 'japanese']),
@@ -78,6 +79,7 @@ RUNS = {'engine': [
     ('xelatex', ['-no-pdf', 'report']),
     ('xelatex', ['-no-pdf', 'unicode']),
     ('xelatex', ['-no-pdf', 'unicode']),
+    *[('xelatex', ['-no-pdf', '-synctex=1', 'report'], n) for n in (0, 300, 700)],
     ('aleph', ['-ini', '-etex', '-jobname=alplain', 'plain.tex', '\\dump']),
     ('aleph', ['-fmt=alplain', 'prose']),
     ('aleph', ['-fmt=alplain', 'omega']),
@@ -218,9 +220,19 @@ def train(name, where, ws, tmp):
             script = script.replace(new, old)
         with open(os.path.join(work, 'jit_%s.lua' % part), 'w') as f:
             f.write(script)
-    for i, (prog, args) in enumerate(RUNS[name]):
+    for i, (prog, args, *line) in enumerate(RUNS[name]):
         env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(raw, '%d.profraw' % i), PWD=work, TEXMFVAR=os.path.join(work, 'var'),
                    TEX=os.path.join(RELEASE, 'bin/universal-darwin/tex'))       # for the labels of MetaPost
+        if line:
+            env.update(TEX_INSTANT=os.path.join(work, 'again'), TEX_INSTANT_STRIDE='10000000')
+            if line[0]:
+                path = os.path.join(work, args[-1] + '.tex')
+                with open(path) as f:
+                    text = f.read().split('\n')
+                at = next(k for k in range(line[0], len(text)) if text[k][:1].isalpha())
+                text[at] += ' again'
+                with open(path, 'w') as f:
+                    f.write('\n'.join(text))
         p = subprocess.run([os.path.join(bins, prog)] + args, cwd=work, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
         if p.returncode:
@@ -229,7 +241,7 @@ def train(name, where, ws, tmp):
     merged = os.path.join(ROOT, 'build/%s%s.profdata' % (name, suffix(where)))
     # most documents are not Japanese: their runs count four times
     subprocess.run([tool, 'merge', '-o', merged] + ['-weighted-input=%d,%s' % (1 if 'platex' in prog else 4, os.path.join(raw, '%d.profraw' % i))
-                                                    for i, (prog, _) in enumerate(RUNS[name])], check=True)
+                                                    for i, (prog, *_) in enumerate(RUNS[name])], check=True)
     if os.path.getsize(merged) < 100000:
         sys.exit('%s: the profile is empty; does the program end without the functions of atexit?' % name)
     return merged
