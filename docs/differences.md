@@ -62,7 +62,7 @@ these groups.
 | `hishrink` | Hand-written parser reports different syntax-error wording than Bison (`expected '...'` vs `unexpected ..., expecting ...`) on damaged `.hint` files. |
 | `pdftosrc` | Uses our PDF parser instead of `libxpdf`, so damaged PDFs report `Invalid PDF file` without `libxpdf` warnings or xref-table reconstruction. |
 | `synctex` | Silently skips malformed records instead of printing `! SyncTeX Error : Bad ... record.` / `Ignored record` warnings, and omits `gzread` zlib error text. |
-| `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end; damaged OpenType/`.dfont` files use our SFNT parser's error messages rather than FreeType's. |
+| `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end; damaged OpenType/`.dfont` files and damaged JPEG/TIFF images use our SFNT/image decoders' error behavior rather than FreeType's or FreeImage's. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. After a `\pdfsetmatrix` without `\pdfsave`, the place of a destination depends on sizes that were never set; ours is the current point under the matrix. |
 
 ## Damaged files

@@ -65,3 +65,5 @@ def cases():
     yield ('afm_kanatume_h', {'min10.tfm': min10, 'test.afm': afm}, ['-a', 'test.afm', '-k', '50', 'min10', 'rml'], {})
     yield ('afm_kanatume_v', {'tmin10.tfm': tmin10, 'test.afm': afm}, ['-a', 'test.afm', '-k', '50', '-m', 'tmin10', 'rmlv'], {})
     yield ('trunc_jfm_eof_ff', {'min10.tfm': min10[:40]}, ['min10', 'rml'], {})
+    yield ('usertable_bad_setting_nl', {'min10.tfm': min10, 'rm.cnf': b'BADLINE\n'}, ['-t', 'rm.cnf', 'min10', 'rml'], {})
+    yield ('usertable_bad_setting_raw', {'min10.tfm': min10, 'rm.cnf': b'REPLAC\x88\t1\t2\n'}, ['-t', 'rm.cnf', 'min10', 'rml'], {})

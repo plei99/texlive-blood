@@ -787,3 +787,28 @@ def cases():
         yield 'damaged-%d' % i, {'doc.dvi': b}, ['doc.dvi'], EPOCH
     # Regression: bad bop on parse_maps pass fails before printing `'comment' -> out.ps`
     yield 'bad-bop-before-comment', {'doc.dvi': small[:22] + b'\x00' + small[23:]}, ['doc.dvi'], EPOCH
+    # Regressions: damaged opentype.map (high byte, missing file, >32-bit TTC index), Lua g2u errors, truncated BMPs
+    yield 'otf-map-no-file', {
+        'doc.dvi': otf_dvi('df0', [0x41]),
+        '.xdvipsk/doc.opentype.map': 'df0\tDF0\t>./missing.badext\n',
+    }, ['-J1', 'doc.dvi'], otf_env
+    yield 'otf-map-highbyte-and-idxwrap', {
+        'doc.dvi': otf_dvi('df1', [0x2654]),
+        'test.dfont': dfont_bytes,
+        '.xdvipsk/doc.opentype.map': b'df1\tDF1\t>./test.dfont(21474836481)\xf4junk\n',
+    }, ['-J1', 'doc.dvi'], otf_env
+    yield 'g2umapline-bad-lua', {
+        'doc.dvi': specials('g2umapline=A,0041BAD'),
+    }, ['doc.dvi'], EPOCH
+    yield 'g2umapfile-bad-lua', {
+        'doc.dvi': specials('g2umapfile=bad.lua'),
+        'bad.lua': b'return { [ broken\n',
+    }, ['doc.dvi'], EPOCH
+    yield 'img-bmp-4bit-trunc', {
+        'doc.dvi': specials('em:graph pal4.bmp'),
+        'pal4.bmp': make_bmp(4, 4, 4, [b'\x01\x23'] * 4, palette=[(255, 0, 0)] * 16)[:-2],
+    }, ['doc.dvi'], EPOCH
+    yield 'img-bmp-24bit-trunc', {
+        'doc.dvi': specials('em:graph rgb.bmp'),
+        'rgb.bmp': lin_bmp[:-4],
+    }, ['doc.dvi'], EPOCH
