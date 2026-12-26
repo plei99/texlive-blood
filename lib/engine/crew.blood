@@ -1,0 +1,322 @@
+/// Sharing the rest of a run among processes. After a change the states at later points of the last run are
+/// often wrong only in what can be told beforehand: a page number is one more, lines of a file are further on. So other processes
+/// begin at some of these points, in the states that they should then have, while this one goes on. What they did is taken over
+/// if the state in which this one comes to such a point is the one with which the other began.
+namespace engine
+
+/// The option with which such a process is started; the rest is the file that has its `Task`.
+const PART_OPTION: str = "-instant-part="
+
+/// How many processes there are at most, and how many points one of them has at least.
+const MOST_MATES: u64 = 15
+const LEAST_WORK: u64 = 2
+/// How often a run shares its work.
+const MOST_SHARED: u64 = 6
+
+/// A control sequence that means something else.
+@derive(keep.Keep) struct Turn { was: Meaning, now: Meaning }
+
+/// What makes one state another, with all that it takes.
+@derive(Default, keep.Keep) struct Shift { names: Vec<Turn> = [], boxes: Vec<u64> = [], numbers: Vec<Number> = [], marks: Vec<Mark> = [], lines: Vec<MovedLines> = [], pages: i64 = 0, more: Counts = Counts {} }
+
+/// What a process is to do: go from one point of the last run to another. `shift` tells what is new at point `from`.
+@derive(keep.Keep) struct Task { from: u64, start: u64, end: u64, id: u64, fresh: u64, shift: Shift, known: Vec<Known> }
+
+/// A process that does it.
+@derive(Copy) struct Mate { pid: i32, start: u64, end: u64, id: u64 }
+
+/// What came of it: what was new at the beginning and at the end, and what was not as at the end of the last run otherwise.
+@derive(keep.Keep) struct Stretch { first: Shift, last: Shift, hard: Vec<str>, j: Journal }
+
+fn Meaning.same(x: Meaning, y: Meaning) -> bool {
+    let kind = (x.entry.a & 0xFFFF).to_u64()
+    if kind == UNDEFINED_CS && (y.entry.a & 0xFFFF).to_u64() == UNDEFINED_CS { return x.entry.a >> 16 <= 1 && y.entry.a >> 16 <= 1 }
+    x.cs == y.cs && x.entry.a == y.entry.a && if kind >= CALL { x.tokens == y.tokens } else { x.entry.b == y.entry.b }
+}
+
+/// Whether both make the same state of another; the boxes are left aside.
+fn Shift.same(x: Shift, y: Shift) -> bool {
+    if x.names.len() != y.names.len() || x.pages != y.pages || x.numbers != y.numbers || x.marks != y.marks || x.lines != y.lines { return false }
+    for i in 0..x.names.len() { if !x.names[i].now.same(y.names[i].now) { return false } }
+    true
+}
+
+fn Shift.is_quiet(s: Shift) -> bool { s.numbers.is_empty() && s.marks.is_empty() && s.lines.is_empty() && s.pages == 0 }
+
+fn Shift.told(s: Shift) -> str { "${[std.text.from_utf8_lossy(if n.now.name.is_empty() { n.was.name } else { n.now.name }) for n in s.names]}, boxes ${s.boxes}, numbers ${[(n.at, n.was, n.now) for n in s.numbers]}, marks ${[m.at for m in s.marks]}, lines ${[(m.tag, m.from, m.by) for m in s.lines]}, pages ${s.pages}" }
+
+/// What has to be done to `b` to have `t`, if `d` is what differs.
+fn Tex.shift_from(t: Tex, b: Tex, d: Delta) -> Shift {
+    Shift { names: [Turn { was: b.meaning(n), now: t.meaning(n) } for n in d.names], boxes: d.boxes.clone(), numbers: d.numbers.clone(), marks: d.marks.clone(), lines: d.lines.clone(), pages: d.pages, more: t.counts().minus(b.counts()) }
+}
+
+/// The word at place `p` of a saved table.
+fn Again.word(a: Again, t: Table, p: u64) -> Word {
+    let per = BLOCK / 8
+    if p < t.first || p >= t.first + t.len { return Word {} }
+    let k = p / per - t.first / per
+    let r = t.blocks[k]
+    Cell.load<Word>(a.stores[r >> 32].bytes(), (r & 0xFFFFFFFF) * BLOCK + (if k == 0 { p - t.first } else { p % per }) * 8)
+}
+
+/// The number in register `at` of a saved state.
+fn Again.number(a: Again, tables: Vec<Table>, roots: Vec<u64>, at: u64, bits: u64) -> i32 {
+    if at >> 32 == 0 { return a.word(tables[2], at).b.to_i32() }
+    let q = roots[(at >> 32) - 1]
+    for level in 0u64..4 {
+        if q == 0 { return 0 }
+        let i = (at & 0xFFFFFFFF) >> (3 - level) * bits & (1u64 << bits) - 1
+        let w = a.word(tables[0], q + i / 2 + 1)
+        q = if i % 2 == 1 { w.b.to_u64() } else { w.a.to_u64() }
+    }
+    if q == 0 { 0 } else { a.word(tables[0], q + 2).b.to_i32() }
+}
+
+/// Whether a register only ever grew between two points of the last run, so that it is likely to do so again.
+fn Again.grew(mut a: Again, old: Journal, from: u64, to: u64, at: u64, bits: u64) -> bool needs { std.sys.Fs } {
+    let last = -0x7FFFFFFFi32
+    for j in from..to + 1 {
+        let tables = a.open_point(old.points[j]) ?? return false
+        let x = a.number(tables, old.points[j].roots, at, bits)
+        if x < last { return false }
+        last = x
+    }
+    true
+}
+
+/// Puts a list of tokens with a count of those who refer to it into memory.
+fn Tex.new_counted(mut t: Tex, tokens: Vec<u32>) -> u64 needs { Io } {
+    let head = t.get_avail()
+    t.set_info(head, 0)
+    let p = head
+    for c in tokens { let q = t.get_avail(); t.set_info(q, c.to_u64()); t.set_link(p, q); p = q }
+    t.set_link(p, 0)
+    head
+}
+
+/// Brings the state at a later point `to` into the one that it should be if `s` is new at point `from`; gives what is new here then.
+fn Tex.shift_by(mut t: Tex, mut a: Again, old: Journal, s: Shift, from: u64, to: u64) -> Shift needs { Io } {
+    let out = Shift { boxes: s.boxes.clone(), pages: s.pages, more: s.more }
+    let all = t.counts().plus(s.more)
+    for n in s.names {
+        if !t.meaning(n.was.cs).same(n.was) { continue }
+        t.give_meaning(n.now)
+        out.names.push(n.clone())
+    }
+    t.uncounted = t.uncounted.plus(all.minus(t.counts()))
+    for n in s.numbers {
+        let now = 0i32
+        let p: u64 = 0
+        if n.at >> 32 == 0 { now = t.par(n.at) } else { t.find_sa((n.at >> 32) - 1, n.at & 0xFFFFFFFF, false); p = t.cur_ptr; if p != 0 { now = t.int(p + 2) } }
+        let new = n.now
+        if now != n.was {
+            if !a.grew(old, from, to, n.at, t.sizes.branch_bits) { continue }
+            new = now.wrapping_add(n.now.wrapping_sub(n.was))
+        }
+        out.numbers.push(Number { at: n.at, was: now, now: new })
+        if n.at >> 32 == 0 { t.set_par(n.at, new); continue }
+        t.find_sa((n.at >> 32) - 1, n.at & 0xFFFFFFFF, true)
+        p = t.cur_ptr
+        t.set_info(p + 1, t.info(p + 1) + 1)
+        t.set_int(p + 2, new)
+        t.delete_sa_ref(p)
+    }
+    for m in s.marks {
+        let k = m.at & 7
+        let p: u64 = 0
+        if m.at >= 8 { t.find_sa(MARK_VAL, m.at >> 3 & 0xFFFFFFFF, true); p = t.cur_ptr }
+        let now = if p == 0 { t.marks[k] } else { t.sa_mark(p, k) }
+        if t.counted_tokens(now) != m.was { continue }
+        out.marks.push(m.clone())
+        if now != 0 { t.delete_token_ref(now) }
+        let head: u64 = 0
+        if m.now is .Some(tokens) { head = t.new_counted(tokens) }
+        if p == 0 { t.marks[k] = head } else if k % 2 == 1 { t.set_link(p + k / 2 + 1, head) } else { t.set_info(p + k / 2 + 1, head) }
+    }
+    t.moved_lines = s.lines.clone()
+    for i in 0..t.in_open + 1 {
+        let (tag, line) = (t.tag_at(i), t.line_at(i))
+        let now = t.line_now(tag, line)
+        if now == line { continue }
+        for m in s.lines { if m.tag == tag { out.lines.push(m) } }
+        if i == t.in_open { t.line = now } else { t.sources[i + 1].line = now }
+    }
+    for from in [t.link(t.contrib_head), t.link(t.page_head)] { t.move_lines(from) }
+    t.moved_lines = []
+    t.total_pages = (t.total_pages.to_i64() + s.pages).to_u64()
+    for n in s.boxes { t.box_marks[n] = BOX_WRONG }
+    out
+}
+
+/// Tells the nodes of a list where their lines are now.
+fn Tex.move_lines(mut t: Tex, from: u64) {
+    if t.moved_lines.is_empty() || !t.sizes.synctex { return }
+    let p = from
+    while p != 0 {
+        if !t.is_char(p) {
+            let size = t.lined_size(p)
+            if size != 0 { let tag = if t.sizes.packed { t.mem[p + size - 1].a.to_i32() } else { t.int(p + size - 2) }; t.set_int(p + size - 1, t.line_now(tag, t.int(p + size - 1))) }
+            if t.typ(p) <= VLIST { t.move_lines(t.list(p)) }
+            if t.typ(p) == INS { t.move_lines(t.info(p + 4)) }
+        }
+        p = t.link(p)
+    }
+}
+
+/// Shares what the last run did from its point `k` on, where the state of this one is what `s` makes of that one's.
+fn Tex.share(mut t: Tex, mut a: Again, old: Journal, k: u64, s: Shift) needs { Io } {
+    if a.shared == MOST_SHARED || t.pdf_mode || a.task is .Some(_) { return }
+    // where it can be done: at the outer level as here, and not where a file is read that the run wrote itself
+    let at: Vec<u64> = [k]
+    for j in k + 1..old.points.len() {
+        if old.seen[old.points[j - 1].seen..old.points[j].seen].any({ s => s.own }) { break }
+        if old.points[j].marks.levels == old.points[k].marks.levels && old.points[j].marks.inputs <= old.points[k].marks.inputs { at.push(j) }
+    }
+    if at.len() < 2 * LEAST_WORK + 1 { return }
+    let n = std.num.min(std.num.min((at.len() - 1) / LEAST_WORK, MOST_MATES + 1), std.tasks.Tasks.width())
+    if n < 2 { return }
+    a.shared += 1
+    let fresh = std.num.max(t.eqtb.len(), old.known.fold(0u64, |m: u64, x: Known| -> u64 { std.num.max(m, x.cs + 1) }))
+    for x in a.j.known { fresh = std.num.max(fresh, x.cs + 1) }
+    if a.names is .Some(x) { fresh = std.num.max(fresh, x.cs_text.len()) }
+    for i in 1..n {
+        let (start, end) = (at[i * (at.len() - 1) / n], at[(i + 1) * (at.len() - 1) / n])
+        let id = a.j.next
+        a.j.next += 2000
+        let task = Task { from: k, start, end, id, fresh: fresh + 1000 * i + 1000, shift: s.clone(), known: [Known { cs: x.cs, name: x.name.clone() } for x in a.j.known] }
+        let bytes: Vec<u8> = []
+        keep.Keep.keep(task, mut bytes)
+        let file = "${a.dir}/t$id"
+        host.write_file(file, bytes) catch { _ => return }
+        let words: Vec<str> = [a.me.clone(), "$PART_OPTION$file"]
+        for w in a.line { words.push(w.clone()) }
+        if host.start_quiet(t.kpse.exe, words) is .Some(pid) { a.crew.push(Mate { pid, start, end, id }) } else { return }
+    }
+    t.tell("shared among ${a.crew.len()} more from ${a.crew[0].start}")
+}
+
+/// Begins the task of this process, if it has one, in the state of its first point.
+fn Tex.begin_part(mut t: Tex) needs { Io } {
+    if t.again.task is .None { return }
+    let a = std.mem.replace(mut t.again, new_again())
+    let old = std.mem.take(mut a.was)
+    if a.task is .Some(w) {
+        a.j.next = w.id
+        a.fresh_from = w.fresh
+        a.j.known = [Known { cs: x.cs, name: x.name.clone() } for x in w.known]
+        a.first = t.shift_by(mut a, old, w.shift, w.from, w.start)
+    }
+    a.was = move old
+    t.put_back(move a)
+    t.keep_point()
+}
+
+/// Ends it at point `k` of the last run: saves what came of it, and what differs from that point.
+fn Tex.finish_part(mut t: Tex, mut a: Again, old: Journal, k: u64) needs { Io } {
+    if a.lost { host.leave(1) }
+    let hard: Vec<str> = []
+    if t.kpse.seen[a.j.points[0].seen..].any({ s => s.own }) { hard.push("reads what it wrote") }
+    let swapped = std.mem.replace(mut t.again, move std.mem.replace(mut a, new_again()))
+    (move swapped).end()
+    t.keep_point()
+    std.mem.swap(mut a, mut t.again)
+    let q: view Point = old.points[k]
+    let tables = a.open_point(q) ?? { host.leave(1); return }
+    let b = t.twin()
+    b.load_state(a, tables)
+    b.mend(q, old.fixes)
+    b.moved_lines = t.lines_moved(b, a, old)
+    let d = Delta {}
+    for w in differences(b, t, 20, mut d) { hard.push(w.clone()) }
+    if t.kpse.seen.len() != q.seen || a.j.written.len() != q.files.len() { hard.push("files") } else { for i in 0..q.files.len() { if a.j.written[i].path != old.written[i].path { hard.push("written") } } }
+    let last = t.shift_from(b, d)
+    (move b).end()
+    for n in q.wrong { if !last.boxes.contains(n) { last.boxes.push(n) } }
+    t.log.hand_over(mut a)
+    t.dvi.sink.hand_over(mut a)
+    t.synctex.busy.hand_over(mut a)
+    t.opened.hand_over(mut a)
+    for i in 0..t.write_files.len() { t.write_files[i].hand_over(mut a) }
+    a.j.seen = std.mem.take(mut t.kpse.seen)
+    a.j.proof = std.mem.take(mut t.kpse.proof)
+    a.j.asked = t.kpse.all_asked()
+    a.j.shown.push_bytes(t.term)
+    let texts: Vec<u8> = []
+    for i in 0..a.j.written.len() { a.j.written[i].start = texts.len(); a.j.written[i].len = a.j.written[i].data.len(); texts.push_bytes(a.j.written[i].data) }
+    a.j.sync = Written { start: texts.len(), len: t.synctex.buf.len() }
+    texts.push_bytes(t.synctex.buf)
+    let bytes: Vec<u8> = []
+    keep.Keep.keep(texts, mut bytes)
+    keep.Keep.keep(Stretch { first: std.mem.take(mut a.first), last, hard, j: std.mem.take(mut a.j) }, mut bytes)
+    let id = if a.task is .Some(w) { w.id } else { 0 }
+    let ok = try { host.write_file("${a.dir}/r$id", bytes)?; true } catch { _ => false }
+    t.tell("part done")
+    host.leave(if ok { 0 } else { 1 })
+}
+
+fn Again.dismiss(mut a: Again) needs { host.Darwin } {
+    for m in a.crew { host.stop(m.pid) }
+    a.crew = []
+}
+
+/// At point `k` of the last run, where another process began: takes over what it did and all that fits on after that.
+/// `s` tells what is new here. Gives the point that this run is at then.
+fn Tex.join(mut t: Tex, mut a: Again, old: Journal, k: u64, s: Shift) -> u64 needs { Io } {
+    let now = s.clone()
+    let at = k
+    let last: Option<Point> = .None
+    for m in a.crew.clone() {
+        if m.start != at { break }
+        let ok = host.finish(m.pid) == 0
+        a.crew = [x for x in a.crew if x.pid != m.pid]
+        if !ok { t.tell("nothing came of ${m.start}"); break }
+        let bytes = read_file("${a.dir}/r${m.id}") ?? break
+        let from: u64 = 0
+        let texts: Vec<u8> = keep.Keep.again(bytes, mut from)
+        let p: Stretch = keep.Keep.again(bytes, mut from)
+        if !p.first.same(now) { t.tell("${m.start} began with ${p.first.told()}, not ${now.told()}"); break }
+        // boxes that had something else there must not have been asked for before they were given something
+        let wrong = now.boxes.clone()
+        let boxes: Vec<Vec<u64>> = [wrong.clone()]
+        let bad = false
+        for j in 1..p.j.points.len() {
+            let q: view Point = p.j.points[j]
+            if wrong.any({ n => q.boxes.0.contains(n.to_u8()) }) { bad = true }
+            wrong = [n for n in wrong if !q.boxes.1.contains(n.to_u8())]
+            for n in q.wrong { if !wrong.contains(n) { wrong.push(n) } }
+            boxes.push(wrong.clone())
+        }
+        if bad || !a.know(p.j.known) { t.tell("${m.start}: a box or a name"); break }
+        let files = [(w.data.len(), CLOSED) for w in a.j.written]
+        t.dvi.hand_down()
+        t.tell_all(mut files)
+        let q: view Point = p.j.points[0]
+        let f = Fix { part: 0, was: 0, text: [], pack: 0, pack_was: 0, pack_text: [], packed: [], moved: [], names: [], more: now.more.minus(p.first.more) }
+        f.same = f.more == NO_COUNTS
+        let more = p.last.more.plus(f.more)
+        let changes = std.mem.take(mut a.changes)
+        last = .Some(t.take_over(mut a, p.j, 0, p.j.points.len() - 1, boxes, move f, files, t.synctex.total_length - q.sync_total, texts))
+        a.changes = move changes
+        t.kpse.join_proof(p.j.proof)
+        now = p.last.clone()
+        now.more = more
+        for n in wrong { if !now.boxes.contains(n) { now.boxes.push(n) } }
+        at = m.end
+        t.tell("took over ${m.start} to ${m.end}: ${now.told()} ${p.hard}")
+        if p.hard.len() != 0 { break }
+    }
+    a.dismiss()
+    if last is .Some(p) {
+        let tables = a.open_point(p) ?? []
+        t.arrive(mut a, p, tables)
+        t.tell("arrived")
+    }
+    at
+}
+
+/// Adds control sequences that others have made; false if they had other places for them.
+fn Again.know(mut a: Again, others: Vec<Known>) -> bool {
+    for x in others { for y in a.j.known { if x.name == y.name && x.cs != y.cs { return false } } }
+    for x in others { if !a.j.known.any({ y => y.cs == x.cs }) { a.j.known.push(Known { cs: x.cs, name: x.name.clone() }) } }
+    true
+}

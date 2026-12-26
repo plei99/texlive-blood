@@ -97,7 +97,9 @@ fn Store.end(move s: Store) needs { std.sys.Fs } { let Store { map, .. } = move 
 fn Store.bytes(s: Store) -> [u8] { s.map.view_of() }
 
 /// A file TeX wrote.
-@derive(Default, keep.Keep) struct Written { path: str = "", @keep.Keep(skip: true) data: Vec<u8> = [], start: u64 = 0, len: u64 = 0 }
+@derive(Default, keep.Keep) struct Written { path: str = "", @keep.Keep(skip: true) data: Vec<u8> = [], start: u64 = 0, len: u64 = 0
+    /// How much of it came before what is here.
+    from: u64 = 0 }
 
 /// Where a file that is being written belongs.
 const CLOSED: u64 = 0
@@ -111,9 +113,19 @@ const TO_STREAM: u64 = 8
 @derive(Copy, keep.Keep) struct Reading { seen: u64, at: u64 }
 
 /// Numbers that are the same if two states are, most likely the other way round too.
-@derive(Copy, Eq, keep.Keep) struct Marks { strings: u64, chars: u64, names: u64, pages: u64, line: i32, levels: u64, inputs: u64, contents: u64 }
+@derive(Copy, Eq, keep.Keep) struct Marks { levels: u64, inputs: u64, contents: u64, depth: i32, page: u64 }
 
-fn Tex.quick_marks(t: Tex) -> Marks { Marks { strings: t.starts.len(), chars: t.pool.len(), names: t.eqtb.len() + t.cs_count, pages: t.total_pages, line: t.line, levels: t.cur_level, inputs: t.input_ptr, contents: t.page_contents } }
+fn Tex.quick_marks(t: Tex) -> Marks { Marks { levels: t.cur_level, inputs: t.input_ptr, contents: t.page_contents, depth: t.cur.prev_depth, page: t.page_sum() } }
+
+@overflow(wrap) fn Tex.page_sum(t: Tex) -> u64 {
+    let h: u64 = 0
+    if t.page_contents != 0 { for x in t.page_so_far { h = (h ^ x.to_u32().to_u64()) * 0x9FB21C651E98DF25; h ^= h >> 32 } }
+    for from in [t.link(t.page_head), t.link(t.contrib_head)] {
+        let p = from
+        while p != 0 { h = (h ^ t.mem[p].a.to_u64()) * 0x9FB21C651E98DF25; h ^= h >> 32; p = t.link(p) }
+    }
+    h
+}
 
 @derive(keep.Keep) struct Point {
     id: u64
@@ -129,9 +141,9 @@ fn Tex.quick_marks(t: Tex) -> Marks { Marks { strings: t.starts.len(), chars: t.
     last_page: i32, sync: u64, sync_total: i32, sync_count: i32
     /// For each font of a PDF file, by its number, the characters used since the point before, as bits.
     used: Vec<(u64, Vec<u8>)>
-    /// The control sequences whose names were looked up since then, whether those of `WATCHED` were expanded, and
+    /// The control sequences whose names were looked up since then, box registers as `Tex.boxes_used` tells, whether those of `WATCHED` were expanded, and
     /// the numbers that the first of these was compared with and was not.
-    looked: Vec<u32>, last_read: bool, previous_read: bool, others: Vec<i32>
+    looked: Vec<u32>, missed: Vec<u32>, boxes: (Vec<u8>, Vec<u8>), last_read: bool, previous_read: bool, others: Vec<i32>
     /// The worst that happened since then.
     history: u64
     reading: Vec<Reading>
@@ -141,6 +153,10 @@ fn Tex.quick_marks(t: Tex) -> Marks { Marks { strings: t.starts.len(), chars: t.
     rest: u64
     /// What is quickly told of it.
     marks: Marks
+    /// Box registers that do not hold what they should.
+    wrong: Vec<u64> = []
+    /// Where the trees of registers begin.
+    roots: Vec<u64>
     /// What is to be put right after loading it, by numbers in `Journal.fixes`.
     fixes: Vec<u64> = []
     /// The files that hold its blocks.
@@ -166,10 +182,14 @@ fn Tex.quick_marks(t: Tex) -> Marks { Marks { strings: t.starts.len(), chars: t.
     /// Its pieces in the compressed file.
     pieces: Vec<Piece> = []
     shown: Vec<u8> = []
+    /// How much of that and of the text for SyncTeX came before what is here.
+    shown_from: u64 = 0, sync_from: u64 = 0
     starts: Vec<u64> = []
     log_time: u64 = 0
     /// The files of native fonts, and the name of a font of the system, to be opened while other things are done.
     faces: Vec<(str, u32)> = [], font: str = ""
+    /// Control sequences that the last point does not know.
+    known: Vec<Known> = []
     /// The number of the file that holds what was written.
     texts: u64 = 0
     next: u64 = 1
@@ -207,6 +227,15 @@ struct Again {
     was: Journal = Journal {}, changes: Vec<Change> = [], texts: Option<std.ReadMap> = .None
     /// The first change in a file that is being read: its number there and the place.
     edit: Option<Reading> = .None, edit_path: str = ""
+    /// The names that the last run knew at its last point, once they are asked for.
+    names: Option<Names> = .None
+    /// What this process is to do for another one, and what it began with.
+    task: Option<Task> = .None, first: Shift = Shift {}
+    /// The processes that work for this one, and how often it has shared its work.
+    crew: Vec<Mate> = [], shared: u64 = 0
+    /// The least place for a control sequence that is not known, if others make some too.
+    fresh_from: u64 = 0
+    line: Vec<str> = [], me: str = ""
 }
 
 fn new_again() -> Again { Again {} }
@@ -301,6 +330,7 @@ fn Tex.keep_point(mut t: Tex) needs { Io } {
     if t.dvi.sink.number != 0 { t.dvi.hand_down() }
     let id = a.j.next
     a.j.next += 1
+    a.j.known = [Known { cs: k.cs, name: k.name.clone() } for k in a.j.known if !t.has_name(k.cs)]
     while a.tables.len() < TABLES { a.tables.push(Table {}) }
     a.keep_table(0, t.mem[..t.lo_mem_max + 1], 0, mut out)
     a.keep_table(1, t.mem[t.hi_mem..t.mem_end + 1], t.hi_mem, mut out)
@@ -343,7 +373,7 @@ fn Tex.keep_point(mut t: Tex) needs { Io } {
     host.write_file("${a.dir}/p$id", out) catch { _ => a.on = false }
     out.truncate(place)
     let stores = [ids[k] for k in 0..ids.len() if used[k]]
-    a.j.points.push(Point { id, seen: t.kpse.seen.len(), files, shown: a.j.shown.len() + t.term.len(), parts: t.pdf.file.starts.len() - 1 + t.pdf.file.parts.len(), last_page: t.dvi.last_page, sync: t.synctex.buf.len(), sync_total: t.synctex.total_length, sync_count: t.synctex.count, used: chars, looked: t.names_looked(), last_read: a.reads[0] != 0, previous_read: a.reads[1] != 0, others: std.mem.take(mut a.others), history: t.history, reading, top: Reading { seen: t.sources[t.input.index].seen - 1, at: t.sources[t.input.index].at }, rest: place, marks: t.quick_marks(), stores })
+    a.j.points.push(Point { id, seen: t.kpse.seen.len(), files, shown: a.j.shown_from + a.j.shown.len() + t.term.len(), parts: t.pdf.file.starts.len() - 1 + t.pdf.file.parts.len(), last_page: t.dvi.last_page, sync: a.j.sync_from + t.synctex.buf.len(), sync_total: t.synctex.total_length, sync_count: t.synctex.count, used: chars, looked: t.names_looked(), missed: t.names_missed(), boxes: t.boxes_used(), last_read: a.reads[0] != 0, previous_read: a.reads[1] != 0, others: std.mem.take(mut a.others), history: t.history, reading, top: Reading { seen: t.sources[t.input.index].seen - 1, at: t.sources[t.input.index].at }, rest: place, marks: t.quick_marks(), wrong: t.wrong_boxes(), roots: t.sa_root.to_vec(), stores })
     a.stores.push(Store { id, map: std.ReadMap.from_vec(out) })
     a.reads = [0; 2]
     t.put_back(move a)
@@ -356,7 +386,7 @@ fn Tex.keep_point(mut t: Tex) needs { Io } {
 fn Tex.sum_up(mut t: Tex) { for p in t.again.j.points { t.history = std.num.max(t.history, p.history) } }
 
 /// Tells for a point how long the file is, if it is kept, and that it goes on as `place`.
-fn Sink.tell(s: Sink, mut files: Vec<(u64, u64)>, place: u64) { if s.number != 0 { files[s.number - 1] = (s.sent.len() + s.waiting.len(), if s.fd is .Some(_) { place } else { CLOSED }) } }
+fn Sink.tell(s: Sink, mut files: Vec<(u64, u64)>, place: u64) { if s.number != 0 { files[s.number - 1] = (s.gone + s.sent.len() + s.waiting.len(), if s.fd is .Some(_) { place } else { CLOSED }) } }
 
 /// Between two lines of file `i`, where all that matters is in `t`: makes a point if it is time.
 fn Tex.may_keep_point(mut t: Tex) needs { Io } {
@@ -395,12 +425,17 @@ fn Tex.open_again(mut t: Tex, words: Vec<str>, o: Options) needs { Io } {
     let dir = "$where_/${std.text.from_utf8_lossy(hex(std.crypto.md5(std.bytes.of_str(key))))}"
     std.sys.Fs.make_dir_all(dir) catch { _ => return }
     let fd = std.sys.Fs.open("$dir/lock", .Truncate) catch { _ => return }
-    let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    let free = o.part.is_empty() && try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
     if move std.mem.replace(mut t.again.lock, .Some(move fd)) is .Some(f) { std.sys.Fs.close_quiet(move f) }
-    if !free { t.kpse.stop_watching(); return }
+    if !free && o.part.is_empty() { t.kpse.stop_watching(); return }
     t.again.dir = dir
     if std.sys.Env.var("TEX_INSTANT_STRIDE") is .Some(s) { t.again.stride = std.text.parse_u64(s) ?? STRIDE }
     t.again.on = true
+    if !o.part.is_empty() {
+        let bytes = read_file(o.part) ?? { host.leave(1); return }
+        let at: u64 = 0
+        t.again.task = .Some(keep.Keep.again(bytes, mut at))
+    }
 }
 
 /// Notes that this run writes the file `path`, the last of `written`.
@@ -456,7 +491,7 @@ fn Tex.go_on(mut t: Tex) -> bool needs { Io } {
 
 /// Opens the fonts of the state that was loaded, some of which may be open already.
 fn Tex.fonts_again(mut t: Tex, move faces: Vec<FontFace>) -> bool needs { Io } {
-    if !t.xetex { return true }
+    if !t.xetex { t.begin_part(); return true }
     t.xe.faces = faces
     if !t.reopen_fonts([]) {
         // nothing is left of the state before, so all begins anew
@@ -464,6 +499,7 @@ fn Tex.fonts_again(mut t: Tex, move faces: Vec<FontFace>) -> bool needs { Io } {
         std.sys.Fs.remove("${t.again.dir}/journal") catch { _ => () }
     }
     t.tell("fonts open")
+    t.begin_part()
     true
 }
 
@@ -475,12 +511,14 @@ fn Tex.go_on_from(mut t: Tex, move old: Journal) -> bool needs { Io } {
     if why() { for c in changes { std.sys.Stdio.eprintln("changed: ${old.seen[c.seen].path} ${c.first} ${c.last}") } }
     let k = old.points.len()
     while k > 0 && !changes.all({ c => old.points[k - 1].before(c, old.seen) }) { k -= 1 }
+    if t.again.task is .Some(w) { k = w.start + 1 }
     if k == 0 { return false }
     k -= 1
     if why() { std.sys.Stdio.eprintln("from point $k of ${old.points.len()}") }
     t.again.old = Map.new()
     for j in k + 1..old.points.len() {
         let p: view Point = old.points[j]
+        if t.again.task is .Some(w) { if j != w.end { continue } }
         if changes.all({ c => p.after(c, old.seen) }) { t.again.old.insert(p.top.seen << 40 | moved(p.top, changes, old.seen), j) }
     }
     for c in changes { if old.points[k].seen > c.seen { t.again.edit = .Some(Reading { seen: c.seen, at: c.first }); t.again.edit_path = old.seen[c.seen].path.clone() } }
@@ -642,7 +680,10 @@ fn Tex.load_state(mut t: Tex, a: Again, tables: [Table]) needs { Io } {
 fn Tex.load_point(mut t: Tex, move old: Journal, k: u64) -> bool needs { Io } {
     let a = std.mem.replace(mut t.again, new_again())
     let p = old.points[k].clone()
+    let part = a.task is .Some(_)
+    if part { for r in 0..p.reading.len() { p.reading[r].at = moved(p.reading[r], a.changes, old.seen) } }
     a.j.fixes = old.fixes.clone()
+    a.j.known = old.known.clone()
     let texts = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${a.dir}/w${old.texts}")) catch { _ => { t.put_back(move a); return false } }
     a.tables = a.open_point(p) ?? { (move texts).close() catch { _ => () }; t.put_back(move a); return false }
     t.tell("files open")
@@ -652,27 +693,29 @@ fn Tex.load_point(mut t: Tex, move old: Journal, k: u64) -> bool needs { Io } {
     t.kpse.seen = old.seen[..p.seen].to_vec()
     t.kpse.watch()
     t.take_up_reading(p)
+    for n in p.wrong { t.box_marks[n] = BOX_WRONG }
     a.j.points = old.points[..k + 1].to_vec()
     t.know_chars(a.j.points)
+    if part { a.j.points = []; a.j.sync_from = p.sync; a.j.shown_from = p.shown }
 
     // the files as they were
     let all: [u8] = texts.view_of()
     t.synctex.total_length = p.sync_total
     t.synctex.count = p.sync_count
-    t.synctex.buf = all[old.sync.start..old.sync.start + p.sync].to_vec()
+    if !part { t.synctex.buf = all[old.sync.start..old.sync.start + p.sync].to_vec() }
     t.pdf.file.starts = old.starts[..p.parts + 1].to_vec()
     for i in 0..p.files.len() {
         let w = old.written[i].clone()
         let (len, place) = p.files[i]
         if why() { std.sys.Stdio.eprintln("  ${w.path}: $len of ${w.len}, $place") }
         let s = Sink {}
-        if !s.create(w.path) { (move s).end(); continue }
+        if !s.create(if part { NOWHERE } else { w.path }) { (move s).end(); continue }
         if place == TO_PDF { len = t.pdf.file.starts[p.parts] }
         s.number = i + 1
-        s.waiting = all[w.start..w.start + len].to_vec()
-        if place == TO_LOG { t.set_log_time(mut s.waiting, old.log_time) }
+        if part { s.gone = len } else { s.waiting = all[w.start..w.start + len].to_vec() }
+        if place == TO_LOG && !part { t.set_log_time(mut s.waiting, old.log_time) }
         s.flush()
-        a.j.written.push(Written { path: w.path.clone() })
+        a.j.written.push(Written { path: w.path.clone(), from: if part { len } else { 0 } })
         t.kpse.writes(w.path)
         match place {
             TO_LOG => std.mem.swap(mut t.log, mut s)
@@ -688,7 +731,7 @@ fn Tex.load_point(mut t: Tex, move old: Journal, k: u64) -> bool needs { Io } {
     a.j.log_time = old.log_time
     // what has been shown already is only the banner
     let from = a.j.shown.len()
-    if from <= p.shown { t.term = old.shown[from..p.shown].to_vec() }
+    if from <= p.shown && !part { t.term = old.shown[from..p.shown].to_vec() }
     a.j.asked = old.asked.clone()
     a.was = move old
     a.resumed = true
@@ -734,6 +777,7 @@ fn Tex.save_again(mut t: Tex) needs { Io } {
     t.tell("saving")
     t.again.on = false
     let a = std.mem.replace(mut t.again, new_again())
+    a.dismiss()
     t.log.hand_over(mut a)
     t.dvi.sink.hand_over(mut a)
     t.pdf.file.sink.hand_over(mut a)
@@ -779,4 +823,4 @@ fn Tex.save_again(mut t: Tex) needs { Io } {
 }
 
 /// Gives what was written to the file to the list of files.
-fn Sink.hand_over(mut s: Sink, mut a: Again) { if s.number != 0 { a.j.written[s.number - 1].data = std.mem.take(mut s.sent); s.number = 0 } }
+fn Sink.hand_over(mut s: Sink, mut a: Again) { if s.number != 0 { s.sent.push_bytes(s.waiting); s.waiting.clear(); a.j.written[s.number - 1].data = std.mem.take(mut s.sent); s.number = 0 } }
