@@ -1,0 +1,255 @@
+/// Glyphs of the `glyf` table, put together as FreeType's TrueType driver does, with or without instructions.
+namespace glyphs
+
+@derive(Copy)
+pub struct TtfGlyphMetrics {
+    pub hori_adv: i64
+    pub vert_adv: i64
+    /// The distance from the origin of vertical writing to the top of the glyph.
+    pub vert_tsb: i64
+}
+
+const COMP_WORDS: u16 = 0x0001
+const COMP_OFFSETS: u16 = 0x0002
+const COMP_ROUND: u16 = 0x0004
+const COMP_SCALE: u16 = 0x0008
+const COMP_MORE: u16 = 0x0020
+const COMP_SCALE_XY: u16 = 0x0040
+const COMP_MATRIX: u16 = 0x0080
+const COMP_INSTRUCTIONS: u16 = 0x0100
+const COMP_METRICS: u16 = 0x0200
+const COMP_SCALED_OFFSET: u16 = 0x0800
+
+/// A component of a composite glyph.
+@derive(Copy)
+struct GlyfComponent {
+    flags: u16
+    gid: u64
+    arg1: i64
+    arg2: i64
+    matrix: TtfMatrix
+}
+
+struct GlyfLoader {
+    /// 16.16; 0x10000 leaves the font units.
+    scale: i64
+    hinted: bool
+    /// The composite glyphs around the one being loaded.
+    parents: Vec<u64> = []
+    /// The points loaded so far.
+    points: u64 = 0
+    /// The phantom points: x of the origin, x after the advance, y of the top, y after the vertical advance.
+    phantoms: [i64; 4] = [0, 0, 0, 0]
+}
+
+fn GlyfLoader.set_phantoms(mut ld: GlyfLoader, f: TtfFace, gid: u64, xmin: i64, ymax: i64) {
+    let (advance, left) = f.metrics(f.hmtx, gid)
+    let (high, top) = f.metrics(f.vmtx, gid)
+    if !f.has_vmtx {
+        let (ascender, descender) = f.extent()
+        high = tt_abs(ascender - descender)
+        top = (ascender - ymax).to_i16().to_i64()
+    }
+    ld.phantoms = [xmin - left, xmin - left + advance, ymax + top, ymax + top - high]
+}
+
+fn GlyfLoader.load(mut ld: GlyfLoader, mut vm: TtfVm, f: TtfFace, gid: u64) -> Option<TtfOutline> {
+    let d: [u8] = f.data
+    let (at, len) = f.location(gid)
+    if len > 0 && len < 10 { return .None }
+    let contours: i64 = if len > 0 { tt_s16(d, at).to_i64() } else { 0 }
+    if contours == 0 { ld.set_phantoms(f, gid, 0, 0) } else { ld.set_phantoms(f, gid, tt_s16(d, at + 2).to_i64(), tt_s16(d, at + 8).to_i64()) }
+    let unscaled = ld.phantoms
+    for i in 0..4u64 { ld.phantoms[i] = ft_mul_fix(unscaled[i], ld.scale) }
+    let outl = TtfOutline.empty()
+    if contours == 0 { return .Some(outl) }
+    if contours < 0 {
+        if ld.parents.contains(gid) { return .None }
+        ld.parents.push(gid)
+        let done = ld.load_components(mut vm, f, at, at + len, mut outl)
+        ld.parents.truncate(ld.parents.len() - 1)
+        return if done { .Some(outl) } else { .None }
+    }
+    let .Some((ins, ins_end)) = tt_read_simple(d, at + 10, at + len, contours.to_u64(), ld.points, mut outl) else { return .None }
+    ld.points += outl.x.len()
+    if ld.scale == 0x10000 && !ld.hinted { return .Some(outl) }
+    if ld.hinted { vm.keep_original(outl, unscaled) }
+    for i in 0..outl.x.len() {
+        outl.x[i] = ft_mul_fix(outl.x[i], ld.scale)
+        outl.y[i] = ft_mul_fix(outl.y[i], ld.scale)
+    }
+    if ld.hinted { vm.run_glyph(mut outl, d[ins..ins_end], mut ld.phantoms, false) }
+    .Some(outl)
+}
+
+/// Reads a glyph of `contours` contours, of which no point may be missing. Gives the place of its instructions.
+fn tt_read_simple(d: [u8], from: u64, end: u64, contours: u64, points_before: u64, mut outl: TtfOutline) -> Option<(u64, u64)> {
+    let p = from
+    if contours >= 0xFFF || p + 2 * contours + 2 > end { return .None }
+    let count: u64 = 0
+    for _ in 0..contours {
+        let last = tt_u16(d, p).to_u64()
+        if last < count { return .None }
+        outl.contours.push(last)
+        count = last + 1
+        p += 2
+    }
+    let ins = p + 2
+    p = ins + tt_u16(d, p).to_u64()
+    if points_before + count + 4 > 0xFFFF || p > end { return .None }
+    let ins_end = p
+    outl.tags.reserve(count)
+    outl.x.reserve(count)
+    outl.y.reserve(count)
+    while outl.tags.len() < count {
+        if p >= end { return .None }
+        let flags = d[p]
+        p += 1
+        outl.tags.push(flags)
+        if flags & 8 != 0 {
+            if p >= end || outl.tags.len() + d[p].to_u64() > count { return .None }
+            for _ in 0..d[p] { outl.tags.push(flags) }
+            p += 1
+        }
+    }
+    if !tt_read_coordinates(d, mut p, end, outl.tags, 2, 16, mut outl.x) || !tt_read_coordinates(d, mut p, end, outl.tags, 4, 32, mut outl.y) { return .None }
+    for i in 0..count { outl.tags[i] = outl.tags[i] & 1 }
+    .Some((ins, ins_end))
+}
+
+/// The flag `short` tells of a coordinate in one byte, `same` that it is positive or, if not short, the same as before.
+fn tt_read_coordinates(d: [u8], mut p: u64, end: u64, tags: [u8], short: u8, same: u8, mut out: Vec<i64>) -> bool {
+    let v: i64 = 0
+    for flags in tags {
+        if flags & short != 0 {
+            if p >= end { return false }
+            v += if flags & same != 0 { d[p].to_i64() } else { -d[p].to_i64() }
+            p += 1
+        } else if flags & same == 0 {
+            if p + 2 > end { return false }
+            v += tt_s16(d, p).to_i64()
+            p += 2
+        }
+        out.push(v)
+    }
+    true
+}
+
+/// A factor in 2.14 bits as one in 16.16 bits.
+fn tt_scale(d: [u8], at: u64) -> i64 { tt_s16(d, at).to_i64() * 4 }
+
+/// Reads the components of the composite glyph at `at`, and gives the place after them.
+fn TtfFace.read_components(f: TtfFace, at: u64, end: u64, mut out: Vec<GlyfComponent>) -> Option<u64> {
+    let d: [u8] = f.data
+    let p = at + 10
+    loop {
+        if p + 4 > end { return .None }
+        let flags = tt_u16(d, p)
+        let gid = tt_u16(d, p + 2).to_u64()
+        p += 4
+        let size: u64 = (if flags & COMP_WORDS != 0 { 4 } else { 2 })
+            + if flags & COMP_SCALE != 0 { 2 } else if flags & COMP_SCALE_XY != 0 { 4 } else if flags & COMP_MATRIX != 0 { 8 } else { 0 }
+        if gid >= f.num_glyphs || p + size > end { return .None }
+        let (arg1, arg2) = if flags & COMP_WORDS != 0 {
+            if flags & COMP_OFFSETS != 0 { (tt_s16(d, p).to_i64(), tt_s16(d, p + 2).to_i64()) } else { (tt_u16(d, p).to_i64(), tt_u16(d, p + 2).to_i64()) }
+        } else if flags & COMP_OFFSETS != 0 { (d[p].to_i8().to_i64(), d[p + 1].to_i8().to_i64()) }
+        else { (d[p].to_i64(), d[p + 1].to_i64()) }
+        let q = p + if flags & COMP_WORDS != 0 { 4 } else { 2 }
+        let matrix = if flags & COMP_SCALE != 0 { TtfMatrix { xx: tt_scale(d, q), xy: 0, yx: 0, yy: tt_scale(d, q) } }
+            else if flags & COMP_SCALE_XY != 0 { TtfMatrix { xx: tt_scale(d, q), xy: 0, yx: 0, yy: tt_scale(d, q + 2) } }
+            else if flags & COMP_MATRIX != 0 { TtfMatrix { xx: tt_scale(d, q), xy: tt_scale(d, q + 4), yx: tt_scale(d, q + 2), yy: tt_scale(d, q + 6) } }
+            else { TtfMatrix { xx: 0x10000, xy: 0, yx: 0, yy: 0x10000 } }
+        p += size
+        out.push(GlyfComponent { flags, gid, arg1, arg2, matrix })
+        if flags & COMP_MORE == 0 { return .Some(p) }
+    }
+}
+
+fn GlyfLoader.load_components(mut ld: GlyfLoader, mut vm: TtfVm, f: TtfFace, at: u64, end: u64, mut outl: TtfOutline) -> bool {
+    let parts: Vec<GlyfComponent> = []
+    let .Some(ins_at) = f.read_components(at, end, mut parts) else { return false }
+    for c in parts {
+        let phantoms = ld.phantoms
+        let .Some(sub) = ld.load(mut vm, f, c.gid) else { return false }
+        if c.flags & COMP_METRICS == 0 { ld.phantoms = phantoms }
+        if sub.x.is_empty() { continue }
+        let scaled = c.flags & (COMP_SCALE | COMP_SCALE_XY | COMP_MATRIX) != 0
+        if scaled { sub.transform(c.matrix) }
+        let (dx, dy) = (c.arg1, c.arg2)
+        if c.flags & COMP_OFFSETS != 0 {
+            if scaled && c.flags & COMP_SCALED_OFFSET != 0 {
+                dx = ft_mul_fix(dx, ft_hypot(c.matrix.xx, c.matrix.xy))
+                dy = ft_mul_fix(dy, ft_hypot(c.matrix.yy, c.matrix.yx))
+            }
+            dx = ft_mul_fix(dx, ld.scale)
+            dy = ft_mul_fix(dy, ld.scale)
+            if ld.hinted && c.flags & COMP_ROUND != 0 {
+                if vm.compat == 0 { dx = (dx + 32) & ~63 }
+                dy = (dy + 32) & ~63
+            }
+        } else {
+            // two points that shall meet
+            let (k, l) = (c.arg1.to_u64(), c.arg2.to_u64())
+            if k >= outl.x.len() || l >= sub.x.len() { return false }
+            dx = outl.x[k] - sub.x[l]
+            dy = outl.y[k] - sub.y[l]
+        }
+        let base = outl.x.len()
+        for i in 0..sub.x.len() {
+            outl.x.push(sub.x[i] + dx)
+            outl.y.push(sub.y[i] + dy)
+            outl.tags.push(sub.tags[i])
+        }
+        for last in sub.contours { outl.contours.push(base + last) }
+    }
+    if !ld.hinted || outl.x.is_empty() || parts[parts.len() - 1].flags & COMP_INSTRUCTIONS == 0 { return true }
+    let size = tt_u16(f.data, ins_at).to_u64()
+    if size == 0 { return ins_at + 2 <= f.data.len() }
+    if size > end - at || ins_at + 2 + size > f.data.len() { return false }
+    vm.run_glyph(mut outl, f.data[ins_at + 2..ins_at + 2 + size], mut ld.phantoms, true)
+    true
+}
+
+/// Loads a glyph with its origin at 0.
+fn TtfFace.load_scaled(f: TtfFace, mut vm: TtfVm, gid: u64, scale: i64, hinted: bool) -> Option<(TtfOutline, TtfGlyphMetrics)> {
+    if gid >= f.num_glyphs { return .None }
+    let ld = GlyfLoader { scale, hinted }
+    let .Some(outl) = ld.load(mut vm, f, gid) else { return .None }
+    let ph = ld.phantoms
+    if ph[0] != 0 { outl.translate(-ph[0], 0) }
+    let box = outl.cbox()
+    let (vert_adv, vert_tsb) = if f.has_vmtx && f.vmtx.count > 0 {
+        (if ph[2] <= ph[3] { 0 } else { ft_div_fix(ph[2] - ph[3], scale).to_u16().to_i64() }, ft_div_fix(ph[2] - box.ymax, scale).to_i16().to_i64())
+    } else {
+        let (ascender, descender) = f.extent()
+        let height = ft_div_fix(box.ymax - box.ymin, scale).to_i16().to_i64()
+        (ascender - descender, (ascender - descender - height) / 2)
+    }
+    .Some((outl, TtfGlyphMetrics { hori_adv: ph[1] - ph[0], vert_adv: ft_mul_fix(vert_adv, scale), vert_tsb: ft_mul_fix(vert_tsb, scale) }))
+}
+
+/// Loads a glyph in font units.
+pub fn TtfFace.load_glyph(f: TtfFace, gid: u64) -> Option<(TtfOutline, TtfGlyphMetrics)> {
+    let vm = TtfVm.empty()
+    f.load_scaled(mut vm, gid, 0x10000, false)
+}
+
+/// FreeType's length of a vector, by CORDIC rotations.
+fn ft_hypot(dx: i64, dy: i64) -> i64 {
+    if dx == 0 || dy == 0 { return tt_abs(dx + dy) }
+    let bits = 63 - (tt_abs(dx) | tt_abs(dy)).to_u64().leading_zeros().to_i64()
+    // the matrices have 18 bits at most
+    let shift = (29 - bits).to_u64()
+    let x = dx * (1 << shift).to_i64()
+    let y = dy * (1 << shift).to_i64()
+    let (qx, qy) = if y > x { if y > -x { (y, -x) } else { (-x, -y) } } else if y < -x { (-y, x) } else { (x, y) }
+    x = qx
+    y = qy
+    for i in 1..23u64 {
+        let half = (1 << (i - 1)).to_i64()
+        let (sx, sy) = ((y + half) >> i.to_i64(), (x + half) >> i.to_i64())
+        if y > 0 { x += sx; y -= sy } else { x -= sx; y += sy }
+    }
+    let length = (x * 0xDBD95B16 + 0x40000000) >> 32
+    (length + (1 << (shift - 1)).to_i64()) >> shift.to_i64()
+}

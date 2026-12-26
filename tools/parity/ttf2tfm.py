@@ -18,6 +18,11 @@ BASE_ENV = {
 }
 
 
+def text(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
 def cases():
     yield ('version', {}, ['--version'], BASE_ENV)
     yield ('help', {}, ['--help'], BASE_ENV)
@@ -106,3 +111,31 @@ def cases():
         [MARVO, '-q', '-P', '3', '-E', '0', 'marvo_raw'],
         BASE_ENV,
     )
+
+    # encodings with ligature and kerning commands, and mistakes in them
+    enc = text(ENC_TEX)
+    small = b'/E [' + b' /A /B /C /a /b /f /i /.notdef' * 32 + b' ] def\n'
+    commands = (b'% LIGKERN f i =: fi ; f f =: ff ; fi f =:| ff ; A B |=:|> C ; A a |=:| b ; A b |=:|>> c ; A c |=:> d ; A d =:|> e ;', b'% LIGKERN A {} * ; * {} B ; || A =: B ; A || =: C ; || = 39 ;', b'% LIGKERN A = B = 300 ;',
+                b'% LIGKERN A B ;', b'% LIGKERN A B =: ;', b'% LIGKERN A B =: C', b'% LIGKERN A {} B {} ;', b'% LIGKERN || || =: A ;', b'% LIGKERN A B := C ;', b'%LIGKERNX A B =: C ;', b'% LIGKERN ;; A B =: C ;')
+    for i, c in enumerate(commands):
+        for n, data in (('after', small + c + b'\n'), ('before', c + b'\n' + small)):
+            yield ('ligkern%d_%s' % (i, n), {'y.enc': data}, [FON, '-q', '-T', './y', '-v', 'o', 'o'], BASE_ENV)
+    for i, data in enumerate((b'', b'/E', b'/E [', b'/E [ /A', b'/E [ A ]', b'/E [ /A ] def', b'/E [' + b' /A' * 300 + b' ] def', small.replace(b'/A', b'/\xe9'), small.replace(b'/A', b'/.c0x41'), small.replace(b'/A', b'/.g5'),
+                              small.replace(b'/A', b'/.c0xffffffff'), small.replace(b'/A', b'/' + b'A' * 300), b'%' * 3000 + b'\n' + small, small.replace(b' ', b'\0'), small.replace(b' ', b'\r'))):
+        yield ('encoding%d' % i, {'y.enc': data}, [FON, '-q', '-T', './y', '-v', 'o', 'o'], BASE_ENV)
+
+    # replaced glyph names, subfont definitions, options
+    for i, data in enumerate((b'A B\n', b'% x\n\n  A \t B % y\nC D  \n', b'A A\nA B\n', b'\xe9 A\n')):
+        yield ('replaced%d' % i, {'r.rpl': data}, [FON, '-q', '-T', 'texnansx', '-R', './r.rpl', '-v', 'o', 'o'], BASE_ENV)
+    for i, data in enumerate((b'41 0x41_0x50\n42 0x61_0x70\n', b'41 0x41_0x50 \\\n 0x61\n', b'41 1: 0x41\n', b'41 300: 0x41\n', b'41 0x41_\n', b'41 0x50_0x41\n', b'41 x\n', b'41', b'', b'# c\n41 65 66 0103\n', b'41 ' + b'65 ' * 250 + b'\n')):
+        yield ('subfonts%d' % i, {'S.sfd': data}, [FON, '-q', 'o@S@'], dict(BASE_ENV, SFDFONTS='.'))
+    for i, a in enumerate((['-e', 'x'], ['-e', '200'], ['-s', '1e9'], ['-c', ''], ['-f', '3'], ['-f', 'x'], ['-r', 'A'], ['-P', 'x'], ['-E'], ['-y', '1'], ['-T'], ['-n', '-N'], ['-p', 'none'], ['-t', 'none'], ['-x'], ['-Z'], ['-V', 'o', '-T', 'texnansx'])):
+        yield ('options%d' % i, {}, [FON, '-q', *a, 'o'], BASE_ENV)
+
+    # damaged fonts
+    font = text(FON)
+    for i, (at, data) in enumerate(((4, b'\0\3'), (12, b'XXXX'), (0, b'OTTO'), (0, b'ttcf'), (100, b'\xff\xff\xff'), (204, b'\xff' * 60), (260, b'\xff' * 36), (296, b'\0' * 8), (330, b'\xff' * 60), (416, b'\xff' * 80), (620, b'\0\1'), (650, b'\x80'), (690, b'\xff'),
+                                    (1108, b'\xff\xff'), (1300, b'\x80\0\x7f\xff'), (6300, b'\xff' * 90), (7228, b'\0\3\0\0'), (7228, b'\0\1\0\0'), (7260, b'\xff\xff'), (7290, b'\xff\xe9'))):
+        yield ('damaged%d' % i, {'f.ttf': font[:at] + data + font[at + len(data):]}, ['./f.ttf', '-T', 'texnansx', '-v', 'o', 'o'], BASE_ENV)
+    for n in (0, 11, 300, 1200, 5000, 7300):
+        yield ('cut%d' % n, {'f.ttf': font[:n]}, ['./f.ttf', '-T', 'texnansx', 'o'], BASE_ENV)

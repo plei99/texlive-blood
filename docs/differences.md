@@ -31,7 +31,9 @@ these groups.
 | `kpsewhich -path=a:b` | Loses its place in the path when it reads `texmf.cnf`, which is during the first search: the first file is only looked for in `a`. |
 | `ttf2pk` | The release's arm64 binary leaves glyphs blank (`%` and `&` of Gentium at 100 dpi). The same source built locally draws them, and so does ours. |
 | `ttf2pk` | Prints glyph numbers from uninitialised memory for fonts without glyph names. |
+| `ttf2pk` | Copies the bitmaps that some fonts have for small sizes into a buffer of 10 columns and 11 rows: larger ones are cut, or damage the memory behind it. Ours draws them whole. |
 | `ttf2tfm` | Reads past a table of 257 entries, and may list glyphs above 256 or not. |
+| `ttf2tfm -R` | Marks the place of a mistake in the file with the distance between two buffers: it prints blanks for minutes. |
 | `ttfdump` | For a simple glyph with `numberOfContours == 0`, `ttfPrintSimpleGlyph` indexes `endPtsOfContours[-1]` out of bounds. |
 | `makejvf` | On damaged JFM or AFM files, `jfmread` and `tfmidx` index `char_info`, `width`, `param`, `glue_kern`, `kern`, and `glue` without bounds checks, and out-of-range `double`-to-`int` conversions produce undefined results. |
 | `dvicopy` | Setting a character before any font is selected emits the sentinel slot `font 400 =  scaled 0` before reporting `Bad DVI file`. |
