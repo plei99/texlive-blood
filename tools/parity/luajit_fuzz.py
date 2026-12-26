@@ -17,6 +17,7 @@ class Gen:
         self.nums, self.strs, self.tabs, self.objs, self.funcs, self.fixed = [], [], [], [], [], set()
         self.longs, self.c = [], self.r.random() < .4
         self.level, self.budget, self.inside = 0, self.r.randint(8, 40), 0
+        self.co, self.makers = self.r.random() < .4, []
 
     def name(self, p):
         self.count += 1
@@ -134,6 +135,7 @@ class Gen:
         if self.budget < 0: r = r * .3
         own = self.settable()
         if self.c and self.r.random() < .25: return self.c_statement()
+        if self.co and self.r.random() < .3: return self.co_statement(own)
         if self.r.random() < .03: return self.put('mod.%s = %s' % (self.pick('a', 'b', 'c.d'), self.num()))
         if self.r.random() < .02: return self.put('%s = %s + (thread(%s) or 0)' % (self.r.choice(own), self.r.choice(own), self.num(1)) if own else 'mod.a = 1')
         if r < .06 or not own:
@@ -173,9 +175,39 @@ class Gen:
         elif self.strs: self.put('for w in gmatch(%s, "%%w") do %s = %s + byte(w) end' % (self.r.choice(self.strs), own[0], own[0]))
         else: self.put('%s = %s + 1' % (own[0], own[0]))
 
+    def co_statement(self, own):
+        r = self.r.random()
+        if r < .25 and own: self.put('%s = tonumber((pass(%s))) or 3' % (self.r.choice(own), ', '.join(self.num(2) for _ in range(self.r.randint(0, 3)))))
+        elif r < .35 and len(own) > 1: self.put('do local a, b, c = pass(%s, %s); %s = a or 4; emit(b, c) end' % (self.num(2), self.pick('nil', self.string(2)), self.r.choice(own)))
+        elif r < .65 and self.makers and own: self.put('%s = go(%s, %s)' % (self.r.choice(own), self.r.choice(self.makers), self.num(2)))
+        elif r < .8 and self.inside < 2: self.maker('for %s in wrap(function(%s)', 'end) do')
+        elif r < .82: self.put('emit(pcall(sort, {3, 1, 2, 5}, function(a, b) %s return a < b end))' % self.pick('', 'pass(a)', 'if %s then pass(b) end' % self.cond(2)))
+        elif r < .84: self.put('collectgarbage()')
+        elif len(self.makers) < 4 and self.inside < 2 and self.level < 4: self.maker('makers[%s] = function(%s)', 'end')
+        else: self.put('emit(running() == nil)')
+
+    def maker(self, head, end):
+        s, a, k = self.scope(), self.name('a'), str(len(self.makers) + 1)
+        inside, self.inside, keep = self.inside, 1, set(self.fixed)
+        v = k if head[0] == 'm' else self.name('v')
+        self.put(head % (v, a)); self.put('  %s = %s or 1' % (a, a)); self.nums.append(a)
+        self.level += 1
+        for _ in range(self.r.randint(1, 2)):
+            if self.r.random() < .8: self.loop()
+            else: self.statement()
+            self.put(self.pick('pass(%s)', '%s = pass(%%s) or 2' % a, '%s = tonumber((pass(%%s))) or 2' % a) % self.num(2))
+        self.level -= 1
+        self.put(self.pick('  return %s' % self.num(1), '')); self.put(end)
+        self.inside, self.fixed = inside, keep
+        self.back(s)
+        if v == k: self.makers.append(k); return
+        self.nums.append(v); self.fixed.add(v); self.inside += 1
+        self.block(self.r.randint(1, 3))
+        self.put('end'); self.inside -= 1; self.back(s)
+
     def loop(self):
         self.inside += 1
-        s, n = self.scope(), [60, 12, 5][self.inside - 1]
+        s, n = self.scope(), [180 if self.co else 60, 12, 5][self.inside - 1]
         r = self.r.random()
         times = self.r.randint(2, n)
         if r < .5:
@@ -224,6 +256,7 @@ class Gen:
         if self.c:
             self.put(C_HEAD)
             for i in range(2): self.put('local l%d = %s' % (i, self.pick('5LL', '7ULL', '-1LL', '0x7fffffffffffLL'))); self.longs.append('l%d' % i)
+        if self.co: self.put(CO_HEAD)
         for _ in range(self.r.randint(1, 3)):
             v = self.name('n'); self.put('local %s = %s' % (v, self.literal())); self.nums.append(v)
         self.put('local s0 = "abc"'); self.strs.append('s0')
@@ -240,6 +273,18 @@ class Gen:
         self.put('print(table.concat(out, "\\n"))')
         return '\n'.join(self.out) + '\n'
 
+
+CO_HEAD = '''local create, resume, yield, wrap, status, running, sort = coroutine.create, coroutine.resume, coroutine.yield, coroutine.wrap, coroutine.status, coroutine.running, table.sort
+local cos, makers = {}, {}
+local function pass(...) if running() then return yield(...) end return ... end
+local function go(k, x)
+  local c = cos[k]
+  if not c or status(c) == "dead" then c = create(makers[k]) cos[k] = c end
+  if status(c) ~= "suspended" then return 1 end
+  local ok, a, b = resume(c, x, k)
+  if not ok then emit(a) return 5 end
+  return type(a) == "number" and a or type(b) == "number" and b or 2
+end'''
 
 HEAD = '''if jit then jit.opt.start("hotloop=%d", "hotexit=%d") end
 local floor, ceil, abs, sqrt, sin, cos, max, min = math.floor, math.ceil, math.abs, math.sqrt, math.sin, math.cos, math.max, math.min
