@@ -25,3 +25,11 @@ def cases():
         'notitle.idx': '\\I\\\\{ok}, 1.\n\\I\\\\no_brace\n\\I\\\\{unbal, 1.\n\\I\\\\{nocomma} 1.\n\\I\\\\{nospace},1.\nbad line\n',
     }, ['notitle.tex', 'missing.tex'], {}
     yield 'no-args', {}, [], {}
+    yield 'nul-in-entry', {
+        'n.tex': '\\def\\title{NUL}\n',
+        'n.idx': b'\\I\\\\{\x00foo}, 1.\n\\I\\|{x}, 2.\n',
+    }, ['n.tex'], {}
+    yield 'nul-in-msg', {
+        'm.tex': '\\def\\title{MSG}\n',
+        'm.idx': b'\\Ifoo}, 1,\x002.\n',
+    }, ['m.tex'], {}

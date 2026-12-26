@@ -43,5 +43,8 @@ def cases():
     yield 'err-too-large-hex', {'bad.otp': 'input: @"10000;\nexpressions:\n `a\' => `b\';\n'}, ['bad.otp', 'bad.ocp'], {}
     yield 'err-too-large-dec', {'bad.otp': 'input: 70000;\nexpressions:\n `a\' => `b\';\n'}, ['bad.otp', 'bad.ocp'], {}
     yield 'err-syntax', {'bad.otp': 'input: ;\n'}, ['bad.otp', 'bad.ocp'], {}
+    yield 'err-syntax-before-overflow', {'bad.otp': 'inpu: 70000;\nexpressions:\n `a\' => `b\';\n'}, ['bad.otp', 'bad.ocp'], {}
+    yield 'err-empty-tables', {'bad.otp': 'tables:\nstates:\n S1;\nexpressions:\n `a\' => `b\';\n'}, ['bad.otp', 'bad.ocp'], {}
+    yield 'high-byte-eof', {'hi.otp': b'expressions:\n `a\' => `b\';\xff\n `c\' => `d\';\n'}, ['hi.otp', 'hi.ocp'], {}
     for a in ([], ['a', 'b', 'c'], ['nosuch']):
         yield 'args-' + '_'.join(a), {}, a, {}
