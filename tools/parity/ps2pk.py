@@ -63,3 +63,6 @@ def cases():
     yield 'err-missing-ps', {}, ['nosuchfont_xyz.pfa'], {}
     yield 'err-missing-afm', {'onlyps.pfb': sym_pfb}, ['onlyps.pfb'], {}
     yield 'err-missing-enc', base_sym_pfb, ['-enosuch_xyz.enc', 'Symbol.pfb'], {}
+    yield 'err-afm-bad-width', {'Symbol.pfb': sym_pfb, 'Symbol.afm': sym_afm.replace(b'WX 329', b'WY 329', 1)}, ['Symbol.pfb'], {}
+    yield 'afm-non-ident-glyph', {'Symbol.pfb': sym_pfb, 'Symbol.afm': sym_afm.replace(b'N angleleft', b'N !ngleleft', 1)}, ['Symbol.pfb'], {}
+    yield 'pfb-seg1-shifted', {'Symbol.pfb': sym_pfb.replace(b'/version', b'/v\tersion', 1), 'Symbol.afm': sym_afm}, ['Symbol.pfb'], {}

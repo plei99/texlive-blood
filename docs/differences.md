@@ -40,11 +40,10 @@ these groups.
 | `detex -n` | Crashes on an empty `\includeonly{}`. |
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |
 | `dvispc -d` | Keeps the stacks of `color` and `pdf:bcolor` in one buffer, where they overwrite each other. |
-| `dviconcat`, `dviselect` | A special of nearly 2^32 bytes makes them write a file of 1 GB. |
+| `dviconcat`, `dviselect` | A special of nearly 2^32 bytes makes them write a file of 1 GB; `dviconcat`'s `UseFont` error format string omits `DVIFileName`, printing `(null)` and a stack value (or crashing) on an undefined font. |
 | `dvilj*` | Characters above 255 index past the end of a font's table; after 255 numbers for fonts, which a few pages of mathematics use up, the table of fonts to print as pictures is read past its end, and output changes from run to run; missing Japanese fonts print uninitialised memory; truncated PK packets read zero bytes past EOF in `pk_raster`. |
-| `disdvi` | Truncated DVI operands shift `getc() == EOF (-1)` into 64-bit `long` values (printing `282578783239935` or `"100FFFFFEFF`). |
 | `dvipos` | Damaged TFM files or incomplete `\pospxyplus` specials read uninitialised stack/heap values (`hafter`). |
-| `ps2pk` | Uses our Type 1 parser rather than X11 `type1`, so damaged `.pfb`/`.afm` files produce different error codes (`Type1OpenScalable error`). |
+| `ps2pk` | Uses our Type 1 parser rather than X11 `type1`, so damaged `.pfb` files can return a different `Type1OpenScalable` error code; on an AFM metric line truncated without `\n`, `encoding.c`'s `value_after` scans past NUL into stale bytes of the previous line. |
 | `ctwill` | Crashes on some damaged files, and never ends on `hiformat.w` and `texprof.w`. |
 | `ctwill-twinx` | On a short `\I` line (`len < 5`), `buf[4]` reads stale bytes left from the previous line past the NUL terminator. |
 | `outocp` | Invalid opcodes (`> 36`) index past `otp_names[]` and print unrelated process memory; ours prints `(null)`. |

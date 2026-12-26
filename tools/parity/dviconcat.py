@@ -15,3 +15,4 @@ def cases():
     yield 'missing-one', {'a.dvi': play}, ['-o', 'out.dvi', 'nosuch.dvi', 'a.dvi'], {}
     yield 'bad-first', {'a.dvi': b'\x00' * 20, 'b.dvi': play}, ['-o', 'out.dvi', 'a.dvi', 'b.dvi'], {}
     yield 'bad-opt', {}, ['-z'], {}
+    yield 'trunc-bop', {'a.dvi': play[:play.index(b'\x8b') + 12]}, ['-o', 'out.dvi', 'a.dvi'], {}

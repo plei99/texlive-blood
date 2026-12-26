@@ -22,3 +22,9 @@ def cases():
     yield 'bad-opt', {}, ['-Z'], {}
     yield 'too-many', {'table.dvi': _rd('table.dvi')}, ['table.dvi', 'table.dvi'], {}
     yield 'missing', {}, ['nosuch.dvi'], {}
+    yield 'trunc-bop-eof', {'t.dvi': b'\x8b\x00\x00'}, ['t.dvi'], {}
+    yield 'trunc-char-eof', {'t.dvi': b'ABC'}, ['t.dvi'], {}
+    yield 'trunc-fontdef-eof', {'t.dvi': b'\xf3\x00' + b'\x00' * 12}, ['t.dvi'], {}
+    yield 'non-utf8-fontname', {'t.dvi': b'\xf3\x00' + b'\x00' * 12 + b'\x00\x04cm\x80\xff\xab'}, ['t.dvi'], {}
+    yield 'ptex-invalid-kanji', {'t.dvi': b'\x81\x21\x93'}, ['-p', '-Ej', 't.dvi'], {}
+    yield 'uptex-oor-kanji', {'t.dvi': b'\x82\x81\x6c\x17'}, ['-u', '-Eu', 't.dvi'], {}
