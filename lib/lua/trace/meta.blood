@@ -1,0 +1,114 @@
+/// Metamethods in traces: those written in Lua become part of the trace like other functions; what follows from their result is known from
+/// the call that is noted for them.
+namespace lua
+
+/// What the metatable of `x`, which is `v` now, has for an event, as a step; nil if nothing.
+fn Recorder.event_of(mut r: Recorder, mut l: State, x: u32, v: Value, event: u32) -> (u32, Value) {
+    let m = if v is .Table(_) | .User(_) { r.meta(mut l, x, v) } else { l.meta_of(v) }
+    if m == NONE { return (r.t.k_type(V_NIL), .Nil) }
+    r.event(mut l, m, event)
+}
+
+/// The same for the first of two values that has something.
+fn Recorder.event_of_two(mut r: Recorder, mut l: State, x: u32, y: u32, v: Value, w: Value, event: u32) -> (u32, Value) {
+    let (f, m) = r.event_of(mut l, x, v, event)
+    if m is .Nil { r.event_of(mut l, y, w, event) } else { (f, m) }
+}
+
+/// Calls metamethod `m`, which is step `f`, with `x`, which are `values` now. `after` says what its result is for; `to` is a register.
+fn Recorder.call_event(mut r: Recorder, mut l: State, f: u32, m: Value, x: [u32], values: [Value], after: After, to: u64) -> Course needs { C } {
+    let func = r.last().top
+    let extra = r.last().base + to.to_i32()
+    if m is .Func(id) && l.closures[id.to_u64()].proto != NONE {
+        r.check(mut l, f, IS, r.t.k(V_FUNC, id.to_i64()))
+        r.slots[slot_index(func)] = f
+        r.loads[slot_index(func)] = 0
+        for j in 0..x.len { r.slots[slot_index(func + 1) + j] = x[j]; r.loads[slot_index(func + 1) + j] = 0 }
+        let course = r.enter(mut l, id, func, x.len.to_i32(), 1, r.pc)
+        if course == .Next { r.returns(after, extra) }
+        return course
+    }
+    let .Native(id) = m else { return r.fail("metamethod") }
+    if after != .Register && after != .Nothing { return r.fail("comparison by a native function") }
+    r.check(mut l, f, IS, r.t.k(V_NATIVE, id.to_i64()))
+    let want: i32 = if after == .Register { 1 } else { 0 }
+    if r.inline_native(mut l, id, x, values) is .Some(list) {
+        if want == 1 { r.slots[slot_index(extra)] = if list.is_empty() { r.t.k_type(V_NIL) } else { list[0] } }
+        return .Next
+    }
+    if r.asks() { return .Ask }
+    if r.trouble.len > 0 { return .Fail }
+    let kind = native_kind(id)
+    if kind == 0 { return r.fail("native function $id") }
+    let args: Vec<u32> = [f]
+    for y in x { args.push(y) }
+    r.ask_native(mut l, kind, id, args, func, want)
+    if want == 1 {
+        r.given_at = extra
+        r.t.steps[r.asked.to_u64()].high |= RESULT_AWAY | extra.to_i64() << 48
+    }
+    .Next
+}
+
+/// In a request for a call: its result goes to the register that the upper 16 bits say.
+const RESULT_AWAY: i64 = 1 << 41
+
+/// Notes what the result of the last call is for.
+fn Recorder.returns(mut r: Recorder, after: After, extra: i32) {
+    let k = r.calls.len() - 1
+    r.calls[k].after = after
+    r.calls[k].extra = extra
+}
+
+/// Does with result `y` of the metamethod `me` what its caller wants.
+fn Recorder.take_event(mut r: Recorder, l: State, me: Called, y: u32) {
+    if me.after == .Register { r.slots[slot_index(me.extra)] = y }
+    if me.after != .Test && me.after != .TestNot { return }
+    let outcome = !(r.t.ty(y) is V_NIL | V_FALSE) == (me.after == .Test)
+    let i = l.tracer.shadow[r.pc.to_u64() - 1]
+    if outcome == (field(i, 24) != 0) { r.pc = r.target(l, r.pc - 1, i) }
+}
+
+/// Whether the trace is in a metamethod that it has called itself.
+fn Recorder.in_event(r: Recorder) -> bool {
+    for c in r.calls { if c.after != .Values { return true } }
+    false
+}
+
+/// `x < y` or `x <= y` by a metamethod.
+fn Recorder.less_event(mut r: Recorder, mut l: State, x: u32, y: u32, v: Value, w: Value, or_equal: bool) -> Course needs { C } {
+    let (f, m) = r.event_of_two(mut l, x, y, v, w, if or_equal { E_LE } else { E_LT })
+    if !(m is .Nil) { return r.call_event(mut l, f, m, [x, y], [v, w], .Test, 0) }
+    if or_equal {
+        // `not (y < x)`
+        let (f, m) = r.event_of_two(mut l, y, x, w, v, E_LT)
+        if !(m is .Nil) { return r.call_event(mut l, f, m, [y, x], [w, v], .TestNot, 0) }
+    }
+    r.fail("comparison of something else")
+}
+
+/// Register `a` = `x op y` by a metamethod.
+fn Recorder.compute_event(mut r: Recorder, mut l: State, event: u32, x: u32, y: u32, v: Value, w: Value, a: u64) -> Course needs { C } {
+    let (f, m) = r.event_of_two(mut l, x, y, v, w, event)
+    if m is .Nil { return r.fail("arithmetic on something else") }
+    r.call_event(mut l, f, m, [x, y], [v, w], .Register, a)
+}
+
+/// Calls `x` behind register `func`, which is `v` and no function, by its metamethod: it becomes the first argument.
+fn Recorder.call_object(mut r: Recorder, mut l: State, x: u32, v: Value, func: i32, values: [Value], want: i32, n: i32) -> Course needs { C } {
+    let (f, m) = r.event_of(mut l, x, v, E_CALL)
+    if n >= MOST_ARGS.to_i32() || values.len != (n + 1).to_u64() { return r.fail("too many arguments") }
+    let args: Vec<u32> = [r.at(mut l, func + j) for j in 0..n + 1]
+    r.slots[slot_index(func)] = f
+    r.loads[slot_index(func)] = 0
+    for j in 0..args.len() { r.slots[slot_index(func + 1) + j] = args[j]; r.loads[slot_index(func + 1) + j] = 0 }
+    if m is .Func(id) && l.closures[id.to_u64()].proto != NONE {
+        r.check(mut l, f, IS, r.t.k(V_FUNC, id.to_i64()))
+        return r.enter(mut l, id, func, n + 1, want, r.pc)
+    }
+    let .Native(id) = m else { return r.fail("call of something else") }
+    r.check(mut l, f, IS, r.t.k(V_NATIVE, id.to_i64()))
+    let all: Vec<Value> = [m]
+    for u in values { all.push(u) }
+    r.native(mut l, id, func, all, want, n + 1)
+}

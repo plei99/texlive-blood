@@ -18,6 +18,7 @@ class Gen:
         self.longs, self.c = [], self.r.random() < .4
         self.level, self.budget, self.inside = 0, self.r.randint(8, 40), 0
         self.co, self.makers = self.r.random() < .4, []
+        self.m = self.r.random() < .5
 
     def name(self, p):
         self.count += 1
@@ -33,6 +34,7 @@ class Gen:
     def num(self, d=0):
         if self.r.random() < .04: return self.pick('mod.a', 'mod.b', 'mod.c.d')
         if self.c and self.r.random() < .12: return self.c_num(d)
+        if self.m and self.objs and d < 3 and self.r.random() < .12: return self.event(d)
         r = self.r.random()
         if d > 3 or r < .3 and self.nums: return self.r.choice(self.nums) if self.nums and self.r.random() < .8 else self.literal()
         if r < .4: return '(%s)' % self.literal()
@@ -55,6 +57,12 @@ class Gen:
             return '%s(%s)' % (f, ', '.join(self.num(d + 2) for _ in range(n)))
         if self.objs: return '%s:get(%s)' % (self.r.choice(self.objs), a)
         return '(%s and %s or %s)' % (self.cond(d + 1), a, self.num(d + 1))
+
+    def event(self, d):
+        o, p = self.r.choice(self.objs), self.r.choice(self.objs)
+        return self.pick('#%s' % o, '(-%s).x' % o, '%s(%s, 1)' % (o, self.num(d + 2)), '(%s * %s).y' % (o, self.num(d + 2)), '(%s * %s).x' % (self.literal(), o), '(%s - %s).x' % (o, p),
+                         '(%s / %s).x' % (o, p), '#(%s .. "u")' % o, '#("v" .. %s)' % o, '(lazy[%s] or 1)' % self.num(d + 2), 'lazy.%s' % self.pick('x', 'abc', 'none'), '(proxy[%s] or 0)' % self.index(d + 2),
+                         '(deep[%s] or 2)' % self.index(d + 2), '(raw[%s] or 4)' % self.index(d + 2), 'lazy[%s]' % self.literal())
 
     def place(self, d=0): return 'floor(abs(%s)) %% 16' % self.num(d + 2) if self.r.random() < .7 else str(self.r.randint(0, 15))
     def array(self): return self.pick('i8', 'u8', 'i16', 'u16', 'i32', 'i32', 'u32', 'f32', 'f64', 'f64')
@@ -109,6 +117,7 @@ class Gen:
 
     def cond(self, d=0):
         r = self.r.random()
+        if self.m and self.objs and self.r.random() < .12: return '%s %s %s' % (self.r.choice(self.objs), self.pick('<', '<=', '>', '>=', '==', '~='), self.r.choice(self.objs))
         if d < 3 and r < .12: return '(%s %s %s)' % (self.cond(d + 1), self.pick('and', 'or'), self.cond(d + 1))
         if r < .18: return 'not (%s)' % self.cond(d + 1) if d < 3 else 'true'
         if r < .72: return '%s %s %s' % (self.num(d + 1), self.pick('<', '<=', '>', '>=', '==', '~='), self.num(d + 1))
@@ -136,6 +145,7 @@ class Gen:
         own = self.settable()
         if self.c and self.r.random() < .25: return self.c_statement()
         if self.co and self.r.random() < .3: return self.co_statement(own)
+        if self.m and self.r.random() < .12: return self.put(self.pick('proxy[%s] = %s', 'raw[%s] = %s', 'deep[%s] = %s', 'lazy[%s] = %s') % (self.index(), self.num()))
         if self.r.random() < .03: return self.put('mod.%s = %s' % (self.pick('a', 'b', 'c.d'), self.num()))
         if self.r.random() < .02: return self.put('%s = %s + (thread(%s) or 0)' % (self.r.choice(own), self.r.choice(own), self.num(1)) if own else 'mod.a = 1')
         if r < .06 or not own:
@@ -257,6 +267,7 @@ class Gen:
             self.put(C_HEAD)
             for i in range(2): self.put('local l%d = %s' % (i, self.pick('5LL', '7ULL', '-1LL', '0x7fffffffffffLL'))); self.longs.append('l%d' % i)
         if self.co: self.put(CO_HEAD)
+        if self.m: self.put(META_HEAD)
         for _ in range(self.r.randint(1, 3)):
             v = self.name('n'); self.put('local %s = %s' % (v, self.literal())); self.nums.append(v)
         self.put('local s0 = "abc"'); self.strs.append('s0')
@@ -270,9 +281,26 @@ class Gen:
         for o in self.objs: self.put('emit(%s.x, %s.y, %s.z)' % (o, o, o))
         if self.c: self.put('emit(%s) c_dump()' % ', '.join(self.longs))
         self.put('emit(mod.a, mod.b, mod.c.d)')
+        if self.m: self.put('emit(events) dump(kept) dump(raw) dump(lazy)')
         self.put('print(table.concat(out, "\\n"))')
         return '\n'.join(self.out) + '\n'
 
+
+
+META_HEAD = '''local events, kept = 0, {}
+class.__sub = function(a, b) return new(a.x - b.x, a.y) end
+class.__mul = function(a, b) if type(a) == "number" then return new(a, b.y) end if type(b) == "number" then return new(a.x, b) end return a end
+class.__div = function(a, b) if a.x < b.x then return b / a end return a end
+class.__unm = function(a) if a.x % 3 == 0 then return a end return new(-a.x, a.y) end
+class.__len = function(a) return a.y % 10 end
+class.__lt = function(a, b) if a.y % 2 == 0 then return a.x < b.x end return a.y end
+class.__concat = function(a, b) return type(a) == "table" and a.x .. b or a .. b.x end
+class.__call = function(self, n, ...) events = events + select("#", ...) if n > 5 then return self.x end return self:get(n) end
+local lazy = setmetatable({}, {__index = function(t, k) events = events + 1 if type(k) ~= "number" then return #k end if k % 4 == 1 then return nil end if k % 4 == 2 and k > 0 and k < 50 then t[k] = k end return k end})
+local proxy = setmetatable({}, {__index = kept, __newindex = function(t, k, v) if k == nil or k ~= k then return end if type(v) == "number" and v % 2 == 0 then kept[k] = v else events = events - 1 end end})
+local deep = setmetatable({}, {__index = proxy, __newindex = proxy})
+local raw = setmetatable({}, {__index = rawget, __newindex = function(t, k, v) if k ~= nil and k == k then rawset(t, k, v) end end})
+'''
 
 CO_HEAD = '''local create, resume, yield, wrap, status, running, sort = coroutine.create, coroutine.resume, coroutine.yield, coroutine.wrap, coroutine.status, coroutine.running, table.sort
 local cos, makers = {}, {}
