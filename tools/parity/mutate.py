@@ -4,8 +4,9 @@
 usage: mutate.py [--bin DIR] [-n RUNS] [--seed N] [-v] PROGRAM...
 
 Runs that the original does not survive (a signal, a timeout) are left out: there is nothing to compare with.
+A program that writes a file of more than 64 MB is stopped by a signal.
 """
-import argparse, importlib, os, random, sys, tempfile
+import argparse, importlib, os, random, resource, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 import run
 
@@ -46,6 +47,7 @@ def main():
     ap.add_argument('-j', type=int, default=6)
     ap.add_argument('-v', action='store_true')
     o = ap.parse_args()
+    resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
     d = os.path.join(run.ROOT, 'texlive-release/bin')
     for p in o.programs:
         m = importlib.import_module(p)
