@@ -1,0 +1,134 @@
+/// Goes from a side trace right into the rounds of a loop that has a trace.
+///
+/// A loop's trace does its first round by itself, with all the checks that hold for the others too. Who comes from a side exit has mostly
+/// seen that they do. So what the rounds take from before the loop is worked out here, from what the registers have now: values that go
+/// round are what registers had at the end of the first round, and all others are given by steps that `unroll` found to be done already.
+namespace lua
+
+/// Tries to end the trace with going into the loop of trace `id`, which stands for the instruction at `pc`.
+fn Recorder.enter_loop(mut r: Recorder, mut l: State, pc: u32, id: u32) -> bool {
+    let k = id.to_u64()
+    if r.calls.len() > 1 || l.tracer.traces[k].t.ending != END_LOOP { return false }
+    let of = std.mem.replace(mut l.tracer.traces[k].t, Trace { })
+    let entry = l.tracer.traces[k].entry.clone()
+    let (steps, shots, held, around) = (r.t.steps.len(), r.t.shots.len(), r.t.held.len(), r.t.around.len())
+    let (slots, loads, starts, shot, changed) = (r.slots.clone(), r.loads.clone(), r.starts.clone(), r.shot, r.changed)
+    let good = r.fit(mut l, pc, of, entry)
+    l.tracer.traces[k].t = move of
+    if good { r.t.ending = END_ENTER; r.t.link = id; return true }
+    r.t.cut(steps.to_u32())
+    r.t.shots.truncate(shots)
+    r.t.held.truncate(held)
+    r.t.around.truncate(around)
+    r.t.broken = false
+    r.t.moves = []
+    r.slots = move slots
+    r.loads = move loads
+    r.starts = move starts
+    r.shot = shot
+    r.changed = changed
+    false
+}
+
+fn Recorder.fit(mut r: Recorder, mut l: State, pc: u32, of: Trace, entry: Vec<(u32, u32)>) -> bool {
+    // what stands for each step from before the loop
+    let as_now: Vec<u32> = Vec.filled(of.loop_at.to_u64(), 0u32)
+    let needs = l.needed(r.calls[0].proto, pc)
+    let e = r.shoot(mut l, pc)
+    r.shot = e
+    r.changed = false
+    let carried: [u64; 4] = [0; 4]
+    for (slot, start, end) in of.ends {
+        if slot < 0 || slot > 255 {
+            if start == end { continue }
+            return false
+        }
+        if !reads_bit(needs, slot.to_u64()) { continue }
+        let y = r.get(mut l, slot.to_u64())
+        // the machine has the values from before the instruction at hand: only what was just loaded is the same
+        if of.op(end) == I_I2F && r.t.op(y) == I_SLOT && r.real(l, slot.to_u64()) is .Float(f) && !is_whole_32(f) { return false }
+        if !r.t.unify(of, mut as_now, end, y, e) { return false }
+        if start != end { with_bit(mut carried, slot.to_u64()) }
+    }
+    for (c, made) in of.recalls {
+        let s = c
+        let n = refs(s.op)
+        if n & 1 != 0 { s.a = r.t.now_for(of, mut as_now, c.a) }
+        if n & 2 != 0 { s.b = r.t.now_for(of, mut as_now, c.b) }
+        if n & 4 != 0 { s.c = r.t.now_for(of, mut as_now, c.c) }
+        if n & 1 != 0 && c.a != 0 && s.a == 0 || n & 2 != 0 && c.b != 0 && s.b == 0 || n & 4 != 0 && c.c != 0 && s.c == 0 { return false }
+        if s.op == I_LOAD { s.exit = r.t.lay(of.lays[c.exit.to_u64()]) } else if s.exit != 0 { s.exit = e }
+        let y = r.t.emit_step(s)
+        if r.t.broken { return false }
+        if of.ty(made) != V_NONE && !r.t.unify(of, mut as_now, made, y, e) { return false }
+    }
+    let moves: Vec<(u32, u32)> = []
+    for (x, place) in entry {
+        let y = r.t.now_for(of, mut as_now, x)
+        if y == 0 { return false }
+        moves.push((place, y))
+    }
+    if r.t.broken { return false }
+    // what the loop holds goes on in registers, everything else to the stack
+    let shot = r.t.shots[e.to_u64()]
+    for h in shot.first..shot.first + shot.count {
+        let x = r.t.held[h.to_u64()]
+        if x.slot >= 0 && x.slot < 256 && reads_bit(carried, x.slot.to_u64()) { continue }
+        if r.t.op(x.step) == I_BOX { return false }
+        let _ = r.t.add(Step { op: I_PUT, ty: V_NONE, a: as_field(x.slot), b: x.step })
+    }
+    r.t.moves = move moves
+    true
+}
+
+/// What stands for step `x` of trace `of` now, or 0 if that isn't known.
+fn Trace.now_for(mut t: Trace, of: Trace, mut as_now: Vec<u32>, x: u32) -> u32 {
+    if x == 0 || x >= of.loop_at { return 0 }
+    let i = x.to_u64()
+    if as_now[i] != 0 { return as_now[i] }
+    let s = of.at(x)
+    if s.op == I_K { as_now[i] = t.k(s.ty, s.low); return as_now[i] }
+    // others are worked out again, if they are the same in all rounds and only need what is known
+    if of.turn(x) != x || s.op < I_FADD || s.op >= I_CHECK || s.op == I_F2I { return 0 }
+    let n = refs(s.op)
+    if n & 1 != 0 && s.a != 0 { s.a = t.now_for(of, mut as_now, s.a); if s.a == 0 { return 0 } }
+    if n & 2 != 0 && s.b != 0 { s.b = t.now_for(of, mut as_now, s.b); if s.b == 0 { return 0 } }
+    if n & 4 != 0 && s.c != 0 { s.c = t.now_for(of, mut as_now, s.c); if s.c == 0 { return 0 } }
+    as_now[i] = t.emit_step(s)
+    as_now[i]
+}
+
+/// Notes that `y` stands for step `x` of trace `of`, and what follows from that. False if it can't.
+fn Trace.unify(mut t: Trace, of: Trace, mut as_now: Vec<u32>, x: u32, y: u32, exit: u32) -> bool {
+    let (s, o) = (of.at(x), t.at(y))
+    if s.ty != o.ty { return false }
+    if s.op == I_K {
+        if o.op == I_K { return s.low == o.low }
+        if s.ty <= V_TRUE { return true }
+        if s.ty == V_NUM {
+            let f = std.f64.from_bits(s.low.to_u64())
+            if f == 0.0 || f != f { return false }
+            let k = t.k(V_NUM, s.low)
+            let _ = t.emit_check(I_FCHECK, V_NONE, y, k, IS, exit)
+        } else {
+            let k = t.k(s.ty, s.low)
+            let _ = t.emit_check(I_CHECK, V_NONE, y, k, IS, exit)
+        }
+        return !t.broken
+    }
+    if x >= of.loop_at { return false }
+    let i = x.to_u64()
+    if as_now[i] != 0 { return as_now[i] == y }
+    // more is known of a new table than that it is one
+    if of.is_new(s) && !(t.is_new(o)) || s.op == I_KEPT { return false }
+    if s.ty == V_INT && (o.low < s.low || o.high > s.high) { return false }
+    if s.op == I_BOX { if o.op != I_BOX || o.low != s.low { return false } }
+    as_now[i] = y
+    if s.op == I_BOX { return t.unify(of, mut as_now, s.a, o.a, exit) }
+    if s.op == I_COUNT && o.op == I_COUNT { return t.unify(of, mut as_now, s.a, o.a, exit) }
+    if s.op == I_I2F {
+        let whole = if t.whole(y) is .Some(w) { w } else { t.emit_check(I_F2I, V_INT, y, 0, 0, exit) }
+        return !t.broken && t.unify(of, mut as_now, s.a, whole, exit)
+    }
+    true
+}
