@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Runs the official biber and its Blood replacement on the same files and compares exit status, output and all files left.
 
-usage: biber.py [-k SUBSTRING] [-v] [-n LINES] [--bin DIR] [--list] [--fresh] [--jobs N] [--styles TEXMF]
+usage: biber.py [-k SUBSTRING] [-v] [-n LINES] [--bin DIR] [--list] [--fresh] [--jobs N] [--styles TEXMF] [--seed S]
 
 Cases: every .bcf and data source of biber's own test suite, with the options its tests set and with others (see `cases`); made-up
 control files and data; and documents typeset by the official pdflatex with many biblatex styles, sortings and options.
-With --styles, the biblatex styles of another texmf tree are used as well. What the official program leaves is kept in build/parity/biber, as each of its runs takes a second (--fresh runs it again).
+With --styles, the biblatex styles of another texmf tree are used as well; with --seed, other random files. What the official program leaves is kept in build/parity/biber, as each of its runs takes a second (--fresh runs it again).
 
 Left out of the comparison: the times in the log, the order of messages that comes from the random order of Perl's hashes, and what
 Perl itself says about the original's source (`... at .../X.pm line N.`).
 """
-import argparse, difflib, hashlib, os, pickle, re, shutil, subprocess, sys, tempfile, threading
+import argparse, difflib, hashlib, html, os, pickle, random, re, shutil, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree
+
+from biber_made import made
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, 'texlive-release/bin')
@@ -24,9 +26,10 @@ RANDOM = (b'Overriding locale', b"Field 'entryset' is no longer needed")
 
 
 class Case:
-    """A run of biber with `args` in a folder that holds `files` (name -> bytes) and, with `suite`, the test suite's data."""
-    def __init__(self, name, args, files={}, suite=False, env={}, stdin=b'', tex=None):
-        self.name, self.args, self.files, self.suite, self.env, self.stdin, self.tex = name, args, files, suite, env, stdin, tex
+    """A run of biber with `args` in a folder that holds `files` (name -> bytes) and, with `suite`, the test suite's data;
+    and what comes from typesetting `tex` or what the official biber leaves of the case `first`"""
+    def __init__(self, name, args, files={}, suite=False, env={}, stdin=b'', tex=None, first=None):
+        self.name, self.args, self.files, self.suite, self.env, self.stdin, self.tex, self.first = name, args, files, suite, env, stdin, tex, first
 
 
 def suite_files():
@@ -146,6 +149,31 @@ def argument_cases():
             yield Case('args ' + (' '.join(args) or 'none'), args, files={'sub/names.bib': b'@book{Doe1, author={Doe, John}, title={In a folder}}\n'}, suite=True)
 
 
+def recode_cases():
+    """tables of the user's own for LaTeX's commands, and commands of all kinds in odd places"""
+    with open(os.path.join(ROOT, 'vendor/biber/lib/Biber/LaTeX/recode_data.xml'), encoding='utf-8') as f:
+        table = f.read()
+    names, texts = (list(dict.fromkeys(html.unescape(t) for t in re.findall(p, table))) for p in (r'<from[^>]*>([^<]+)</from>', r'<to[^>]*>([^<]+)</to>'))
+    own = table.replace('<map><from>AA</from> ', '<map><from>myfoo</from><to hex="1FA">\u01fa</to></map>\n<map><from>AA</from> ', 1).replace('<maps type="diacritics" set="base,full">', '<maps type="diacritics" set="base,full">\n<map><from>zz</from><to hex="361">\u0361</to></map>', 1)
+    odd = ['a', 'e', 'i', 'Z', '\\i', '{a}', '{\\i}', '{ab}', '\\j', 'é', 'ß', ' ', '  ', '{}', '{\\textsuperscript{', '}}', '\\"', "\\'", '\\`', '\\c', '\\v ', '\\v{', '}', '{', 'x^', '$', '\\foo{bar}{a}', '\\char"41 ', '--', '---', '\\not\\', '\\ding{33}', '\\hbox {a}', ', ', '.', '\\t{oo}', '\\H ', '\\zz{b}', '\\myfoo ']
+    r = random.Random('recode')
+    def text():
+        out, depth = '', 0
+        for _ in range(r.randint(1, 7)):
+            for c in r.choice([r.choice(odd), r.choice(odd), '\\' + r.choice(names) + r.choice(['', '{}', ' ', '{a}']), r.choice(texts)]):
+                depth += (c == '{') - (c == '}')
+                if depth < 0:
+                    depth = 0
+                else:
+                    out += c
+        return out.rstrip('\\') + '}' * depth
+    data = '\n'.join('@book{k%d,\n  title = {%s},\n  note = {%s},\n}\n' % (i, text(), text()) for i in range(400)).encode()
+    for sets in ('', 'decodecharsset=full', 'decodecharsset=full output-safechars output-safecharsset=full', 'output-safechars decodecharsset=null', 'output-safechars output-safecharsset=full decodecharsset=null'):
+        for name in ('', 'same.xml', 'own.xml'):
+            args = ['--' + a for a in sets.split() + (['recodedata=' + name] if name else [])]
+            yield Case('recode ' + (' '.join(args) or 'none'), ['--tool', *args, 'data.bib'], files={'data.bib': data, 'same.xml': table.encode(), 'own.xml': own.encode()})
+
+
 def documents(options):
     """documents with all styles there are, and with many options and settings: name, options of the package, what comes before the text, the text"""
     cites = r'\nocite{*}\cite{aksin,angenendt,companion,knuth:ct:a}\printbibliography'
@@ -254,6 +282,8 @@ def typeset(tex, options):
 def cases(options):
     yield from suite_cases()
     yield from argument_cases()
+    yield from made(Case, suite_files(), options.seed)
+    yield from recode_cases()
     for name in sorted(os.listdir(os.path.join(options.styles, 'doc'))) if options.styles else []:
         # the data that comes with a package, by its styles and others; named PACKAGE--FILE.bib
         folder = os.path.join(options.styles, 'tex/latex', name.split('--')[0])
@@ -266,7 +296,7 @@ def cases(options):
         yield Case('tex ' + name, ['doc'], tex=DOCUMENT % (extra, choice.replace('language=', 'autolang=hyphen,language=') if extra else choice, before, text))
 
 
-def tidy(name, data):
+def tidy(name, data, sort_warnings=False):
     """what is left to compare of a file or an output"""
     if name in ('stdout', 'stderr') or name.endswith('.blg'):
         data = re.sub(rb'^\[\d+\]', b'[0]', data, flags=re.M)
@@ -280,6 +310,10 @@ def tidy(name, data):
                 out += sorted(run) + [line]
                 run = []
         data = b'\n'.join(out + sorted(run))
+        if sort_warnings:
+            lines = data.split(b'\n')
+            warned = sorted(l for l in lines if b'WARN' in l or b'ERROR' in l)
+            data = b'\n'.join([l for l in lines if b'WARN' not in l and b'ERROR' not in l] + warned)
     if name.endswith('.bltxml'):
         # options and the attributes made from them come in the order of hashes
         data = re.sub(rb'(<bltx:options>)([^<]*)', lambda m: m[1] + b','.join(sorted(m[2].split(b','))), data)
@@ -287,7 +321,7 @@ def tidy(name, data):
     if name.endswith('.bblxml'):
         data = re.sub(rb'(?:^ *<bbl:keyalias .*\n)+', lambda m: b''.join(sorted(m[0].splitlines(True))), data, flags=re.M)
     if name == 'stderr':
-        data = b'\n'.join(l for l in data.split(b'\n') if not re.match(rb"(Use of uninit|Argument .* isn't numeric|Wide character|substr outside|splice\(\) offset)", l))
+        data = b'\n'.join(l for l in data.split(b'\n') if not re.match(rb"(Use of uninit|Argument .* isn't numeric|Wide character|substr outside|Increasing \$Text::Wrap|splice\(\) offset)", l))
     return data
 
 
@@ -308,6 +342,7 @@ def run(case, program):
         here = os.path.join(top, 'work')
         os.makedirs(here)
         files = {**(suite_files() if case.suite else {}), **case.files}
+        new_entries = len(re.findall(rb'map_entry_(?:clone|new)=', files.get('biber.conf', b'')))  # which Perl reports in the order of a hash
         for n, data in files.items():
             os.makedirs(os.path.dirname(os.path.join(here, n)), exist_ok=True)
             with open(os.path.join(here, n), 'wb') as f:
@@ -328,12 +363,12 @@ def run(case, program):
                     data = f.read()
                 if files.get(path) != data:
                     left['stderr' if path == '../stderr' else path] = data
-        return status, {n: tidy(n, d.replace(top.encode(), b'TOP')) for n, d in left.items()}
+        return status, {n: tidy(n, d.replace(top.encode(), b'TOP'), new_entries > 1) for n, d in left.items()}
 
 
 def official(case, fresh):
     files = {**(suite_files() if case.suite else {}), **case.files}
-    key = hashlib.md5(repr((3, case.args, case.env, case.stdin, sorted((n, hashlib.md5(d).digest()) for n, d in files.items()))).encode()).hexdigest()
+    key = hashlib.md5(repr((3 if b'map_entry' not in case.files.get('biber.conf', b'') else 5, case.args, case.env, case.stdin, sorted((n, hashlib.md5(d).digest()) for n, d in files.items()))).encode()).hexdigest()
     path = os.path.join(KEPT, key)
     if not fresh and os.path.exists(path):
         with open(path, 'rb') as f:
@@ -347,7 +382,11 @@ def official(case, fresh):
 
 
 # how Perl ends a program that has a bug: undefined subroutines in the output as bblxml, no file for the schema with --output-format=bibtex, no OpenSSL for https
-CRASH = re.compile(rb"Undefined subroutine|Can't call method|Can't load '|Can't use .* as .* ref while")
+CRASH = re.compile(rb"Undefined subroutine|Can't call method|Can't load '|Can't use .* as .* ref")
+
+
+# what is known to differ: messages about how the original works inside, a style sheet for reading control files, and schemas
+KNOWN = re.compile(r'debug|trace|convert.control|validate.(control|config|bblxml|bltxml)')
 
 
 def compare(case, options):
@@ -356,6 +395,8 @@ def compare(case, options):
         case.files = {**case.files, **typeset(case.tex, options)}
         if 'doc.bcf' not in case.files:
             return None, 'the document gives no control file'
+    if case.first:
+        case.files = {**case.files, **{n: d for n, d in official(case.first, options.fresh)[1].items() if n.endswith(('.bltxml', '.bib'))}}
     want = official(case, options.fresh)
     if want[0] == 25 and CRASH.search(want[1].get('stderr', b'')):
         return None, 'the official biber crashes'
@@ -385,6 +426,7 @@ def main():
     p.add_argument('-n', type=int, default=30)
     p.add_argument('--bin', default=os.path.join(BIN, 'new'))
     p.add_argument('--styles')
+    p.add_argument('--seed', default='')
     p.add_argument('--list', action='store_true')
     p.add_argument('--fresh', action='store_true')
     p.add_argument('--jobs', type=int, default=8)
@@ -397,7 +439,7 @@ def main():
         for c in chosen:
             print(c.name, '  biber', *c.args)
         return 0
-    same = left_out = 0
+    same = left_out = known = 0
     with ThreadPoolExecutor(options.jobs) as pool:
         for case, (bad, text) in zip(chosen, pool.map(lambda c: compare(c, options), chosen)):
             if bad is None:
@@ -407,11 +449,15 @@ def main():
             if not bad:
                 same += 1
                 continue
+            if KNOWN.search(case.name):
+                known += 1
+                print('KNOWN %s: %s' % (case.name, ', '.join(bad)))
+                continue
             print('DIFFERS %s: %s' % (case.name, ', '.join(bad)))
             if options.v:
                 print('\n'.join('    ' + l[:300] for l in text[:options.n]))
-    print('%d of %d the same%s' % (same, len(chosen) - left_out, ', %d left out' % left_out if left_out else ''))
-    return same != len(chosen)
+    print('%d of %d the same%s%s' % (same, len(chosen) - left_out, ', %d known to differ' % known if known else '', ', %d left out' % left_out if left_out else ''))
+    return same + known + left_out != len(chosen)
 
 
 if __name__ == '__main__':

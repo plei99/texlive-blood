@@ -1,0 +1,130 @@
+/// The texts that source maps put in place of what they match, which Perl reads as strings between double quotes.
+namespace biber
+
+/// Why Perl can't read a text; EVAL stands for the place, as Perl numbers the texts that it compiles.
+struct BadText { message: str }
+
+const ABORTED: str = "Execution of EVAL aborted due to compilation errors.\n"
+
+fn unclosed() -> BadText { BadText { message: "Missing right curly or square bracket at EVAL line 1, within string\nsyntax error at EVAL line 1, at EOF\n$ABORTED" } }
+
+/// The place behind the bracket that closes the one at `at`.
+fn after_bracket(b: [u8], at: u64) -> Option<u64> {
+    let open = b[at]
+    let close: u8 = if open == '{' { '}' } else { ']' }
+    let depth: u64 = 0
+    for i in at..b.len {
+        if b[i] == open { depth += 1 } else if b[i] == close { depth -= 1; if depth == 0 { return .Some(i + 1) } }
+    }
+    .None
+}
+
+/// What a text says with what a match caught. No variables but those of the match have a value.
+fn perl_text(s: str, subject: str, f: perlre.Found) -> str fails { BadText } {
+    let b: [u8] = s
+    let slashes: u64 = 0
+    while slashes < b.len && b[b.len - 1 - slashes] == '\\' { slashes += 1 }
+    if slashes % 2 == 1 || std.bytes.find_byte(b, 0, b.len, '"') + 1 == b.len && !s.ends_with("\\\"") { fail BadText { message: "Can't find string terminator '\"' anywhere before EOF at EVAL line 1.\n" } }
+    let out = ""
+    // what \U and the like do until \E, and what \u does with the next character
+    let mode: u8 = 0
+    let once: u8 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == '"' { fail BadText { message: "syntax error at EVAL line 1, near \"\"$s\"\n$ABORTED" } }
+        if c == '\\' && b[i + 1] is 'U' | 'L' | 'Q' | 'F' | 'E' { mode = if b[i + 1] == 'E' { 0 } else { b[i + 1] }; i += 2; continue }
+        if c == '\\' && b[i + 1] is 'u' | 'l' { once = b[i + 1]; i += 2; continue }
+        let (piece, to) = if c == '\\' { perl_escape(s, i)? } else if c == '$' { perl_scalar(s, i, subject, f)? } else if c == '@' { (perl_array(s, i)?) } else { let n = std.num.min(i + width(c), b.len); (s[i..n].clone(), n) }
+        i = to
+        if piece == "" { continue }
+        piece = match mode { 'U' => bibread.upper(piece), 'L' => bibread.lower(piece), 'F' => bibread.fold(piece), 'Q' => quoted_text(piece), _ => piece }
+        if once != 0 { piece = if once == 'u' { bibread.upper_first(piece) } else { let n = width(piece.byte(0)); "${bibread.lower(piece[..n].clone())}${piece[n..]}" }; once = 0 }
+        out.push(piece)
+    }
+    out
+}
+
+/// The character that a backslash and what follows stand for, and the place behind.
+fn perl_escape(s: str, at: u64) -> (str, u64) fails { BadText } {
+    let b: [u8] = s
+    let e = b[at + 1]
+    let i = at + 2
+    match e {
+        'n' => ("\n", i)
+        't' => ("\t", i)
+        'r' => ("\r", i)
+        'f' => ("\u{c}", i)
+        'e' => ("\u{1b}", i)
+        'a' => ("\u{7}", i)
+        'b' => ("\u{8}", i)
+        'c' => {
+            if i >= b.len { fail BadText { message: "Missing control char name in \\c at EVAL line 1, within string\n$ABORTED" } }
+            let c = if b[i] >= 'a' && b[i] <= 'z' { b[i] - 32 } else { b[i] }
+            (char_text((c ^ 64).to_u32()), i + 1)
+        }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let v = e.to_u32() - 48
+            let end = std.num.min(i + 2, b.len)
+            while i < end && b[i] >= '0' && b[i] <= '7' { v = v * 8 + b[i].to_u32() - 48; i += 1 }
+            (char_text(v), i)
+        }
+        'x' | 'N' => {
+            let braced = i < b.len && b[i] == '{'
+            let end = if braced { std.bytes.find_byte(b, i, b.len, '}') } else { std.num.min(i + 2, b.len) }
+            if braced && end >= b.len { fail BadText { message: "Missing right brace on \\${if e == 'x' { "x" } else { "N" }}{} at EVAL line 1, within string\n" } }
+            if braced { i += 1 }
+            if e == 'N' && s[i..].starts_with("U+") { i += 2 }
+            let v: u32 = 0
+            while i < end && hex_value(b[i]) < 16 { v = std.num.min(v, 0xffffff) * 16 + hex_value(b[i]); i += 1 }
+            (char_text(v), if braced { end + 1 } else { i })
+        }
+        _ => { let n = std.num.min(at + 1 + width(e), b.len); (s[at + 1..n].clone(), n) }
+    }
+}
+
+/// The value of the variable at a place, and the place behind.
+fn perl_scalar(s: str, at: u64, subject: str, f: perlre.Found) -> (str, u64) fails { BadText } {
+    let b: [u8] = s
+    let from = at + 1
+    while from < b.len && blank(b[from]) { from += 1 }
+    if from >= b.len { fail BadText { message: "Final $$ should be \\$$ or $$name at EVAL line 1, within string\nsyntax error at EVAL line 1, near \";\"$s\"\"\n$ABORTED" } }
+    let name = ""
+    let end = from
+    if b[from] == '{' {
+        end = after_bracket(b, from) ?? fail unclosed()
+        name = trim_end(trim_start(s[from + 1..end - 1]))
+    } else {
+        if digit(b[from]) { while end < b.len && digit(b[end]) { end += 1 } } else { while end < b.len && (letter(b[end]) || digit(b[end]) || b[end] == '_') { end += 1 } }
+        if end == from { end = std.num.min(from + width(b[from]), b.len) }
+        name = s[from..end].clone()
+        if end < b.len && b[end] is '[' | '{' {
+            // a part of an array or of a hash; those that a match fills say where its groups are
+            let to = after_bracket(b, end) ?? fail unclosed()
+            let part = s[end + 1..to - 1].clone()
+            if !(name is "-" | "+") || b[end] == '{' || !all_digits(part) { return ("", to) }
+            let Option.Some(g) = f.group(number(part).to_u64()) else { return ("", to) }
+            return ("${characters(subject[..if name == "-" { g.0 } else { g.1 }].clone())}", to)
+        }
+    }
+    let value = match name {
+        "&" => subject[f.start()..f.end()].clone()
+        "`" => subject[..f.start()].clone()
+        "'" => subject[f.end()..].clone()
+        "+" => { let last = ""; let g: u64 = 1; while f.group(g) is .Some((x, y)) { last = subject[x..y].clone(); g += 1 }; last }
+        _ => if name != "" && name != "0" && all_digits(name) { if f.group(number(name).to_u64()) is .Some((x, y)) { subject[x..y].clone() } else { "" } } else { "" }
+    }
+    (value, end)
+}
+
+/// An array has nothing in it; an `@` that doesn't name one stands for itself.
+fn perl_array(s: str, at: u64) -> (str, u64) fails { BadText } {
+    let b: [u8] = s
+    let i = at + 1
+    if i >= b.len || !(letter(b[i]) || b[i] is '_' | '{' | '$') { return ("@", i) }
+    if b[i] == '{' { return ("", after_bracket(b, i) ?? fail unclosed()) }
+    if b[i] == '$' { i += 1 }
+    while i < b.len && (letter(b[i]) || digit(b[i]) || b[i] == '_') { i += 1 }
+    if i < b.len && b[i] is '[' | '{' { return ("", after_bracket(b, i) ?? fail unclosed()) }
+    ("", i)
+}
