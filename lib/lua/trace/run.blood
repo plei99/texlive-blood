@@ -56,6 +56,9 @@ struct Compiled {
     t: Trace = Trace { }
 }
 
+/// So many hits has an exit that never gets a trace.
+const NEVER_HOT: u32 = 0x80000000
+
 /// An exit of a trace.
 @derive(Copy)
 struct Way {
@@ -88,6 +91,9 @@ struct Tracer {
     leave_asking: u64 = 0
     /// Where in a table `absent` is.
     absent_at: u32 = 0
+    /// The results of a call that aren't what the trace expects, see `Answer`.
+    left_at: u64 = 0
+    left: u64 = 0
     /// Words for each of the traces that wait for others.
     words: Vec<Vec<u64>> = []
     depth: u64 = 0
@@ -109,11 +115,30 @@ struct Tracer {
     /// Whether to say what happens, for work on this.
     tell: bool = false
     /// The settings of `jit.opt.start`.
-    hot_loop: u32 = 56
-    hot_exit: u32 = 10
-    max_trace: u32 = 1000
-    max_record: u32 = 4000
-    max_side: u32 = 100
+    param: [u32; 15] = [1000, 4000, 500, 100, 500, 0, 56, 10, 4, 4, 15, 3, 2, 64, 512]
+}
+
+/// The names of the settings, and the places of those that are used here. The others belong to what the original has in another way.
+const PARAMS: str = "maxtrace maxrecord maxirconst maxside maxsnap minstitch hotloop hotexit tryside instunroll loopunroll callunroll recunroll sizemcode maxmcode"
+const P_MAX_TRACE: u64 = 0
+const P_MAX_RECORD: u64 = 1
+const P_MAX_SIDE: u64 = 3
+const P_MAX_SNAP: u64 = 4
+const P_HOT_LOOP: u64 = 6
+const P_HOT_EXIT: u64 = 7
+const P_TRY_SIDE: u64 = 8
+const P_LOOP_UNROLL: u64 = 10
+const P_CALL_UNROLL: u64 = 11
+
+/// Changes a setting; false if there is none of this name.
+pub fn State.set_trace_param(mut l: State, name: [u8], n: u32) -> bool {
+    for i in 0u32..15 {
+        if !std.bytes.eq(name, std.bytes.of_str(word_at(PARAMS, i))) { continue }
+        l.tracer.param[i.to_u64()] = n
+        if i.to_u64() == P_HOT_LOOP { for c in mut l.code { if c & 127 == M_LOOP || c & 127 == M_FUNC { c = with_count(c, if c & 127 == M_FUNC { n * 2 } else { n }) } } }
+        return true
+    }
+    false
 }
 
 /// Turns the compiler on, if the system lets a program make code.
@@ -243,8 +268,8 @@ fn State.run_trace(mut l: State, id: u32, call: (mut State, u32, Call) -> u64) -
 fn State.kept_value(l: State, depth: u64, t: u32, step: u32, place: u32) -> Value {
     let s = l.tracer.traces[t.to_u64()].t.at(step)
     if s.op == I_K { return value_of(s.ty, s.low.to_u64()) }
+    if place >= IN_VALUE && place != NO_PLACE { return l.answer_at(depth, (place - IN_VALUE).to_u64()) }
     if s.ty <= V_TRUE { return value_of(s.ty, 0) }
-    if place >= IN_VALUE { return l.answer_at(depth, (place - IN_VALUE).to_u64()) }
     value_of(s.ty, l.tracer.words[depth][(if place >= IN_WORD { W_SPILL + place - IN_WORD } else { W_REGISTERS + place }).to_u64()])
 }
 
@@ -256,7 +281,7 @@ fn State.answer_at(l: State, depth: u64, i: u64) -> Value {
 }
 
 fn State.put_answer(mut l: State, depth: u64, i: u64, v: Value) {
-    let (ty, bits) = split_value(v)
+    let (ty, bits) = if v is .Int(n) { (V_INT, n) } else { split_value(v) }
     let at = W_ARGS.to_u64() + i * 2
     l.tracer.words[depth][at] = ty.to_u64()
     l.tracer.words[depth][at + 1] = bits.to_u64()
@@ -295,20 +320,33 @@ fn State.restore(mut l: State, depth: u64, way: Way) {
 fn State.leave_by(mut l: State, depth: u64, e: u32, way: Way) needs { C } {
     l.restore(depth, way)
     if l.tracer.flush && depth == 0 { l.flush_traces(); return }
-    let hits = way.hits + 1
+    let hits = if way.hits < NEVER_HOT { way.hits + 1 } else { way.hits }
     l.tracer.ways[e.to_u64()].hits = hits
-    if hits >= l.tracer.hot_exit && l.tracer.on && !l.hooked && !l.tracer.recorder.on { l.start_side(e) }
+    if hits >= l.tracer.param[P_HOT_EXIT] && hits < NEVER_HOT && l.tracer.on && !l.hooked && !l.tracer.recorder.on { l.start_side(e) }
 }
 
 /// Does what a trace asks for. Gives where to go on in its code, or 0 if the machine goes on.
 fn State.answer(mut l: State, e: u32, way: Way, call: (mut State, u32, Call) -> u64) -> u64 needs { C } fails { Raise } {
     let depth = l.tracer.depth - 1
     let s = l.tracer.traces[way.trace.to_u64()].t.at(way.ask)
-    let good = l.fulfil(depth, s, call)?
-    if !good {
-        // as if nothing had happened; the machine does it, or finds what is wrong
-        l.restore(depth, way)
-        return 0
+    match l.fulfil(depth, s, way, call)? {
+        .Done => {}
+        .Refused => {
+            // as if nothing had happened; the machine does it, or finds what is wrong
+            l.restore(depth, way)
+            return 0
+        }
+        .Settled => { return 0 }
+        .Left => {
+            let (at, n) = (l.tracer.left_at, l.tracer.left)
+            let found: Vec<Value> = l.stack[at..at + n].to_vec()
+            l.restore(depth, l.tracer.ways[e.to_u64() + 1])
+            let to = l.top - (s.high >> 32 & 0xFF).to_u64()
+            l.need(to + n)
+            for i in 0..n { l.stack[to + i] = found[i] }
+            l.top = to + n
+            return 0
+        }
     }
     if s.c != 0 && l.spent + l.strings.spent > l.limit {
         l.restore(depth, l.tracer.ways[e.to_u64() + 1])
@@ -319,6 +357,13 @@ fn State.answer(mut l: State, e: u32, way: Way, call: (mut State, u32, Call) -> 
     way.stub
 }
 
+/// Everything known about the machine's code is out of date.
+fn State.forget_code(mut l: State) {
+    l.flush_traces()
+    l.tracer.needed = []
+    l.tracer.failures = []
+}
+
 /// Throws all traces away.
 pub fn State.flush_traces(mut l: State) {
     if l.tracer.depth > 0 { l.tracer.flush = true; return }
@@ -326,7 +371,7 @@ pub fn State.flush_traces(mut l: State) {
     l.tracer.era += 1
     for i in 0..l.tracer.traces.len() {
         let (pc, was) = (l.tracer.traces[i].pc.to_u64(), l.tracer.traces[i].was)
-        if was != 0 && l.code[pc] & 127 == M_TRACE { l.code[pc] = with_count(was, l.tracer.hot_loop) }
+        if was != 0 && l.code[pc] & 127 == M_TRACE { l.code[pc] = with_count(was, l.tracer.param[P_HOT_LOOP]) }
     }
     // number 0 stands for none
     l.tracer.traces = [Compiled { }]

@@ -39,7 +39,8 @@ def data(first):
 def run(command, stdin):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     with open(stdin or '/dev/null') as f:
-        p = subprocess.run(command, stdin=f, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=BENCH)
+        try: p = subprocess.run(command, stdin=f, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=BENCH, timeout=120)
+        except subprocess.TimeoutExpired: return 120.0, '', 1, b'takes too long'
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     return after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime, hashlib.md5(p.stdout).hexdigest(), p.returncode, p.stdout[-300:]
 

@@ -1,16 +1,23 @@
 /// What each instruction of the machine does, as steps of a trace.
 namespace lua
 
+/// Places in tables are always below this.
+const MOST_PLACES: i64 = 0x40000000
+
 /// What register `a` of the running function has.
-fn Recorder.get(mut r: Recorder, mut l: State, a: u64) -> u32 {
-    let j = r.last().base + a.to_i32()
+fn Recorder.get(mut r: Recorder, mut l: State, a: u64) -> u32 { r.get_at(mut l, r.last().base + a.to_i32()) }
+
+/// The same for one counted from the trace's first.
+fn Recorder.get_at(mut r: Recorder, mut l: State, j: i32) -> u32 {
     let i = slot_index(j)
     if r.slots[i] != 0 { return r.slots[i] }
     let ty = type_of(l.stack[(r.origin.to_i64() + j.to_i64()).to_u64()])
     let e = r.now(mut l)
-    let x = r.t.emit_check(I_SLOT, if ty == V_INT { V_NUM } else { ty }, as_field(j), 0, 0, e)
+    // integers are the places of loops over tables
+    let x = r.t.emit_step(Step { op: I_SLOT, ty: if ty == V_INT { V_COUNT } else { ty }, a: as_field(j), exit: e, low: 0, high: MOST_PLACES })
     r.slots[i] = x
     r.loads[i] = x
+    r.starts[i] = x
     x
 }
 
@@ -165,6 +172,54 @@ fn Recorder.instruction(mut r: Recorder, mut l: State, i: u64, pc: u32) -> Cours
             r.set(a, w)
             r.pc = r.target(l, pc, i)
         }
+        M_NEWTABLE => {
+            let _ = r.request(mut l, ASK_TABLE, 0, (unpack_size(b.to_u32()) << 32 | unpack_size(c.to_u32())).to_i64(), [])
+            let x = r.result(V_TABLE)
+            r.set(a, x)
+        }
+        M_LEN => { let x = r.get(mut l, b); return r.length(mut l, x, r.real(l, b), a) }
+        M_CONCAT => {
+            let list: Vec<u32> = []
+            for j in b..c + 1 {
+                let x = r.get(mut l, j)
+                if r.t.ty(x) != V_NUM && r.t.ty(x) != V_STR { return r.fail("joining something else") }
+                list.push(x)
+            }
+            if list.len() > MOST_ARGS { return r.fail("joining too much") }
+            let _ = r.request(mut l, ASK_JOIN, 0, 0, list)
+            let x = r.result(V_STR)
+            r.set(a, x)
+        }
+        M_SETLIST => {
+            let x = r.get(mut l, a)
+            let n = if b != 0 { b } else { (r.open - me.base).to_u64() - a - 1 }
+            let done: u64 = 0
+            while done < n {
+                let list: Vec<u32> = []
+                while done + list.len() < n && list.len() < MOST_ARGS { let y = r.get(mut l, a + 1 + done + list.len()); list.push(y) }
+                let _ = r.request(mut l, ASK_ITEMS, x, ((i >> 32) + done).to_i64(), list)
+                done += list.len()
+            }
+            r.open = -1
+            r.commit()
+        }
+        M_VARARG => {
+            let g = l.closures[me.closure.to_u64()]
+            let first = me.func + 1 + g.params.to_i32()
+            if r.calls.len() == 1 { r.check(mut l, r.t.emit(I_FRAME, V_INT, 0, 0, 0), IS, r.t.k_int((me.base - me.func).to_i64())) }
+            let n = std.num.max(me.base - first, 0)
+            if n > 100 { return r.fail("too many arguments") }
+            for j in 0..(if b == 0 { n } else { b.to_i32() - 1 }) {
+                let x = if j < n { r.get_at(mut l, first + j) } else { r.t.k_type(V_NIL) }
+                r.set(a + j.to_u64(), x)
+            }
+            if b == 0 { r.open = me.base + a.to_i32() + n }
+        }
+        M_TFORCALL => { return r.for_each(mut l, a, c, pc, i) }
+        M_TFORLOOP => {
+            let x = r.get(mut l, a + 1)
+            if r.t.ty(x) != V_NIL { r.set(a, x); r.pc = r.target(l, pc, i) }
+        }
         M_CALL => { return r.call(mut l, i, pc) }
         M_TAILCALL => { return r.tail_call(mut l, i, pc) }
         M_RETURN0 | M_RETURN1 | M_RETURN => { return r.give_back(mut l, a, if op == M_RETURN0 { 0 } else if op == M_RETURN1 { 1 } else if b != 0 { b.to_i32() - 1 } else { r.open - me.base - a.to_i32() }, pc) }
@@ -230,6 +285,13 @@ fn Recorder.compare(mut r: Recorder, mut l: State, op: u64, x: u32, y: u32, v: V
         let _ = r.t.emit_check(I_FCHECK, V_NONE, x, y, c, e)
         return .Next
     }
+    if s == V_STR && t == V_STR && (op != M_EQ || v is .Str(n) && n >= LONG && w is .Str(m) && m >= LONG) {
+        let yes = if op == M_EQ { l.strings.same(v, w) } else { l.compare(v, w, op == M_LE) ?? false }
+        let ask = r.question(mut l, ASK_ORDER, 0, if op == M_EQ { 2 } else if op == M_LE { 1 } else { 0 }, [x, y])
+        let e = r.branch(mut l, yes, sense, pc, i)
+        let _ = r.t.add(Step { op: I_GIVEN, ty: if yes { V_TRUE } else { V_FALSE }, a: ask, exit: e, live: true })
+        return .Next
+    }
     if op != M_EQ { return r.fail("comparison of something else") }
     if s == V_USER && t == V_USER || (s == V_USER || t == V_USER) && (l.is_cdata(v) || l.is_cdata(w)) { return r.fail("comparison of userdata") }
     if s != t || s <= V_TRUE {
@@ -240,8 +302,6 @@ fn Recorder.compare(mut r: Recorder, mut l: State, op: u64, x: u32, y: u32, v: V
     if s == V_STR {
         // short ones are the same if their numbers are
         let k = if r.t.is_k(x) { x } else { y }
-        let long = if v is .Str(n) && w is .Str(m) { n >= LONG && m >= LONG } else { true }
-        if long { return r.fail("comparison of long strings") }
         let limit = r.t.k_int(LONG.to_i64())
         if !(r.t.is_k(k) && r.t.at(k).low < LONG.to_i64()) { r.check(mut l, if w is .Str(m) && m < LONG { y } else { x }, BELOW, limit) }
     }
@@ -256,7 +316,14 @@ fn Recorder.compare(mut r: Recorder, mut l: State, op: u64, x: u32, y: u32, v: V
 
 /// `x op y` to register `a`; `v` and `w` are what they are now.
 fn Recorder.compute(mut r: Recorder, mut l: State, op: u32, x: u32, y: u32, v: Value, w: Value, a: u64) -> Course needs { C } {
-    if r.t.ty(x) != V_NUM || r.t.ty(y) != V_NUM { return r.fail("arithmetic on something else") }
+    let (s, t) = (r.t.ty(x), r.t.ty(y))
+    if s == V_STR || t == V_STR {
+        let (x, v) = if s == V_STR { r.number_of(mut l, x, v) } else { (x, v) }
+        let (y, w) = if t == V_STR { r.number_of(mut l, y, w) } else { (y, w) }
+        if r.t.ty(x) != V_NUM || r.t.ty(y) != V_NUM { return r.fail("arithmetic on something else") }
+        return r.compute(mut l, op, x, y, v, w, a)
+    }
+    if s != V_NUM || t != V_NUM { return r.fail("arithmetic on something else") }
     let (.Float(f), .Float(g)) = (v, w) else { return r.fail("integer") }
     let z: u32 = match op {
         B_ADD => r.t.emit(I_FADD, V_NUM, x, y, 0)
@@ -318,6 +385,8 @@ fn Recorder.for_loop(mut r: Recorder, mut l: State, a: u64, by: u64, pc: u32, i:
     let whole = is_whole_32(from) && is_whole_32(to) && is_whole_32(step) && is_whole_32(next)
     if !whole {
         let n = r.t.emit(I_FADD, V_NUM, x, z, 0)
+        // who leaves to go on with the loop has the next number
+        if !more { r.set(a, n); r.set(a + 3, n) }
         let e = r.branch(mut l, more, true, pc, i)
         let _ = r.t.emit_check(I_FCHECK, V_NONE, if up { n } else { y }, if up { y } else { n }, if more { FMOST } else { FABOVE }, e)
         if more { r.set(a, n); r.set(a + 3, n) }
@@ -325,6 +394,7 @@ fn Recorder.for_loop(mut r: Recorder, mut l: State, a: u64, by: u64, pc: u32, i:
     }
     let (j, limit, s) = (r.whole(mut l, x), r.whole(mut l, y), r.whole(mut l, z))
     let n = r.t.emit(I_ADD, V_INT, j, s, 0)
+    if !more { let f = r.t.float_of(n); r.set(a, f); r.set(a + 3, f) }
     let e = r.branch(mut l, more, true, pc, i)
     let _ = r.t.emit_check(I_CHECK, V_NONE, n, limit, if up { if more { AT_MOST } else { ABOVE } } else if more { AT_LEAST } else { LESS }, e)
     if more {
@@ -341,4 +411,100 @@ fn Recorder.for_loop(mut r: Recorder, mut l: State, a: u64, by: u64, pc: u32, i:
 fn Trace.bound(mut t: Trace, x: u32) -> u32 {
     if t.in_32(x) { return x }
     t.emit(I_BOUND, V_INT, x, 0, 0)
+}
+
+/// A request that changes nothing, so that the trace can be left before it as long as the instruction goes on.
+fn Recorder.question(mut r: Recorder, mut l: State, kind: u32, a: u32, high: i64, args: [u32]) -> u32 {
+    let ask = r.request(mut l, kind, a, high, args)
+    r.asked = 0
+    ask
+}
+
+/// The number that a string stands for.
+fn Recorder.number_of(mut r: Recorder, mut l: State, x: u32, v: Value) -> (u32, Value) {
+    let n = l.number_in(v)
+    if r.t.is_k(x) { return (r.t.k_value(n), n) }
+    let ask = r.question(mut l, ASK_NUMBER, 0, 0, [x])
+    let e = r.now(mut l)
+    (r.t.add(Step { op: I_GIVEN, ty: type_of(n), a: ask, exit: e }), n)
+}
+
+/// Register `a` = `#x`.
+fn Recorder.length(mut r: Recorder, mut l: State, x: u32, v: Value, a: u64) -> Course {
+    if v is .Str(s) {
+        if s >= LONG { return r.fail("length of a long string") }
+        let _ = r.short(mut l, x, v)
+        r.set(a, r.t.float_of(r.t.emit(I_SLEN, V_INT, x, 0, 0)))
+        return .Next
+    }
+    let .Table(_) = v else { return r.fail("length of something else") }
+    let m = r.meta(mut l, x, v)
+    if m != NONE && !r.no_event(mut l, m, E_LEN) { return r.fail("metamethod for the length") }
+    let ask = r.question(mut l, ASK_LENGTH, x, 0, [])
+    r.set(a, r.t.float_of(r.t.add(Step { op: I_GIVEN, ty: V_INT, a: ask, c: 1, low: 0, high: MOST_PLACES })))
+    .Next
+}
+
+/// The next round of a loop with an iterator in register `a`, which gives `count` values.
+fn Recorder.for_each(mut r: Recorder, mut l: State, a: u64, count: u64, pc: u32, i: u64) -> Course needs { C } {
+    let x = r.get(mut l, a)
+    let (y, z) = (r.get(mut l, a + 1), r.get(mut l, a + 2))
+    let (v, w) = (r.real(l, a + 1), r.real(l, a + 2))
+    let step: u32 = if r.real(l, a) is .Native(id) { id } else { 0 }
+    if step != 0 { r.check(mut l, x, IS, r.t.k(V_NATIVE, step.to_i64())) }
+    if (step == N_NEXT || step == N_IPAIRS_STEP) && v is .Table(t) {
+        let nil = r.t.k_type(V_NIL)
+        let (key, value) = (nil, nil)
+        if step == N_NEXT {
+            let (from, p) = if w is .Nil { (0u64, r.t.k_int(0)) } else if w is .Int(p) { (p.to_u64(), z) } else { return r.fail("loop from a key") }
+            let n = r.t.add(Step { op: I_NEXT, ty: V_INT, a: y, b: p, low: -1, high: MOST_PLACES - 1 })
+            let found = l.tables[t.to_u64()].entry_from(from)
+            r.check(mut l, n, if found == NOWHERE { LESS } else { AT_LEAST }, r.t.k_int(0))
+            if found != NOWHERE {
+                let size = l.tables[t.to_u64()].array.len()
+                let length = r.t.emit(I_ALEN, V_INT, y, 0, 0)
+                r.check(mut l, n, if found < size { BELOW } else { NOT_BELOW }, length)
+                let e = r.now(mut l)
+                if found < size {
+                    key = r.t.float_of(n)
+                    value = r.t.emit_check(I_AGET, type_of(l.tables[t.to_u64()].array[found]), r.t.emit(I_ARRAY, V_PLACE, y, 0, 0), n, 0, e)
+                } else {
+                    let node = r.t.emit(I_SPOT, V_PLACE, r.t.emit(I_NODES, V_PLACE, y, 0, 0), r.t.emit(I_SUB, V_INT, n, length, 0), 0)
+                    let o = l.tables[t.to_u64()].nodes[found - size]
+                    key = r.t.emit_check(I_NKEY, type_of(o.key), node, 0, 0, e)
+                    value = r.t.emit_check(I_NGET, type_of(o.value), node, 0, 0, e)
+                }
+                let after = r.t.emit(I_COUNT, V_COUNT, r.t.emit(I_ADD, V_INT, n, r.t.k_int(1), 0), 0, 0)
+                r.set(a + 2, after)
+            }
+        } else {
+            let .Float(f) = w else { return r.fail("loop from something else") }
+            let n = r.t.emit(I_FADD, V_NUM, z, r.t.k_num(1.0), 0)
+            value = r.raw_get(mut l, y, v, n, .Float(f + 1.0))
+            if r.t.ty(value) != V_NIL { key = n; r.set(a + 2, n) } else if l.tables[t.to_u64()].meta != NONE { return r.fail("loop over a table with a metatable") }
+        }
+        let more = r.t.ty(key) != V_NIL
+        r.set(a + 3, key)
+        if !more {
+            if r.way == NO_EXIT && !r.whole && r.calls.len() == 1 && r.target(l, pc, i) == r.start { return r.fail("leaving loop in root trace") }
+            return .Next
+        }
+        for j in 1..count { r.set(a + 3 + j, if j == 1 { value } else { nil }) }
+        r.pc = r.target(l, pc, i)
+        return .Next
+    }
+    r.set(a + 3, x)
+    r.set(a + 4, y)
+    r.set(a + 5, z)
+    let func = r.last().base + a.to_i32() + 3
+    if step != 0 { return r.native(mut l, step, func, [r.real(l, a), v, w], count.to_i32(), 2) }
+    if r.real(l, a) is .Func(id) {
+        if l.closures[id.to_u64()].proto != NONE {
+            r.check(mut l, x, IS, r.t.k(V_FUNC, id.to_i64()))
+            return r.enter(mut l, id, func, 2, count.to_i32(), pc + 1)
+        }
+        let id = l.closures[id.to_u64()].native
+        if native_kind(id) is ASK_PURE | ASK_DEED { r.ask_native(mut l, native_kind(id), id, [x, y, z], func, count.to_i32()); return .Next }
+    }
+    r.fail("iterator is something else")
 }
