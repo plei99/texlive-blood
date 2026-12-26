@@ -40,6 +40,7 @@ COMMANDS = {
     'no-suffix': ['a'],
 }
 
+CLOSE = 'local u = newproxy(true) getmetatable(u).__gc = function() print("closed") end x = u'
 LUACONLY_COMMANDS = {
     'version': ['--luaconly', '-v'],
     'exec': ['--luaconly', '-e', 'print(1+2, _VERSION, jit.version, jit.status())'],
@@ -59,6 +60,11 @@ LUACONLY_COMMANDS = {
     'bad-opt': ['--luaconly', '-Z'],
     'bad-jit-cmd': ['--luaconly', '-j', 'nonexistent_cmd'],
     'bad-opt-flag': ['--luaconly', '-Ononsenseflag'],
+    'close': ['--luaconly', '-e', CLOSE],
+    'close-exit': ['--luaconly', '-e', CLOSE + ' os.exit(3)'],
+    'close-exit-true': ['--luaconly', '-e', CLOSE + ' os.exit(3, true)'],
+    'close-other-code': ['--luaconly', '-e', 'local u = newproxy(true) getmetatable(u).__gc = function() print("closed") os.exit(7) end x = u'],
+    'close-error': ['--luaconly', '-e', 'local u = newproxy(true) getmetatable(u).__gc = function() error("late") end x = u'],
     'pure-no-lualibs': ['--luaconly', '-e', 'print(lfs, md5, socket, unicode, string.explode)'],
 }
 
@@ -110,6 +116,21 @@ for i = 1, #out do
   for k = 1, #s do h = (h * 31 + string.byte(s, k)) % 2147483647 end
 end
 print("arith_hash", h)
+''',
+    'compiled': r'''
+jit.opt.start("hotloop=2", "hotexit=1")
+local function f(t, i) if i == 40 then error("at " .. i) end return t[i % 7 + 1] end
+local t, s = {1, 2.5, -3, 4, 2^31, 0.1, 7}, 0
+print(pcall(function() for i = 1, 100 do s = s + f(t, i) end end)) print(s)
+local n = 2147483600 for i = 1, 100 do n = n + 1 end print(n)
+local co = coroutine.wrap(function() for i = 1, 100 do coroutine.yield(i * i) end end)
+for i = 1, 100 do s = s + co() end print(s)
+local m = setmetatable({}, {__index = function(_, k) return k * 2 end, __add = function(a, b) return b + 1 end})
+for i = 1, 100 do s = s + m[i] + (m + i) end print(s)
+local ffi = require("ffi")
+local a = ffi.new("uint8_t[16]") for i = 0, 1000 do a[i % 16] = a[i % 16] + i end
+local x = 0ULL for i = 0, 15 do x = x * 31 + a[i] end print(x)
+local text = {} for i = 1, 50 do text[#text + 1] = ("x"):rep(i % 5) .. i end print(table.concat(text))
 ''',
     'numbers': r'''
 print(0, -0.0, 1.0, 1.5, 1e14, 1e13, 1e-4, 1e-5, 1/0, -1/0, 0/0)
