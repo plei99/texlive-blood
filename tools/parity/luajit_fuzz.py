@@ -268,6 +268,7 @@ class Gen:
             for i in range(2): self.put('local l%d = %s' % (i, self.pick('5LL', '7ULL', '-1LL', '0x7fffffffffffLL'))); self.longs.append('l%d' % i)
         if self.co: self.put(CO_HEAD)
         if self.m: self.put(META_HEAD)
+        if self.c and self.r.random() < .6: self.put(self.pick(TYPE_HEAD, NEW_HEAD) % self.pick('double', 'double', 'float', 'int32_t', 'int16_t'))
         for _ in range(self.r.randint(1, 3)):
             v = self.name('n'); self.put('local %s = %s' % (v, self.literal())); self.nums.append(v)
         self.put('local s0 = "abc"'); self.strs.append('s0')
@@ -294,13 +295,16 @@ class.__div = function(a, b) if a.x < b.x then return b / a end return a end
 class.__unm = function(a) if a.x % 3 == 0 then return a end return new(-a.x, a.y) end
 class.__len = function(a) return a.y % 10 end
 class.__lt = function(a, b) if a.y % 2 == 0 then return a.x < b.x end return a.y end
-class.__concat = function(a, b) return type(a) == "table" and a.x .. b or a .. b.x end
+class.__concat = function(a, b) return type(a) ~= "string" and a.x .. b or a .. b.x end
 class.__call = function(self, n, ...) events = events + select("#", ...) if n > 5 then return self.x end return self:get(n) end
 local lazy = setmetatable({}, {__index = function(t, k) events = events + 1 if type(k) ~= "number" then return #k end if k % 4 == 1 then return nil end if k % 4 == 2 and k > 0 and k < 50 then t[k] = k end return k end})
 local proxy = setmetatable({}, {__index = kept, __newindex = function(t, k, v) if k == nil or k ~= k then return end if type(v) == "number" and v % 2 == 0 then kept[k] = v else events = events - 1 end end})
 local deep = setmetatable({}, {__index = proxy, __newindex = proxy})
 local raw = setmetatable({}, {__index = rawget, __newindex = function(t, k, v) if k ~= nil and k == k then rawset(t, k, v) end end})
 '''
+
+TYPE_HEAD = '''do local T = ffi.metatype("struct { double x, y; %s z; double w; }", class) new = function(x, y) return T(x, y, 3) end end'''
+NEW_HEAD = '''class.__new = function(T, x, y) return ffi.new(T, x, y, 3) end new = ffi.metatype("struct { double x, y; %s z; double w; }", class)'''
 
 CO_HEAD = '''local create, resume, yield, wrap, status, running, sort = coroutine.create, coroutine.resume, coroutine.yield, coroutine.wrap, coroutine.status, coroutine.running, table.sort
 local cos, makers = {}, {}
@@ -337,11 +341,12 @@ end
 local function range(n) local i = 0 return function() i = i + 1 if i <= n then return i end end end
 local class = {z = 3}
 class.__index = class
-class.__add = function(a, b) return setmetatable({x = a.x + b.x, y = a.y}, class) end
+local new
+class.__add = function(a, b) return new(a.x + b.x, a.y) end
 class.__eq = function(a, b) return a.x == b.x end
 function class:get(n) return self.x + n * self.y end
 function class:set(n) self.x = n %% 100; self.y = self.y + 1 end
-local function new(x, y) return setmetatable({x = x, y = y}, class) end
+function new(x, y) return setmetatable({x = x, y = y}, class) end
 local mod = {a = 1, b = 2.5, c = {d = 3}}
 local thread = coroutine.wrap(function(x) while true do x = coroutine.yield(x > 5 and x %% 7 or nil) end end)
 '''
