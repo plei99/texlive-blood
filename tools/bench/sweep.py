@@ -19,7 +19,7 @@ EMPTY = 4.3e6
 BARE = 3.8e6  # an empty C program
 
 
-def cycles(bin_dir, program, files, args, env, more={}):
+def cycles(bin_dir, program, files, args, env, typed=None, more={}):
     """None if the run fails to end by itself."""
     with tempfile.TemporaryDirectory() as d:
         for name, data in files.items():
@@ -32,7 +32,7 @@ def cycles(bin_dir, program, files, args, env, more={}):
         e.update(more)
         e.update(env, PATH=bin_dir + ':/usr/bin:/bin')
         try:
-            r = launch(['/usr/bin/time', '-l', '-o', d + '.time', os.path.join(bin_dir, program)] + args, 60, cwd=d, env=e)
+            r = launch(['/usr/bin/time', '-l', '-o', d + '.time', os.path.join(bin_dir, program)] + args, 60, input=typed, cwd=d, env=e)
             with open(d + '.time') as f:
                 m = re.search(r'(\d+)\s+cycles elapsed', f.read())
             return int(m[1]) if m and 0 <= r.returncode < 128 else None

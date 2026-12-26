@@ -68,7 +68,8 @@ def launch(args, timeout, most=64 << 20, input=None, **more):
     return subprocess.CompletedProcess(args, p.returncode, got['stdout'], got['stderr'])
 
 
-def run(bin_dir, program, files, args, env, more={}):
+def run(bin_dir, program, files, args, env, typed=None, more={}):
+    """What a program prints and writes. `typed` is its standard input."""
     with tempfile.TemporaryDirectory() as top:
         d = os.path.join(top, 'w')
         os.mkdir(d)
@@ -84,7 +85,7 @@ def run(bin_dir, program, files, args, env, more={}):
         e.update(more)
         e.update(env, PATH=bin_dir + ':/usr/bin:/bin')
         try:
-            r = launch([program] + args, 60, cwd=d, env=e, executable=os.path.join(bin_dir, program))
+            r = launch([program] + args, 60, input=typed, cwd=d, env=e, executable=os.path.join(bin_dir, program))
             got = {'status': str(r.returncode).encode(), 'stdout': r.stdout, 'stderr': r.stderr}
         except subprocess.TimeoutExpired:
             got = {'status': b'timeout', 'stdout': b'', 'stderr': b''}

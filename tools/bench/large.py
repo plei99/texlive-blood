@@ -7,7 +7,7 @@ The cases of the parity suites mostly are so small that starting the process is 
 same programs get documents of hundreds of pages: bench.py's corpus and what the release makes of it. Also says whether
 both sides write the same.
 """
-import argparse, hashlib, os, subprocess, sys, tempfile
+import argparse, hashlib, os, random, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -66,18 +66,91 @@ CASES = [
     ('synctex', ['article.synctex.gz', 'article.tex'], ['edit', '-o', '40:200:300:article.pdf']),
 ]
 
+# What the programs get that work on neither DVI, PostScript nor fonts: file and what writes it, from upstream's own examples.
+SOURCE = os.path.join(sweep.ROOT, 'vendor/texlive-20260301-source')
+
+
+def upstream(path):
+    with open(os.path.join(SOURCE, path), 'rb') as f: return f.read()
+
+
+def words(n):
+    """A word list for patgen: English words, hyphenated by a rough rule."""
+    r = random.Random(5)
+    with open('/usr/share/dict/words') as f: have = sorted({w.strip().lower() for w in f if re.fullmatch(r'[A-Za-z]{4,20}\s*', w)})
+    split = lambda w: re.sub('(?<=[aeiou])(?=[bcdfghjklmnpqrstvwxz][aeiouy])', '-', w)
+    return ''.join(split(w) + '\n' for w in sorted(r.sample(have, n))).encode()
+
+
+def groups(n):
+    """The entries of n pages for ctwill-refsort."""
+    r = random.Random(5)
+    return b''.join(b'!%d\n' % p + b''.join(b'+ %d \\\\{%s\\_%d}, \\[%d].\n' % (r.randint(1, 99), r.choice([b'next', b'Size', b'cur', b'link']), r.randint(0, 999), r.randint(1, 500)) for _ in range(40)) for p in range(1, n))
+
+
+def index(n):
+    r = random.Random(5)
+    return b''.join(b'\\I\\\\{%s_%d}, %d, %d.\n' % (r.choice([b'next', b'size', b'cur', b'link']), i, r.randint(1, 99), r.randint(100, 500)) for i in range(n))
+
+
+def hindi():
+    text = upstream('utils/devnag/tests/misspaal.dn')
+    return text[text.index(b'saamane aa'):].split(b'}')[0].replace(b'{\\rm\\ldots', b'')
+
+
+def dots(kind):
+    """A page of A4 at 600 dots an inch with one mark near each end."""
+    w, h, wide = 4960, 7016, {'P4': 620, 'P6': 4960 * 3}[kind]
+    rows = bytearray((b'\0' if kind == 'P4' else b'\xff') * (wide * h))
+    for at in (wide * 400 + wide // 10, wide * 6600 + wide * 9 // 10): rows[at] = 0x18
+    return b'%s\n%d %d\n%s' % (kind.encode(), w, h, b'' if kind == 'P4' else b'255\n') + rows
+
+
+CJK = 'texk/cjkutils/tests/'
+TYPED = {c: (lambda c=c: upstream(CJK + c + '.tex') * 400) for c in ('bg5conv', 'cefconv', 'cefsconv', 'cef5conv', 'sjisconv', 'extconv')}
+TYPED['ctwill-refsort'] = lambda: groups(2000)
+TYPED['patgen'] = lambda: b'1 3\n1 3\n1 2 10\n2 4\n2 1 6\n3 5\n1 4 3\ny\n'
+WRITTEN = {
+    'words.dic': lambda: words(60000),
+    'none.pat': lambda: b'',
+    'none.tra': lambda: b'',
+    'text.dn': lambda: b'{\\dn ' + hindi() * 400 + b'}\n',
+    'big.ax1': lambda: b''.join(re.sub(rb'(?m)^\[\d+\]', b'[%d]' % i, x) + b';\n' for i, x in enumerate(x.strip() for _ in range(40) for x in upstream('utils/axodraw2/axodraw2-src/test-big.ax1').split(b';') if x.strip())),
+    'page.pbm': lambda: dots('P4'),
+    'page.ppm': lambda: dots('P6'),
+    'big.pool': lambda: b''.join(b'%02d%s\n' % (len(x), x) for x in (b'a "string" of the pool %d' % i for i in range(60000))) + b'*123456789\n',
+    'many.tex': lambda: b'\\def\\title{MANY}\n',
+    'many.idx': lambda: index(3000),
+    'big.pro': lambda: upstream('texk/dvipsk/texps.lpro') * 200,
+    'music.tex': lambda: b'\\instrumentnumber2\n\\startpiece\n' + b'\\Notes \\qa c\\cu d&\\qa e\\ql f\\en\n\\notes \\ibu0f0\\qb0{cd}\\tbu0\\qb0e&\\cu e\\en\n\\bar\n' * 8000 + b'\\endpiece\n',
+}
+CASES += [(c, [], []) for c in ('bg5conv', 'cefconv', 'cefsconv', 'cef5conv', 'sjisconv', 'extconv', 'ctwill-refsort')] + [
+    ('patgen', ['words.dic', 'none.pat', 'none.tra'], ['words.dic', 'none.pat', 'out.pat', 'none.tra']),
+    ('devnag', ['text.dn'], ['text.dn']),
+    ('axohelp', ['big.ax1'], ['big']),
+    ('bbox', ['page.pbm'], ['-r', '600', 'page.pbm']),
+    ('bbox', ['page.ppm'], ['-r', '600', 'page.ppm']),
+    ('pooltype', ['big.pool'], ['big.pool']),
+    ('ctwill-twinx', ['many.tex', 'many.idx'], ['many.tex']),
+    ('squeeze', ['big.pro'], ['big.pro', 'out.pro']),
+    ('xsqueeze', ['big.pro'], ['big.pro', 'out.pro']),
+    ('msxlint', ['music.tex'], ['music.tex']),
+    ('tex2aspc', ['music.tex'], ['music.tex']),
+    ('epsffit', ['plain.ps'], ['0', '0', '300', '300', 'plain.ps', 'out.eps']),
+]
+
 
 def exe(program):
     return OLD if os.path.exists(os.path.join(OLD, program)) else REF
 
 
-def written(d, program, files, args, env):
+def written(d, program, files, args, env, typed):
     """What a run prints and the files it leaves."""
     with tempfile.TemporaryDirectory() as t:
         for f, data in files.items():
             with open(os.path.join(t, f), 'wb') as h: h.write(data)
-        r = sweep.launch([os.path.join(d, program)] + args, 60, most=1 << 30, cwd=t, env=dict(os.environ, **env))
-        got = {'exit': r.returncode, 'stdout': hashlib.md5(r.stdout).hexdigest(), 'stderr': hashlib.md5(r.stderr).hexdigest()}
+        r = sweep.launch([os.path.join(d, program)] + args, 60, most=1 << 30, input=typed, cwd=t, env=dict(os.environ, **env))
+        got = {'exit': r.returncode, 'stdout': hashlib.md5(r.stdout).hexdigest(), 'stderr': hashlib.md5(r.stderr.replace(d.encode(), b'')).hexdigest()}
         for f in sorted(os.listdir(t)):
             with open(os.path.join(t, f), 'rb') as h: got[f] = hashlib.md5(h.read()).hexdigest()
         return got
@@ -96,18 +169,22 @@ def main():
     for f, (prog, args, _) in MADE.items():
         if not os.path.exists(os.path.join(IN, f)):
             subprocess.run([os.path.join(exe(prog), prog)] + args, cwd=IN, env=dict(env, PWD=IN), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for f, make in WRITTEN.items():
+        if not os.path.exists(os.path.join(IN, f)):
+            with open(os.path.join(IN, f), 'wb') as h: h.write(make())
     new = os.path.join(sweep.ROOT, 'texlive-release/bin', o.bin)
     for prog, files, args in CASES:
         if o.programs and prog not in o.programs: continue
         if not os.path.exists(os.path.join(new, prog)): print('%-12s not in bin/%s' % (prog, o.bin)); continue
         given = {f: open(os.path.join(IN, f), 'rb').read() for f in files}
         own = {k: v for k, v in env.items() if k.startswith(('TEX', 'SOURCE'))}
-        a, b = (written(d, prog, given, args, own) for d in (exe(prog), new))
+        typed = TYPED[prog]() if prog in TYPED else None
+        a, b = (written(d, prog, given, args, own, typed) for d in (exe(prog), new))
         same = 'same' if a == b else 'DIFFERENT: ' + ' '.join(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k)))
         best = [None, None]
         for _ in range(o.n):
             for i, d in enumerate((exe(prog), new)):
-                c = sweep.cycles(d, prog, given, args, own)
+                c = sweep.cycles(d, prog, given, args, own, typed)
                 if c: best[i] = min(best[i] or c, c)
         side = 'release' if exe(prog) == OLD else 'native'
         if None in best: print('%-12s %-7s fails: %s' % (prog, side, best), flush=True); continue
