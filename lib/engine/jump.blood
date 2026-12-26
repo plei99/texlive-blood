@@ -1,0 +1,401 @@
+/// Leaving out what would come to the same. After a change TeX is soon back in a state that the last run was
+/// in too, but for what it has written by then; so all that the last run did from there up to one of its later
+/// points holds for this one, and is taken over.
+namespace engine
+
+/// What a run had written otherwise than the last one when it came to one of that one's points.
+@derive(keep.Keep) struct Fix {
+    /// The part of the PDF file that was being made, how long it was in the last run, and what it is.
+    part: u64, was: u64, text: Vec<u8>
+    /// The same for the object stream, by its number, and the places of its objects.
+    pack: u64, pack_was: u64, pack_text: Vec<u8>, packed: Vec<(u64, u64)>
+    /// Objects that are at other places.
+    moved: Vec<(u64, i64)>
+    /// Control sequences that mean something else.
+    names: Vec<Meaning>
+    /// Whether there is nothing to put right.
+    @keep.Keep(skip: true) same: bool = true
+}
+
+/// How many such changes a point may have; one that would need more is made anew.
+const MOST_FIXES: u64 = 40
+
+/// Gives the sink all that came to be. Later moves in a DVI file never change what is before the page they are on.
+fn Dvi.hand_down(mut d: Dvi) needs { std.sys.Fs } {
+    d.sink.waiting.push_bytes(d.bytes)
+    d.base += d.bytes.len()
+    d.bytes.clear()
+    if d.sink.waiting.len() > SINK_SIZE { d.sink.flush() }
+}
+
+/// The characters used since this was asked last.
+fn Pdf.chars_used(mut p: Pdf) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    for k in 0..p.fonts.len() {
+        let bits: Vec<u8> = []
+        for c in 0u64..256 {
+            if !p.fonts[k].used[c] { continue }
+            if bits.is_empty() { bits.resize_u8(32, 0) }
+            bits[c / 8] |= 1u8 << (c % 8).to_u8()
+            p.fonts[k].used[c] = false
+            p.fonts[k].before[c] = true
+        }
+        if !bits.is_empty() { out.push((k, move bits)) }
+    }
+    out
+}
+
+/// Marks the characters that were used up to the last of these points.
+fn Tex.know_chars(mut t: Tex, points: Vec<Point>) {
+    for p in points { for u in p.used { if u.0 < t.pdf.fonts.len() { for c in 0u64..256 { if u.1[c / 8] >> (c % 8).to_u8() & 1 == 1 { t.pdf.fonts[u.0].before[c] = true } } } } }
+}
+
+/// Gives the files that were being read at `p` their texts and places.
+fn Tex.take_up_reading(mut t: Tex, p: Point) needs { std.sys.Fs } {
+    let n: u64 = 0
+    for i in 1..t.in_open + 1 {
+        if t.sources[i].seen == 0 { continue }
+        t.sources[i].seen = p.reading[n].seen + 1
+        t.sources[i].at = p.reading[n].at
+        t.sources[i].text = t.text_seen(t.sources[i].seen)
+        n += 1
+    }
+    for i in 0..16 {
+        if t.read_open[i] == READ_CLOSED || t.read_files[i].seen == 0 { continue }
+        t.read_files[i].seen = p.reading[n].seen + 1
+        t.read_files[i].at = p.reading[n].at
+        t.read_files[i].text = t.text_seen(t.read_files[i].seen)
+        n += 1
+    }
+}
+
+const IN_PART: i64 = 0xFFFFFFFFF
+
+/// Puts the state right that was just loaded for `p`.
+fn Tex.mend(mut t: Tex, p: Point, fixes: Vec<Fix>) needs { Io } {
+    for n in p.fixes {
+        let f: view Fix = fixes[n]
+        for x in f.names { t.give_meaning(x) }
+        if !t.pdf_mode { continue }
+        if f.text.len() != f.was {
+            for i in 1..t.pdf.objects.len() {
+                let o = t.pdf.objects[i]
+                if o.index == -1 && o.offset >= 0 && o.offset.to_u64() >> 36 == f.part && (o.offset & IN_PART).to_u64() >= f.was { t.pdf.objects[i].offset = o.offset + f.text.len().to_i64() - f.was.to_i64() }
+            }
+        }
+        for (i, at) in f.moved { t.pdf.objects[i].offset = at }
+        t.pdf.file.mend(p.parts, f)
+    }
+}
+
+fn PdfFile.mend(mut file: PdfFile, parts: u64, f: Fix) {
+    if parts == f.part { if file.packing { new_start(mut file.other, f.was, f.text) } else { new_start(mut file.out, f.was, f.text) } }
+    if f.pack == 0 || file.pack != f.pack { return }
+    if file.packing { new_start(mut file.out, f.pack_was, f.pack_text) } else { new_start(mut file.other, f.pack_was, f.pack_text) }
+    f.mend_places(mut file.packed)
+}
+
+fn Fix.mend_places(f: Fix, mut packed: Vec<(u64, u64)>) { for i in 0..packed.len() { packed[i] = if i < f.packed.len() { f.packed[i] } else { (packed[i].0, packed[i].1 + f.pack_text.len() - f.pack_was) } } }
+
+/// Has `text` instead of the first `n` bytes of `x`.
+fn new_start(mut x: Vec<u8>, n: u64, text: Vec<u8>) {
+    let y = text.clone()
+    y.push_bytes(x[n..])
+    x = move y
+}
+
+/// A place after the changes, in the file as it is now.
+fn moved(r: Reading, changes: Vec<Change>, seen: Vec<kpath.Seen>) -> u64 { for c in changes { if seen[c.seen].path == seen[r.seen].path { return r.at + c.now - c.len } }; r.at }
+
+/// If all is as it was at a point of the last run, goes on from its last point that no change could reach.
+fn Tex.come_to_old(mut t: Tex) -> bool needs { Io } {
+    let s = t.sources[t.input.index].seen
+    if s == 0 { return false }
+    let at = t.sources[t.input.index].at
+    let k = t.again.old.remove((s - 1) << 40 | at) ?? return false
+    let a = std.mem.replace(mut t.again, new_again())
+    let done = t.jump(mut a, k)
+    t.put_back(move a)
+    done
+}
+
+/// Where the text of the file and the object stream in hand are.
+fn PdfFile.texts(f: PdfFile) -> ([u8], [u8]) { if f.packing { (f.other, f.out) } else { (f.out, f.other) } }
+
+fn Tex.jump(mut t: Tex, mut a: Again, k: u64) -> bool needs { Io } {
+    let old = std.mem.take(mut a.was)
+    let from = std.sys.Clock.now()
+    let r = t.try_jump(mut a, old, k)
+    if why() { std.sys.Stdio.eprintln("point $k of ${old.points.len()}: $r ${(std.sys.Clock.now() - from) / 1000} us") }
+    a.was = move old
+    r is .None
+}
+
+/// Nothing if it could be done, or why not.
+fn Tex.try_jump(mut t: Tex, mut a: Again, old: Journal, k: u64) -> Option<str> needs { Io } {
+    let q: view Point = old.points[k]
+    if k + 1 == old.points.len() { return .Some("no later point") }
+    if t.quick_marks() != q.marks { return .Some("marks") }
+    if t.kpse.seen.len() != q.seen || a.j.written.len() != q.files.len() { return .Some("files") }
+    if t.pdf.file.starts.len() - 1 + t.pdf.file.parts.len() != q.parts { return .Some("parts") }
+    for i in 0..q.files.len() { if a.j.written[i].path != old.written[i].path { return .Some("written") } }
+    if a.texts is .None { return .Some("no texts") }
+    if !old.reachable(t, k + 1, a.stuck, 0) { return .Some("stuck") }
+    let tables = a.open_point(q) ?? return .Some("no point")
+    let b = t.twin()
+    b.watch_a = t.watch_a
+    b.watch_b = t.watch_b
+    let _ = b.load_state(a, tables, false)
+    b.mend(q, old.fixes)
+    for i in 1..t.in_open + 1 { if t.sources[i].line != b.sources[i].line || t.sources[i].eof_seen != b.sources[i].eof_seen { (move b).end(); return .Some("lines") } }
+    let names: Vec<u64> = []
+    let why = differences(b, t, 20, mut names)
+    if why.len() != 0 { (move b).end(); return .Some("$why ${names.len()}") }
+    let page = t.watched_number()
+    if names.len() != 0 {
+        if b.has_tokens(names) is .Some(n) { let s = std.text.from_utf8_lossy(t.text(t.cs_name(n))); (move b).end(); return .Some("\\$s is in use") }
+        a.stuck = names.clone()
+    }
+    // the last point up to which none of these is asked for, nor a file read that a run wrote itself
+    let last = k
+    while last + 1 < old.points.len() && old.reachable(t, last + 1, names, page) && !old.seen[old.points[last].seen..old.points[last + 1].seen].any({ s => s.own }) && old.points[last + 1].fixes.len() < MOST_FIXES { last += 1 }
+    if last == k || last == k + 1 && last + 1 != old.points.len() { (move b).end(); return .Some("needs one of ${names.len()} names") }
+    let m: view Point = old.points[last]
+    let later = a.open_point(m) ?? { (move b).end(); return .Some("no later point") }
+
+    let now = [(w.data.len(), CLOSED) for w in a.j.written]
+    t.dvi.hand_down()
+    t.tell_all(mut now)
+    for i in 0..now.len() { if now[i].1 != q.files[i].1 { (move b).end(); return .Some("a file is closed") } }
+    let f = Fix { part: q.parts, was: 0, text: [], pack: 0, pack_was: 0, pack_text: [], packed: [], moved: [], names: [Meaning { cs: n, entry: t.eqtb[n], tokens: t.macro_tokens(n) } for n in names], same: names.len() == 0 }
+    if t.pdf_mode {
+        if t.pdf.file.packed.len() != b.pdf.file.packed.len() { (move b).end(); return .Some("object stream") }
+        f.compare(t.pdf, b.pdf)
+    }
+    let sync_shift = t.synctex.total_length - b.synctex.total_length
+    (move b).end()
+    let whole = std.mem.replace(mut a.texts, .None) ?? return .Some("no texts")
+    t.leave_out(mut a, old, k, last, f, now, sync_shift, later, whole.view_of())
+    if move std.mem.replace(mut a.texts, .Some(move whole)) is .Some(x) { (move x).close() catch { _ => () } }
+    .None
+}
+
+/// Notes what `x` has written otherwise than `y`.
+fn Fix.compare(mut f: Fix, x: Pdf, y: Pdf) {
+    let (a, b) = (x.file.texts(), y.file.texts())
+    f.text = a.0.to_vec()
+    f.was = b.0.len
+    f.pack = x.file.pack
+    f.pack_text = a.1.to_vec()
+    f.pack_was = b.1.len
+    f.packed = x.file.packed.clone()
+    if a.0 != b.0 || a.1 != b.1 { f.same = false }
+    for i in 0..x.objects.len() { if x.objects[i].offset != y.objects[i].offset { f.moved.push((i, x.objects[i].offset)); f.same = false } }
+}
+
+/// How long all files are, and where they go on.
+fn Tex.tell_all(t: Tex, mut files: Vec<(u64, u64)>) {
+    t.log.tell(mut files, TO_LOG)
+    t.dvi.sink.tell(mut files, TO_DVI)
+    t.pdf.file.sink.tell(mut files, TO_PDF)
+    t.synctex.busy.tell(mut files, TO_SYNCTEX)
+    for k in 0..t.write_files.len() { t.write_files[k].tell(mut files, TO_STREAM + k) }
+    t.opened.tell(mut files, CLOSED)
+}
+
+/// Puts `s` where a file belongs, for one that comes from there.
+fn Tex.swap_sink(mut t: Tex, place: u64, mut s: Sink) {
+    match place {
+        TO_LOG => std.mem.swap(mut t.log, mut s)
+        TO_DVI => std.mem.swap(mut t.dvi.sink, mut s)
+        TO_PDF => std.mem.swap(mut t.pdf.file.sink, mut s)
+        TO_SYNCTEX => std.mem.swap(mut t.synctex.busy, mut s)
+        CLOSED => std.mem.swap(mut t.opened, mut s)
+        _ => std.mem.swap(mut t.write_files[place - TO_STREAM], mut s)
+    }
+}
+
+/// Goes from point `k` of the last run, where this one is too, to its point `last`. `f` tells what else was written,
+/// `now` how long the files are, `later` has the tables of the last point and `was` all that was written.
+fn Tex.leave_out(mut t: Tex, mut a: Again, old: Journal, k: u64, last: u64, move f: Fix, now: Vec<(u64, u64)>, sync_shift: i32, later: Vec<Table>, was: [u8]) needs { Io } {
+    let (q, m): (view Point, view Point) = (old.points[k], old.points[last])
+    // the text for SyncTeX says now and then how long it was since it said so last
+    let part: [u8] = was[old.sync.start + q.sync..old.sync.start + m.sync]
+    let sync_at = t.synctex.buf.len()
+    let sync = Synced { text: std.mem.take(mut t.synctex.buf), steps: [] }
+    sync.add(part, sync_shift.to_i64())
+
+    // the points from here on, as this run's
+    let page = t.dvi.last_page
+    let page_at: u64 = 0
+    let page_shift = 0i64
+    for i in 0..now.len() { if now[i].1 == TO_DVI { page_at = q.files[i].0; page_shift = now[i].0.to_i64() - page_at.to_i64() } }
+    let looked = t.names_looked()
+    let (used, count) = (t.pdf.chars_used(), t.synctex.count)
+    let shown = a.j.shown.len() + t.term.len()
+    if !f.same { a.j.fixes.push(f.clone()) }
+    for j in k..last + 1 {
+        let p = old.points[j].clone()
+        if j == k { p.used = used.clone(); p.history = t.history; p.looked = looked.clone(); p.last_read = a.reads[0] != 0; p.previous_read = a.reads[1] != 0; p.others = a.others.clone() }
+        for i in 0..now.len() { p.files[i].0 = p.files[i].0 + now[i].0 - q.files[i].0 }
+        p.shown = p.shown + shown - q.shown
+        let step = sync.at(p.sync - q.sync)
+        p.sync = (sync_at + p.sync - q.sync).to_i64().wrapping_add(step.0).to_u64()
+        p.sync_total += step.1.to_i32()
+        p.sync_count = p.sync_count + count - q.sync_count
+        p.last_page = if p.last_page.to_i64() >= page_at.to_i64() { (p.last_page.to_i64() + page_shift).to_i32() } else { page }
+        for r in 0..p.reading.len() { p.reading[r].at = moved(p.reading[r], a.changes, old.seen) }
+        p.top.at = moved(p.top, a.changes, old.seen)
+        if !f.same { p.fixes.push(a.j.fixes.len() - 1) }
+        a.j.points.push(move p)
+    }
+    let p = a.j.points[a.j.points.len() - 1].clone()
+
+    // the files
+    for i in 0..m.files.len() {
+        let w: view Written = old.written[i]
+        let (len, place) = m.files[i]
+        let from: u64 = 0
+        let s = Sink {}
+        if i < now.len() {
+            let before = now[i].1
+            if before == CLOSED || before == TO_PDF { (move s).end(); continue }
+            t.swap_sink(before, mut s)
+            from = q.files[i].0
+        } else {
+            let _ = s.create(w.path)
+            a.j.written.push(Written { path: w.path.clone() })
+            t.kpse.writes(w.path)
+            s.number = i + 1
+        }
+        let more = was[w.start + from..w.start + len].to_vec()
+        if place == TO_DVI { link_pages(mut more, from, m.last_page, page, page_shift) }
+        // the parts of a PDF file come later
+        if place != TO_PDF { s.waiting.push_bytes(more) }
+        if place == CLOSED { s.close(); s.hand_over(mut a) } else {
+            s.flush()
+            if i < now.len() { t.swap_sink(place, mut s) } else {
+                t.swap_sink(place, mut s)
+                s.hand_over(mut a)
+            }
+        }
+        (move s).end()
+    }
+    t.term.push_bytes(old.shown[q.shown..m.shown])
+
+    // the state
+    let most = [t.max_save, t.max_nest, t.max_params, t.max_in_stack, t.max_buf_stack]
+    if t.xe.breaker.take() is .Some(b) { b.close() }
+    a.tables = later.clone()
+    a.lost = !t.load_state(a, a.tables, true)
+    t.mend(p, a.j.fixes)
+    t.max_save = std.num.max(t.max_save, most[0])
+    t.max_nest = std.num.max(t.max_nest, most[1])
+    t.max_params = std.num.max(t.max_params, most[2])
+    t.max_in_stack = std.num.max(t.max_in_stack, most[3])
+    t.max_buf_stack = std.num.max(t.max_buf_stack, most[4])
+    for s in old.seen[q.seen..m.seen] { t.kpse.seen.push(s.clone()) }
+    t.take_up_reading(p)
+    t.know_chars(a.j.points)
+    t.synctex.buf = std.mem.take(mut sync.text)
+    t.synctex.total_length = p.sync_total
+    t.synctex.count = p.sync_count
+    for i in 0..p.files.len() { if p.files[i].1 == TO_DVI { t.dvi.base = p.files[i].0; t.dvi.last_page = p.last_page } }
+    if t.pdf_mode { t.add_parts(old, f, q.parts, m.parts, was) }
+    t.watch_names()
+    a.reads = [0; 2]
+    a.others = []
+    t.history = 0
+    a.due = std.sys.Clock.now() + a.stride
+}
+
+/// The text for SyncTeX with more of an old one, and from which places there on how much further it is, and how much more is to be told.
+struct Synced { text: Vec<u8>, steps: Vec<(u64, i64, i64)> }
+
+/// Adds `part`, whose text tells how long it was since it did so last; that was `shift` longer in this run.
+fn Synced.add(mut s: Synced, part: [u8], shift: i64) {
+    let (at, gone, d) = (0u64, 0i64, shift)
+    s.steps.push((0, 0, d))
+    while d != 0 {
+        let i = at
+        while i < part.len && !(part[i] == '!' && (i == 0 || part[i - 1] == '\n')) { i += 1 }
+        if i == part.len { break }
+        let j = i + 1
+        let n = 0i64
+        while part[j] != '\n' { n = 10 * n + (part[j] - '0').to_i64(); j += 1 }
+        s.text.push_bytes(part[at..i + 1])
+        let start = s.text.len()
+        s.text.push_u64((n + d).to_u64())
+        d = (s.text.len() - start).to_i64() - (j - i - 1).to_i64()
+        gone += d
+        at = j
+        s.steps.push((j, gone, d))
+    }
+    s.text.push_bytes(part[at..])
+}
+
+/// How much further the place `at` in the old text is, and how much more is to be told there. The text before is this run's.
+fn Synced.at(s: Synced, at: u64) -> (i64, i64) {
+    let r = (0i64, 0i64)
+    for x in s.steps { if at >= x.0 { r = (x.1, x.2) } }
+    r
+}
+
+/// In pages of a DVI file from place `from` on, turns the links to the page before to where that is now.
+fn link_pages(mut x: Vec<u8>, from: u64, last: i32, page: i32, shift: i64) {
+    let at = last.to_i64()
+    while at >= from.to_i64() {
+        let i = at.to_u64() - from + 41
+        let before = std.bytes.load_u32_be(x, i).to_i32()
+        let to = if before.to_i64() >= from.to_i64() { (before.to_i64() + shift).to_i32() } else { page }
+        for b in 0u64..4 { x[i + b] = (to.to_u32() >> (24 - 8 * b).to_u32()).to_u8() }
+        at = before.to_i64()
+    }
+}
+
+/// Adds the parts of the PDF file from number `from` up to `to` as the last run had them; `f` tells how the first begins now.
+fn Tex.add_parts(mut t: Tex, old: Journal, f: Fix, from: u64, to: u64, was: [u8]) {
+    let start: u64 = 0
+    for w in old.written { if w.path.ends_with(".pdf") { start = w.start } }
+    // the object stream that was in hand has been written since, and has to be made anew
+    let (pack, pack_at) = if f.pack != 0 && !f.same && t.pdf.file.pack != f.pack { let o = t.pdf.objects[f.pack].offset.to_u64(); (o >> 36, o & 0xFFFFFFFFF) } else { (0u64, 0u64) }
+    for k in from..to {
+        let raw: [u8] = was[start + old.starts[k]..start + old.starts[k + 1]]
+        let data = if k == from { let d = f.text.clone(); d.push_bytes(raw[f.was..]); d } else { raw.to_vec() }
+        if pack != 0 && k == pack + 1 {
+            let level = std.num.clamp(t.par(PDFCOMPRESSLEVEL), 1, 9).to_u8()
+            let last = t.pdf.file.parts.len() - 1
+            let body = f.mend_pack(flate.inflate(raw).data, mut t.pdf.file.parts[last].data, pack_at)
+            t.pdf.file.add_stream(move body, level)
+        } else { t.pdf.file.parts.push(Part { data, level: 0 }) }
+    }
+}
+
+/// An object stream with the start that it has now, and in `text` its dictionary, which is at `at`.
+fn Fix.mend_pack(f: Fix, body: Vec<u8>, mut text: Vec<u8>, at: u64) -> Vec<u8> {
+    let packed: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let count = count_in(text[at..], "/N ")
+    for _ in 0..count { let n = next_number(body, mut i); packed.push((n, next_number(body, mut i))) }
+    f.mend_places(mut packed)
+    let out = pack_head(packed)
+    text.truncate(at)
+    text.push_str("${f.pack} 0 obj\n<<\n/Type /ObjStm\n/N $count\n/First ${out.len()}\n$LENGTH/Filter /FlateDecode\n>>\nstream\n")
+    out.push_bytes(f.pack_text)
+    out.push_bytes(body[i + f.pack_was..])
+    out
+}
+
+/// The number at `i`, which goes to the one after it.
+fn next_number(x: [u8], mut i: u64) -> u64 {
+    let n: u64 = 0
+    while x[i] >= '0' && x[i] <= '9' { n = 10 * n + (x[i] - '0').to_u64(); i += 1 }
+    i += 1
+    n
+}
+
+/// The number after `key`.
+fn count_in(text: [u8], key: str) -> u64 {
+    let i = std.bytes.find(text, 0, text.len, std.bytes.of_str(key)) + key.len()
+    next_number(text, mut i)
+}
