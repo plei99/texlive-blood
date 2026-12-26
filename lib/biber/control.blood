@@ -1,0 +1,398 @@
+/// Reading control files, which biblatex writes for biber, and biber's own configuration files.
+namespace biber
+
+const CONTROL_VERSION: str = "3.11"
+
+/// Reads a control file into the program's state.
+pub fn Biber.read_control(mut b: Biber, name: str) needs { World } {
+    let .Some(path) = b.locate(name, true) else {
+        b.log.die_on_error = false
+        b.log.error("Cannot find control file '$name'! - Did latex run successfully on your .tex file before you ran biber?")
+        b.log.end()
+        return
+    }
+    b.control_path = path.clone()
+    let bytes = std.sys.Fs.read(path) ?? []
+    if !is_utf8(bytes) {
+        bytes = decoded(bytes, "latin1") ?? []
+        let _ = try host.write_file(path, bytes)
+    }
+    let x = Xml.parse(bytes, true) catch { _ => {
+        if b.target != "-" { let _ = try std.sys.Fs.remove(b.target) }
+        b.log.error("$path is malformed, last biblatex run probably failed. Deleted ${b.target}")
+        return
+    } }
+    if b.cfg.on("validate_control") { b.no_validation(path) }
+    b.log.info("Biber.pm:434", "Reading '$path'")
+    let version = x.attr_or_empty(ROOT, "version")
+    if version != CONTROL_VERSION {
+        b.log.error("Error: Found biblatex control file version $version, expected version $CONTROL_VERSION.\nThis means that your biber (2.24) and biblatex (${x.attr_or_empty(ROOT, "bltxversion")}) versions are incompatible.\nSee compat matrix in biblatex or biber PDF documentation.")
+    }
+    b.read_scopes(x, true)
+    b.read_options(x)
+    b.read_fieldsets(x)
+    if x.kid(ROOT, "sourcemap") is .Some(k) {
+        let sets = read_mapsets(x, k)
+        if b.cfg.sourcemaps is .Some(own) {
+            // the document's own maps go first, then the configuration's, then those of the style and the driver
+            let all = own.clone()
+            for m in mut all { m.level = "user" }
+            if all.len() > 0 {
+                let maps: Vec<SourceMap> = []
+                for s in sets { if s.level == "user" { maps.append_cloned(s.maps) } }
+                maps.append_cloned(all[0].maps)
+                all[0].maps = maps
+            }
+            for s in sets { if s.level is "driver" | "style" { all.push(s.clone()) } }
+            b.cfg.sourcemaps = .Some(all)
+        } else { b.cfg.sourcemaps = .Some(sets) }
+    }
+    b.read_templates(x, false)
+    if !b.cfg.unique_base { b.log.error("The uniquenametemplate must contain at least one 'base' part otherwise name disambiguation is impossible") }
+    let parts: Vec<ModelPart> = if x.kid(ROOT, "datamodel") is .Some(k) { [ModelPart.read(x, k)] } else { [] }
+    parts.append_cloned(b.cfg.models)
+    b.cfg.models = parts
+    b.read_sections(x)
+    b.read_lists(x)
+    if !b.any_key { b.log.warn("The file '$path' does not contain any citations!") }
+    b.check_encodings()
+    if b.cfg.get("output_format") == "bibtex" { b.one_section() }
+}
+
+/// Puts everything into one section, for writing it as a file of data.
+fn Biber.one_section(mut b: Biber) {
+    b.cfg.set("tool", "1")
+    b.cfg.set("mincrossrefs", "1")
+    b.cfg.set("minxrefs", "1")
+    let s = Section.new("99999")
+    for t in b.sections {
+        if t.all_keys { s.all_keys = true } else { for k in t.keys { s.add_key(k) } }
+        for d in t.sources { s.sources.push(d.clone()) }
+    }
+    b.sections.push(s)
+    b.add_global_list("99999")
+}
+
+fn Biber.add_global_list(mut b: Biber, section: str) {
+    let t = b.cfg.blx_all("sortingtemplatename") ?? ""
+    let l = DataList.new(section, t, "$t/global//global/global/global")
+    l.init_locale = b.init_locale(t)
+    b.lists.push(l)
+}
+
+/// The locale that tells the first letters of a list's groups apart.
+fn Biber.init_locale(b: Biber, template: str) -> str {
+    let own = b.cfg.get("sortlocale")
+    if truthy(own) { return own }
+    if b.cfg.sorting.get_view(template) is .Some(t) { if t.locale is .Some(l) { return l.clone() } }
+    ""
+}
+
+/// Which options there are, where they may be set and how they are written.
+fn Biber.read_scopes(mut b: Biber, x: Xml, control: bool) {
+    for s in x.kids(ROOT, "optionscope") {
+        let kind = x.attr_or_empty(s, "type")
+        let scope = match kind { "GLOBAL" => GLOBAL, "ENTRYTYPE" => ENTRYTYPE, "ENTRY" => ENTRY, "NAMELIST" => NAMELIST, "NAME" => NAME, _ => 0 }
+        for o in x.kids(s, "option") {
+            let name = x.text_or(o, "")
+            let i = b.cfg.info.lookup(name) ?? OptionInfo {}
+            i.scopes = i.scopes | scope
+            if is_on(x.attr(o, "backendout")) { i.output = i.output | scope }
+            let input = x.attr(o, "backendin")
+            if is_on(input) { match scope { 4 => { i.entry_input = Meta.parse(input) }, 8 => { i.namelist_input = Meta.parse(input) }, 16 => { i.name_input = Meta.parse(input) }, _ => {} } }
+            if control {
+                let t = bibread.lower(x.attr_or_empty(o, "datatype"))
+                if i.kind is .Some(old) && old != t { b.log.warn("Warning: Datatype for biblatex option '$name' has conflicting values, probably at different scopes. This is not supported.") } else { i.kind = .Some(t) }
+            }
+            b.cfg.info.insert(name, i)
+        }
+    }
+}
+
+fn Biber.read_options(mut b: Biber, x: Xml) {
+    for o in x.kids(ROOT, "options") {
+        let kind = x.attr_or_empty(o, "type")
+        let own = x.attr_or_empty(o, "component") == "biber"
+        for n in x.kids(o, "option") {
+            let key = if x.kid(n, "key") is .Some(k) { x.text_or(k, "") } else { "" }
+            if x.attr_or_empty(n, "type") == "singlevalued" {
+                let v: Option<str> = if x.kid(n, "value") is .Some(k) { x.text(k) } else { .None }
+                if own { if kind == "global" && !b.cfg.explicit.contains(key) { b.cfg.set(key, v ?? "") } } else if kind == "global" { b.cfg.set_global(key, v) } else { b.cfg.set_for_type(kind, key, v) }
+                continue
+            }
+            if own { continue }
+            let specs: Vec<Spec> = [Spec { text: x.text_or(k, ""), kind: x.attr_or_empty(k, "type") } for k in x.ordered(n, "value")]
+            if kind == "global" { if b.cfg.scopes(key) & GLOBAL != 0 { b.cfg.specs.insert(key, specs) } } else if b.cfg.scopes(key) & ENTRYTYPE != 0 { b.cfg.specs.insert("$key/$kind", specs) }
+        }
+    }
+}
+
+/// The values of an option that has several, for entries of a type.
+pub fn Config.spec(c: Config, name: str, kind: str) -> Vec<Spec> {
+    if c.scopes(name) & ENTRYTYPE != 0 { if c.specs.lookup("$name/${bibread.lower(kind)}") is .Some(s) { return s } }
+    c.specs.lookup(name) ?? []
+}
+
+fn Biber.read_fieldsets(mut b: Biber, x: Xml) {
+    for s in x.kids(ROOT, "datafieldset") {
+        let name = bibread.lower(x.attr_or_empty(s, "name"))
+        let set = b.cfg.fieldsets.lookup(name) ?? []
+        for m in x.kids(s, "member") {
+            let f = if x.kid(m, "field") is .Some(k) { x.text_or(k, "") } else { "" }
+            if truthy(f) { set.push(FieldSet.Field(f)) } else { set.push(FieldSet.Types { fieldtype: x.attr_or_empty(m, "fieldtype"), datatype: x.attr_or_empty(m, "datatype") }) }
+        }
+        b.cfg.fieldsets.insert(name, set)
+    }
+}
+
+fn attributes(x: Xml, n: u32) -> Vec<(str, str)> { let e = x.nodes[n.to_u64()]; [x.attrs[i.to_u64()].clone() for i in e.attr_from..e.attr_to] }
+
+fn texts_if_any(x: Xml, n: u32, name: str) -> Option<Vec<str>> { let t = x.texts(n, name); if t.len() > 0 { .Some(t) } else { .None } }
+
+fn folded(v: Option<Vec<str>>) -> Option<Vec<str>> { if v is .Some(t) { .Some([bibread.fold(x) for x in t]) } else { .None } }
+
+fn read_mapsets(x: Xml, n: u32) -> Vec<MapSet> {
+    let sets: Vec<MapSet> = []
+    for s in x.kids(n, "maps") {
+        let m = MapSet { level: x.attr_or_empty(s, "level"), datatype: x.attr_or_empty(s, "datatype"), overwrite: x.attr(s, "map_overwrite"), maps: [] }
+        for k in x.kids(s, "map") {
+            m.maps.push(SourceMap {
+                overwrite: x.attr(k, "map_overwrite"), foreach: x.attr(k, "map_foreach"), refsection: x.attr(k, "refsection")
+                types: folded(texts_if_any(x, k, "per_type")), not_types: folded(texts_if_any(x, k, "per_nottype")), sources: texts_if_any(x, k, "per_datasource")
+                steps: [Step.read(x, t) for t in x.ordered(k, "map_step")]
+            })
+        }
+        sets.push(m)
+    }
+    sets
+}
+
+/// Reads what says how labels, hashes and sorting are made. `own` is for biber's configuration, which can only set what it has declared.
+fn Biber.read_templates(mut b: Biber, x: Xml, own: bool) {
+    let c = std.mem.replace(mut b.cfg, Config.new())
+    let names = x.kids(ROOT, "labelalphanametemplate")
+    if names.len() > 0 && c.may_set("labelalphanametemplate", GLOBAL) {
+        c.labelalpha_names = Map.new()
+        for t in names { c.labelalpha_names.insert(x.attr_or_empty(t, "name"), [LabelPart { text: x.text_or(p, ""), attrs: attributes(x, p) } for p in x.ordered(t, "namepart")]) }
+    }
+    for t in x.kids(ROOT, "labelalphatemplate") {
+        let v: Vec<Vec<LabelPart>> = [[LabelPart { text: x.text_or(p, ""), attrs: attributes(x, p) } for p in x.kids(e, "labelpart")] for e in x.ordered(t, "labelelement")]
+        let kind = x.attr_or_empty(t, "type")
+        if kind == "global" { if c.may_set("labelalphatemplate", GLOBAL) { c.labelalpha.all = .Some(v) } } else if c.may_set("labelalphatemplate", ENTRYTYPE) { c.labelalpha.types.insert(kind, v) }
+    }
+    if x.kid(ROOT, "extradatespec") is .Some(k) && !own { c.extradatespec = [[x.text_or(f, "") for f in x.ordered(s, "field")] for s in x.kids(k, "scope")] }
+    if x.kid(ROOT, "inheritance") is .Some(k) && c.may_set("inheritance", GLOBAL) { c.inheritance = .Some(read_inheritance(x, k)) }
+    let unique = x.kids(ROOT, "uniquenametemplate")
+    if unique.len() > 0 && c.may_set("uniquenametemplate", GLOBAL) {
+        c.uniquename = Map.new()
+        for t in unique {
+            let v: Vec<UniquePart> = []
+            for p in x.ordered(t, "namepart") {
+                let base = on(x, p, "base")
+                if base { c.unique_base = true }
+                v.push(UniquePart { part: x.text_or(p, ""), use_opt: x.attr(p, "use"), disambiguation: x.attr(p, "disambiguation"), base })
+            }
+            c.uniquename.insert(x.attr_or_empty(t, "name"), v)
+        }
+    }
+    let hashes = x.kids(ROOT, "namehashtemplate")
+    if hashes.len() > 0 && c.may_set("namehashtemplate", GLOBAL) {
+        c.namehash = Map.new()
+        for t in hashes { c.namehash.insert(x.attr_or_empty(t, "name"), [HashPart { part: x.text_or(p, ""), scope: x.attr(p, "hashscope") } for p in x.ordered(t, "namepart")]) }
+    }
+    let keys = x.kids(ROOT, "sortingnamekeytemplate")
+    if keys.len() > 0 && c.may_set("sortingnamekeytemplate", GLOBAL) {
+        c.namekeys = Map.new()
+        for t in keys {
+            let k = NameKey { visibility: x.attr_or_empty(t, "visibility") }
+            for p in x.ordered(t, "keypart") {
+                k.parts.push([KeyPart { literal: x.attr_or_empty(q, "type") == "literal", value: x.text_or(q, ""), use_opt: x.attr(q, "use"), inits: x.attr(q, "inits") } for q in x.ordered(p, "part")])
+            }
+            c.namekeys.insert(x.attr_or_empty(t, "name"), k)
+        }
+    }
+    for t in x.kids(ROOT, "transliteration") {
+        let v: Vec<Translit> = [Translit { target: x.attr_or_empty(l, "target"), from: x.attr_or_empty(l, "from"), to: x.attr_or_empty(l, "to"), langids: x.attr(l, "langids") } for l in x.kids(t, "translit")]
+        let kind = if x.kid(t, "entrytype") is .Some(k) { x.text_or(k, "") } else { x.attr_or_empty(t, "entrytype") }
+        if kind == "*" { if c.may_set("translit", GLOBAL) { c.translit.all = .Some(v) } } else if c.may_set("translit", ENTRYTYPE) { c.translit.types.insert(kind, v) }
+    }
+    for t in x.kids(ROOT, "sortexclusion") { if c.may_set("sortexclusion", ENTRYTYPE) { c.sort_exclude.insert(x.attr_or_empty(t, "type"), word_set(x.texts(t, "exclusion"))) } }
+    for t in x.kids(ROOT, "sortinclusion") { if c.may_set("sortinclusion", ENTRYTYPE) { c.sort_include.insert(x.attr_or_empty(t, "type"), word_set(x.texts(t, "inclusion"))) } }
+    for t in x.kids(ROOT, "presort") { if x.attr(t, "type") is .Some(kind) { c.set_for_type(kind, "presort", x.text(t)) } else { c.set_global("presort", x.text(t)) } }
+    let templates = x.kids(ROOT, "sortingtemplate")
+    if templates.len() > 0 && c.may_set("sortingtemplate", GLOBAL) {
+        c.sorting = Map.new()
+        for t in templates { let v = read_sorting(x, t, c.blx_all("sortlocale")); c.sorting.insert(x.attr_or_empty(t, "name"), v) }
+    }
+    if !own {
+        let lists: Vec<(str, str, u8)> = [("noinits", "noinit", 0), ("nolabels", "nolabel", 1), ("nolabelwidthcounts", "nolabelwidthcount", 2), ("nosorts", "nosort", 3), ("nonamestrings", "nonamestring", 4)]
+        for (list, item, which) in lists {
+            let found: Vec<Pattern> = []
+            if x.kid(ROOT, list) is .Some(k) {
+                for n in x.kids(k, item) {
+                    let value = if x.kid(n, "value") is .Some(v) { x.text_or(v, "") } else { x.attr_or_empty(n, "value") }
+                    let field = if x.kid(n, "field") is .Some(f) { x.text_or(f, "") } else { x.attr_or_empty(n, "field") }
+                    found.push(if which == 2 { Pattern.plain(value) } else { Pattern.of(if which >= 3 { field } else { "" }, value) })
+                }
+            }
+            if found.len() > 0 { c.set_patterns(item, found) }
+        }
+    }
+    b.cfg = c
+}
+
+fn Config.set_patterns(mut c: Config, name: str, move found: Vec<Pattern>) {
+    match name { "noinit" => { c.noinit = found }, "nolabel" => { c.nolabel = found }, "nolabelwidthcount" => { c.nolabelwidthcount = found }, "nosort" => { c.nosort = found }, _ => { c.nonamestring = found } }
+}
+
+fn Config.may_set(c: Config, name: str, scope: u8) -> bool { c.scopes(name) & scope != 0 }
+
+fn word_set(words: Vec<str>) -> Set<str> { let s: Set<str> = Set.new(); for w in words { s.insert(w.clone()) }; s }
+
+fn read_inheritance(x: Xml, n: u32) -> Inheritance {
+    let h = Inheritance {}
+    if x.kid(n, "defaults") is .Some(d) {
+        h.inherit_all = x.attr_or_empty(d, "inherit_all")
+        h.override_target = x.attr_or_empty(d, "override_target")
+        h.ignore = x.attr_or_empty(d, "ignore")
+        for p in x.kids(d, "type_pair") {
+            h.pairs.push(InheritDefault { source: x.attr_or_empty(p, "source"), target: x.attr_or_empty(p, "target"), inherit_all: x.attr(p, "inherit_all"), override_target: x.attr(p, "override_target"), ignore: x.attr(p, "ignore") })
+        }
+    }
+    for r in x.kids(n, "inherit") {
+        h.rules.push(Inherit {
+            ignore: x.attr_or_empty(r, "ignore"), pairs: [(x.attr_or_empty(p, "source"), x.attr_or_empty(p, "target")) for p in x.kids(r, "type_pair")]
+            fields: [InheritField { source: x.attr_or_empty(f, "source"), target: x.attr_or_empty(f, "target"), skip: on(x, f, "skip"), override_target: x.attr(f, "override_target") } for f in x.kids(r, "field")]
+        })
+    }
+    h
+}
+
+fn flag(v: Option<str>) -> Option<bool> { if v is .Some(s) { .Some(truthy(s)) } else { .None } }
+
+fn read_sorting(x: Xml, n: u32, usual: Option<str>) -> SortTemplate {
+    let own = x.attr_or_empty(n, "locale")
+    let locale: Option<str> = if truthy(own) { .Some(own) } else { usual.clone() }
+    let t = SortTemplate { locale: if locale is .Some(l) { .Some(locale_of(l)) } else { .None } }
+    for s in x.ordered(n, "sort") {
+        let items: Vec<SortItem> = [SortItem {
+            field: x.text_or(i, ""), side: x.attr_or_empty(i, "substring_side"), width: number(x.attr_or_empty(i, "substring_width")), pad_width: number(x.attr_or_empty(i, "pad_width"))
+            pad_char: x.attr_or_empty(i, "pad_char"), pad_side: x.attr_or_empty(i, "pad_side"), literal: on(x, i, "literal")
+        } for i in x.ordered(s, "sortitem")]
+        if items.len() == 0 { continue }
+        t.sets.push(SortSet { is_final: on(x, s, "final"), descending: x.attr_or_empty(s, "sort_direction") == "descending", case: flag(x.attr(s, "sortcase")), upper: flag(x.attr(s, "sortupper")), locale: x.attr(s, "locale"), items })
+    }
+    t
+}
+
+struct CiteKey { key: str, nocite: bool, order: i64, inner: i64, members: Option<str>, kind: str }
+
+fn Biber.read_sections(mut b: Biber, x: Xml) needs { World } {
+    let sources: Vec<(str, Vec<Source>)> = []
+    for d in x.kids(ROOT, "bibdata") {
+        let section = x.attr_or_empty(d, "section")
+        if !sources.any(|s| s.0 == section) { sources.push((section.clone(), [])) }
+        let list: Vec<Source> = []
+        for s in sources { if s.0 == section { list = s.1.clone() } }
+        for n in x.kids(d, "datasource") {
+            let glob = x.attr(n, "glob") ?? b.cfg.get("glob_datasources")
+            let one = Source {
+                kind: x.attr_or_empty(n, "type"), name: x.text_or(n, ""), datatype: x.attr_or_empty(n, "datatype"), encoding: x.attr(n, "encoding") ?? b.cfg.get("input_encoding")
+                glob: bibread.lower(glob).contains("true") || glob.contains("1")
+            }
+            if !list.any(|o| o.kind == one.kind && o.datatype == one.datatype && o.name == one.name) { list.push(one) }
+        }
+        for s in mut sources { if s.0 == section { s.1 = list; break } }
+    }
+    if sources.len() == 0 {
+        b.log.warn("No data sources defined!")
+        b.log.end()
+        b.log.quit(0)
+    }
+    for n in x.kids(ROOT, "section") {
+        let number_text = x.attr_or_empty(n, "number")
+        let at = b.sections.find_index(|s| s.number == number_text)
+        let s = if at is .Some(i) { std.mem.replace(mut b.sections[i], Section.new("")) } else { Section.new(number_text) }
+        if !s.has_sources { for (k, v) in sources { if k == number_text { s.sources = v.clone(); s.has_sources = true } } }
+        let wanted: Vec<CiteKey> = []
+        let first: Map<str, u64> = Map.with_capacity(256)
+        for c in x.kids(n, "citekey") {
+            let k = CiteKey { key: x.text_or(c, ""), nocite: on(x, c, "nocite"), order: number(x.attr_or_empty(c, "order")), inner: number(x.attr_or_empty(c, "intorder")), members: x.attr(c, "members"), kind: x.attr_or_empty(c, "type") }
+            if first.lookup(k.key) is .Some(i) {
+                if k.nocite { continue }
+                if wanted[i].nocite { wanted[i].nocite = false; continue }
+            } else { first.insert(k.key.clone(), wanted.len()) }
+            wanted.push(k)
+        }
+        let keys: Vec<str> = []
+        for k in wanted {
+            if k.key == "*" {
+                s.all_keys = true
+                s.orders.insert("*", k.order)
+                if k.nocite { s.all_nocite = true }
+            } else if s.seen.contains(k.key) { continue } else if k.kind == "set" {
+                s.put_set(k.key, split_commas(k.members ?? ""))
+                keys.push(k.key.clone())
+                b.any_key = true
+                continue
+            } else {
+                if k.nocite { s.nocited.insert(k.key.clone()) } else { s.cited.insert(k.key.clone()) }
+                s.orders.insert(k.key.clone(), k.order)
+                if k.inner != 0 { s.inner_orders.insert(k.key.clone(), k.inner) }
+                keys.push(k.key.clone())
+            }
+            b.any_key = true
+            s.seen.insert(k.key.clone(), 1)
+        }
+        for c in x.kids(n, "citekeycount") { s.counts.insert(x.text_or(c, ""), number(x.attr_or_empty(c, "count"))) }
+        if s.all_keys {
+            s.clear_keys()
+            b.log.info("Biber.pm:1014", "Using all citekeys in bib section $number_text")
+        } else {
+            b.log.info("Biber.pm:1017", "Found ${keys.len()} citekeys in bib section $number_text")
+            for k in keys { s.add_key(k) }
+        }
+        if at is .Some(i) { b.sections[i] = s } else { b.sections.push(s) }
+    }
+}
+
+fn read_filter(x: Xml, n: u32) -> Filter { Filter { kind: x.attr_or_empty(n, "type"), value: x.text_or(n, "") } }
+
+fn Biber.read_lists(mut b: Biber, x: Xml) {
+    for n in x.kids(ROOT, "datalist") {
+        let l = DataList.new(x.attr_or_empty(n, "section"), x.attr_or_empty(n, "sortingtemplatename"), x.attr_or_empty(n, "name"))
+        l.kind = bibread.lower(x.attr(n, "type") ?? "entry")
+        l.name_key = x.attr_or_empty(n, "sortingnamekeytemplatename")
+        l.unique_name = x.attr_or_empty(n, "uniquenametemplatename")
+        l.label_name = x.attr_or_empty(n, "labelalphanametemplatename")
+        l.name_hash = x.attr_or_empty(n, "namehashtemplatename")
+        l.prefix = x.attr_or_empty(n, "labelprefix")
+        if b.lists.any(|o| same_list(o, l)) { continue }
+        if !b.cfg.sorting.contains(l.template) { b.log.warn("Datalist '${l.name}' uses the sorting template '${l.template}', which is not defined - using the global sorting template instead") }
+        if !truthy(l.name) { l.name = "${l.template}/${l.name_key}/${l.prefix}/${l.unique_name}/${l.label_name}/${l.name_hash}" }
+        for f in x.kids(n, "filter") { l.filters.push([read_filter(x, f)]) }
+        for f in x.kids(n, "filteror") { l.filters.push([read_filter(x, g) for g in x.kids(f, "filter")]) }
+        l.init_locale = b.init_locale(l.template)
+        b.lists.push(l)
+    }
+    let t = b.cfg.blx_all("sortingtemplatename") ?? ""
+    for n in x.kids(ROOT, "section") {
+        let l = DataList.new(x.attr_or_empty(n, "number"), t, "$t/global//global/global/global")
+        if !b.lists.any(|o| same_list(o, l)) { l.init_locale = b.init_locale(t); b.lists.push(l) }
+    }
+}
+
+fn same_list(a: DataList, b: DataList) -> bool {
+    a.section == b.section && a.name == b.name && a.kind == b.kind && a.template == b.template && a.name_key == b.name_key && a.prefix == b.prefix && a.unique_name == b.unique_name && a.label_name == b.label_name
+        && a.name_hash == b.name_hash
+}
+
+fn Biber.check_encodings(mut b: Biber) needs { World } {
+    for o in ["input_encoding", "output_encoding"] {
+        let e = b.cfg.get(o)
+        if std.text.ascii_lower_str(e) is "utf-8" | "utf8" { b.cfg.set(o, "UTF-8") } else if !b.knows_encoding(e) { b.log.error("Unknown encoding '$e' for option '$o'") }
+    }
+}
+
+/// Says that a file can't be checked against a schema.
+fn Biber.no_validation(mut b: Biber, path: str) { b.log.warn("Validation of '$path' against an XML schema is not available") }

@@ -1,0 +1,665 @@
+/// The BibTeX data language as Text::BibTeX reads it, with all it says about bad input.
+namespace bibread
+
+@derive(Copy, Eq)
+pub enum Class { Content, LexWarning, LexError, Syntax }
+
+/// Something wrong in the data.
+pub struct Problem {
+    class: Class
+    line: i32
+    /// The number of the name in its list that this is about, or 0.
+    name: i32 = 0
+    message: str
+}
+
+pub fn Problem.is_error(p: Problem) -> bool { p.class is .LexError | .Syntax }
+
+/// The message with its place, as in `refs.bib, line 3, warning: undefined macro "x"`.
+pub fn Problem.show(p: Problem, file: str) -> str {
+    let s = "$file, "
+    if p.line > 0 { s.push("line ${p.line}, ") }
+    if p.name > 0 { s.push("name ${p.name}, ") }
+    s.push(match p.class { .LexError => "error", .Syntax => "syntax error", _ => "warning" })
+    s.push(": ")
+    s.push(p.message)
+    s
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Regular, Comment, Preamble, Strings }
+
+pub struct Field { name: str, value: Option<str>, line: i32 }
+
+pub struct Entry {
+    kind: Kind = .Regular
+    /// The word after the "@", in lower case.
+    word: str = ""
+    key: str = ""
+    line: i32 = 0
+    fields: Vec<Field> = []
+    /// What a comment or preamble holds.
+    value: str = ""
+    /// Whether it was read without errors.
+    ok: bool = true
+}
+
+/// The value of a field; the last one if it is there several times.
+pub fn Entry.get(e: Entry, name: str) -> Option<str> {
+    let i = e.fields.len()
+    while i > 0 {
+        i -= 1
+        if e.fields[i].name == name { return e.fields[i].value.clone() }
+    }
+    .None
+}
+
+pub fn Entry.has(e: Entry, name: str) -> bool {
+    for f in e.fields { if f.name == name { return true } }
+    false
+}
+
+pub fn Entry.set(mut e: Entry, name: str, value: str) {
+    let found = false
+    for f in mut e.fields { if f.name == name { f.value = .Some(value.clone()); found = true } }
+    if !found { e.fields.push(Field { name: name.clone(), value: .Some(value.clone()), line: 0 }) }
+}
+
+pub fn Entry.delete(mut e: Entry, name: str) {
+    let old = std.mem.take(mut e.fields)
+    for f in move old { if f.name != name { e.fields.push(f) } }
+}
+
+/// The strings defined by @string, by their case-folded names. A name may be defined by a text that isn't.
+pub struct Macros { texts: Map<str, Option<str>> }
+
+pub const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+pub fn Macros.new() -> Macros {
+    let m = Macros { texts: Map.new() }
+    for i in 0..12 { let _ = m.add(MONTHS[i], .Some(MONTH_NAMES[i].clone())) }
+    m
+}
+
+/// Defines a string; false if there was one with this name.
+pub fn Macros.add(mut m: Macros, name: str, move text: Option<str>) -> bool {
+    let key = fold(name)
+    let new = !m.texts.contains(key)
+    m.texts.insert(key, text)
+    new
+}
+
+/// The length in bytes of what `name` stands for, 0 for an unknown one.
+pub fn Macros.length(m: Macros, name: str) -> u64 { if m.text(name) is .Some(t) { t.len() } else { 0 } }
+
+pub fn Macros.text(m: Macros, name: str) -> Option<str> { m.texts.lookup(fold(name)) ?? .None }
+
+@derive(Copy, Eq)
+enum Mode { Start, Entry }
+
+@derive(Copy, Eq)
+enum State { Top, AfterAt, AfterType, InComment, InEntry }
+
+@derive(Copy, Eq)
+enum Token { End, At, Name, Number, LBrace, RBrace, Open, Close, Equals, Hash, Comma, Str, Quote }
+
+@derive(Copy, Eq)
+enum PartKind { Str, Number, Macro }
+
+struct Part { kind: PartKind, text: str, line: i32 }
+
+struct RawField { name: str, line: i32, parts: Vec<Part> }
+
+/// Reads the entries of one text, one after the other.
+pub struct Parser {
+    src: Vec<u8>
+    pos: u64 = 0
+    line: i32 = 1
+    mode: Mode = .Start
+    state: State = .Top
+    opener: u8 = 0
+    kind: Kind = .Regular
+    junk: u64 = 0
+    string_start: i32 = 0
+    runaway: bool = false
+    nul_line: i32 = 0
+    have: bool = false
+    tok: Token = .End
+    text: Vec<u8> = []
+    tok_line: i32 = 0
+    tok_start_line: i32 = 0
+    tok_pos: u64 = 0
+    bail: bool = false
+    /// Whether any entry has been begun.
+    tried: bool = false
+    /// How many problems there were before the entry at work.
+    before: u64 = 0
+    pub problems: Vec<Problem> = []
+}
+
+pub fn Parser.new(move src: Vec<u8>) -> Parser {
+    let p = Parser { src: src }
+    if p.src.len() >= 3 && p.src[0] == 0xef && p.src[1] == 0xbb && p.src[2] == 0xbf { p.pos = 3 }
+    p
+}
+
+@inline fn Parser.at(p: Parser, k: u64) -> i32 { let i = p.pos + k; if i < p.src.len() { p.src[i].to_i32() } else { -1 } }
+
+fn Parser.report(mut p: Parser, class: Class, message: str) { p.problems.push(Problem { class, line: p.line, message: message.clone() }) }
+fn Parser.lex_warn(mut p: Parser, message: str) { p.report(.LexWarning, message) }
+
+/// Text from `from` to the current place goes to the token, with every NUL replaced.
+fn Parser.take(mut p: Parser, from: u64, keep: bool) {
+    let has_nul = std.bytes.find_byte(p.src, from, p.pos, 0) < p.pos
+    if !has_nul { if keep { p.text.push_bytes(p.src[from..p.pos]) }; return }
+    for i in from..p.pos {
+        if p.src[i] != 0 { if keep { p.text.push(p.src[i]) }; continue }
+        if keep { p.text.push_bytes("\u{fffd}") }
+        if p.nul_line != p.line {
+            p.lex_warn("invalid UTF-8 byte sequence (replaced with U+FFFD)")
+            p.nul_line = p.line
+        }
+    }
+}
+
+fn Parser.reset(mut p: Parser) {
+    p.mode = .Start
+    p.state = .Top
+    p.opener = 0
+    p.kind = .Regular
+    p.junk = 0
+}
+
+@inline fn is_name_char(c: i32) -> bool {
+    if c >= 0x80 { return true }
+    if c <= 32 || c == 127 { return c == 0 }
+    match c.to_u8() { '"' | '#' | '%' | '\'' | '(' | ')' | ',' | '=' | '{' | '}' | '\\' => false, _ => true }
+}
+
+@inline fn is_digit(c: i32) -> bool { c >= 48 && c <= 57 }
+
+/// At each line end in a string: does what follows look like the start of a field?
+fn Parser.check_runaway(mut p: Parser, from: u64) {
+    if p.runaway { return }
+    let guess_entry = false
+    let i = from + 1
+    let n = p.text.len()
+    while i < n && p.text[i] == ' ' { i += 1 }
+    if i < n && p.text[i] == '@' {
+        i += 1
+        while i < n && p.text[i] == ' ' { i += 1 }
+        guess_entry = true
+    }
+    if i >= n || !is_letter(p.text[i]) { return }
+    while i < n && (is_letter(p.text[i]) || is_digit(p.text[i].to_i32()) || p.text[i] is ':' | '+' | '/' | '\'' | '.' | '-') { i += 1 }
+    while i < n && p.text[i] == ' ' { i += 1 }
+    if i == n { return }
+    let c = p.text[i]
+    if guess_entry && c != '{' && c != '(' || !guess_entry && c != '=' { return }
+    p.lex_warn("possible runaway string started at line ${p.string_start}")
+    p.runaway = true
+}
+
+@inline fn is_letter(c: u8) -> bool { let l = c | 32; l >= 'a' && l <= 'z' }
+
+fn Parser.string(mut p: Parser, opener: u8) -> Token {
+    let braces: i32 = if opener == '{' { 1 } else { 0 }
+    let parens: i32 = if opener == '(' { 1 } else { 0 }
+    p.string_start = p.line
+    p.runaway = false
+    p.text.push(opener)
+    p.pos += 1
+    if opener == '"' && p.state == .InComment {
+        p.report(.LexError, "comment entries must be delimited by either braces or parentheses")
+        p.state = .Top
+        p.mode = .Start
+        return .Quote
+    }
+    if p.state != .InEntry && p.state != .InComment { p.lex_warn("start of string seen at weird place") }
+    let n = p.src.len()
+    loop {
+        if p.pos >= n { p.text.clear(); return .End }
+        let c = p.src[p.pos]
+        match c {
+            '\n' => {
+                let chunk = p.text.len()
+                p.pos += 1
+                p.line += 1
+                p.text.push(' ')
+                while p.pos < n {
+                    let d = p.src[p.pos]
+                    if d is '\n' | '{' | '}' | '(' | ')' | '"' | '\\' { break }
+                    p.pos += 1
+                    if d >= 9 && d <= 13 { p.text.push(' ') } else if d == 0 { p.take(p.pos - 1, true) } else { p.text.push(d) }
+                }
+                p.check_runaway(chunk)
+            }
+            '{' => { braces += 1; p.text.push(c); p.pos += 1 }
+            '}' => {
+                braces -= 1
+                p.text.push(c)
+                p.pos += 1
+                if opener == '{' && braces == 0 { break }
+                if braces < 0 { p.report(.LexError, "unbalanced braces: too many }'s"); braces = 0 }
+            }
+            '(' => { parens += 1; p.text.push(c); p.pos += 1 }
+            ')' => {
+                parens -= 1
+                p.text.push(c)
+                p.pos += 1
+                if opener == '(' && parens == 0 { break }
+            }
+            '"' => {
+                p.text.push(c)
+                p.pos += 1
+                if opener == '"' && braces == 0 { break }
+            }
+            _ => {
+                if c is '\r' | '\t' && (p.pos + 1 >= n || p.src[p.pos + 1] is '\n' | '{' | '}' | '(' | ')' | '"') {
+                    p.text.push(' ')
+                    p.pos += 1
+                    continue
+                }
+                let from = p.pos
+                while p.pos < n && !(p.src[p.pos] is '\n' | '{' | '}' | '(' | ')' | '"') { p.pos += 1 }
+                p.take(from, true)
+            }
+        }
+    }
+    if braces > 0 { p.report(.LexError, "unbalanced braces: too many {'s") }
+    if p.state == .InComment {
+        if p.text[0] == '(' { p.text[0] = '{'; p.text[p.text.len() - 1] = '}' }
+        p.state = .Top
+        p.mode = .Start
+    } else { p.mode = .Entry }
+    .Str
+}
+
+/// Skips a comment that a line end closes.
+fn Parser.skip_comment(mut p: Parser) -> bool {
+    let end = std.bytes.find_byte(p.src, p.pos, p.src.len(), '\n')
+    if end >= p.src.len() { return false }
+    p.pos = end + 1
+    p.line += 1
+    true
+}
+
+fn Parser.lex_start(mut p: Parser) -> Token {
+    loop {
+        p.tok_pos = p.pos
+        let c = p.at(0)
+        if c < 0 { return .End }
+        match c.to_u8() {
+            '@' => {
+                p.pos += 1
+                p.text.push('@')
+                if p.state == .Top {
+                    p.state = .AfterAt
+                    p.mode = .Entry
+                    if p.junk > 0 { p.lex_warn("${p.junk} characters of junk seen at toplevel"); p.junk = 0 }
+                } else { p.lex_warn("\"@\" in strange place -- should get syntax error") }
+                return .At
+            }
+            '\n' => { p.pos += 1; p.line += 1; continue }
+            ' ' | '\r' | '\t' => { p.pos += 1; continue }
+            '%' => if p.skip_comment() { continue }
+            _ => {}
+        }
+        let from = p.pos
+        while p.pos < p.src.len() && !(p.src[p.pos] is '@' | '\n' | ' ' | '\r' | '\t') {
+            if p.src[p.pos] & 0xc0 != 0x80 { p.junk += 1 }
+            p.pos += 1
+        }
+        p.take(from, false)
+    }
+}
+
+fn Parser.name_seen(mut p: Parser) {
+    if p.state != .AfterAt { return }
+    let word = lower(p.text.to_str() ?? "")
+    p.state = .AfterType
+    p.kind = match word { "comment" => .Comment, "preamble" => .Preamble, "string" => .Strings, _ => .Regular }
+    if p.kind == .Comment { p.state = .InComment }
+}
+
+fn Parser.one(mut p: Parser, t: Token) -> Token { p.text.push(p.src[p.pos]); p.pos += 1; t }
+
+fn Parser.lex_entry(mut p: Parser) -> Token {
+    loop {
+        p.tok_pos = p.pos
+        p.tok_start_line = p.line
+        let c = p.at(0)
+        if c < 0 { return .End }
+        if c == 10 { p.pos += 1; p.line += 1; continue }
+        if c == 32 || c == 13 || c == 9 { p.pos += 1; continue }
+        if c == 37 { if !p.skip_comment() { p.pos = p.src.len() }; continue }
+        if c != 0 && is_name_char(c) {
+            let digits = true
+            let from = p.pos
+            while p.pos < p.src.len() {
+                let d = p.src[p.pos].to_i32()
+                if d == 0 || !is_name_char(d) { break }
+                if !is_digit(d) { digits = false }
+                p.pos += 1
+            }
+            p.take(from, true)
+            if digits { return .Number }
+            p.name_seen()
+            return .Name
+        }
+        match c.to_u8() {
+            '{' => {
+                if p.state is .InEntry | .InComment { return p.string('{') }
+                let t = p.one(.LBrace)
+                if p.state == .AfterType { p.state = .InEntry; p.opener = '{'; return .Open }
+                p.lex_warn("\"{\" in strange place -- should get a syntax error")
+                return t
+            }
+            '}' => {
+                let t = p.one(.RBrace)
+                if p.state == .InEntry {
+                    if p.opener == '(' { p.lex_warn("entry started with \"(\", but ends with \"}\"") }
+                    p.reset()
+                    return .Close
+                }
+                p.lex_warn("\"}\" in strange place -- should get a syntax error")
+                return t
+            }
+            '(' => {
+                if p.state == .InComment { return p.string('(') }
+                let t = p.one(.Open)
+                if p.state == .AfterType { p.state = .InEntry; p.opener = '(' } else { p.lex_warn("\"(\" in strange place -- should get a syntax error") }
+                return t
+            }
+            ')' => {
+                let t = p.one(.Close)
+                if p.state == .InEntry {
+                    if p.opener == '{' { p.lex_warn("entry started with \"{\", but ends with \")\"") }
+                    p.reset()
+                } else { p.lex_warn("\")\" in strange place -- should get a syntax error") }
+                return t
+            }
+            '=' => return p.one(.Equals)
+            '#' => return p.one(.Hash)
+            ',' => return p.one(.Comma)
+            '"' => return p.string('"')
+            _ => {}
+        }
+        if c < 32 || c == 127 { p.lex_warn("invalid token (character \\x${hex2(c.to_u8())})") } else { p.lex_warn("invalid token (text was '${if c == 39 { "'" } else { "\\" }}')") }
+        p.pos += 1
+    }
+}
+
+fn hex2(c: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let h = (c >> 4).to_u64()
+    let l = (c & 15).to_u64()
+    "${digits[h..h + 1]}${digits[l..l + 1]}"
+}
+
+fn Parser.next(mut p: Parser) {
+    p.text.clear()
+    p.tok_start_line = p.line
+    p.tok = if p.mode == .Start { p.lex_start() } else { p.lex_entry() }
+    p.tok_line = p.line
+    p.have = true
+}
+
+fn Parser.token_text(p: Parser) -> str { std.text.from_utf8_lossy(p.text) }
+
+fn Token.show_name(t: Token) -> str {
+    match t {
+        .At => "\"@\""
+        .Name => "name (entry type, key, field, or macro name)"
+        .Number => "number"
+        .LBrace => "left brace (\"{\")"
+        .RBrace => "right brace (\"}\")"
+        .Open => "start of entry (\"{\" or \"(\")"
+        .Close => "end of entry (\"}\" or \")\")"
+        .Equals => "\"=\""
+        .Hash => "\"#\""
+        .Comma => "\",\""
+        .Str => "quoted string ({...} or \"...\")"
+        .End | .Quote => "token"
+    }
+}
+
+const SKIPPING: str = " (skipping to next \"@\")"
+
+fn Parser.expected(mut p: Parser, wanted: [Token], tail: str) {
+    let m = ""
+    if p.tok == .End { m.push("at end of input") } else {
+        m.push("found \"")
+        if p.text.len() > 200 {
+            let n: u64 = 200
+            while n > 0 && p.text[n] & 0xc0 == 0x80 { n -= 1 }
+            m.push(std.text.from_utf8_lossy(p.text[..n]))
+            m.push("...")
+        } else { m.push(p.token_text()) }
+        m.push("\"")
+    }
+    m.push(if wanted.len > 1 { ", expected one of: " } else { ", expected " })
+    for i in 0..wanted.len {
+        m.push(wanted[i].show_name())
+        if i + 2 < wanted.len { m.push(", ") } else if i + 2 == wanted.len { m.push(" or ") }
+    }
+    m.push(tail)
+    p.report(.Syntax, m)
+}
+
+fn Parser.at_name(p: Parser) -> bool { p.tok == .Name && p.text[0] == '@' }
+
+/// Backs up to the "@" that begins the current name, and gives up the current entry.
+fn Parser.restart(mut p: Parser) {
+    p.pos = p.tok_pos
+    p.line = p.tok_start_line
+    p.reset()
+    p.next()
+    p.bail = true
+}
+
+fn Parser.check_at(mut p: Parser) -> bool {
+    if !p.at_name() { return false }
+    p.expected([.Close], SKIPPING)
+    p.restart()
+    true
+}
+
+fn Parser.resync(mut p: Parser, stop: [Token]) {
+    loop {
+        if p.at_name() { p.restart(); return }
+        if p.tok == .End { return }
+        for t in stop { if p.tok == t { return } }
+        p.next()
+    }
+}
+
+fn Parser.simple_value(mut p: Parser, mut parts: Vec<Part>) {
+    match p.tok {
+        .Str => {
+            let n = p.text.len()
+            parts.push(Part { kind: .Str, text: if n >= 2 { std.text.from_utf8_lossy(p.text[1..n - 1]) } else { p.token_text() }, line: p.tok_line })
+            p.next()
+        }
+        .Number => { parts.push(Part { kind: .Number, text: p.token_text(), line: p.tok_line }); p.next() }
+        .Name => { parts.push(Part { kind: .Macro, text: p.token_text(), line: p.tok_line }); p.next() }
+        _ => {
+            p.expected([.Number, .Name, .Str], "")
+            p.resync([.Close, .Hash, .Comma])
+        }
+    }
+}
+
+fn Parser.value(mut p: Parser, mut parts: Vec<Part>) {
+    p.simple_value(mut parts)
+    while !p.bail && p.tok == .Hash {
+        p.next()
+        p.simple_value(mut parts)
+    }
+}
+
+fn Parser.fields(mut p: Parser, mut fields: Vec<RawField>) {
+    loop {
+        if p.tok == .Close { return }
+        if p.tok != .Name {
+            p.expected([.Name, .Close], "")
+            p.resync([.Close])
+            return
+        }
+        if p.check_at() { return }
+        let f = RawField { name: p.token_text(), line: p.tok_line, parts: [] }
+        if is_digit(p.text[0].to_i32()) { p.report(.Syntax, "invalid field name \"${f.name}\": cannot start with digit") }
+        p.next()
+        if p.tok != .Equals {
+            p.expected([.Equals], "")
+            p.resync([.Close, .Comma])
+        } else {
+            p.next()
+            p.value(mut f.parts)
+        }
+        fields.push(f)
+        if p.bail || p.tok != .Comma { return }
+        p.next()
+    }
+}
+
+struct Raw { kind: Kind, word: str, line: i32, key: str = "", fields: Vec<RawField> = [], parts: Vec<Part> = [] }
+
+fn Parser.contents(mut p: Parser, mut e: Raw) {
+    match e.kind {
+        .Regular => if p.tok is .Name | .Number {
+            e.key = p.token_text()
+            p.next()
+            if p.tok == .Close { return }
+            if p.tok != .Comma {
+                p.expected([.Comma], "")
+                p.resync([.Close])
+                return
+            }
+            p.next()
+            p.fields(mut e.fields)
+            return
+        }
+        .Strings => if p.tok is .Name | .Close { p.fields(mut e.fields); return }
+        .Preamble => if p.tok is .Number | .Name | .Str { p.value(mut e.parts); return }
+        .Comment => {}
+    }
+    p.expected([.Number, .Name, .Close, .Str], "")
+    p.resync([.Close])
+}
+
+fn Parser.body(mut p: Parser, mut e: Raw) {
+    if p.tok == .Str && e.kind == .Comment {
+        let n = p.text.len()
+        e.parts.push(Part { kind: .Str, text: std.text.from_utf8_lossy(p.text[1..n - 1]), line: p.tok_line })
+        p.have = false
+        return
+    }
+    if p.tok == .Open && e.kind != .Comment {
+        p.next()
+        p.contents(mut e)
+        if p.bail { return }
+        if p.tok == .Close { p.have = false; return }
+        if p.check_at() { return }
+        p.expected([.Close], SKIPPING)
+        p.reset()
+        p.resync([.At])
+        return
+    }
+    if p.tok == .Str { p.expected([.Open], "") } else if !p.check_at() { p.expected([.Open, .Str], "") }
+    if !p.bail { p.resync([.At]) }
+}
+
+/// A bare "@comment": what follows is text between entries.
+fn Parser.skip_bare_comment(mut p: Parser) {
+    p.pos = p.tok_pos
+    p.line = p.tok_start_line
+    let from = p.pos
+    while p.pos < p.src.len() && p.src[p.pos] != '@' {
+        if p.src[p.pos] == '\n' { p.take(from, false); from = p.pos; p.line += 1 }
+        p.pos += 1
+    }
+    p.take(from, false)
+    p.reset()
+    p.text.clear()
+    p.have = false
+}
+
+fn Parser.raw_entry(mut p: Parser) -> Option<Raw> {
+    loop {
+        p.bail = false
+        p.before = p.problems.len()
+        if !p.have { p.next() }
+        if p.tok == .End {
+            if !p.tried { p.expected([.At], ""); p.tried = true }
+            return .None
+        }
+        p.tried = true
+        p.next()
+        if p.tok != .Name {
+            p.expected([.Name], "")
+            p.resync([.At])
+            continue
+        }
+        let e = Raw { kind: p.kind, word: p.token_text(), line: p.tok_line }
+        p.next()
+        if e.kind == .Comment && !(p.tok is .Str | .Quote) && !(p.tok_pos < p.src.len() && p.src[p.tok_pos] is '{' | '(' | '"') {
+            p.skip_bare_comment()
+            continue
+        }
+        p.body(mut e)
+        return .Some(e)
+    }
+}
+
+/// `s` without carriage returns, and with single spaces only if `collapse`.
+fn tidy(s: str, collapse: bool) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    let space = collapse
+    for c in b {
+        if c == 13 { continue }
+        if collapse && c == ' ' { if space { continue }; space = true } else { space = false }
+        out.push(c)
+    }
+    let n = out.len()
+    if collapse && n > 0 && out[n - 1] == ' ' { n -= 1 }
+    std.text.from_utf8_lossy(out[..n])
+}
+
+fn Parser.finish_value(mut p: Parser, parts: [Part], macros: Macros, collapse: bool) -> Option<str> {
+    if parts.len == 0 { return .None }
+    let whole = ""
+    for q in parts {
+        let t: Option<str> = .Some(q.text.clone())
+        if q.kind == .Macro {
+            let key = fold(q.text)
+            if !macros.texts.contains(key) { p.problems.push(Problem { class: .Content, line: q.line, message: "undefined macro \"${q.text}\"" }) }
+            t = macros.texts.lookup(key) ?? .None
+        }
+        if parts.len == 1 { return if t is .Some(x) { .Some(if q.kind == .Number { x.clone() } else { tidy(x, collapse) }) } else { .None } }
+        if t is .Some(x) { whole.push(tidy(x, false)) }
+    }
+    .Some(tidy(whole, collapse))
+}
+
+/// The next entry of any kind; @string entries define their strings in `macros` too.
+pub fn Parser.entry(mut p: Parser, mut macros: Macros) -> Option<Entry> {
+    let raw = p.raw_entry() ?? return .None
+    let e = Entry { kind: raw.kind, word: nfd(lower(raw.word)), key: nfd(raw.key), line: raw.line, ok: !p.problems[p.before..].any(|x| x.is_error()) }
+    if raw.kind is .Comment | .Preamble {
+        e.value = nfd(p.finish_value(raw.parts, macros, true) ?? "")
+        return .Some(e)
+    }
+    for f in raw.fields {
+        let name = lower(f.name)
+        let value = p.finish_value(f.parts, macros, raw.kind != .Strings)
+        if raw.kind == .Strings && f.parts.len() > 0 && !macros.add(name, value.clone()) {
+            p.problems.push(Problem { class: .Content, line: f.line, message: "overriding existing definition of macro \"$name\"" })
+        }
+        let v: Option<str> = if value is .Some(x) { .Some(nfd(x)) } else { .None }
+        e.fields.push(Field { name: nfd(name), value: v, line: f.line })
+    }
+    .Some(e)
+}

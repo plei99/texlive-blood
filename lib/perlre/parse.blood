@@ -1,0 +1,685 @@
+/// Perl's regular expressions on UTF-8 text: the pattern is parsed and turned into a small program here.
+namespace perlre
+
+/// How a pattern is read, as the letters after a Perl pattern say.
+@derive(Copy, Eq)
+pub struct Flags {
+    /// `i`: case does not matter.
+    fold: bool = false
+    /// `m`: `^` and `$` match at every line.
+    lines: bool = false
+    /// `s`: `.` matches a line end.
+    dot_all: bool = false
+    /// `x`: spaces and comments in the pattern don't count.
+    spaced: bool = false
+}
+
+/// What is wrong with a pattern.
+pub struct Bad { message: str }
+
+/// Something a class may contain: characters `from..=to`, or all of a kind.
+@derive(Copy, Eq)
+enum Kind { Digit, Space, Blank, VSpace, Word, Category(u8), Major(u8), Script(u32), Any, Ascii, Alpha, Alnum, Upper, Lower, Punct, Graph, Print, Control, XDigit, Mark, Dash, Diacritic }
+
+struct Item { from: u32 = 0, to: u32 = 0, kind: Option<Kind> = .None, not: bool = false }
+
+struct Class { items: Vec<Item>, not: bool = false, fold: bool = false }
+
+@derive(Copy, Eq)
+enum Op {
+    Char(u32)
+    /// A character given in its case-folded form.
+    Folded(u32)
+    /// Anything but a line end.
+    Dot
+    All
+    Set(u32)
+    /// Try `at` first and the next instruction later, or the other way round.
+    Prefer(u32)
+    Defer(u32)
+    Jump(u32)
+    Save(u32)
+    Begin
+    End
+    /// The end, or before a line end there.
+    EndLine
+    LineStart
+    LineEnd
+    Edge
+    NoEdge
+    GraphemeEdge
+    Grapheme
+    Newline
+    Back(u32)
+    BackFold(u32)
+    /// A part of the program on its own, up to its `Done`: `to` is where to go on.
+    Look { ahead: bool, not: bool, to: u32 }
+    Atomic(u32)
+    /// Remembers the place, and `Moved` fails if nothing was matched since.
+    Mark(u32)
+    Moved(u32)
+    /// Runs a group again.
+    Call(u32)
+    /// Goes on at `to` if the group hasn't matched.
+    IfGroup { group: u32, to: u32 }
+    Keep
+    Done
+    Fail
+}
+
+pub struct Regex {
+    ops: Vec<Op> = []
+    classes: Vec<Class> = []
+    /// Groups including the whole match.
+    pub groups: u64 = 1
+    names: Vec<(str, u32)> = []
+    marks: u32 = 0
+    /// Where each group's program begins.
+    starts: Vec<u32> = [0]
+    /// The first byte of any match, if there is only one.
+    first: Option<u8> = .None
+}
+
+enum Node {
+    Empty
+    One(Op)
+    Seq(Vec<Node>)
+    Alt(Vec<Node>)
+    Group(u32, Box<Node>)
+    Repeat { inner: Box<Node>, least: u32, most: u32, lazy: bool, whole: bool }
+    Look { ahead: bool, not: bool, inner: Box<Node> }
+    Atomic(Box<Node>)
+    Cond { group: u32, yes: Box<Node>, no: Box<Node> }
+}
+
+struct Reader { text: Vec<u32>, at: u64 = 0, flags: Flags, classes: Vec<Class> = [], groups: u32 = 1, names: Vec<(str, u32)> = [], depth: u32 = 0 }
+
+const NO_LIMIT: u32 = 0xffffffff
+
+pub fn compile(pattern: str, flags: Flags) -> Regex fails { Bad } {
+    let r = Reader { text: chars_of(pattern), flags }
+    let node = r.alternatives()?
+    if r.at < r.text.len() { fail Bad { message: "Unmatched )" } }
+    let re = Regex { classes: std.mem.take(mut r.classes), groups: r.groups.to_u64(), names: std.mem.take(mut r.names) }
+    re.starts = Vec.filled(r.groups.to_u64(), 0u32)
+    re.ops.push(.Save(0))
+    re.emit(node)
+    re.ops.push(.Save(1))
+    re.ops.push(.Done)
+    if re.ops[1] is .Char(c) { if c < 0x80 { re.first = .Some(c.to_u8()) } }
+    re
+}
+
+fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { let v: u32 = c; out.push(v) }
+    out
+}
+
+fn Regex.here(re: Regex) -> u32 { re.ops.len().to_u32() }
+
+fn Regex.emit(mut re: Regex, n: Node) {
+    match n {
+        .Empty => {}
+        .One(op) => re.ops.push(op)
+        .Seq(xs) => for x in xs { re.emit(x) }
+        .Alt(xs) => {
+            let ends: Vec<u64> = []
+            for i in 0..xs.len() {
+                if i + 1 == xs.len() { re.emit(xs[i]); break }
+                let split = re.ops.len()
+                re.ops.push(.Fail)
+                re.emit(xs[i])
+                ends.push(re.ops.len())
+                re.ops.push(.Fail)
+                re.ops[split] = .Defer(re.here())
+            }
+            for e in ends { re.ops[e] = .Jump(re.here()) }
+        }
+        .Group(g, inner) => {
+            re.starts[g.to_u64()] = re.here()
+            re.ops.push(.Save(g * 2))
+            re.emit(inner.view())
+            re.ops.push(.Save(g * 2 + 1))
+        }
+        .Repeat { inner, least, most, lazy, whole } => {
+            let start = re.ops.len()
+            if whole { re.ops.push(.Fail) }
+            for _ in 0..least { re.emit(inner.view()) }
+            if most == NO_LIMIT {
+                let mark = re.marks
+                re.marks += 1
+                let top = re.here()
+                let split = re.ops.len()
+                re.ops.push(.Fail)
+                re.ops.push(.Mark(mark))
+                re.emit(inner.view())
+                re.ops.push(.Moved(mark))
+                re.ops.push(.Jump(top))
+                re.ops[split] = if lazy { .Prefer(re.here()) } else { .Defer(re.here()) }
+            } else {
+                let splits: Vec<u64> = []
+                for _ in least..most {
+                    splits.push(re.ops.len())
+                    re.ops.push(.Fail)
+                    re.emit(inner.view())
+                }
+                for s in splits { re.ops[s] = if lazy { .Prefer(re.here()) } else { .Defer(re.here()) } }
+            }
+            if whole { re.ops.push(.Done); re.ops[start] = .Atomic(re.here()) }
+        }
+        .Look { ahead, not, inner } => {
+            let start = re.ops.len()
+            re.ops.push(.Fail)
+            re.emit(inner.view())
+            re.ops.push(.Done)
+            re.ops[start] = .Look { ahead, not, to: re.here() }
+        }
+        .Atomic(inner) => {
+            let start = re.ops.len()
+            re.ops.push(.Fail)
+            re.emit(inner.view())
+            re.ops.push(.Done)
+            re.ops[start] = .Atomic(re.here())
+        }
+        .Cond { group, yes, no } => {
+            let start = re.ops.len()
+            re.ops.push(.Fail)
+            re.emit(yes.view())
+            let jump = re.ops.len()
+            re.ops.push(.Fail)
+            re.ops[start] = .IfGroup { group, to: re.here() }
+            re.emit(no.view())
+            re.ops[jump] = .Jump(re.here())
+        }
+    }
+}
+
+@inline fn Reader.peek(r: Reader, k: u64) -> u32 { let i = r.at + k; if i < r.text.len() { r.text[i] } else { 0xffffffff } }
+
+fn Reader.takes(mut r: Reader, word: str) -> bool {
+    let b: [u8] = word
+    for i in 0..b.len { if r.peek(i) != b[i].to_u32() { return false } }
+    r.at += b.len
+    true
+}
+
+fn Reader.skip_space(mut r: Reader) {
+    while r.flags.spaced && r.at < r.text.len() {
+        let c = r.peek(0)
+        if is_space(c) { r.at += 1 } else if c == 35 {
+            while r.at < r.text.len() && r.peek(0) != 10 { r.at += 1 }
+        } else { return }
+    }
+}
+
+fn Reader.alternatives(mut r: Reader) -> Node fails { Bad } {
+    let outer = r.flags
+    let all: Vec<Node> = []
+    loop {
+        all.push(r.sequence()?)
+        if r.peek(0) != 124 { break }
+        r.at += 1
+    }
+    r.flags = outer
+    if all.len() == 1 { all.pop() ?? .Empty } else { .Alt(all) }
+}
+
+fn Reader.sequence(mut r: Reader) -> Node fails { Bad } {
+    let all: Vec<Node> = []
+    loop {
+        r.skip_space()
+        if r.at >= r.text.len() || r.peek(0) is 124 | 41 { break }
+        let n = r.atom()?
+        r.skip_space()
+        all.push(r.quantified(n)?)
+    }
+    if all.len() == 1 { all.pop() ?? .Empty } else if all.len() == 0 { .Empty } else { .Seq(all) }
+}
+
+fn Reader.quantified(mut r: Reader, move n: Node) -> Node fails { Bad } {
+    let least: u32 = 0
+    let most: u32 = NO_LIMIT
+    match r.peek(0) {
+        42 => r.at += 1
+        43 => { least = 1; r.at += 1 }
+        63 => { most = 1; r.at += 1 }
+        123 => { let .Some((a, b)) = r.braces() else { return n }; least = a; most = b }
+        _ => return n
+    }
+    let lazy = false
+    let whole = false
+    if r.peek(0) == 63 { lazy = true; r.at += 1 } else if r.peek(0) == 43 { whole = true; r.at += 1 }
+    r.skip_space()
+    if r.peek(0) is 42 | 43 | 63 { fail Bad { message: "Nested quantifiers" } }
+    if least > most { return .One(.Fail) }
+    .Repeat { inner: Box.new(n), least, most, lazy, whole }
+}
+
+/// `{n}`, `{n,}`, `{,m}` or `{n,m}`; anything else in braces is text.
+fn Reader.braces(mut r: Reader) -> Option<(u32, u32)> {
+    let i: u64 = 1
+    let nums: [u32; 2] = [0, 0]
+    let have: [bool; 2] = [false, false]
+    let part: u64 = 0
+    loop {
+        let c = r.peek(i)
+        i += 1
+        if c >= 48 && c <= 57 { have[part] = true; nums[part] = std.num.min(nums[part] * 10 + c - 48, 65534) }
+        else if c == 32 { continue }
+        else if c == 44 && part == 0 { part = 1 }
+        else if c == 125 { break }
+        else { return .None }
+    }
+    if !have[0] && !have[1] { return .None }
+    r.at += i
+    if part == 0 { .Some((nums[0], nums[0])) } else { .Some((nums[0], if have[1] { nums[1] } else { NO_LIMIT })) }
+}
+
+fn Reader.char(r: Reader, c: u32) -> Node { if r.flags.fold { .One(.Folded(ucd.cased(c, .Fold))) } else { .One(.Char(c)) } }
+
+fn Reader.set(mut r: Reader, move c: Class) -> Node {
+    r.classes.push(c)
+    .One(.Set(r.classes.len().to_u32() - 1))
+}
+
+fn Reader.kind(mut r: Reader, k: Kind, not: bool) -> Node { r.set(Class { items: [Item { kind: .Some(k), not }] }) }
+
+fn Reader.atom(mut r: Reader) -> Node fails { Bad } {
+    let c = r.peek(0)
+    r.at += 1
+    match c {
+        46 => .One(if r.flags.dot_all { .All } else { .Dot })
+        94 => .One(if r.flags.lines { .LineStart } else { .Begin })
+        36 => .One(if r.flags.lines { .LineEnd } else { .EndLine })
+        40 => r.group()?
+        91 => r.class()?
+        92 => r.escape()?
+        42 | 43 | 63 => fail Bad { message: "Quantifier follows nothing" }
+        _ => r.char(c)
+    }
+}
+
+fn Reader.close(mut r: Reader) fails { Bad } {
+    if r.peek(0) != 41 { fail Bad { message: "Unmatched (" } }
+    r.at += 1
+}
+
+fn Reader.name(mut r: Reader, end: u32) -> str {
+    let s = std.bytes.Bytes.new()
+    while r.at < r.text.len() && r.peek(0) != end { s.push_byte(r.peek(0).to_u8()); r.at += 1 }
+    r.at += 1
+    s.to_str() ?? ""
+}
+
+fn Reader.group(mut r: Reader) -> Node fails { Bad } {
+    if r.peek(0) != 63 {
+        if r.peek(0) == 42 { fail Bad { message: "Unknown verb pattern" } }
+        let g = r.groups
+        r.groups += 1
+        let inner = r.alternatives()?
+        r.close()?
+        return .Group(g, Box.new(inner))
+    }
+    r.at += 1
+    if r.takes("#") { let _ = r.name(41); return .Empty }
+    if r.takes("<=") { return r.look(false, false)? }
+    if r.takes("<!") { return r.look(false, true)? }
+    if r.takes("=") { return r.look(true, false)? }
+    if r.takes("!") { return r.look(true, true)? }
+    if r.takes(">") { let inner = r.alternatives()?; r.close()?; return .Atomic(Box.new(inner)) }
+    if r.takes("|") {
+        // each alternative counts its groups from the same number
+        let first = r.groups
+        let most = first
+        let all: Vec<Node> = []
+        loop {
+            r.groups = first
+            all.push(r.sequence()?)
+            most = std.num.max(most, r.groups)
+            if !r.takes("|") { break }
+        }
+        r.groups = most
+        r.close()?
+        return .Alt(all)
+    }
+    if r.takes("P=") { let n = r.name(41); return r.back_to(n)? }
+    if r.takes("&") || r.takes("P>") { let n = r.name(41); return .One(.Call(r.named(n)?)) }
+    let _ = r.peek(0) == 80 && r.takes("P")
+    if r.peek(0) is 60 | 39 {
+        let end: u32 = if r.peek(0) == 60 { 62 } else { 39 }
+        r.at += 1
+        let name = r.name(end)
+        let g = r.groups
+        r.groups += 1
+        r.names.push((name, g))
+        let inner = r.alternatives()?
+        r.close()?
+        return .Group(g, Box.new(inner))
+    }
+    if r.takes("(") {
+        let name = r.name(41)
+        let group = r.named(name)?
+        let yes = r.sequence()?
+        let no: Node = if r.takes("|") { r.sequence()? } else { .Empty }
+        r.close()?
+        return .Cond { group, yes: Box.new(yes), no: Box.new(no) }
+    }
+    if r.takes("R)") || r.takes("0)") { return .One(.Call(0)) }
+    if r.peek(0) >= 48 && r.peek(0) <= 57 || r.peek(0) is 43 | 45 && r.peek(1) >= 48 && r.peek(1) <= 57 { let n = r.name(41); return .One(.Call(r.named(n)?)) }
+    let old = r.flags
+    let on = true
+    if r.takes("^") { r.flags = Flags {} }
+    loop {
+        let c = r.peek(0)
+        r.at += 1
+        match c {
+            45 => on = false
+            105 => r.flags.fold = on
+            109 => r.flags.lines = on
+            115 => r.flags.dot_all = on
+            120 => r.flags.spaced = on
+            97 | 108 | 110 | 112 | 117 => {}
+            58 => { let inner = r.alternatives()?; r.close()?; r.flags = old; return inner }
+            41 => return .Empty
+            _ => fail Bad { message: "Sequence (?${show(c)}...) not recognized" }
+        }
+    }
+}
+
+fn show(c: u32) -> str {
+    let b = std.text.Builder.new()
+    if c < 0x110000 { b.push_char(std.text.Char(c)) }
+    b.finish()
+}
+
+fn Reader.look(mut r: Reader, ahead: bool, not: bool) -> Node fails { Bad } {
+    let inner = r.alternatives()?
+    r.close()?
+    .Look { ahead, not, inner: Box.new(inner) }
+}
+
+/// The number of a group given by its number, its distance or its name.
+fn Reader.named(r: Reader, name: str) -> u32 fails { Bad } {
+    for (n, g) in r.names { if n == name { return g } }
+    let digits: [u8] = name
+    let back = digits.len > 0 && digits[0] == '-'
+    let ahead = digits.len > 0 && digits[0] == '+'
+    let n = std.num.parse_u64(if back || ahead { name[1..] } else { name }) catch { _ => fail Bad { message: "Reference to nonexistent named group" } }
+    let v = n.to_u32()
+    if back { if v < r.groups { r.groups - v } else { fail Bad { message: "Reference to nonexistent or unclosed group" } } } else if ahead { r.groups + v - 1 } else { v }
+}
+
+fn Reader.back_to(mut r: Reader, name: str) -> Node fails { Bad } {
+    let g = r.named(name)?
+    .One(if r.flags.fold { .BackFold(g) } else { .Back(g) })
+}
+
+/// Large values end up outside Unicode, where nothing matches.
+fn add_hex(v: u32, c: u32) -> u32 { std.num.min(v, 0xffffff) * 16 + (hex_value(c) ?? 0) }
+
+fn hex_value(c: u32) -> Option<u32> { if c >= 48 && c <= 57 { .Some(c - 48) } else if c | 32 >= 97 && c | 32 <= 102 { .Some((c | 32) - 87) } else { .None } }
+
+/// The character an escape such as `\x{e9}` stands for, or `None` if `c` is none of those.
+fn Reader.char_escape(mut r: Reader, c: u32) -> Option<u32> {
+    match c {
+        110 => .Some(10)
+        116 => .Some(9)
+        114 => .Some(13)
+        102 => .Some(12)
+        101 => .Some(27)
+        97 => .Some(7)
+        99 => { let d = r.peek(0); r.at += 1; .Some(ucd.cased(d, .Upper) ^ 64) }
+        120 => {
+            let v: u32 = 0
+            if r.peek(0) == 123 {
+                r.at += 1
+                while r.at < r.text.len() && r.peek(0) != 125 { v = add_hex(v, r.peek(0)); r.at += 1 }
+                r.at += 1
+            } else {
+                for _ in 0..2 { let .Some(h) = hex_value(r.peek(0)) else { break }; v = v * 16 + h; r.at += 1 }
+            }
+            .Some(v)
+        }
+        48 => {
+            let v: u32 = 0
+            for _ in 0..2 { if r.peek(0) < 48 || r.peek(0) > 55 { break }; v = v * 8 + r.peek(0) - 48; r.at += 1 }
+            .Some(v)
+        }
+        111 => if r.peek(0) == 123 {
+            let v: u32 = 0
+            r.at += 1
+            while r.at < r.text.len() && r.peek(0) != 125 { v = v * 8 + (r.peek(0) & 7); r.at += 1 }
+            r.at += 1
+            .Some(v)
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// What a class escape such as `\d` or `\p{Lu}` stands for.
+fn Reader.kind_escape(mut r: Reader, c: u32) -> Option<(Kind, bool)> fails { Bad } {
+    match c {
+        100 => .Some((.Digit, false))
+        68 => .Some((.Digit, true))
+        119 => .Some((.Word, false))
+        87 => .Some((.Word, true))
+        115 => .Some((.Space, false))
+        83 => .Some((.Space, true))
+        104 => .Some((.Blank, false))
+        72 => .Some((.Blank, true))
+        118 => .Some((.VSpace, false))
+        86 => .Some((.VSpace, true))
+        112 | 80 => {
+            let name = ""
+            if r.peek(0) == 123 { r.at += 1; name = r.name(125) } else { name = show(r.peek(0)); r.at += 1 }
+            let not = c == 80
+            if name.trim().starts_with("^") { not = !not }
+            .Some((property(name)?, not))
+        }
+        _ => .None
+    }
+}
+
+fn Reader.escape(mut r: Reader) -> Node fails { Bad } {
+    let c = r.peek(0)
+    if r.at >= r.text.len() { fail Bad { message: "Trailing \\" } }
+    r.at += 1
+    if r.kind_escape(c)? is .Some((k, not)) { return r.kind(k, not) }
+    match c {
+        65 => return .One(.Begin)
+        122 => return .One(.End)
+        90 => return .One(.EndLine)
+        71 => return .One(.Begin)
+        75 => return .One(.Keep)
+        78 => if r.takes("{U+") {
+            let v: u32 = 0
+            while r.at < r.text.len() && r.peek(0) != 125 { v = add_hex(v, r.peek(0)); r.at += 1 }
+            r.at += 1
+            return r.char(v)
+        } else { return .One(.Dot) }
+        88 => return .One(.Grapheme)
+        82 => return .One(.Newline)
+        98 | 66 => {
+            if r.peek(0) == 123 {
+                r.at += 1
+                let what = r.name(125)
+                if what.trim() is "gcb" | "g" { return .One(.GraphemeEdge) }
+                fail Bad { message: "'$what' is an unknown bound type" }
+            }
+            return .One(if c == 98 { .Edge } else { .NoEdge })
+        }
+        107 => {
+            let open = r.peek(0)
+            r.at += 1
+            let n = r.name(if open == 123 { 125 } else if open == 60 { 62 } else { 39 })
+            return r.back_to(n)?
+        }
+        103 => {
+            let n = ""
+            if r.peek(0) == 123 { r.at += 1; n = r.name(125) } else {
+                while r.peek(0) is 45 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 { n.push(show(r.peek(0))); r.at += 1 }
+            }
+            return r.back_to(n)?
+        }
+        _ => {}
+    }
+    if c >= 49 && c <= 57 {
+        let n = c - 48
+        while r.peek(0) >= 48 && r.peek(0) <= 57 && n * 10 + r.peek(0) - 48 < r.groups { n = n * 10 + r.peek(0) - 48; r.at += 1 }
+        return .One(if r.flags.fold { .BackFold(n) } else { .Back(n) })
+    }
+    r.char(r.char_escape(c) ?? c)
+}
+
+fn Reader.class(mut r: Reader) -> Node fails { Bad } {
+    let k = Class { items: [], fold: r.flags.fold }
+    if r.takes("^") { k.not = true }
+    let first = true
+    loop {
+        if r.at >= r.text.len() { fail Bad { message: "Unmatched [" } }
+        let c = r.peek(0)
+        r.at += 1
+        if c == 93 && !first { break }
+        first = false
+        if c == 91 && r.peek(0) == 58 {
+            let end = r.at + 1
+            while end + 1 < r.text.len() && r.text[end] != 58 { end += 1 }
+            if end + 1 < r.text.len() && r.text[end + 1] == 93 {
+                r.at += 1
+                let name = r.name(58)
+                r.at += 1
+                let not = name.starts_with("^")
+                k.items.push(Item { kind: .Some(posix(if not { name.clone()[1..].clone() } else { name.clone() })?), not })
+                continue
+            }
+        }
+        let from = c
+        if c == 92 {
+            let e = r.peek(0)
+            r.at += 1
+            if r.kind_escape(e)? is .Some((kind, not)) { k.items.push(Item { kind: .Some(kind), not }); continue }
+            from = if e == 98 { 8 } else { r.char_escape(e) ?? e }
+        }
+        let to = from
+        if r.peek(0) == 45 && r.peek(1) != 93 && r.at + 1 < r.text.len() {
+            let back = r.at
+            r.at += 1
+            to = r.peek(0)
+            r.at += 1
+            if to == 92 {
+                let e = r.peek(0)
+                r.at += 1
+                if r.kind_escape(e)? is .Some(_) { r.at = back; to = from } else { to = if e == 98 { 8 } else { r.char_escape(e) ?? e } }
+            }
+            if to < from { fail Bad { message: "Invalid [] range \"${show(from)}-${show(to)}\"" } }
+        }
+        k.items.push(Item { from, to })
+    }
+    r.set(k)
+}
+
+fn posix(name: str) -> Kind fails { Bad } {
+    match name {
+        "alpha" => .Alpha, "alnum" => .Alnum, "digit" => .Digit, "space" => .Space, "blank" => .Blank, "word" => .Word
+        "upper" => .Upper, "lower" => .Lower, "punct" => .Punct, "graph" => .Graph, "print" => .Print, "cntrl" => .Control
+        "xdigit" => .XDigit, "ascii" => .Ascii
+        _ => fail Bad { message: "POSIX class [:$name:] unknown" }
+    }
+}
+
+/// The property a `\p{..}` names; spaces, underscores, hyphens and case don't count.
+fn property(name: str) -> Kind fails { Bad } {
+    let s = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(name) { if !(c is ' ' | '_' | '-' | '^') { s.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
+    let n = s.to_str() ?? ""
+    for p in ["script=", "sc=", "scx=", "scriptextensions=", "generalcategory=", "category=", "gc=", "is", "xposix", "posix"] { if n.starts_with(p) && n.len() > p.len() { n = n.clone()[p.len()..].clone() } }
+    match n {
+        "l" | "letter" => .Major(0), "m" | "mark" | "combiningmark" => .Mark, "n" | "number" => .Major(1), "p" | "punctuation" => .Major(2)
+        "s" | "symbol" => .Major(3), "z" | "separator" => .Major(4), "c" | "other" => .Major(5), "l&" | "lc" | "casedletter" => .Major(6)
+        "lu" | "uppercaseletter" => .Category(ucd.LU), "ll" | "lowercaseletter" => .Category(ucd.LL), "lt" | "titlecaseletter" | "titlecase" | "title" => .Category(ucd.LT)
+        "lm" | "modifierletter" => .Category(ucd.LM), "lo" | "otherletter" => .Category(ucd.LO), "mn" | "nonspacingmark" => .Category(ucd.MN)
+        "me" | "enclosingmark" => .Category(ucd.ME), "mc" | "spacingmark" => .Category(ucd.MC), "nd" | "decimalnumber" | "digit" => .Digit
+        "nl" | "letternumber" => .Category(ucd.NL), "no" | "othernumber" => .Category(ucd.NO), "zs" | "spaceseparator" => .Category(ucd.ZS)
+        "zl" | "lineseparator" => .Category(ucd.ZL), "zp" | "paragraphseparator" => .Category(ucd.ZP), "cc" | "control" | "cntrl" => .Control
+        "cf" | "format" => .Category(ucd.CF), "co" | "privateuse" => .Category(ucd.CO), "cs" | "surrogate" => .Category(ucd.CS), "cn" | "unassigned" => .Category(ucd.CN)
+        "pd" | "dashpunctuation" => .Category(ucd.PD), "ps" | "openpunctuation" => .Category(ucd.PS), "pe" | "closepunctuation" => .Category(ucd.PE)
+        "pc" | "connectorpunctuation" => .Category(ucd.PC), "po" | "otherpunctuation" => .Category(ucd.PO), "pi" | "initialpunctuation" => .Category(ucd.PI)
+        "pf" | "finalpunctuation" => .Category(ucd.PF), "sm" | "mathsymbol" => .Category(ucd.SM), "sc" | "currencysymbol" => .Category(ucd.SC)
+        "sk" | "modifiersymbol" => .Category(ucd.SK), "so" | "othersymbol" => .Category(ucd.SO)
+        "any" | "all" | "unicode" => .Any, "ascii" => .Ascii, "alpha" | "alphabetic" => .Alpha, "alnum" => .Alnum
+        "space" | "whitespace" | "spaceperl" => .Space, "blank" | "horizspace" => .Blank, "vertspace" => .VSpace, "word" | "w" | "perlword" => .Word
+        "upper" | "uppercase" => .Upper, "lower" | "lowercase" => .Lower, "punct" => .Major(2), "graph" => .Graph, "print" => .Print, "xdigit" | "hexdigit" | "hex" | "ahex" => .XDigit
+        "dash" => .Dash, "dia" | "diacritic" => .Diacritic
+        _ => script(n) ?? fail Bad { message: "Can't find Unicode property definition \"$name\"" }
+    }
+}
+
+const SCRIPT_NAMES: [(str, u32); 40] = [
+    ("latin", 0x4c61746e), ("latn", 0x4c61746e), ("greek", 0x4772656b), ("grek", 0x4772656b), ("cyrillic", 0x4379726c), ("cyrl", 0x4379726c),
+    ("armenian", 0x41726d6e), ("hebrew", 0x48656272), ("hebr", 0x48656272), ("arabic", 0x41726162), ("arab", 0x41726162), ("syriac", 0x53797263),
+    ("devanagari", 0x44657661), ("deva", 0x44657661), ("bengali", 0x42656e67), ("gurmukhi", 0x47757275), ("gujarati", 0x47756a72), ("oriya", 0x4f727961),
+    ("tamil", 0x54616d6c), ("telugu", 0x54656c75), ("kannada", 0x4b6e6461), ("malayalam", 0x4d6c796d), ("sinhala", 0x53696e68), ("thai", 0x54686169),
+    ("lao", 0x4c616f6f), ("tibetan", 0x54696274), ("myanmar", 0x4d796d72), ("georgian", 0x47656f72), ("hangul", 0x48616e67), ("hang", 0x48616e67),
+    ("ethiopic", 0x45746869), ("khmer", 0x4b686d72), ("mongolian", 0x4d6f6e67), ("hiragana", 0x48697261), ("hira", 0x48697261), ("katakana", 0x4b616e61),
+    ("kana", 0x4b616e61), ("han", 0x48616e69), ("hani", 0x48616e69), ("common", 0x5a797979)
+]
+
+fn script(name: str) -> Option<Kind> {
+    for (n, tag) in SCRIPT_NAMES { if n == name { return .Some(.Script(tag)) } }
+    .None
+}
+
+fn is_space(c: u32) -> bool { c >= 9 && c <= 13 || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c is 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 }
+
+fn Kind.has(k: Kind, c: u32) -> bool {
+    match k {
+        .Any => true
+        .Ascii => c < 128
+        .Space => is_space(c)
+        .VSpace => c >= 10 && c <= 13 || c is 0x85 | 0x2028 | 0x2029
+        .Blank => is_space(c) && !(c >= 10 && c <= 13 || c is 0x85 | 0x2028 | 0x2029)
+        .Dash => is_dash(c)
+        .Diacritic => is_diacritic(c)
+        .XDigit => c >= 48 && c <= 57 || c | 32 >= 97 && c | 32 <= 102
+        .Script(tag) => ucd.script(c) == tag
+        .Category(g) => ucd.category(c) == g
+        _ => {
+            let g = ucd.category(c)
+            let letter = g >= 1 && g <= 5
+            let mark = g >= 6 && g <= 8
+            match k {
+                .Digit => g == ucd.ND
+                .Word => letter || mark || g == ucd.ND || g == ucd.NL || g == ucd.PC || c is 0x200c | 0x200d || circled(c)
+                .Mark => mark
+                .Alpha => letter || g == ucd.NL || mark && ucd.combining(c) == 0 && c >= 0x900 || c == 0x345 || circled(c)
+                .Alnum => letter || g == ucd.NL || g == ucd.ND || mark && ucd.combining(c) == 0 && c >= 0x900 || c == 0x345 || circled(c)
+                .Upper => g == ucd.LU || c >= 0x2160 && c <= 0x216f || c >= 0x24b6 && c <= 0x24cf
+                .Lower => g == ucd.LL || c is 0xaa | 0xba || c >= 0x2b0 && c <= 0x2b8 || c >= 0x2170 && c <= 0x217f || c >= 0x24d0 && c <= 0x24e9
+                .Punct => g >= 19 && g <= 23 || g == ucd.PI || g == ucd.PF || c < 128 && g >= 24 && g <= 27
+                .Graph => !is_space(c) && g != ucd.CC && g != ucd.CS && g != ucd.CN
+                .Print => (!is_space(c) || g == ucd.ZS) && g != ucd.CC && g != ucd.CS && g != ucd.CN
+                .Control => g == ucd.CC
+                .Major(m) => match m {
+                    0 => letter
+                    1 => g >= 9 && g <= 11
+                    2 => g >= 19 && g <= 23 || g == ucd.PI || g == ucd.PF
+                    3 => g >= 24 && g <= 27
+                    4 => g >= 12 && g <= 14
+                    5 => g >= 15 && g <= 18 || g == 0
+                    _ => g >= 1 && g <= 3
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+fn circled(c: u32) -> bool { c >= 0x24b6 && c <= 0x24e9 }
+
+fn Class.has(k: Class, c: u32) -> bool {
+    for i in k.items { if i.has(c) || k.fold && (i.has(ucd.cased(c, .Fold)) || i.has(ucd.cased(c, .Upper))) { return !k.not } }
+    k.not
+}
+
+fn Item.has(i: Item, c: u32) -> bool { if i.kind is .Some(k) { k.has(c) != i.not } else { c >= i.from && c <= i.to } }

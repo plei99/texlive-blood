@@ -1,0 +1,540 @@
+/// Working on one section after the other: getting the entries and what they need, and giving them what they inherit.
+namespace biber
+
+const DATE_FLAGS: [str; 12] = [
+    "dateunspecified", "datesplit", "datejulian", "enddatejulian", "dateapproximate", "enddateapproximate", "dateuncertain", "enddateuncertain", "yeardivision", "endyeardivision", "era", "endera"
+]
+
+/// Everything between reading the control file and writing the output.
+pub fn Biber.prepare(mut b: Biber) needs { World } {
+    b.set_up()
+    let order: Vec<u64> = [i for i in 0..b.sections.len()]
+    order.sort_by(|x, y| std.Ord.cmp(number(b.sections[x].number), number(b.sections[y].number)))
+    for i in order {
+        if b.sections[i].keys.len() == 0 && !b.sections[i].all_keys { continue }
+        b.now = i
+        b.log.info("Biber.pm:4507", "Processing section ${b.sections[i].number}")
+        b.forget_links()
+        b.fetch_data()
+        let aliases: Vec<str> = [k.clone() for k in b.sections[i].keys if b.sections[i].aliases.contains(k)]
+        for k in aliases { b.sections[i].drop_alias(k) }
+        b.make_sets()
+        b.resolve_aliases()
+        b.resolve_all_xdata()
+        b.cite_members()
+        b.note_sets()
+        b.count_parents()
+        b.inherit_all()
+        b.validate()
+        b.set_member_options()
+        b.describe_entries()
+        b.make_lists()
+        b.write_section()
+    }
+    b.write_end()
+}
+
+/// The same for a run without a document.
+pub fn Biber.prepare_tool(mut b: Biber) needs { World } {
+    b.set_up_model()
+    b.now = b.sections.find_index(|s| s.number == "99999") ?? 0
+    b.forget_links()
+    b.fetch_data()
+    b.resolve_aliases()
+    b.note_sets()
+    b.count_parents()
+    b.inherit_all()
+    b.resolve_all_xdata()
+    b.validate()
+    b.make_lists()
+    b.write_section()
+    b.write_end()
+}
+
+fn Biber.set_up(mut b: Biber) needs { World } {
+    if b.cfg.get("output_format") == "bibtex" { b.sections.retain(|s| s.number == "99999") }
+    for i in 0..b.sections.len() {
+        let n = b.sections[i].number.clone()
+        if !b.lists.any(|l| l.section == n && l.kind == "entry") { b.add_global_list(n) }
+    }
+    b.set_up_model()
+}
+
+fn Biber.set_up_model(mut b: Biber) needs { World } {
+    b.model = Model.new(b.cfg.models, b.cfg.on("no_default_datamodel"), mut b.log)
+    for name in b.cfg.fieldsets.keys() {
+        let set = b.cfg.fieldsets.lookup(name) ?? []
+        if !set.any(|m| m is .Types { .. }) { continue }
+        let out: Vec<FieldSet> = []
+        for m in set {
+            match m {
+                .Field(f) => out.push(FieldSet.Field(f.clone()))
+                .Types { fieldtype, datatype } => {
+                    if !truthy(fieldtype) && !truthy(datatype) { continue }
+                    for f in b.model.select(|x| (!truthy(fieldtype) || x.kind == fieldtype) && (!truthy(datatype) || x.datatype == datatype)) { out.push(FieldSet.Field(f.clone())) }
+                }
+            }
+        }
+        b.cfg.fieldsets.insert(name.clone(), out)
+    }
+    if bibread.lower(b.cfg.get("output_encoding")).contains("ascii") && !bibread.lower(b.cfg.get("input_encoding")).contains("ascii") { b.cfg.set("output_safechars", "1") }
+    let sep = b.cfg.get("xsvsep")
+    if sep != r#"\s*,\s*"# { b.cfg.xsv = try { Option.Some(perlre.compile(sep, perlre.Flags {})?) } catch { _ => .None } }
+}
+
+fn Biber.forget_links(mut b: Biber) {
+    b.crossed = []
+    b.lent = []
+    b.crossref_counts = Map.new()
+    b.xref_counts = Map.new()
+    b.unique_ignored = Map.new()
+}
+
+/// Reads the entries for `keys` from one source.
+fn Biber.read_source(mut b: Biber, s: Source, keys: Vec<str>) -> Vec<str> needs { World } {
+    let path = b.locate(s.name, false) ?? return keys.clone()
+    if s.datatype == "biblatexml" { b.read_bltxml(path, s.encoding, keys) } else { b.read_bib(path, s.encoding, keys) }
+}
+
+fn Biber.fetch_data(mut b: Biber) needs { World } {
+    if b.cfg.on("clrmacros") { b.macros = bibread.Macros.new() }
+    if !b.cfg.on("nostdmacros") { b.number_months() }
+    let number = b.sections[b.now].number.clone()
+    let keys: Vec<str> = [k.clone() for k in b.sections[b.now].keys if !b.sections[b.now].dynamic.any(|d| d.0 == k)]
+    let sources: Vec<Source> = []
+    for s in std.mem.take(mut b.sections[b.now].sources) {
+        if s.kind != "file" || !s.glob || is_remote(s.name) { sources.push(s.clone()); continue }
+        b.log.info("Utils.pm:147", "Globbing data source '${s.name}'")
+        let found = globbed(s.name)
+        b.log.info("Utils.pm:157", "Globbed data source '${s.name}' to '${joined(found, ",")}'")
+        for f in found { let t = s.clone(); t.name = f.clone(); sources.push(t) }
+    }
+    for s in sources {
+        if s.datatype == "biblatexml" { b.write_source_schema() }
+        if s.kind != "file" || !(s.datatype is "bibtex" | "biblatexml") {
+            b.log.error("Error loading data source package 'Biber::Input::${s.kind}::${s.datatype}' for '${s.datatype}' '${s.kind}' datasource. Valid type/datatypes are: file/biblatexml,file/bibtex")
+            continue
+        }
+        if b.cfg.on("tool") { b.log.info("Biber.pm:4697", "Looking for ${s.datatype} ${s.kind} '${s.name}'") } else { b.log.info("Biber.pm:4700", "Looking for ${s.datatype} ${s.kind} '${s.name}' for section $number") }
+        keys = b.read_source(s, keys)
+    }
+    b.sections[b.now].sources = sources
+    for k in keys {
+        b.log.warn("I didn't find a database entry for '$k' (section $number)")
+        b.sections[b.now].drop_key(k)
+        b.sections[b.now].undefined.push(k.clone())
+    }
+    let all = b.sections[b.now].keys.clone()
+    let with: Vec<str> = []
+    b.fetch_dependents(all, mut with)
+}
+
+fn note_once(mut list: Vec<str>, key: str) { if !list.contains(key) { list.push(key.clone()) } }
+
+/// Reads the entries that others need, and what those need in turn.
+fn Biber.fetch_dependents(mut b: Biber, keys: Vec<str>, mut with: Vec<str>) needs { World } {
+    let new: Vec<str> = []
+    for k in keys {
+        let s = b.sections[b.now]
+        if s.aliases.lookup(k) is .Some(real) { new.push(real.clone()); note_once(mut with, real); continue }
+        let members = s.set_members(k)
+        if members.len() > 0 {
+            for m in members { if s.at(m) is .None { new.push(m.clone()); note_once(mut with, k) } }
+            continue
+        }
+        let .Some(i) = s.at(k) else { continue }
+        let e = s.entries[i]
+        for x in e.xdata { for r in x.entries { if s.at(r) is .None { new.push(r.clone()) }; note_once(mut with, k) } }
+        for f in ["xref", "crossref"] {
+            let r = e.text(f)
+            if !truthy(r) { continue }
+            if s.at(r) is .None { new.push(r) }
+            note_once(mut with, k)
+        }
+        if e.kind == "set" { for m in e.list("entryset") { if !s.has_key(m) { new.push(m.clone()); note_once(mut with, k) } } }
+        let fresh: Vec<str> = []
+        for r in e.list("related") {
+            if !s.has_key(r) && !s.related.contains(r) && !fresh.contains(r) { fresh.push(r.clone()); new.push(r.clone()) }
+            note_once(mut with, k)
+        }
+        for r in fresh { b.sections[b.now].related.insert(r.clone()) }
+    }
+    let deps: Vec<str> = []
+    let have: Set<str> = Set.new()
+    for k in new { if have.insert(k.clone()) { deps.push(k.clone()) } }
+    let missing: Vec<str> = []
+    if deps.len() > 0 {
+        if b.sections[b.now].all_keys { for k in deps { if !b.sections[b.now].has_key(k) { missing.push(k.clone()) } } } else {
+            missing = deps.clone()
+            for s in b.sections[b.now].sources.clone() { if missing.len() == 0 { break }; missing = b.read_source(s, missing) }
+            for k in deps { if b.sections[b.now].at(k) is .None && !b.sections[b.now].aliases.contains(k) && !missing.contains(k) { missing.push(k.clone()) } }
+        }
+        deps.retain(|k| !missing.contains(k))
+    }
+    if deps.len() > 0 { b.fetch_dependents(deps, mut with) }
+    for k in with { for m in missing { b.drop_dependent(k, m) } }
+}
+
+/// Makes an entry do without another that isn't there.
+fn Biber.drop_dependent(mut b: Biber, key: str, missing: str) {
+    let place = "(section ${b.sections[b.now].number})"
+    let members = b.sections[b.now].set_members(key)
+    if members.len() > 0 {
+        if members.contains(missing) {
+            members.retain(|m| m != missing)
+            b.sections[b.now].put_set(key, members)
+            b.log.warn("I didn't find a database entry for dynamic set member '$missing' - ignoring $place")
+        }
+        return
+    }
+    let i = b.sections[b.now].at(key) ?? return
+    let keep = b.cfg.on("tool_noremove_missing_dependants")
+    let e = b.sections[b.now].take(i)
+    for f in ["xref", "crossref"] {
+        if e.text(f) != missing { continue }
+        b.log.warn("I didn't find a database entry for $f '$missing' in entry '$key' - ignoring $place")
+        if !keep { e.delete(f) }
+    }
+    if e.data.contains("xdata") {
+        let l = e.list("xdata")
+        if l.contains(missing) { b.log.warn("I didn't find a database entry for xdata entry '$missing' in entry '$key' - ignoring $place") }
+        l.retain(|m| m != missing)
+        if !keep { e.set("xdata", Value.List(l)) }
+    }
+    if e.kind == "set" {
+        let l = e.list("entryset")
+        if l.contains(missing) {
+            l.retain(|m| m != missing)
+            e.set("entryset", Value.List(l))
+            b.log.warn("I didn't find a database entry for static set member '$missing' in entry '$key' - ignoring $place")
+        }
+    }
+    let l = e.list("related")
+    if l.contains(missing) {
+        l.retain(|m| m != missing)
+        if l.len() == 0 { e.delete("relatedtype"); e.delete("relatedstring") }
+        e.set("related", Value.List(l))
+        b.log.warn("I didn't find a database entry for related entry '$missing' in entry '$key' - ignoring $place")
+    }
+    b.sections[b.now].put_back(i, e)
+}
+
+/// Drops an alias from the keys to write.
+fn Section.drop_alias(mut s: Section, key: str) {
+    s.keys.retain(|k| k != key)
+    let _ = s.key_set.remove(key)
+}
+
+/// Makes the entries for sets that the document defines, and copies of related entries.
+fn Biber.make_sets(mut b: Biber) {
+    let dot = b.cfg.get("output_format") == "dot"
+    let sets = b.sections[b.now].dynamic.clone()
+    for (key, given) in sets {
+        let members: Vec<str> = [b.sections[b.now].real(m) for m in given]
+        b.sections[b.now].put_set(key, members.clone())
+        let e = Entry.new(key, "set")
+        e.derived.insert("entryset", Value.List(members.clone()))
+        b.sections[b.now].add_entry(e)
+        let least: Option<i64> = .None
+        for m in members { if b.sections[b.now].orders.lookup(m) is .Some(o) { if least is .Some(l) { if o < l { least = .Some(o) } } else { least = .Some(o) } } }
+        for m in members {
+            if dot { b.graph.set_members.push((key.clone(), m.clone())) }
+            if b.sections[b.now].at(m) is .Some(i) { b.clone_related(i) }
+            if least is .Some(o) { if o != 0 { b.sections[b.now].orders.insert(key.clone(), o) } }
+        }
+    }
+    for k in b.sections[b.now].keys.clone() { if b.sections[b.now].at(k) is .Some(i) { b.clone_related(i) } }
+}
+
+/// The options that a copy of a related entry gets if nothing else is said.
+const CLONE_OPTIONS: [str; 5] = ["skipbib", "skiplab", "skipbiblist", "uniquename=false", "uniquelist=false"]
+
+/// The options of `old` with those of `new`, which count more. A copy.
+fn merged_options(old: Vec<str>, new: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in old {
+        let name = o.split("=")[0].clone()
+        let hit: Option<str> = .None
+        for n in new { if hit is .None && n.split("=")[0] == name { hit = .Some(n.clone()) } }
+        out.push(hit ?? o.clone())
+    }
+    for n in new { let name = n.split("=")[0].clone(); if !old.any(|o| o.split("=")[0] == name) { out.push(n.clone()) } }
+    out
+}
+
+/// Gives an entry copies of its related entries of its own.
+fn Biber.clone_related(mut b: Biber, i: u64) {
+    if !b.sections[b.now].entries[i].data.contains("related") { return }
+    let dot = b.cfg.get("output_format") == "dot"
+    let e = b.sections[b.now].entries[i]
+    let key = e.key.clone()
+    let own: Option<Vec<str>> = if e.get("relatedoptions") is .Some(_) { .Some(e.list("relatedoptions")) } else { .None }
+    let keys: Vec<str> = []
+    for r in e.list("related") {
+        let real = b.sections[b.now].real(r)
+        if b.sections[b.now].clones.lookup(real) is .Some(c) {
+            if dot { b.graph.related.push((c.clone(), real.clone(), key.clone())) }
+            keys.push(c)
+            continue
+        }
+        let .Some(j) = b.sections[b.now].at(real) else { continue }
+        let c = md5_hex(real)
+        keys.push(c.clone())
+        let n = b.copy_entry(j, c)
+        let options: Vec<str> = if own is .Some(o) { if b.sections[b.now].has_key(real) { merged_options(o, ["skipbib", "skipbiblist"]) } else { o.clone() } } else {
+            merged_options([x.clone() for x in CLONE_OPTIONS], b.sections[b.now].entries[j].list("options"))
+        }
+        b.set_entry_options(c, options)
+        n.set("options", Value.List(options))
+        b.sections[b.now].add_entry(n)
+        b.sections[b.now].clones.insert(real.clone(), c.clone())
+        b.sections[b.now].cloned.insert(c.clone(), real.clone())
+        if dot { b.graph.related.push((c.clone(), real.clone(), key.clone())) }
+        if b.sections[b.now].at(c) is .Some(k) { b.clone_related(k) }
+    }
+    for k in keys { b.sections[b.now].add_key(k) }
+    b.sections[b.now].entries[i].set("related", Value.List(keys))
+}
+
+fn Biber.copy_entry(mut b: Biber, i: u64, key: str) -> Entry {
+    let e = b.sections[b.now].entries[i]
+    let n = Entry.new(key, e.kind)
+    n.source = e.key.clone()
+    n.xdata = e.xdata.clone()
+    n.has_xdata = e.has_xdata
+    n.foreign = e.foreign
+    for x in 0..e.data.len() { n.data.insert(e.data.keys_view()[x].clone(), e.data.values_view()[x].twin(mut b.ids)) }
+    n.take_date_flags(e, b.model.date_fields, [])
+    b.notes.share(e.key, key)
+    n
+}
+
+/// Takes over what is known of the dates of another entry, but for the kinds of date in `but`.
+fn Entry.take_date_flags(mut e: Entry, from: Entry, dates: Vec<str>, but: Vec<str>) {
+    if from.derived.len() == 0 { return }
+    for d in dates {
+        let t = d[..d.len() - 4].clone()
+        if but.contains(t) { continue }
+        for f in DATE_FLAGS { let n = "$t$f"; if from.derived.get_view(n) is .Some(v) { if v.truth() { e.derived.insert(n.clone(), v.to_owned()) } } }
+    }
+}
+
+/// Puts real keys for aliases in what refers to other entries.
+fn Biber.resolve_aliases(mut b: Biber) {
+    if b.cfg.on("tool") && !b.cfg.on("output_resolve_crossrefs") && !b.cfg.on("output_resolve_xdata") { return }
+    if b.sections[b.now].aliases.len() == 0 { return }
+    for k in b.sections[b.now].keys.clone() {
+        let i = b.sections[b.now].at(k) ?? continue
+        let e = b.sections[b.now].take(i)
+        for f in ["xref", "crossref"] { let r = e.text(f); if truthy(r) && b.sections[b.now].aliases.contains(r) { e.set_text(f, b.sections[b.now].real(r)) } }
+        for x in 0..e.xdata.len() { let l: Vec<str> = [b.sections[b.now].real(r) for r in e.xdata[x].entries]; e.xdata[x].entries = l }
+        if e.data.contains("xdata") { let l: Vec<str> = [b.sections[b.now].real(r) for r in e.list("xdata")]; e.set("xdata", Value.List(l)) }
+        b.sections[b.now].put_back(i, e)
+    }
+}
+
+/// Makes the members of cited sets cited too.
+fn Biber.cite_members(mut b: Biber) {
+    let dot = b.cfg.get("output_format") == "dot"
+    for k in b.sections[b.now].keys.clone() {
+        let i = b.sections[b.now].at(k) ?? continue
+        if b.sections[b.now].entries[i].kind != "set" { continue }
+        let members: Vec<str> = [b.sections[b.now].real(m) for m in b.sections[b.now].entries[i].list("entryset")]
+        if members.len() == 0 { continue }
+        let e = b.sections[b.now].take(i)
+        e.set("entryset", Value.List(members.clone()))
+        for m in members { b.sections[b.now].add_key(m); if dot { b.graph.set_members.push((k.clone(), m.clone())) } }
+        // a set has the data of its first member
+        if b.sections[b.now].at(members[0]) is .Some(j) {
+            for f in b.sections[b.now].entries[j].data_names() {
+                if e.has(f) || f == "annotation" || f == "shorthand" { continue }
+                if b.sections[b.now].entries[j].data.get_view(f) is .Some(v) { e.data.insert(f.clone(), v.twin(mut b.ids)) }
+            }
+            e.take_splits(b.sections[b.now].entries[j], b.model.date_fields)
+        }
+        if e.on("crossref") {
+            b.warn_at(mut e, "Field 'crossref' is no longer needed in set entries in Biber - ignoring in entry '$k'")
+            e.delete("crossref")
+        }
+        b.sections[b.now].put_back(i, e)
+    }
+}
+
+fn Entry.take_splits(mut e: Entry, from: Entry, dates: Vec<str>) { for d in dates { let n = "${d}split"; if from.on(n) { e.derive(n, "1") } } }
+
+fn Biber.note_sets(mut b: Biber) {
+    if b.cfg.on("tool") && !b.cfg.on("output_resolve_sets") { return }
+    for k in b.sections[b.now].keys.clone() {
+        let i = b.sections[b.now].at(k) ?? continue
+        if b.sections[b.now].entries[i].kind != "set" { continue }
+        if !b.sections[b.now].entries[i].has("entryset") {
+            b.log.warn("Set entry '$k' has no entryset field, ignoring")
+            b.sections[b.now].entries[i].warnings.push("Set entry '$k' has no entryset field, ignoring")
+            continue
+        }
+        for m in b.sections[b.now].entries[i].list("entryset") {
+            b.sections[b.now].join_set(k, m)
+            if b.sections[b.now].at(m) is .Some(j) { b.clone_related(j) }
+        }
+    }
+}
+
+fn count_one(mut m: Map<str, i64>, key: str) { m.insert(key.clone(), (m.lookup(key) ?? 0) + 1) }
+
+/// Cites the entries that enough others refer to.
+fn Biber.count_parents(mut b: Biber) {
+    let dot = b.cfg.get("output_format") == "dot"
+    for k in b.sections[b.now].keys {
+        let i = b.sections[b.now].at(k) ?? continue
+        let c = b.sections[b.now].entries[i].text("crossref")
+        if truthy(c) && b.sections[b.now].at(c) is .Some(_) { count_one(mut b.crossref_counts, c) }
+        let x = b.sections[b.now].entries[i].text("xref")
+        if truthy(x) { count_one(mut b.xref_counts, x); if dot { b.graph.xrefs.push((k.clone(), x)) } }
+    }
+    for way in 0..2 {
+        let counts = if way == 0 { b.crossref_counts.clone() } else { b.xref_counts.clone() }
+        let least = b.cfg.num(if way == 0 { "mincrossrefs" } else { "minxrefs" })
+        let keys = counts.keys()
+        keys.sort()
+        for k in keys {
+            if (counts.lookup(k) ?? 0) < least { continue }
+            if !b.sections[b.now].has_key(k) { if b.sections[b.now].at(k) is .Some(i) { b.sections[b.now].entries[i].derive(if way == 0 { "crossrefsource" } else { "xrefsource" }, "1") } }
+            b.sections[b.now].add_key(k)
+        }
+    }
+}
+
+fn Biber.inherit_all(mut b: Biber) needs { World } {
+    if b.cfg.on("tool") && !b.cfg.on("output_resolve_crossrefs") { return }
+    for k in b.sections[b.now].keys.clone() {
+        let i = b.sections[b.now].at(k) ?? continue
+        let c = b.sections[b.now].entries[i].text("crossref")
+        if !truthy(c) { continue }
+        let key = b.sections[b.now].entries[i].key.clone()
+        if b.crossed.any(|x| x.0 == c && x.1 == key) { continue }
+        if b.sections[b.now].at(c) is .Some(j) { b.inherit(i, j) } else {
+            let w = "Cannot inherit from crossref key '$c' - does it exist?"
+            b.log.warn(w)
+            b.sections[b.now].entries[i].warnings.push(w)
+        }
+    }
+}
+
+/// Whether there is a way from one key to another over the edges.
+fn is_path(edges: [(str, str)], from: str, to: str) -> bool {
+    let seen: Vec<str> = [from.clone()]
+    let i: u64 = 0
+    while i < seen.len() {
+        for e in edges { if e.0 == seen[i] { if e.1 == to { return true }; if !seen.contains(e.1) { seen.push(e.1.clone()) } } }
+        i += 1
+    }
+    false
+}
+
+fn pair_fits(source: str, target: str, parent: str, child: str) -> bool { (source == "*" || source == parent) && (target == "*" || target == child) }
+
+/// The kind of date that a part of a date belongs to, as "orig" of "origendyear".
+fn date_kind(field: str) -> str {
+    for p in ["yeardivision", "timezone", "minute", "second", "month", "year", "hour", "day"] {
+        if field.ends_with(p) { let t = field[..field.len() - p.len()].clone(); return if t.ends_with("end") { t[..t.len() - 3].clone() } else { t } }
+    }
+    field.clone()
+}
+
+const DATE_PARTS: [str; 8] = ["year", "month", "day", "hour", "minute", "second", "yeardivision", "timezone"]
+
+/// Notes for which tests of uniqueness a field that was inherited doesn't count.
+fn Biber.ignore_unique(mut b: Biber, key: str, field: str, tests: str) {
+    if !truthy(tests) { return }
+    let l = b.unique_ignored.lookup(key) ?? []
+    for t in split_commas(tests) {
+        let i = l.find_index(|x| x.0 == t)
+        if i is .Some(n) { l[n].1.push(field.clone()) } else { l.push((t.clone(), [field.clone()])) }
+    }
+    b.unique_ignored.insert(key.clone(), l)
+}
+
+/// Gives entry `i` the data of entry `j` that its cross-reference names.
+fn Biber.inherit(mut b: Biber, i: u64, j: u64) needs { World } {
+    let target = b.sections[b.now].entries[i].key.clone()
+    let source = b.sections[b.now].entries[j].key.clone()
+    if !b.crossed.any(|x| x.0 == source && x.1 == target) { b.crossed.push((source.clone(), target.clone())) }
+    if is_path(b.crossed, target, source) { b.log.error("Circular inheritance between '$source'<->'$target'"); return }
+    let up = b.sections[b.now].entries[j].text("crossref")
+    if truthy(up) { if b.sections[b.now].at(up) is .Some(k) { b.inherit(j, k) } }
+    let section = b.sections[b.now].number.clone()
+    let dot = b.cfg.get("output_format") == "dot"
+    let e = b.sections[b.now].take(i)
+    let p = b.sections[b.now].take(j)
+    let h = b.cfg.inheritance.clone() ?? Inheritance {}
+    let all = h.inherit_all.clone()
+    let over = h.override_target.clone()
+    let ignore = h.ignore.clone()
+    for d in h.pairs {
+        if !pair_fits(d.source, d.target, p.kind, e.kind) { continue }
+        if d.inherit_all is .Some(v) { if truthy(v) { all = v.clone() } }
+        if d.override_target is .Some(v) { if truthy(v) { over = v.clone() } }
+        if d.ignore is .Some(v) { ignore = v.clone() }
+    }
+    let barred: Vec<str> = if b.cfg.blx("noinherit", section, "", target) is .Some(n) { if b.cfg.fieldsets.get_view(n) is .Some(s) { field_names(s) } else { [] } } else { [] }
+    let done: Vec<str> = []
+    for r in h.rules { for pair in r.pairs {
+        if !pair_fits(pair.0, pair.1, p.kind, e.kind) { continue }
+        for f in r.fields {
+            if barred.contains(f.target) || !p.has(f.source) { continue }
+            done.push(f.source.clone())
+            if f.skip || e.has(f.target) && f.override_target != .Some("true") { continue }
+            if p.get(f.source) is .Some(v) { e.data.insert(f.target.clone(), v.twin(mut b.ids)) }
+            b.notes.inherit(source, target, f.source, f.target, .None)
+            b.ignore_unique(target, f.target, if truthy(r.ignore) { r.ignore.clone() } else { ignore.clone() })
+            if dot { b.graph.fields.push(("crossref", source.clone(), target.clone(), f.source.clone(), f.target.clone())) }
+        }
+    } }
+    if all == "true" {
+        let fields: Vec<str> = []
+        let kept: Vec<str> = []
+        for f in p.data_names() {
+            if b.model.dateparts.contains(f) {
+                let t = date_kind(f)
+                if p.on("${t}datesplit") && e.on("${t}datesplit") && has_date_part(e, t) {
+                    if over != "true" { kept.push(t); continue }
+                    for d in DATE_PARTS { let _ = e.data.shift_remove("$t$d"); let _ = e.data.shift_remove("${t}end$d") }
+                }
+            }
+            fields.push(f.clone())
+        }
+        e.take_date_flags(p, b.model.date_fields, kept)
+        for f in fields {
+            if barred.contains(f) || done.contains(f) || e.has(f) && over != "true" { continue }
+            if p.data.get_view(f) is .Some(v) { e.data.insert(f.clone(), v.twin(mut b.ids)) }
+            b.notes.inherit(source, target, f, f, .None)
+            b.ignore_unique(target, f, ignore)
+            if dot { b.graph.fields.push(("crossref", source.clone(), target.clone(), f.clone(), f.clone())) }
+        }
+    }
+    e.take_splits(p, b.model.date_fields)
+    b.sections[b.now].put_back(i, e)
+    b.sections[b.now].put_back(j, p)
+}
+
+fn has_date_part(e: Entry, t: str) -> bool { for d in DATE_PARTS { if e.data.contains("$t$d") || e.data.contains("${t}end$d") { return true } }; false }
+
+/// Gives the members of sets what options they need.
+fn Biber.set_member_options(mut b: Biber) {
+    let quiet: Vec<str> = [x.clone() for x in CLONE_OPTIONS]
+    for k in b.sections[b.now].keys.clone() {
+        let members = b.sections[b.now].children_of(k)
+        if members.len() == 0 { if b.sections[b.now].parents_of(k).len() > 0 { b.set_entry_options(k, quiet) }; continue }
+        for m in members {
+            b.set_entry_options(m, quiet)
+            let i = b.sections[b.now].at(m) ?? continue
+            let e = b.sections[b.now].take(i)
+            if e.data.contains("entryset") {
+                b.warn_at(mut e, "Field 'entryset' is no longer needed in set member entries in Biber - ignoring in entry '$m'")
+                e.delete("entryset")
+            }
+            e.derived.insert("entryset", Value.List([k.clone()]))
+            b.sections[b.now].put_back(i, e)
+        }
+    }
+}
