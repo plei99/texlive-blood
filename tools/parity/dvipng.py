@@ -72,10 +72,10 @@ int main(int argc, char **argv) {
 
 
 class WithGhostscript:
-    """Stands in for run.py's `subprocess`: puts the program above on the path, and types what TYPED in the environment holds."""
-    TimeoutExpired, DEVNULL = subprocess.TimeoutExpired, subprocess.DEVNULL
+    """Stands in for run.py's `launch`: puts the program above on the path, and types what TYPED in the environment holds."""
 
-    def __init__(self):
+    def __init__(self, launch):
+        self.launch = launch
         self.dir = os.path.join(ROOT, 'build/parity/dvipng')
         program, source = os.path.join(self.dir, 'gs'), os.path.join(self.dir, 'gs.c')
         if not os.path.exists(source) or read(source) != GS.encode():
@@ -91,9 +91,8 @@ class WithGhostscript:
                     f.write('#!/bin/sh\necho "$0 $* $MAKETEX_MODE $KPATHSEA_DPI" | sed "s,.*/,," >&2\nfor f; do :; done\n[ -f "$f.source" ] && cp "$f.source" "made.%s" && echo "$PWD/made.%s"\n' % (kind, kind))
                 os.chmod(script, 0o755)
 
-    def run(self, args, env, **k):
+    def __call__(self, args, timeout, env, **k):
         if 'TYPED' in env:
-            k.pop('stdin', None)
             k['input'] = env['TYPED'].encode()
         if 'RUN_AS' in env:
             # kpathsea looks for the program itself, so there has to be one of that name
@@ -105,12 +104,12 @@ class WithGhostscript:
                 except FileExistsError:
                     pass
             args = [link] + args[1:]
-        return subprocess.run(args, env={**env, 'PATH': env['PATH'] + ':' + self.dir}, **k)
+        return self.launch(args, timeout, env={**env, 'PATH': env['PATH'] + ':' + self.dir}, **k)
 
 
 for name in ('__main__', 'run'):
     if hasattr(sys.modules.get(name), 'BINS'):
-        sys.modules[name].subprocess = WithGhostscript()
+        sys.modules[name].launch = WithGhostscript(sys.modules[name].launch)
 
 
 def mask(b):

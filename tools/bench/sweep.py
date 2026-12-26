@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'tools/parity'))
+from run import launch
 
 EMPTY = 4.3e6
 
@@ -29,7 +30,7 @@ def cycles(bin_dir, program, files, args, env, more={}):
         e.update(more)
         e.update(env, PATH=bin_dir + ':/usr/bin:/bin')
         try:
-            r = run.launch(['/usr/bin/time', '-l', '-o', d + '.time', os.path.join(bin_dir, program)] + args, 60, cwd=d, env=e)
+            r = launch(['/usr/bin/time', '-l', '-o', d + '.time', os.path.join(bin_dir, program)] + args, 60, cwd=d, env=e)
             with open(d + '.time') as f:
                 m = re.search(r'(\d+)\s+cycles elapsed', f.read())
             return int(m[1]) if m and 0 <= r.returncode < 128 else None
