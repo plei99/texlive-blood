@@ -25,3 +25,10 @@ def cases():
     yield ('crlf_and_cr', {'c.dn': b'%&latex\r\n{\\dn a aa i ii u uu e ai o au ~a ~o ~m}\r{\\dn ka kha ga gha "na}\n'}, ['c.dn'], {})
     yield ('err_illegal', {'e.dn': b'{\\dn .z}\n'}, ['e.dn'], {})
     yield ('err_missing_brace', {'u.dn': b'{\\dn namaste\n'}, ['u.dn'], {})
+    # a line ends at a NUL, and one character of an error message is one byte
+    yield ('nul_in_line', {'n.dn': b'a\0b\n@\0hindi\n{\\dn ka% x\0y\n kha} c\0d\n{\\dn raa\0ma}\n'}, ['n.dn'], {})
+    yield ('err_bytes', {'b.dn': b'{\\dn ka.\xff}\n'}, ['b.dn'], {})
+    # @lig and @nolig: a space without a number behind it stands for the last number
+    yield ('last_number', {'l.dn': b'@nolig 5\n@lig \n{\\dn kra kta}\n@nolig 12x 7 \n{\\dn ghna kva}'}, ['l.dn'], {})
+    # a long line is read in parts of 2047 characters, wherever that is
+    yield ('long_line', {'w.dn': b'x' * 2044 + b'{\\dn kra}\n'}, ['w.dn'], {})
