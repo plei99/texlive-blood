@@ -260,6 +260,14 @@ LuaJIT's library `ffi` works: any C function, libraries, callbacks, and structur
 - The order of names in `pairs` is random in LuaJIT, from run to run; so `--jithash` can only be seen in `status.luatex_hashtype`.
 - `--jiton` and `jit.on` only change what `jit.status` says: there is no compiler to machine code. Documents still take half to two thirds of the time.
 
+## latexmk
+
+- Lists that the original gives in the random order of Perl's hashes (`-rules`, reasons for a rerun, one of several missing sources) are sorted.
+- Configuration files are read without Perl as far as they are ordinary. The whole run is left to the original script, before anything
+  is done, for other Perl code, for code that uses or replaces the script's inner variables and functions, and for `-commands`,
+  `-showextraoptions`, `-diagnostics` and `-parallel`. That needs `perl` and the script in `texmf-dist`.
+- Perl's own warnings about a configuration ("isn't numeric", "uninitialized value") are not given.
+
 ## Versions
 
 - `upmendex` and `bibtexu` sort with the system's ICU, so their logs name another version of ICU. The output is the same.
