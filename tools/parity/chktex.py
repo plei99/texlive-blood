@@ -119,6 +119,15 @@ def cases():
     yield ("input_off", reg, ["-q", "-g0", "-lchktexrc", "-I0", "-v0", "main.tex"], env)
     yield ("unclosed", unc, ["-g0", "-lchktexrc", "-v1", "bad.tex"], env)
     yield ("userwarn", uw, ["-q", "-g0", "-lchktexrc", "-llocal.rc", "-v0", "uw.tex"], env)
+    # The end of a line belongs to every set of characters, and text behind a NUL to no line.
+    ends = b"'word\n\\left\n{\\it a}% x\n\\it b\\/%\nab\0cd\n\\TeX % chktex 65 chktex -99999999999999999999\n\\verb*\n\\input{\n\\input{inc\n"
+    yield ("line_ends", {"chktexrc": RC_BYTES, "a.tex": ends}, ["-q", "-g0", "-lchktexrc", "-H1", "-wall", "-v1", "a.tex"], env)
+    long = b"{\\input{inc}\n" + b"x\ty" * 1500 + b"\n" + b"e.g. " * 900 + b"\n"
+    files = {"chktexrc": RC_BYTES, "a.tex": long, "inc.tex": b"z" * 5000 + b"\n", "\xe9.tex": b"\\input{\xe9}\n"}
+    yield ("long_lines", {**files, "local.rc": LOCAL_RC}, ["-g0", "-lchktexrc", "-llocal.rc", "-H1", "-v0", "a.tex", "inc.tex", "\xe9"], env)
+    rc = b'UserWarn { "quoted longer item"\nb x!x4g c } [ !x41b \xe9\n] Linker { "" } TabSize = !d009 VerbClear = "#\n'
+    yield ("resource_tokens", {**basic, "a.rc": rc}, ["-g0", "-lchktexrc", "-la.rc", "-d4", "-v0", "sample.tex"], env)
+    yield ("resource_error", {**basic, "a.rc": b"UserWarn { a\n} 1"}, ["-la.rc", "sample.tex"], env)
     yield ("version", basic, ["-W"], env)
     yield ("help", basic, ["-h"], env)
     yield ("license", basic, ["-i"], env)
