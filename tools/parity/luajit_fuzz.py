@@ -4,7 +4,7 @@
 Random Lua programs with loops, calls and tables, run by PROGRAM with a compiler that starts early, by the program after -off (else the
 same without the options), and by the original if it is given. All must print the same. Those that don't are kept in DIR (build/fuzz).
 """
-import os, random, subprocess, sys
+import os, random, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -232,6 +232,9 @@ def run(c):
     return p.stdout + (b'' if p.returncode >= 0 else b'signal %d' % -p.returncode)
 
 
+def plain(s): return re.sub(rb'(?<![\w.])-0(?![\w.])', b'0', s)
+
+
 def main(argv):
     n, seed, jobs, keep, ref, off, prog = 1000, None, 4, os.path.join(ROOT, 'build/fuzz'), None, None, None
     while argv:
@@ -254,8 +257,9 @@ def main(argv):
         with open(f, 'w') as o: o.write(Gen(i).program())
         a, b = run(command(off, f)), run(command(prog, f))
         c = run(command(ref, f)) if ref else a
-        if a == b == c or b'too long' in a or b'too long' in c: os.remove(f); return b'too long' in a, None
-        return False, '%s: %s%s' % (f, 'compiled differs ' if a != b else '', 'interpreted differs from the original' if a != c else '')
+        # the original keeps some numbers as integers, which have no -0
+        if a == b and plain(a) == plain(c) or b'too long' in a or b'too long' in c: os.remove(f); return b'too long' in a, None
+        return False, '%s: %s%s' % (f, 'compiled differs ' if a != b else '', 'interpreted differs from the original' if plain(a) != plain(c) else '')
     long = bad = 0
     with ThreadPoolExecutor(jobs) as pool:
         for slow, m in pool.map(one, range(seed, seed + n)):
