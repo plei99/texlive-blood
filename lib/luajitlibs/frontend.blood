@@ -9,8 +9,6 @@ const F_EXEC: u32 = 4
 const F_OPTION: u32 = 8
 const F_NOENV: u32 = 16
 
-fn put(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => {} } }
-
 fn lj_usage(me: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: $me [options]... [script [args]...].\nAvailable options are:\n  -e chunk  Execute string 'chunk'.\n  -l name   Require library 'name'.\n  -b ...    Save or list bytecode.\n  -j cmd    Perform LuaJIT control command.\n  -O[opt]   Control LuaJIT optimizations.\n  -i        Enter interactive mode after executing 'script'.\n  -v        Show version information.\n  -E        Ignore environment variables.\n  --        Stop handling options.\n  -         Execute stdin and stop handling options.")
     1
@@ -247,13 +245,13 @@ pub fn run_frontend(me: str, args: Vec<str>) -> u8 needs { Own } {
     l.open_jit_pure()
     open(mut l, mut jl)
     l.start_tracing()
-    let failed = run_all(mut l, mut jl, me, args, flags, script.to_u64())
+    let failed = run_all(mut l, mut jl, me, args, mut flags, script.to_u64())
     l.flush_all()
     l.exit ?? if failed { 1 } else { 0 }
 }
 
 /// Runs what the arguments ask for. True if something failed; it may also have ended with `l.exit`.
-fn run_all(mut l: lua.State, mut jl: JitLibs, me: str, args: Vec<str>, flags: u32, script: u64) -> bool needs { Own } {
+fn run_all(mut l: lua.State, mut jl: JitLibs, me: str, args: Vec<str>, mut flags: u32, script: u64) -> bool needs { Own } {
     if flags & F_NOENV == 0 {
         if lua.environment("LUA_INIT") is .Some(init) {
             let failed = if init.len() > 0 && init[0] == '@' {
@@ -265,7 +263,7 @@ fn run_all(mut l: lua.State, mut jl: JitLibs, me: str, args: Vec<str>, flags: u3
             if failed || l.exit is .Some(_) { return failed }
         }
     }
-    if flags & F_VERSION != 0 { put(LJ_BANNER) }
+    if flags & F_VERSION != 0 { l.print_text(LJ_BANNER) }
 
     // Execute `-e`, `-l`, `-j`, `-O`, `-b` options before `script`
     let i: u64 = 0
@@ -309,7 +307,62 @@ fn run_all(mut l: lua.State, mut jl: JitLibs, me: str, args: Vec<str>, flags: u3
         let fname: Option<str> = if args[script] == "-" && !(script > 0 && args[script - 1] == "--") { .None } else { .Some(args[script].clone()) }
         let failed = run_file(mut l, mut jl, me, fname, script_args)
         if l.exit is .Some(_) && l.exit_closes { l.close() { mut l, id, c => call_jit_only(mut l, mut jl, id, c) } }
-        return failed
+        if failed || l.exit is .Some(_) { return failed }
+    } else if flags & (F_EXEC | F_VERSION) == 0 {
+        if !lua.asks_a_terminal() { return run_file(mut l, mut jl, me, .None, []) }
+        l.print_text(LJ_BANNER)
+        flags = flags | F_INTERACTIVE
     }
-    flags & (F_EXEC | F_VERSION | F_INTERACTIVE) == 0 && run_file(mut l, mut jl, me, .None, [])
+    if flags & F_INTERACTIVE != 0 {
+        l.print_text(jl.status_line())
+        converse(mut l, mut jl)
+    }
+    false
+}
+
+/// Shows a prompt, the value of `name` if that is text, and reads a line without its end.
+fn ask_line(mut l: lua.State, name: str, usual: str) -> Option<Vec<u8>> needs { lua.C } {
+    let v = l.get_name(l.globals, name)
+    if l.text_or_number(v) is .Some(s) { l.print_text(l.text(s).to_vec()) } else { l.print_text(usual) }
+    l.flush_all()
+    let line = l.typed_line(511)?
+    if line[line.len() - 1] == '\n' { line.truncate(line.len() - 1) }
+    .Some(line)
+}
+
+/// The prompt of `-i`: runs what is typed, as many lines as make a whole, and prints its values, up to the end of the
+/// input or `os.exit`.
+fn converse(mut l: lua.State, mut jl: JitLibs) needs { Own } {
+    let chunk = l.text_id("=stdin")
+    while ask_line(mut l, "_PROMPT", "> ") is .Some(text) {
+        if !text.is_empty() && text[0] == '=' {
+            let b = std.bytes.of_str("return ")
+            b.push_bytes(text[1..])
+            text = move b
+        }
+        let f: lua.Value = .Nil
+        loop {
+            let good = true
+            f = l.load_text(text.clone(), chunk, lua.NO_TEXT) catch { lua.Raise { } => { good = false; .Nil } }
+            if good || !(l.error is .Str(_) && l.text(l.error).ends_with("'<eof>'")) { break }
+            l.error = .Nil
+            let more = ask_line(mut l, "_PROMPT2", ">> ") ?? { l.print_text("\n"); return }
+            text.push('\n')
+            text.push_bytes(more)
+        }
+        if f is .Nil { lj_report(mut l, "", true); continue }
+        let at = l.push_call(f, [])
+        let good = l.call_protected(at, 0, -1, lua.TRACEBACK) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+        if l.exit is .Some(_) { return }
+        if lj_report(mut l, "", !good) || l.given == 0 { continue }
+        let found: Vec<lua.Value> = [l.at(at + i) for i in 0..l.given]
+        let put = l.push_call(l.get_name(l.globals, "print"), found)
+        let shown = l.call_protected(put, found.len(), 0, .Nil) { mut l, id, c => call_jit_only(mut l, mut jl, id, c) }
+        if l.exit is .Some(_) { return }
+        if shown { continue }
+        let why = if l.text_or_number(l.error) is .Some(s) { std.text.from_utf8_lossy(l.text(s).to_vec()) } else { "(null)" }
+        l.error = .Nil
+        lj_msg("", "error calling 'print' ($why)")
+    }
+    l.print_text("\n")
 }
