@@ -48,7 +48,7 @@ JIT = {'luajit', 'luajittex'}
 # those that speak no other
 ONLY_JIT = {'luajittex'}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'dvipic': '2', 'texttools': '2', 'fonttools': '2'}
+LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'texttools': '2', 'fonttools': '2'}
 # program, arguments, whether the run makes a format
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
