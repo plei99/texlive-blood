@@ -23,7 +23,10 @@ pub shareable extern service Darwin {
     fn actions_open(mut a: Word, fd: i32, path: std.ffi.CStr, flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
     fn actions_dup(mut a: Word, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
     fn actions_close(mut a: Word, fd: i32) -> i32 = "posix_spawn_file_actions_addclose"
-    fn spawn(mut pid: Word, program: std.ffi.CStr, a: Word, attrs: u64, @ptr argv: [u64], @ptr env: [u64]) -> i32 = "posix_spawnp"
+    fn spawn(mut pid: Word, program: u64, a: Word, attrs: u64, @ptr argv: [u64], @ptr env: [u64]) -> i32 = "posix_spawnp"
+    fn spawn_env(mut pid: Word, program: u64, a: Word, attrs: u64, @ptr argv: [u64], env: u64) -> i32 = "posix_spawnp"
+    fn environ_ptr() -> u64 = "_NSGetEnviron"
+    fn memchr(@ptr buf: [u8], c: i32, n: u64) -> u64 = "memchr"
     fn pipe(mut p: Pipe) -> i32 = "pipe"
     fn read(fd: i32, mut into: [u8]) -> i64 = "read"
     fn write(fd: i32, from: [u8]) -> i64 = "write"
@@ -94,7 +97,7 @@ pub fn start(command: str) -> Option<(i32, i32)> needs { Darwin, std.sys.Env } {
     let _ = Darwin.actions_dup(mut a, p.out, 0)
     let _ = Darwin.actions_close(mut a, p.out)
     let _ = Darwin.actions_close(mut a, p.into)
-    let (pid, bad) = spawn(a, ["/bin/sh", "-c", command.clone()], variables())
+    let (pid, bad) = spawn_inherit(a, ["/bin/sh", "-c", command.clone()])
     let _ = Darwin.close(p.out)
     if bad { let _ = Darwin.close(p.into); return .None }
     .Some((pid, p.into))
@@ -115,7 +118,7 @@ pub fn feed(command: str, bytes: [u8]) -> bool needs { Darwin, std.sys.Env } {
     let _ = Darwin.actions_dup(mut a, p.out, 0)
     let _ = Darwin.actions_close(mut a, p.out)
     let _ = Darwin.actions_close(mut a, p.into)
-    let (pid, bad) = spawn(a, ["/bin/sh", "-c", command.clone()], variables())
+    let (pid, bad) = spawn_inherit(a, ["/bin/sh", "-c", command.clone()])
     let _ = Darwin.close(p.out)
     let at: u64 = 0
     while !bad && at < bytes.len {
@@ -139,7 +142,7 @@ pub fn through(argv: Vec<str>, bytes: [u8]) -> Option<Vec<u8>> needs { Darwin, s
     let _ = Darwin.actions_dup(mut a, to.out, 0)
     let _ = Darwin.actions_dup(mut a, back.into, 1)
     for fd in [to.out, to.into, back.out, back.into] { let _ = Darwin.actions_close(mut a, fd) }
-    let (pid, bad) = spawn(a, argv, variables())
+    let (pid, bad) = spawn_inherit(a, argv)
     let _ = Darwin.close(to.out)
     let _ = Darwin.close(back.into)
     let at: u64 = 0
@@ -190,19 +193,61 @@ fn bytes_of(argv: Vec<str>, env: Vec<str>) -> Option<Vec<u8>> needs { Darwin } {
     if !bad { .Some(said) } else { .None }
 }
 
+/// Pushes `s` with a trailing NUL into `pool` and returns its byte offset.
+fn push_cstr(mut pool: Vec<u8>, s: str) -> u64 {
+    let off = pool.len()
+    let b: [u8] = s
+    let n = std.bytes.find_byte(b, 0, b.len, 0)
+    pool.push_bytes(b[..n])
+    pool.push(0)
+    off
+}
+
+fn current_environ() -> u64 needs { Darwin } {
+    let raw: Vec<u8> = Vec.filled(8, 0)
+    let _ = Darwin.copy(mut raw, Darwin.environ_ptr(), 8)
+    std.bytes.load_u64_le(raw, 0)
+}
+
+/// Starts a program inheriting the current environment; gives its number and whether that failed.
+fn spawn_inherit(move a: Word, argv: Vec<str>) -> (i32, bool) needs { Darwin } {
+    let pid = Word { value: 0 }
+    let pool: Vec<u8> = Vec.with_capacity(256)
+    let prog_off = push_cstr(mut pool, argv[0])
+    let offs: Vec<u64> = Vec.with_capacity(argv.len() + 1)
+    // the C library's `system` calls the shell by this name, which stands in its messages
+    offs.push(if argv[0] == "/bin/sh" { push_cstr(mut pool, "sh") } else { prog_off })
+    for i in 1..argv.len() { offs.push(push_cstr(mut pool, argv[i])) }
+    let base = Darwin.memchr(pool, pool[0].to_i32(), 1)
+    let args: Vec<u64> = Vec.with_capacity(offs.len() + 1)
+    for o in offs { args.push(base + o) }
+    args.push(0)
+    let bad = Darwin.spawn_env(mut pid, base + prog_off, a, 0, args, current_environ())
+    if pool.len() == 0 { bad = 1 }
+    let _ = Darwin.actions_destroy(mut a)
+    (pid.value.to_i32(), bad != 0)
+}
+
 /// Starts a program; gives its number and whether that failed.
 fn spawn(move a: Word, argv: Vec<str>, env: Vec<str>) -> (i32, bool) needs { Darwin } {
     let pid = Word { value: 0 }
-    let bad: i32 = 1
-    provide { std.mem.Arena } {
-        let args = [c_text(a).as_ptr() for a in argv]
-        // the C library's `system` calls the shell by this name, which stands in its messages
-        if argv[0] == "/bin/sh" { args[0] = c_text("sh").as_ptr() }
-        args.push(0)
-        let vars = [c_text(v).as_ptr() for v in env]
-        vars.push(0)
-        bad = Darwin.spawn(mut pid, c_text(argv[0]), a, 0, args, vars)
-    }
+    let pool: Vec<u8> = Vec.with_capacity(1024)
+    let prog_off = push_cstr(mut pool, argv[0])
+    let arg_offs: Vec<u64> = Vec.with_capacity(argv.len())
+    // the C library's `system` calls the shell by this name, which stands in its messages
+    arg_offs.push(if argv[0] == "/bin/sh" { push_cstr(mut pool, "sh") } else { prog_off })
+    for i in 1..argv.len() { arg_offs.push(push_cstr(mut pool, argv[i])) }
+    let env_offs: Vec<u64> = Vec.with_capacity(env.len())
+    for v in env { env_offs.push(push_cstr(mut pool, v)) }
+    let base = Darwin.memchr(pool, pool[0].to_i32(), 1)
+    let args: Vec<u64> = Vec.with_capacity(arg_offs.len() + 1)
+    for o in arg_offs { args.push(base + o) }
+    args.push(0)
+    let vars: Vec<u64> = Vec.with_capacity(env_offs.len() + 1)
+    for o in env_offs { vars.push(base + o) }
+    vars.push(0)
+    let bad = Darwin.spawn(mut pid, base + prog_off, a, 0, args, vars)
+    if pool.len() == 0 { bad = 1 }
     let _ = Darwin.actions_destroy(mut a)
     (pid.value.to_i32(), bad != 0)
 }
