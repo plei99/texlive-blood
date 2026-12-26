@@ -3,8 +3,8 @@
 
 usage: biber.py [-k SUBSTRING] [-v] [-n LINES] [--bin DIR] [--list] [--fresh] [--jobs N] [--styles TEXMF] [--seed S]
 
-Cases: every .bcf and data source of biber's own test suite, with the options its tests set and with others (see `cases`); made-up
-control files and data; and documents typeset by the official pdflatex with many biblatex styles, sortings and options.
+Cases: every .bcf and data source of biber's own test suite, with the options its tests set and with others (see `cases`), and at each
+step of its tests, whose expected entries are counted; made-up control files and data; and documents typeset by the official pdflatex with many biblatex styles, sortings and options.
 With --styles, the biblatex styles of another texmf tree are used as well; with --seed, other random files. What the official program leaves is kept in build/parity/biber, as each of its runs takes a second (--fresh runs it again).
 
 Left out of the comparison: the times in the log, the order of messages that comes from the random order of Perl's hashes, and what
@@ -14,6 +14,7 @@ import argparse, difflib, hashlib, html, os, pickle, random, re, shutil, subproc
 from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree
 
+import biber_steps
 from biber_made import made
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -28,8 +29,8 @@ RANDOM = (b'Overriding locale', b"Field 'entryset' is no longer needed")
 class Case:
     """A run of biber with `args` in a folder that holds `files` (name -> bytes) and, with `suite`, the test suite's data;
     and what comes from typesetting `tex` or what the official biber leaves of the case `first`"""
-    def __init__(self, name, args, files={}, suite=False, env={}, stdin=b'', tex=None, first=None):
-        self.name, self.args, self.files, self.suite, self.env, self.stdin, self.tex, self.first = name, args, files, suite, env, stdin, tex, first
+    def __init__(self, name, args, files={}, suite=False, env={}, stdin=b'', tex=None, first=None, expected=()):
+        self.name, self.args, self.files, self.suite, self.env, self.stdin, self.tex, self.first, self.expected = name, args, files, suite, env, stdin, tex, first, expected
 
 
 def suite_files():
@@ -92,6 +93,11 @@ def suite_cases():
         for n in dict.fromkeys(re.findall(r"parse_ctrlfile\(['\"]([\w-]+)(?:\.bcf)?['\"]\)", text)):
             if n in controls and args:
                 yield Case('test %s %s' % (t, n), args + [n], suite=True)
+        for i, (n, control, options, conf) in enumerate(biber_steps.steps(text, names)):
+            if n in controls:
+                files = {n + '.bcf': control.encode(), **({'biber.conf': conf.encode()} if conf else {})}
+                more = ['--sortdebug'] if t.startswith('sort') else []
+                yield Case('step %s %d' % (t, i + 1), as_arguments([(k.replace('_', '-'), v) for k, v in options.items() if k not in NOT_OPTIONS]) + more + [n], files, suite=True, expected=biber_steps.expected(text))
     for f in ('bibtex', 'bblxml', 'dot', 'biblatexml'):
         for n in controls:
             yield Case('format %s %s' % (f, n), ['--output-format=' + f, n], suite=True)
@@ -402,6 +408,7 @@ def compare(case, options):
         return None, 'the official biber crashes'
     limit = [os.path.join(ROOT, 'tools/limited'), '-m', '2', '-w', '1']
     got = run(case, [*limit, os.path.join(options.bin, 'biber')])
+    case.found = [{x for x in case.expected if x.encode() in b.get(case.args[-1] + '.bbl', b'')} for b in (want[1], got[1])]
     bad, text = [], []
     if want[0] != got[0]:
         bad.append('status %s, not %s' % (got[0], want[0]))
@@ -456,6 +463,10 @@ def main():
             print('DIFFERS %s: %s' % (case.name, ', '.join(bad)))
             if options.v:
                 print('\n'.join('    ' + l[:300] for l in text[:options.n]))
+    wanted = {x for c in chosen for x in c.expected}
+    if wanted:
+        there = [len(set().union(*(c.found[i] for c in chosen if getattr(c, 'found', None)))) for i in (0, 1)]
+        print('of %d entries that the tests expect, %d are in the .bbl files, with the official biber %d' % (len(wanted), there[1], there[0]))
     print('%d of %d the same%s%s' % (same, len(chosen) - left_out, ', %d known to differ' % known if known else '', ', %d left out' % left_out if left_out else ''))
     return same + known + left_out != len(chosen)
 
