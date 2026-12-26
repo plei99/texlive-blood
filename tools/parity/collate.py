@@ -3,10 +3,13 @@
 
 usage: tools/parity/collate.py [--bin DIR] [--quick]
 """
-import glob, os, random, re, subprocess, sys, tempfile, time
+import glob, os, random, re, subprocess, sys, tempfile, time, unicodedata
+import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 COLLATE_SRC = os.path.join(ROOT, 'vendor/biber-runtime/Unicode/Collate')
+RECODE_XML = os.path.join(ROOT, 'vendor/biber/lib/Biber/LaTeX/recode_data.xml')
+BIBER_LIB = os.path.join(ROOT, 'vendor/biber/lib')
 PERL_LIB = os.path.join(ROOT, 'build/instant/collate/perl/lib/perl5')
 
 
@@ -20,7 +23,43 @@ PERL_DRIVER = r'''
 use strict;
 use warnings;
 use utf8;
-use Encode qw(decode);
+use Encode qw(decode encode);
+use List::Util qw(first);
+BEGIN {
+    $INC{"Biber/Config.pm"} = 1;
+    $INC{"Log/Log4perl.pm"} = 1;
+    $INC{"List/AllUtils.pm"} = 1;
+    $INC{"File/Slurper.pm"} = 1;
+    $INC{"IPC/Run3.pm"} = 1;
+    $INC{"XML/LibXML/Simple.pm"} = 1;
+    $INC{"autovivification.pm"} = 1;
+    package autovivification; sub unimport {}
+    package Biber::Config; sub getoption { undef }
+    package Biber::Utils;
+    sub slurp_switchr { my ($p) = @_; open my $fh, "<:raw", $p or die $!; local $/; my $d = <$fh>; return \$d; }
+    sub biber_error { die @_ }
+    package Log::Log4perl;
+    sub import {}
+    sub get_logger { bless {}, "Log::Log4perl" }
+    sub is_trace { 0 } sub trace {} sub info {}
+    package List::AllUtils;
+    sub import { no strict "refs"; my $c = caller; *{"${c}::first"} = \&List::Util::first; }
+    package IPC::Run3;
+    sub import { no strict "refs"; my $c = caller; *{"${c}::run3"} = sub {}; }
+    package XML::LibXML::Simple;
+    use XML::LibXML;
+}
+use Biber::LaTeX::Recode ();
+BEGIN {
+    # Emulate `no autovivification` in Biber::LaTeX::Recode::init_sets when XS autovivification is absent.
+    my $p = $INC{"Biber/LaTeX/Recode.pm"};
+    open my $fh, "<:utf8", $p or die "open $p: $!";
+    local $/; my $src = <$fh>; close $fh;
+    $src =~ s/delete\(\$remap_d->\{\$type\}\{map\}\{NFD\(\$d->textContent\(\)\)\}\);/delete(\$remap_d->{\$type}{map}{NFD(\$d->textContent())}) if exists \$remap_d->{\$type};/g;
+    $src =~ s/delete\(\$remap_e->\{\$type\}\{map\}\{NFD\(\$e->textContent\(\)\)\}\);/delete(\$remap_e->{\$type}{map}{NFD(\$e->textContent())}) if exists \$remap_e->{\$type};/g;
+    no warnings 'redefine';
+    eval $src; die $@ if $@;
+}
 use Unicode::Collate;
 use Unicode::Collate::Locale;
 use Unicode::Collate::CJK::Big5;
@@ -106,6 +145,17 @@ sub parse_opts {
     return (\%new_opts, \%chg_opts, $biber, $has_table);
 }
 
+my $cur_dset = '';
+my $cur_eset = '';
+sub ensure_recode_set {
+    my ($ds, $es) = @_;
+    if ($ds ne $cur_dset || $es ne $cur_eset) {
+        $cur_dset = $ds;
+        $cur_eset = $es;
+        Biber::LaTeX::Recode->init_sets($ds, $es);
+    }
+}
+
 my $cmd_file = $ARGV[0];
 open my $fh, '<', $cmd_file or die "open $cmd_file: $!";
 my $c = Unicode::Collate::Locale->new(locale => '');
@@ -172,6 +222,25 @@ while (my $line = <$fh>) {
         my $a = dec_hex($parts[1]);
         my $b = dec_hex($parts[2]);
         print $c->cmp($a, $b), "\n";
+    } elsif ($op eq 'D') {
+        my @parts = split / /, $line;
+        my ($set, $norm, $hex) = ($parts[1], $parts[2], $parts[3] // '');
+        ensure_recode_set($set, $cur_eset || 'base');
+        my $s = dec_hex($hex);
+        my $res;
+        if ($norm eq 'none') {
+            $res = Biber::LaTeX::Recode::latex_decode($s, normalize => 0);
+        } else {
+            $res = Biber::LaTeX::Recode::latex_decode($s, normalize => 1, normalization => uc($norm));
+        }
+        print unpack('H*', encode('utf8', $res)), "\n";
+    } elsif ($op eq 'E') {
+        my @parts = split / /, $line;
+        my ($set, $hex) = ($parts[1], $parts[2] // '');
+        ensure_recode_set($cur_dset || 'base', $set);
+        my $s = dec_hex($hex);
+        my $res = Biber::LaTeX::Recode::latex_encode($s);
+        print unpack('H*', encode('utf8', $res)), "\n";
     }
 }
 '''
@@ -440,6 +509,30 @@ def build_test_commands(quick=False):
         for s in ('Äpfel', 'Apfel', 'ae', 'AE', 'a-b', 'ab', 'Öl', 'Oel'):
             add(f'B {hex_utf8(s)}', f'change({m_cmd}, {s!r})')
 
+    # Custom entries: comments, CRLF, 4-cp contractions, overriding to ignorable/variable/L4
+    custom_entry = (
+        "# comment\r\n"
+        "0061 ; [.0000.0000.0000] % make 'a' completely ignorable\r\n"
+        "0062 ; [*0205.0020.0002.1234] # make 'b' variable with L4\r\n"
+        "0063 0301 0308 0327 ; [.2500.0020.0002] # 4-cp contraction\r\n"
+    )
+    for var_opt in ('shifted', 'non-ignorable', 'blanked', 'shift-trimmed'):
+        for lc in ('0', '1'):
+            add(f'C - var={var_opt} long={lc} entry={hex_utf8(custom_entry)}')
+            for s in ('abc', 'a', 'b', 'b\u0301', 'c\u0301\u0308\u0327', 'c\u0323\u0301\u0308\u0327', 'c\u0301\u0323\u0308\u0327'):
+                add(f'B {hex_utf8(s)}', f'custom_entry({var_opt},long={lc},{s!r})')
+
+    # Pairwise compare() tests
+    cmp_pairs = [
+        ('a', 'b'), ('a', 'A'), ('A', 'a'), ('a-b', 'ab'), ('cote', 'côte'), ('côte', 'coté'),
+        ('coté', 'côté'), ('Äpfel', 'Apfel'), ('Äpfel', 'Aepfel'), ('ch', 'd'), ('ch', 'c'),
+        ('in', 'yn'), ('Dykstra', 'Doele'), ('', ''), ('', ' '), ('\uAC00', '\u1100\u1161'),
+    ]
+    for cfg in ('-', 'da', 'de__phonebook', 'es__traditional', 'fr_CA', 'fy biber=1'):
+        add(f'C {cfg}')
+        for a, b in cmp_pairs:
+            add(f'P {hex_utf8(a)} {hex_utf8(b)}', f'cmp({cfg},{a!r},{b!r})')
+
     # 9. Random multi-script strings across several locales & options
     rng = random.Random(20261226)
     pool = (
@@ -461,84 +554,264 @@ def build_test_commands(quick=False):
     return cmds, labels
 
 
+def build_recode_commands(quick=False):
+    cmds = []
+    labels = []
+
+    def add_d(s, set_name='full', norm='nfd', label=None):
+        cmds.append(f'D {set_name} {norm} {hex_utf8(s)}')
+        labels.append(label or f'decode({set_name},{norm},{s!r})')
+
+    def add_e(s, set_name='full', label=None):
+        cmds.append(f'E {set_name} {hex_utf8(s)}')
+        labels.append(label or f'encode({set_name},{s!r})')
+
+    root = ET.parse(RECODE_XML).getroot()
+    all_froms = {}
+    all_tos = []
+    for m in root.findall('maps'):
+        t = m.attrib['type']
+        all_froms.setdefault(t, [])
+        for mp in m.findall('map'):
+            ft = mp.find('from').text or ''
+            tt = mp.find('to').text or ''
+            all_froms[t].append(ft)
+            all_tos.append((t, tt))
+
+    # 1. Every entry of recode_data.xml in all argument forms (decode)
+    for set_name in ('null', 'base', 'full'):
+        for ft in all_froms['letters']:
+            forms = [f'\\{ft}', f'\\{ft}{{}}', f'\\{ft} x', f'\\{ft},', f'\\{ft}1', f'\\{ft}_', f'{{\\{ft}}}', f'x\\{ft},', f'\\{ft}\\ x']
+            if quick:
+                forms = forms[:3]
+            for s in forms:
+                add_d(s, set_name, 'nfd')
+        for ft in all_froms['diacritics']:
+            forms = [f'\\{ft}{{a}}', f'\\{ft} a', f'\\{ft}a', f'{{\\{ft}{{a}}}}', f'{{\\{ft} a}}', f'\\{ft}  {{e\u0301}}', f'\\{ft}-', f'\\{ft}{{ab}}', f'\\{ft}{{\\i}}', f'\\{ft}\\i']
+            if quick:
+                forms = forms[:4]
+            for s in forms:
+                add_d(s, set_name, 'nfd')
+        for t in ('punctuation', 'symbols', 'greek'):
+            for ft in all_froms[t]:
+                forms = [f'\\{ft}', f'\\{ft}{{}}', f'\\{ft} x', f'\\{ft}1', f'\\{ft}a', f'{{\\{ft}}}']
+                if quick:
+                    forms = forms[:2]
+                for s in forms:
+                    add_d(s, set_name, 'nfd')
+        for ft in all_froms['negatedsymbols']:
+            for s in (f'\\not\\{ft}', f'\\not\\{ft} x', f'\\not\\{ft}x'):
+                add_d(s, set_name, 'nfd')
+        for ft in all_froms['superscripts']:
+            for s in (f'\\textsuperscript{{{ft}}}', f'\\textsuperscript{{{ft}}}x'):
+                add_d(s, set_name, 'nfd')
+        for ft in all_froms['cmdsuperscripts']:
+            for s in (f'\\textsuperscript{{\\{ft}}}', f'\\textsuperscript{{\\{ft}}}x'):
+                add_d(s, set_name, 'nfd')
+        for ft in all_froms['dings']:
+            dec = int(ft, 16)
+            for s in (f'\\ding{{{dec}}}', f'\\ding{{00{dec}}}'):
+                add_d(s, set_name, 'nfd')
+
+    # 2. Odd inputs, special cases, protected areas, \char, \hbox, \t, dotless i/j, normalization
+    odd_decode = [
+        '', 'plain ASCII text 123!', 'no backslash {braces} here',
+        r'\hbox {a}', r'\box {x}', '\\hbox  {\u00E9}', '\\hbox {a\u0301}', r'\hbox {ab}', r'\hbox{a}',
+        r'\char"41', r'\char"00E9', r'\char"7B', r'\char"7D', r'\char"5C', r'\char"1F', r'\char"7F',
+        r'\char"D800', r'\char"110000', r'\char"00000041', r'\char"000000041', r'\char"1F600',
+        r"\char'173", r"\char'101", r"\char'040", r'\char123', r'\char65', r'\char00065', r'\char99999999',
+        r'\foo\ bar', r'\foo\   bar', r'\foo\bar', r'Aaaa\o,', r'{\o,}', r'a\o,\o.', r'x\o;y\o:z\o%w',
+        r'\t{oo}', r'\t {oo}', '\\t{o\u0301a\u0308}', r'\t{o}', r'\t{ooo}', r'\t{12}',
+        r'Part {I}', r'{A}', r'{{A}}', r"{\'e}", r"{\'{e}}", r"Andr\'e", r"Andr\'{e}",
+        r'\textupper{é}', r'\frac{a}{b}', r'\frac{a}{b}{c}', r'\cmd{ab}{c}', r'\foo{a}b}{c}',
+        r"{\'{a}b}", r"{\'{a}\'{b}}", r'{}', r'{}}', r'{{}', r"\'{a}\'{b}", r"\\'{a}",
+        'x\x1fa\x1ey', 'x\x0fa\x0ey', 'x\x1f\x1ey', '{a\x1e}', '{\x1f}',
+        r"\'{\i}", r"\'\i", r"\'{\j}", r"\'\j", r"\={\i}", 'ı\u0301', '\u0131\u0301',
+        r'Mu\d{h}ammad ibn M\=us\=a al-Khw\=arizm\={\i}',
+        r'\ding{999999}', r'\ding{0}', r'\ding{abc}', r'\ding{-1}',
+        r'\---', r'\---{}', r'\--- x', r'\--a', r'\--{}', r'\-a', r'\textsuperscript{-}',
+        r'\c{c}', r'\c c', r'\c  -', r'\c-', r'\c{ab}', '\\c\u00E9', r'\c\d{a}',
+        r'\o1', r'\o_', '\\o\u0301', r'\alpha1', r'\alpha_',
+        # Adversarial nested braces, Unicode spaces, non-ASCII \w, prefix diacritics, \char bounds
+        r'{\hbox {\'{e}}}', r'\hbox  {\'{e}}', r'{{\'{e}}}', r'\foo{a}{\'{e}}', r'\foo{a}{b}{\'{e}}',
+        r'\foo{}{a}', r'\foo{a{b}}{c}', r'\textupper{\'{e}}', r'\frac{\alpha}{\beta}', r'\frac{\'{a}}{\'{b}}',
+        '\\hbox\u00A0{a}', '\\hbox\t\n{a}', '\\foo\\\u00A0bar', '\\foo\\\t\nbar',
+        'a\\\u03B1,', 'a\\\u00E9.', 'a\\1;', 'a\\_%', '\\foo\u03B1{x}',
+        '{é}', '{a\u0301}', '{ab}', '{{é}}', r'{\t{oo}}', r'\t  {oo}',
+        r'\char0', r'\char31', r'\char32', r'\char126', r'\char127', r'\char128',
+        r'\char"7A', r'\char"7C', r'\char"5B', r'\char"5D', r'\char"D7FF', r'\char"DFFF', r'\char"E000', r'\char"10FFFF',
+        r"\char'377", r"\char'400", r"\char'777", r'\char"000000000041',
+        r'\crtilde{a}', r'\crtilde a', r'\c rtilde', r'\dottedtilde{a}', r'\textsubbar{a}', r'\textsubbar a', r'\textsubbara',
+        r'\\o', r'\\\alpha', r"{\'{a}", r"\'{a}}", r"{{{\'{a}}}}",
+    ]
+    for set_name in ('null', 'base', 'full'):
+        for norm in ('none', 'nfd', 'nfc', 'nfkd', 'nfkc'):
+            for s in odd_decode:
+                add_d(s, set_name, norm)
+
+    # 3. Every <to> entry of recode_data.xml (encode) in NFD and NFC, plus encode_exclude & diacritic stacks
+    seen_to = []
+    seen_set = set()
+    for _, tt in all_tos:
+        for form in (unicodedata.normalize('NFD', tt), unicodedata.normalize('NFC', tt)):
+            if form not in seen_set:
+                seen_set.add(form)
+                seen_to.append(form)
+    for set_name in ('null', 'base', 'full'):
+        for form in seen_to:
+            add_e(form, set_name)
+
+    odd_encode = [
+        '', 'plain ASCII 123', '"#$%&\'*<=>[\\]^_`g{|}~\xa0£±¶',
+        'i\u0301', 'i\u0304', 'i\u0301\u0308', 'i\u0301\u0308\u0304',
+        '{a}\u0301', '{a\u0308}\u0301', '{ab}\u0301',
+        'a\u0301', 'a\u0301\u0308', 'a\u0301\u0308\u0304', 'a\u0301\u0308\u0304\u0302',
+        'a\u0305\u0301', 'a\u0301\u0305', 'a\u0305\u0301\u0305',
+        '1\u0301', '1\u0301\u0308', '1\u0301\u0308\u0304', '1\u0301\u0308\u0304\u0302',
+        '\u2203\u0338', '=\u0338', '<\u0338', '>\u0338', '\u2203', '\u2208\u0338',
+        'A\u030A', 'a\u030A', 'O\u031B', 'u\u031B',
+        unicodedata.normalize('NFD', 'Muḥammad ibn Mūsā al-Khwārizmī'),
+        'Muḥammad ibn Mūsā al-Khwārizmī',
+        '\u03B1\u03B2\u03B3 \u2701 \u2070\u2071 \u2260 \u2248\u0338 \u00E6\u00F8\u00E5 \u2013\u2014',
+        '{i}\u0301', 'i\u0301\u0302\u0303\u0304', '\u0301a', '\u0301\u0302\u0303',
+        'g\u0301', '£\u0301', '{\u0301}', '\\\u0301', '\u00A0\u0301',
+    ]
+    for set_name in ('null', 'base', 'full'):
+        for s in odd_encode:
+            add_e(s, set_name)
+
+    # 4. Random mixes for both decode and encode
+    rng = random.Random(20261227)
+    dec_frags = [
+        'a', 'e', 'i', 'o', 'u', 'A', 'I', ' ', ',', '.', ';', ':', '%', '-', '1', '_',
+        '{', '}', '\\', r"\'", r'\"', r'\=', r'\c', r'\d', r'\t', r'\o', r'\i', r'\j',
+        r'\ae', r'\ss', r'\alpha', r'\beta', r'\not\subset', r'\ding{33}', r'\textsuperscript{2}',
+        r'\textsuperscript{\alpha}', r'\hbox ', r'\char"41', r'\---', r'\--', r'\foo',
+        '\u00E9', '\u0301', '\u0308', '\u0131', '\x1f', '\x1e',
+    ]
+    enc_frags = [
+        'a', 'e', 'i', 'o', 'u', '1', '{', '}', ' ', '-', '=', '<', '>', 'g',
+        '\u0300', '\u0301', '\u0304', '\u0305', '\u0308', '\u030A', '\u031B', '\u0327', '\u0338',
+        '\u00DF', '\u00E6', '\u00F8', '\u0131', '\u0142', '\u03B1', '\u2013', '\u2014',
+        '\u2070', '\u207A', '\u2203', '\u2208', '\u2248', '\u2261', '\u2701', '\u2713',
+    ]
+    n_rand = 200 if quick else 1500
+    for set_name in ('base', 'full'):
+        for idx in range(n_rand):
+            s = ''.join(rng.choice(dec_frags) for _ in range(rng.randint(1, 10)))
+            add_d(s, set_name, 'nfd', f'rand_decode({set_name},#{idx})')
+        for idx in range(n_rand):
+            s = ''.join(rng.choice(enc_frags) for _ in range(rng.randint(1, 10)))
+            add_e(s, set_name, f'rand_encode({set_name},#{idx})')
+
+    return cmds, labels
+
+
 def run_bench(bin_path):
     samples = [
-        ('ASCII 30 chars (default)', 'C -', 'Knuth, Donald E. Art of Comp.'),
-        ('ASCII 30 chars (biber opts)', 'C - var=non-ignorable norm=pre', 'Knuth, Donald E. Art of Comp.'),
-        ('ASCII 100 chars (biber opts)', 'C - var=non-ignorable norm=pre', 'The TeXbook and Concrete Mathematics: A Foundation for Computer Science by Graham Knuth Patashnik!!'),
-        ('Latin+accents NFD (biber opts)', 'C de__phonebook var=non-ignorable norm=pre', 'Mu\u1E25ammad ibn M\u016Bs\u0101 al-Khw\u0101rizm\u012B'),
-        ('Latin+accents NFD (default)', 'C -', 'Mu\u1E25ammad ibn M\u016Bs\u0101 al-Khw\u0101rizm\u012B'),
+        ('collate ASCII 30 chars (default)', 'C -', 'T', 'Knuth, Donald E. Art of Comp.'),
+        ('collate ASCII 30 chars (biber)', 'C - var=non-ignorable norm=pre', 'T', 'Knuth, Donald E. Art of Comp.'),
+        ('collate ASCII 100 chars (biber)', 'C - var=non-ignorable norm=pre', 'T', 'The TeXbook and Concrete Mathematics: A Foundation for Computer Science by Graham Knuth Patashnik!!'),
+        ('collate Latin NFD (biber)', 'C de__phonebook var=non-ignorable norm=pre', 'T', 'Mu\u1E25ammad ibn M\u016Bs\u0101 al-Khw\u0101rizm\u012B'),
+        ('collate Latin NFD (default)', 'C -', 'T', 'Mu\u1E25ammad ibn M\u016Bs\u0101 al-Khw\u0101rizm\u012B'),
+    ]
+    recode_samples = [
+        ('recode decode plain ASCII (100B)', 'D', 'full', 'The TeXbook and Concrete Mathematics: A Foundation for Computer Science by Graham Knuth Patashnik!!'),
+        ('recode encode plain ASCII (100B)', 'E', 'full', 'The TeXbook and Concrete Mathematics: A Foundation for Computer Science by Graham Knuth Patashnik!!'),
+        ('recode decode LaTeX macros', 'D', 'full', r'Mu\d{h}ammad ibn M\=us\=a al-Khw\=arizm\={\i}'),
+        ('recode encode Unicode NFD', 'E', 'full', unicodedata.normalize('NFD', 'Muḥammad ibn Mūsā al-Khwārizmī')),
     ]
     rounds = 50000
     with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build/instant/collate')) as tmp:
         cmd_file = os.path.join(tmp, 'bench.txt')
         with open(cmd_file, 'w') as f:
-            for _, cfg, s in samples:
+            for _, cfg, _, s in samples:
                 f.write(cfg + '\n')
                 f.write(f'T {rounds} {hex_utf8(s)}\n')
+            for _, mode, sn, s in recode_samples:
+                f.write(f'R {mode} {rounds} {sn} {hex_utf8(s)}\n')
         p = subprocess.run([bin_path, cmd_file], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
         times = [int(x) for x in p.stdout.strip().splitlines()]
     print('\n--- Performance benchmarks ---')
-    for (name, _, s), ns in zip(samples, times):
+    for (name, _, _, s), ns in zip(samples, times[:len(samples)]):
         per_call = ns / rounds
         per_char = per_call / max(1, len(s))
-        print(f'  {name:35s}: {per_call:7.1f} ns/key  ({per_char:6.1f} ns/char)')
+        print(f'  {name:35s}: {per_call:7.1f} ns/op  ({per_char:6.1f} ns/char)')
+    for (name, _, _, s), ns in zip(recode_samples, times[len(samples):]):
+        per_call = ns / rounds
+        per_char = per_call / max(1, len(s))
+        print(f'  {name:35s}: {per_call:7.1f} ns/op  ({per_char:6.1f} ns/char)')
+
+
+def run_suite(name, bin_path, cmds, labels, custom_inc, driver_pl, tmp):
+    cmd_file = os.path.join(tmp, f'{name}_cmds.txt')
+    with open(cmd_file, 'w') as f:
+        f.write('\n'.join(cmds) + '\n')
+
+    t_b = time.time()
+    pb = subprocess.run([bin_path, cmd_file], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    tb = time.time() - t_b
+    if pb.returncode != 0:
+        sys.exit(f'{name}: collate_test failed ({pb.returncode}):\n{pb.stderr}')
+    blood_out = pb.stdout.splitlines()
+
+    t_p = time.time()
+    env = dict(os.environ, COLLATE_CUSTOM_TBL_DIR=custom_inc)
+    pp = subprocess.run(
+        ['perl', '-I', PERL_LIB, '-I', BIBER_LIB, '-I', custom_inc, driver_pl, cmd_file],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    tp = time.time() - t_p
+    if pp.returncode != 0:
+        sys.exit(f'{name}: perl oracle failed ({pp.returncode}):\n{pp.stderr}')
+    perl_out = pp.stdout.splitlines()
+
+    if len(blood_out) != len(perl_out) or len(blood_out) != len(labels):
+        sys.exit(f'{name}: line count mismatch: blood={len(blood_out)}, perl={len(perl_out)}, expected={len(labels)}')
+
+    diffs = 0
+    for b, p, lbl in zip(blood_out, perl_out, labels):
+        if b != p:
+            diffs += 1
+            if diffs <= 25:
+                if name == 'recode':
+                    bs = bytes.fromhex(b).decode('utf-8', 'replace') if b else ''
+                    ps = bytes.fromhex(p).decode('utf-8', 'replace') if p else ''
+                    print(f'DIFF #{diffs} [{lbl}]:\n  blood: {bs!r} ({b})\n  perl:  {ps!r} ({p})')
+                else:
+                    print(f'DIFF #{diffs} [{lbl}]:\n  blood: {b}\n  perl:  {p}')
+    print(f'{name.capitalize()} parity: {len(labels) - diffs}/{len(labels)} exact matches ({diffs} diffs) | blood={tb:.3f}s perl={tp:.3f}s ({tp/max(tb,1e-6):.1f}x faster)')
+    return diffs
 
 
 def main():
     ensure_perl_lib()
     where = 'collate'
     quick = '--quick' in sys.argv
+    only_recode = '--recode' in sys.argv
     if '--bin' in sys.argv:
         where = sys.argv[sys.argv.index('--bin') + 1]
     bin_path = os.path.join(ROOT, 'texlive-release/bin', where, 'collate_test')
     if not os.path.exists(bin_path):
         sys.exit(f'Binary not found: {bin_path} (run tools/make.py --quick --bin {where} collate_test)')
 
-    t0 = time.time()
-    cmds, labels = build_test_commands(quick=quick)
-    print(f'Generated {len(labels)} collation checks ({len(cmds)} commands) in {time.time() - t0:.2f}s')
-
     scratch = os.path.join(ROOT, 'build/instant/collate')
     os.makedirs(scratch, exist_ok=True)
+    diffs = 0
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
-        cmd_file = os.path.join(tmp, 'cmds.txt')
-        with open(cmd_file, 'w') as f:
-            f.write('\n'.join(cmds) + '\n')
         driver_pl = os.path.join(tmp, 'driver.pl')
         with open(driver_pl, 'w') as f:
             f.write(PERL_DRIVER)
         custom_inc = os.path.join(tmp, 'inc')
         os.makedirs(os.path.join(custom_inc, 'Unicode/Collate'), exist_ok=True)
 
-        t_b = time.time()
-        pb = subprocess.run([bin_path, cmd_file], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        tb = time.time() - t_b
-        if pb.returncode != 0:
-            sys.exit(f'collate_test failed ({pb.returncode}):\n{pb.stderr}')
-        blood_out = pb.stdout.splitlines()
+        if not only_recode:
+            cmds, labels = build_test_commands(quick=quick)
+            diffs += run_suite('collate', bin_path, cmds, labels, custom_inc, driver_pl, tmp)
 
-        t_p = time.time()
-        env = dict(os.environ, COLLATE_CUSTOM_TBL_DIR=custom_inc)
-        pp = subprocess.run(
-            ['perl', '-I', PERL_LIB, '-I', custom_inc, driver_pl, cmd_file],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-        )
-        tp = time.time() - t_p
-        if pp.returncode != 0:
-            sys.exit(f'perl oracle failed ({pp.returncode}):\n{pp.stderr}')
-        perl_out = pp.stdout.splitlines()
+        rcmds, rlabels = build_recode_commands(quick=quick)
+        diffs += run_suite('recode', bin_path, rcmds, rlabels, custom_inc, driver_pl, tmp)
 
-    if len(blood_out) != len(perl_out) or len(blood_out) != len(labels):
-        sys.exit(f'line count mismatch: blood={len(blood_out)}, perl={len(perl_out)}, expected={len(labels)}')
-
-    diffs = 0
-    for i, (b, p, lbl) in enumerate(zip(blood_out, perl_out, labels)):
-        if b != p:
-            diffs += 1
-            if diffs <= 25:
-                print(f'DIFF #{diffs} [{lbl}]:\n  blood: {b}\n  perl:  {p}')
-    print(f'Collate parity: {len(labels) - diffs}/{len(labels)} exact matches ({diffs} diffs) | blood={tb:.3f}s perl={tp:.3f}s ({tp/max(tb,1e-6):.1f}x faster)')
     run_bench(bin_path)
     return 1 if diffs else 0
 
