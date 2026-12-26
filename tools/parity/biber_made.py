@@ -257,6 +257,26 @@ def made(Case, suite, seed=''):
         if i % 3 == 0:
             yield Case('made map %d: maps' % i, ['maps'], files=files, suite=True)
 
+    def path(r, name):
+        # fields of BibLaTeXML as XPath
+        if name in ('author', 'editor', 'translator'):
+            return r.choice([name, './bltx:names[@type=\'%s\']' % name, './bltx:names[@type=\'%s\']/bltx:name[1]/bltx:namepart[@type=\'family\']' % name])
+        return r.choice([name, './bltx:' + name, './bltx:' + name])
+
+    for i in range(80):
+        r = random.Random('xmap %d%s' % (i, seed))
+        inner = re.sub(r'(map_field_(?:source|target|set|notsource)|map_notfield)="(\w+)"', lambda m: '%s="%s"' % (m[1], path(r, m[2].lower())), sourcemap(r).replace('datatype="bibtex"', 'datatype="biblatexml"').replace('data.bib', 'biblatexml.bltxml'))
+        first = Case('', ['--tool', '--output-format=biblatexml', 'data.bib'], files={'data.bib': data(r, True).encode()})
+        yield Case('made xmap %d' % i, ['--tool', '--input-format=biblatexml', 'data_bibertool.bltxml'], files={'biber.conf': config(inner)}, first=first)
+        yield Case('made xmap %d suite' % i, ['--tool', '--input-format=biblatexml', 'biblatexml.bltxml'], files={'biber.conf': config(inner)}, suite=True)
+
+    for name in ('nosort', 'noinit', 'nolabel', 'nolabelwidthcount', 'nonamestring'):
+        for pattern in ('(a', '[a', 'a)', '*a', 'a b', 'A # c', '^.', '.$', '(?i)A', '(?x) a  # c', '\\p{Nosuch}', '', 'a|b', '\\s+', '(.)\\1', '(?<=a)b', '\\d', '.'):
+            inner = '<%s><option name="author" value="%s"/><option name="title" value="%s"/><option value="%s"/></%s>' % (name, *[escape(pattern, {'"': '&quot;'})] * 3, name)
+            for doc in ('labelalpha', 'sort-names'):
+                yield Case('made pattern %s %s: %s' % (name, pattern, doc), [doc], files={'biber.conf': config(inner)}, suite=True)
+            yield Case('made pattern %s %s: tool' % (name, pattern), ['--tool', 'names.bib'], files={'biber.conf': config(inner)}, suite=True)
+
     for i in range(150):
         r = random.Random('template %d%s' % (i, seed))
         name = r.choice('labelalpha labelalphaname names sort-complex uniqueness1 uniqueness2 uniqueness4 uniqueness-nameparts crossrefs related sets-x xdata options truncation general extradate sort-order translit'.split())

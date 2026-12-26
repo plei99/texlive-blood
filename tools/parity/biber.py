@@ -388,7 +388,7 @@ def official(case, fresh):
 
 
 # how Perl ends a program that has a bug: undefined subroutines in the output as bblxml, no file for the schema with --output-format=bibtex, no OpenSSL for https
-CRASH = re.compile(rb"Undefined subroutine|Can't call method|Can't load '|Can't use .* as .* ref")
+CRASH = re.compile(rb"Undefined subroutine|Can't call method|Can't load '|Can't bless non-reference|Can't locate object method|empty XPath found|bad name|XPath error|Can't use .* as .* ref")
 
 
 # what is known to differ: messages about how the original works inside, a style sheet for reading control files, and schemas
