@@ -22,26 +22,34 @@ fn open_jit(mut l: lua.State, mut jl: JitLibs) {
     l.publish("jit", t)
     l.set_preload("jit.util", .Native(N_JIT + 7))
     l.set_preload("jit.profile", .Native(N_JIT + 8))
-    let _ = jl.jit_on
 }
 
 /// Applies one `-O` / `jit.opt.start` option string to `jl.opt_bits`.
-pub fn JitLibs.apply_opt(mut jl: JitLibs, s: [u8]) -> bool {
+pub fn JitLibs.apply_opt(mut jl: JitLibs, mut l: lua.State, s: [u8]) -> bool {
     if s.len == 0 { return true }
-    if s.len == 1 && s[0] >= '0' && s[0] <= '3' {
+    if s.len == 1 && s[0] >= '0' && s[0] <= '9' {
         let lvl = s[0] - '0'
         jl.opt_bits = match lvl {
             0 => 0
             1 => 0x007 // fold, cse, dce
-            2 => 0x03F // + fwd, dse, narrow
-            _ => 0x3FF // + loop, abc, sink, fuse
+            2 => 0x067 // + narrow, loop
+            _ => 0x3FF // + fwd, dse, abc, sink, fuse
         }
         return true
     }
-    // Parameter assignment like maxtrace=1000
-    if std.bytes.find_byte(s, 0, s.len, '=') < s.len { return true }
-    let off = s[0] == '-'
-    let name = if s[0] == '-' || s[0] == '+' { s[1..] } else { s }
+    // a number like maxtrace=1000
+    let at = std.bytes.find_byte(s, 0, s.len, '=')
+    if at < s.len {
+        let n: u64 = 0
+        for c in s[at + 1..] {
+            if c < '0' || c > '9' { return false }
+            if n < 100000000 { n = n * 10 + (c - '0').to_u64() }
+        }
+        return l.set_trace_param(s[..at], n.to_u32())
+    }
+    let no = s.len > 2 && s[0] == 'n' && s[1] == 'o'
+    let off = s[0] == '-' || no
+    let name = if no { s[if s[2] == '-' { 3 } else { 2 }..] } else if s[0] == '-' || s[0] == '+' { s[1..] } else { s }
     for i in 0u64..10 {
         let w: [u8] = OPT_NAMES[i]
         if std.bytes.eq(name, w) {
@@ -67,20 +75,31 @@ pub fn JitLibs.status_line(jl: JitLibs) -> Vec<u8> {
     move out
 }
 
-fn jit_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 fails { lua.Raise } {
+/// `jit.on`, `jit.off` and `jit.flush` for a function, and those made in it. False if they are meant for all.
+fn set_mode(mut l: lua.State, c: lua.Call, how: u32) -> bool fails { lua.Raise } {
+    let f = l.arg(c, 1)
+    if f is .Nil { return false }
+    let all = l.arg(c, 2)
+    if f is .True { if l.asking() is .Some(id) { f = .Func(id) } }
+    if f is .Func(id) && l.jit_func_proto(f) is .Some(_) { l.set_tracing(id, how, !(all is .False), all is .True | .False) }
+    else if f is .Native(_) | .Func(_) { l.bad_argument(1, "function expected, got function")? }
+    else { let _ = l.check_function(c, 1)? }
+    true
+}
+
+fn jit_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 needs { lua.C } fails { lua.Raise } {
     match id - N_JIT {
-        0 => {
-            // jit.on
-            if c.count == 0 { jl.jit_on = true }
-            0
-        }
-        1 => {
-            // jit.off
-            if c.count == 0 { jl.jit_on = false }
+        0 | 1 => {
+            // jit.on, jit.off
+            if set_mode(mut l, c, id - N_JIT)? { return 0 }
+            jl.jit_on = id == N_JIT
+            if jl.jit_on { l.start_tracing() } else { l.stop_tracing() }
             0
         }
         2 => {
             // jit.flush
+            if l.arg(c, 1) is .Float(_) | .Int(_) { l.leave_trace(l.check_int(c, 1)?); return 0 }
+            if !set_mode(mut l, c, 2)? { l.renew_traces() }
             0
         }
         3 => {
@@ -103,6 +122,9 @@ fn jit_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 
         }
         5 => {
             // jit.attach(cb, event)
+            let f = l.check_function(c, 1)?
+            let event: Option<Vec<u8>> = if l.arg(c, 2) is .Nil { .None } else { .Some(l.text(l.check_text(c, 2)?).to_vec()) }
+            l.listen(f, event)
             0
         }
         6 => {
@@ -110,7 +132,7 @@ fn jit_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 
             for i in 1..c.count + 1 {
                 let v = l.check_text(c, i)?
                 let b = l.text(v).to_vec()
-                if !jl.apply_opt(b) { l.complain("unknown or malformed optimization flag")? }
+                if !jl.apply_opt(mut l, b) { l.complain("unknown or malformed optimization flag '${std.text.from_utf8_lossy(b)}'")? }
             }
             0
         }
@@ -128,58 +150,86 @@ fn jit_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 
     }
 }
 
-fn jit_util_function(mut l: lua.State, id: u32, c: lua.Call) -> u64 fails { lua.Raise } {
+fn jit_util_function(mut l: lua.State, id: u32, c: lua.Call) -> u64 needs { lua.C } fails { lua.Raise } {
+    if id >= N_JIT_UTIL + 4 { return about_trace(mut l, id - N_JIT_UTIL, c)? }
+    let f = l.check_function(c, 1)?
+    let of = l.jit_func_proto(f)
+    if id == N_JIT_UTIL {
+        // funcinfo(func [, pc])
+        let pc = l.opt_int(c, 2, 0)?
+        return l.give(c, if of is .Some(pid) { .Table(l.jit_func_info(pid, pc)) } else { l.native_info(f) })
+    }
+    let i = l.check_int(c, 2)?
+    let .Some(pid) = of else { l.bad_argument(1, "function expected, got function")?; return 0 }
     match id - N_JIT_UTIL {
-        0 => {
-            // funcinfo(func [, pc])
-            let f = l.check_function(c, 1)?
-            let pc = l.opt_int(c, 2, 0)?
-            if l.jit_func_proto(f) is .Some(pid) {
-                let t = l.jit_func_info(pid, pc)
-                return l.give(c, .Table(t))
-            }
-            let t = l.new_table(0, 4)
-            l.set_name(t, "ffid", .Float(0.0))
-            l.set_name(t, "addr", .Float(0.0))
-            l.give(c, .Table(t))
-        }
-        1 => {
-            // funcbc(func, pc)
-            let f = l.check_function(c, 1)?
-            let pc = l.check_int(c, 2)?
-            if l.jit_func_proto(f) is .Some(pid) {
-                if l.jit_func_bc(pid, pc) is .Some((ins, op)) {
-                    return l.give_two(c, .Float(ins.to_f64()), .Float(op.to_f64()))
-                }
-            }
-            l.give(c, .Nil)
-        }
-        2 => {
-            // funck(func, idx)
-            let f = l.check_function(c, 1)?
-            let idx = l.check_int(c, 2)?
-            if l.jit_func_proto(f) is .Some(pid) {
-                return l.give(c, l.jit_func_k(pid, idx))
-            }
-            l.give(c, .Nil)
-        }
-        3 => {
-            // funcuvname(func, idx)
-            let f = l.check_function(c, 1)?
-            let idx = l.check_int(c, 2)?
-            if l.jit_func_proto(f) is .Some(pid) {
-                return l.give(c, l.jit_func_uvname(pid, idx))
-            }
-            l.give(c, .Nil)
-        }
-        _ => l.give(c, .Nil)
+        // funcbc(func, pc)
+        1 => if l.jit_func_bc(pid, i) is .Some((ins, mode)) { l.give_two(c, .Float(ins.to_i32().to_f64()), .Float(mode.to_f64())) } else { 0 }
+        // funck(func, idx)
+        2 => l.give(c, l.jit_func_k(pid, i))
+        // funcuvname(func, idx)
+        _ => l.give(c, l.jit_func_uvname(pid, i))
     }
 }
 
-fn jit_profile_function(mut l: lua.State, id: u32, c: lua.Call) -> u64 fails { lua.Raise } {
+/// The functions of `jit.util` about traces.
+fn about_trace(mut l: lua.State, which: u32, c: lua.Call) -> u64 needs { lua.C } fails { lua.Raise } {
+    let n = l.check_int(c, 1)?
+    // ircalladdr(idx): there are no such functions
+    if which == 10 { return if n >= 0 && n < 113 { l.give(c, .Float(0.0)) } else { 0 } }
+    // traceinfo(tr)
+    if which == 4 { return if l.trace_info(n) is .Table(t) { l.give(c, .Table(t)) } else { 0 } }
+    // tracemc(tr)
+    if which == 8 {
+        let .Some((code, at, head)) = l.trace_code(n) else { return 0 }
+        l.give_at(c, 0, l.text_value(code))
+        l.give_at(c, 1, .Float(at.to_f64()))
+        l.give_at(c, 2, .Float(head.to_f64()))
+        return 3
+    }
+    // traceexitstub([tr,] exitno): they belong to their traces
+    if which == 9 && c.count < 2 { return 0 }
+    let i = l.check_int(c, 2)?
+    match which {
+        5 => {
+            // traceir(tr, idx)
+            let .Some(s) = l.trace_step(n, i) else { return 0 }
+            for j in 0u64..5 { l.give_at(c, j, .Float(s[j].to_f64())) }
+            5
+        }
+        6 => if l.trace_constant(n, i) is .Some((v, t)) { l.give_two(c, v, .Float(t.to_f64())) } else { 0 }
+        7 => {
+            // tracesnap(tr, sn): the first is number 0
+            let .Some(list) = l.trace_shot(n, i) else { return 0 }
+            let t = l.new_table(list.len(), 0)
+            for j in 0..list.len() { l.set_item(t, j.to_i64(), .Float(list[j].to_i32().to_f64())) }
+            l.give(c, .Table(t))
+        }
+        _ => if l.trace_exit(n, i) is .Some(at) { l.give(c, .Float(at.to_f64())) } else { 0 }
+    }
+}
+
+fn jit_profile_function(mut l: lua.State, id: u32, c: lua.Call) -> u64 needs { lua.C } fails { lua.Raise } {
     match id - N_JIT_PROF {
-        0 | 1 => 0
-        2 => l.give_text(c, "")
+        0 => {
+            // start([mode,] cb)
+            let mode: Vec<u8> = if l.arg(c, 1) is .Nil { [] } else { l.text(l.check_text(c, 1)?).to_vec() }
+            let f = l.check_function(c, 2)?
+            let ms: u64 = 10
+            for i in 0..mode.len() {
+                if mode[i] == 'i' { ms = 0 } else if mode[i] >= '0' && mode[i] <= '9' && ms < 1000000 { ms = ms * 10 + (mode[i] - '0').to_u64() }
+            }
+            l.start_profile(f, std.num.max(ms, 1))
+            0
+        }
+        1 => { l.stop_profile(); 0 }
+        2 => {
+            // dumpstack([thread,] fmt, depth)
+            let (thread, first) = if l.arg(c, 1) is .Thread(t) { (t, 2u64) } else { (l.running_thread(), 1u64) }
+            let fmt = l.text(l.check_text(c, first)?).to_vec()
+            let depth = l.check_int(c, first + 1)?
+            let text = l.stack_text(thread, fmt, depth)
+            l.give_text(c, text)
+        }
         _ => 0
     }
 }

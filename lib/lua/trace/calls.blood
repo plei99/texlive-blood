@@ -1,0 +1,184 @@
+/// Calls and returns in traces: functions of the program become part of the trace that calls them.
+namespace lua
+
+/// How deep calls may be nested in a trace.
+const DEEPEST: u64 = 24
+
+fn Recorder.call(mut r: Recorder, mut l: State, i: u64, pc: u32) -> Course needs { C } {
+    let (a, b, c) = (field(i, 8), field(i, 16), field(i, 24))
+    let values: Vec<Value> = [r.real(l, j & 255) for j in a..a + std.num.min(if b != 0 { b } else { (r.open - r.last().base).to_u64() - a }, MOST_ARGS)]
+    if i & FLAG != 0 {
+        // it takes along the instructions that set its arguments
+        let n = i >> 56 & 127
+        r.pc += n.to_u32()
+        if i >> 63 != 0 { r.get_shared(mut l, a, field(i, 32)); n -= 1 }
+        for (k, at) in [(3u64, 32u64), (2, 40), (1, 48)] { if n >= k { let x = r.get(mut l, field(i, at)); r.set(a + b - k, x); if b - k < values.len() { values[b - k] = r.real(l, field(i, at)) } } }
+    }
+    let me = r.last()
+    let func = me.base + a.to_i32()
+    let n: i32 = if b != 0 { b.to_i32() - 1 } else { r.open - func - 1 }
+    r.close_list(mut l)
+    // what is called may only be known from the register that the joined instruction reads
+    let v = if i & FLAG != 0 && i >> 63 != 0 { l.cells[l.links[l.closures[me.closure.to_u64()].links.to_u64() + field(i, 32)].to_u64()] }
+        else if i & FLAG != 0 && (i >> 56 & 127) == b { r.real(l, field(i, if b == 3 { 32 } else if b == 2 { 40 } else { 48 })) } else { r.real(l, a) }
+    let x = r.get(mut l, a)
+    if v is .Func(id) && l.closures[id.to_u64()].proto != NONE {
+        r.check(mut l, x, IS, r.t.k(V_FUNC, id.to_i64()))
+        return r.enter(mut l, id, func, n, c.to_i32() - 1, r.pc)
+    }
+    if v is .Native(id) {
+        r.check(mut l, x, IS, r.t.k(V_NATIVE, id.to_i64()))
+        return r.native(mut l, id, func, values, c.to_i32() - 1, n)
+    }
+    let _ = pc
+    if v is .Func(id) && l.closures[id.to_u64()].native == N_WRAPPED { return r.hop(mut l, N_WRAPPED, func, n, c.to_i32() - 1) }
+    if v is .Table(_) | .User(_) && !l.is_cdata(v) { return r.call_object(mut l, x, v, func, values, c.to_i32() - 1, n) }
+    r.foreign_call(mut l, x, v, func, values, c.to_i32() - 1, n)
+}
+
+/// Goes into function `id` with `n` arguments behind register `func`.
+fn Recorder.enter(mut r: Recorder, mut l: State, id: u32, func: i32, n: i32, want: i32, back: u32) -> Course {
+    let p = l.closures[id.to_u64()].proto.to_u64()
+    if l.protos[p].ready.entry == NONE { l.lower(p.to_u32()) }
+    let g = l.closures[id.to_u64()]
+    let size = l.protos[p].ready.size.to_i32()
+    let same: u32 = 0
+    for c in r.calls { if c.proto == p.to_u32() { same += 1 } }
+    if r.calls.len() >= DEEPEST || same > l.tracer.param[P_CALL_UNROLL] { return r.fail("call unroll limit reached") }
+    if l.protos[p].untraced { return r.fail("JIT compilation disabled for function") }
+    let params = g.params.to_i32()
+    let base = func + 1 + if g.vararg { n } else { 0 }
+    let nil = r.t.k_type(V_NIL)
+    let top = base + size
+    if top > r.calls[0].top + 200 { return r.fail("too many registers") }
+    if g.vararg {
+        // the arguments with names move behind the others
+        for j in 0..params {
+            r.slots[slot_index(base + j)] = nil
+            if j < n { r.slots[slot_index(base + j)] = r.get_at(mut l, func + 1 + j); r.slots[slot_index(func + 1 + j)] = nil }
+        }
+    }
+    for j in n..(if g.vararg { 0 } else { params }) { r.slots[slot_index(base + j)] = nil }
+    // registers that have nothing yet
+    for j in params..size { r.slots[slot_index(base + j)] = 0 }
+    for j in 0..size { r.loads[slot_index(base + j)] = 0 }
+    r.height = std.num.max(r.height, top)
+    r.calls[r.calls.len() - 1].pc = back
+    r.calls.push(Called { closure: id, of: r.t.k(V_FUNC, id.to_i64()), proto: p.to_u32(), func, base, top, want })
+    r.pc = l.protos[p].ready.entry
+    r.changed = true
+    .Next
+}
+
+fn Recorder.tail_call(mut r: Recorder, mut l: State, i: u64, pc: u32) -> Course needs { C } {
+    let (a, b) = (field(i, 8), field(i, 16))
+    let me = r.last()
+    let func = me.base + a.to_i32()
+    let n: i32 = if b != 0 { b.to_i32() - 1 } else { r.open - func - 1 }
+    r.close_list(mut l)
+    let x = r.get(mut l, a)
+    if r.real(l, a) is .Native(id) {
+        // the instruction that follows returns what it gives
+        r.check(mut l, x, IS, r.t.k(V_NATIVE, id.to_i64()))
+        let values: Vec<Value> = [r.real(l, j) for j in a..a + std.num.min((n + 1).to_u64(), MOST_ARGS)]
+        r.pc = pc + 1
+        return r.native(mut l, id, func, values, -1, n)
+    }
+    if l.is_cdata(r.real(l, a)) {
+        let values: Vec<Value> = [r.real(l, j) for j in a..a + std.num.min((n + 1).to_u64(), MOST_ARGS)]
+        r.pc = pc + 1
+        return r.foreign_call(mut l, x, values[0], func, values, -1, n)
+    }
+    let .Func(id) = r.real(l, a) else { return r.fail("tail call of something else") }
+    let g = l.closures[id.to_u64()]
+    if g.proto == NONE { return r.fail("tail call of something else") }
+    r.check(mut l, x, IS, r.t.k(V_FUNC, id.to_i64()))
+    if r.calls.len() == 1 {
+        if g.vararg || me.base != me.func + 1 { return r.fail("tail call with any number of arguments") }
+        if r.only_loop() { return r.fail("leaving loop in root trace") }
+        if l.protos[g.proto.to_u64()].ready.entry == NONE { l.lower(g.proto) }
+        let size = l.protos[g.proto.to_u64()].ready.size
+        let values: Vec<u32> = [r.get(mut l, a + j.to_u64()) for j in 1..n + 1]
+        let e = r.now(mut l)
+        let _ = r.t.add(Step { op: I_ROOM, ty: V_NONE, a: 0, b: size + 1, exit: e })
+        let _ = r.t.add(Step { op: I_TURN, ty: V_NONE, low: id.to_i64(), high: size.to_i64() })
+        let _ = r.t.add(Step { op: I_PUT, ty: V_NONE, a: as_field(-1), b: r.t.k(V_FUNC, id.to_i64()) })
+        for j in 0..ALL_SLOTS { r.slots[j] = 0; r.loads[j] = 0 }
+        let nil = r.t.k_type(V_NIL)
+        for j in 0..g.params.to_i32() { r.slots[slot_index(j)] = if j < n { values[j.to_u64()] } else { nil } }
+        r.calls = [Called { closure: id, proto: g.proto, func: me.func, base: 0, top: size.to_i32() }]
+        r.height = std.num.max(r.height, size.to_i32())
+        r.pc = l.protos[g.proto.to_u64()].ready.entry
+        r.changed = true
+        r.backs += 1
+        if r.backs > l.tracer.param[P_LOOP_UNROLL] { return r.fail("too many calls out of the trace") }
+        return .Next
+    }
+    for j in 0..n + 1 { let y = r.get(mut l, a + j.to_u64()); r.slots[slot_index(me.func + j)] = y }
+    r.calls.truncate(r.calls.len() - 1)
+    let back = r.last().pc
+    let course = r.enter(mut l, id, me.func, n, me.want, back)
+    if course == .Next { r.returns(me.after, me.extra) }
+    course
+}
+
+/// Returns to the function that called the one in which the trace began.
+fn Recorder.go_below(mut r: Recorder, mut l: State, a: u64, n: i32, _pc: u32) -> Course {
+    let (f, g) = (l.frames[r.level], l.frames[r.level - 1])
+    let by = f.base - g.base
+    if by >= 256 || n > 200 { return r.fail("far return") }
+    let count = if f.want >= 0 { f.want } else { n }
+    let values: Vec<u32> = []
+    for j in 0..std.num.min(count, n) { values.push(r.get(mut l, a + j.to_u64())) }
+    let e = r.now(mut l)
+    let _ = r.t.add(Step { op: I_BACK, ty: V_NONE, a: if l.protos[r.last().proto.to_u64()].vararg { 1 } else { 0 }, low: g.pc.to_i64(), high: by.to_i64(), exit: e })
+    r.backs += 1
+    for j in 0..ALL_SLOTS { r.slots[j] = 0; r.loads[j] = 0; r.starts[j] = 0 }
+    let to = (f.func - g.base).to_i32()
+    for j in 0..count { r.slots[slot_index(to + j)] = if j.to_u64() < values.len() { values[j.to_u64()] } else { r.t.k_type(V_NIL) } }
+    r.open = if f.want < 0 { to + n } else { -1 }
+    r.level -= 1
+    r.origin = g.base.to_u64()
+    let top = (g.top - g.base).to_i32()
+    r.calls = [Called { closure: g.closure, proto: l.closures[g.closure.to_u64()].proto, func: g.func.to_i32() - g.base.to_i32(), base: 0, top }]
+    r.height = std.num.max(r.height, top)
+    r.pc = g.pc
+    r.changed = true
+    .Next
+}
+
+/// The list of open length is used up. What leaves in this instruction still has to say where it ended.
+fn Recorder.close_list(mut r: Recorder, mut l: State) {
+    if r.open >= 0 { let _ = r.now(mut l) }
+    r.open = -1
+}
+
+/// Returns with `n` values from register `a` on.
+fn Recorder.give_back(mut r: Recorder, mut l: State, a: u64, n: i32, pc: u32) -> Course {
+    let me = r.last()
+    if r.calls.len() == 1 {
+        if r.only_loop() { return r.fail("leaving loop in root trace") }
+        if r.way == NO_EXIT && !r.landing || r.again != 0 || r.level == 0 || l.frames[r.level].after != .Values || r.backs >= l.tracer.param[P_LOOP_UNROLL] {
+            // back in the machine
+            if r.count == 1 && r.way != NO_EXIT { return r.fail("nothing before a return to the machine") }
+            r.t.ending = END_LEAVE
+            r.t.end_shot = r.shoot(mut l, pc)
+            return .Stop
+        }
+        return r.go_below(mut l, a, n, pc)
+    }
+    let count = if me.want >= 0 { me.want } else { n }
+    let values: Vec<u32> = []
+    for j in 0..std.num.min(count, n) { values.push(r.get(mut l, a + j.to_u64())) }
+    r.open = -1
+    r.calls.truncate(r.calls.len() - 1)
+    let to = me.func
+    let end = r.last().top
+    for j in to..std.num.max(end, me.top) { r.slots[slot_index(j)] = 0; r.loads[slot_index(j)] = 0 }
+    for j in 0..count { r.slots[slot_index(to + j)] = if j.to_u64() < values.len() { values[j.to_u64()] } else { r.t.k_type(V_NIL) } }
+    if me.want < 0 { r.open = to + n }
+    r.pc = r.last().pc
+    if me.after != .Values { r.slots[slot_index(to)] = 0; r.take_event(l, me, if values.is_empty() { r.t.k_type(V_NIL) } else { values[0] }) }
+    r.changed = true
+    .Next
+}

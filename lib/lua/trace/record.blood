@@ -1,0 +1,477 @@
+/// Follows a program while the machine runs it, and writes down what it does as a trace.
+///
+/// While this goes on the machine runs with other code, in which each instruction is `RECORD` but the one that is next. So every
+/// instruction comes here just before it is done, with all values at hand.
+namespace lua
+
+/// Registers below the first one of the function that the trace began in have a place in the lists too.
+const LOW_SLOTS: i32 = 256
+const ALL_SLOTS: u64 = 768
+
+/// A function that runs in the trace. Registers count from the first one of the function that the trace began in.
+@derive(Copy)
+struct Called {
+    closure: u32
+    /// The step that has the closure, or 0 for the one that the trace began in.
+    of: u32 = 0
+    proto: u32
+    func: i32
+    base: i32
+    top: i32
+    /// Where it goes on after a call.
+    pc: u32 = 0
+    want: i32 = 0
+    /// What its results are for, and the register if that is what they are for.
+    after: After = .Values
+    extra: i32 = 0
+}
+
+struct Recorder {
+    on: bool = false
+    t: Trace = Trace { }
+    /// The instruction that the trace begins at, and the exit; else `NO_EXIT`.
+    start: u32 = 0
+    way: u32 = 0xFFFFFFFF
+    root: u32 = 0
+    /// Whether it stands for a function's beginning.
+    whole: bool = false
+    /// Whether it begins where a coroutine goes on, see `hop.blood`.
+    landing: bool = false
+    /// The trace of the same loop that didn't fit, if this is one more for it.
+    again: u32 = 0
+    /// What the registers have, and what of that was loaded from them; 0 is not known.
+    slots: Vec<u32> = []
+    loads: Vec<u32> = []
+    /// What they had when the trace began, if that was asked for.
+    starts: Vec<u32> = []
+    calls: Vec<Called> = []
+    height: i32 = 0
+    /// The first register in the stack, the frame, the thread and how many runs of the machine there are.
+    origin: u64 = 0
+    level: u64 = 0
+    thread: u32 = 0
+    runs: u32 = 0
+    /// The instruction that is expected next, and how many there were.
+    pc: u32 = 0
+    count: u32 = 0
+    unrolled: u32 = 0
+    /// How often it went back to a function below the one that it began in.
+    backs: u32 = 0
+    /// The place in the code that has a real instruction.
+    placed: u64 = 0
+    /// A shot of the state before the instruction, if one was taken since something was changed.
+    shot: u32 = 0
+    changed: bool = false
+    /// The instruction at hand.
+    pc_now: u32 = 0
+    /// The end of a list of open length.
+    open: i32 = -1
+    /// The same before the instruction at hand.
+    open_before: i32 = -1
+    /// The request that waits for its shot after the instruction.
+    asked: u32 = 0
+    /// Whether it is a call whose results are not known before it is done, the register for them, and how many are wanted.
+    given: bool = false
+    given_at: i32 = 0
+    given_want: i32 = 0
+    /// What is asked about values of C, and the answers for the instruction at hand.
+    question: u32 = 0
+    about: Vec<Value> = []
+    plans: Vec<Plan> = []
+    /// Why it had to end.
+    trouble: str = ""
+}
+
+/// What comes of an instruction.
+@derive(Copy, Eq)
+enum Course {
+    Next, Stop, Fail
+    /// The instruction has to be gone through again, after the library for values of C has answered, see `Recorder.planned`.
+    Ask
+}
+
+@inline fn Recorder.last(r: Recorder) -> Called { r.calls[r.calls.len() - 1] }
+@inline fn slot_index(i: i32) -> u64 { (i + LOW_SLOTS).to_u64() }
+
+/// Whether the trace has to be a loop.
+@inline fn Recorder.only_loop(r: Recorder) -> bool { (r.way == NO_EXIT || r.again != 0) && !r.whole && !r.landing }
+
+/// Begins to follow the function on top.
+fn State.begin_record(mut l: State, pc: u32, way: u32, root: u32, whole: bool) {
+    let level = l.frames.len() - 1
+    let f = l.frames[level]
+    let proto = l.closures[f.closure.to_u64()].proto
+    let r = Recorder { on: true, t: Trace.new(), start: pc, way, root, whole, origin: f.base.to_u64(), level, thread: l.thread, runs: l.runs, pc }
+    r.height = (f.top - f.base).to_i32()
+    r.slots = Vec.filled(ALL_SLOTS, 0u32)
+    r.loads = Vec.filled(ALL_SLOTS, 0u32)
+    r.starts = Vec.filled(ALL_SLOTS, 0u32)
+    r.t.shots.push(Shot { first: 0, count: 0, calls: 0, depth: 0, pc })
+    r.calls.push(Called { closure: f.closure, proto, func: f.func.to_i32() - f.base.to_i32(), base: 0, top: (f.top - f.base).to_i32() })
+    if l.tracer.shadow.len() < l.code.len() { l.tracer.shadow = Vec.filled(l.code.len(), M_RECORD) }
+    std.mem.swap(mut l.code, mut l.tracer.shadow)
+    l.tracer.recorder = move r
+    if l.hears(HEARS_TRACE) { l.note_trace("start", f.closure, pc, if whole { .Start } else if way == NO_EXIT { .Loop } else { .Here }, way, "") }
+}
+
+/// Ends that, whatever came of it.
+fn State.end_record(mut l: State) {
+    if !l.tracer.recorder.on { return }
+    l.code[l.tracer.recorder.placed] = M_RECORD
+    std.mem.swap(mut l.code, mut l.tracer.shadow)
+    l.tracer.recorder.on = false
+}
+
+/// The instruction at `pc` is next; the machine has just met a `RECORD` there.
+@inline(never)
+fn State.record(mut l: State, pc: u32, call: (mut State, u32, Call) -> u64) needs { C } {
+    let r = std.mem.replace(mut l.tracer.recorder, Recorder { on: true })
+    l.code[r.placed] = M_RECORD
+    r.placed = pc.to_u64()
+    l.frames[l.frames.len() - 1].pc = pc
+    if l.hears(HEARS_RECORD) { l.note_step(r, pc) }
+    r.plans = []
+    let course = r.follow(mut l, pc)
+    while course == .Ask {
+        l.ask_library(mut r, call)
+        r.open = r.open_before
+        r.pc = pc
+        r.count -= 1
+        course = r.follow(mut l, pc)
+    }
+    if course == .Next && !r.t.broken {
+        let i = l.tracer.shadow[pc.to_u64()]
+        let op = i & 127
+        l.code[pc.to_u64()] = if op == M_LOOP || op == M_FUNC || op == M_TRACE { M_MOVE } else { i }
+        l.tracer.recorder = move r
+        return
+    }
+    l.tracer.recorder = Recorder { on: true, placed: r.placed }
+    l.end_record()
+    let good = false
+    if course == .Stop && !r.t.broken {
+        let (height, kind) = (r.height.to_u32(), r.kind(l))
+        let t = std.mem.replace(mut r.t, Trace { })
+        let (was, parent) = (if r.way == NO_EXIT && !r.landing { l.code[r.start.to_u64()] } else { 0 }, if r.way == NO_EXIT { 0 } else { l.tracer.ways[r.way.to_u64()].trace })
+        let root = if r.way == NO_EXIT { l.tracer.traces.len().to_u32() } else { r.root }
+        good = l.finish_trace(move t, Compiled { pc: r.start, was, root, parent, way: r.way, proto: r.calls[0].proto, height, kind, landing: r.landing })
+        if good && r.again != 0 { l.tracer.traces[r.again.to_u64()].again = l.tracer.traces.len().to_u32() - 1 }
+        if !good && r.trouble.is_empty() { r.trouble = "machine code too large" }
+    }
+    if l.hears(HEARS_TRACE) {
+        let f = l.frames[l.frames.len() - 1].closure
+        if f != NONE { l.note_trace(if good { "stop" } else { "abort" }, f, pc, .Here, NO_EXIT, r.trouble.clone()) }
+    }
+    if !good && r.landing { if TELLS { l.say("landing ${r.start} given up: ${r.trouble}") } } else if !good { l.give_up(r.start, r.way, r.trouble) }
+    if l.tracer.flush { l.flush_traces() }
+}
+
+/// How the trace that is done goes on, as a word of `KINDS`.
+fn Recorder.kind(r: Recorder, l: State) -> u32 {
+    if r.t.ending == END_LOOP { return 2 }
+    if r.t.ending == END_LEAVE { return 7 }
+    if r.t.ending == END_HOP { return 8 }
+    if r.t.link.to_u64() != l.tracer.traces.len() { return 1 }
+    if r.calls.len() > 1 { 4 } else if r.backs > 0 { 5 } else if r.whole { 3 } else { 2 }
+}
+
+/// Waits longer before the same is tried again, and in the end doesn't any more.
+fn State.give_up(mut l: State, pc: u32, way: u32, why: str) needs { C } {
+    if TELLS { l.say("$pc $way given up: $why") }
+    if way != NO_EXIT {
+        if way.to_u64() >= l.tracer.ways.len() { return }
+        let w = l.tracer.ways.slice_mut(way.to_u64(), way.to_u64() + 1)
+        w[0].tries += 1
+        // it stays an exit after a few times
+        w[0].hits = if w[0].tries >= l.tracer.param[P_TRY_SIDE] { NEVER_HOT } else { 0 }
+        let (stub, again) = (w[0].stub, w[0].again.to_u64())
+        if again != 0 && w[0].hits == NEVER_HOT { write_code(stub, [0x14000000 | jump_field(stub, l.tracer.traces[again].at)]) }
+        return
+    }
+    let place: u64 = l.tracer.failures.len()
+    for i in 0..l.tracer.failures.len() { if l.tracer.failures[i].0 == pc { place = i } }
+    if place == l.tracer.failures.len() { l.tracer.failures.push((pc, 0)) }
+    let n = l.tracer.failures[place].1 + 1
+    l.tracer.failures[place].1 = n
+    l.code[pc.to_u64()] = if n > 9 { M_MOVE } else { with_count(l.code[pc.to_u64()], l.tracer.param[P_HOT_LOOP] << (n + l.tracer.tired)) }
+}
+
+/// Whether there are too many traces; then they will be thrown away.
+fn State.too_many(mut l: State) -> bool {
+    if l.tracer.traces.len() <= l.tracer.param[P_MAX_TRACE].to_u64() { return false }
+    if !l.tracer.flush { l.start_over() }
+    true
+}
+
+/// A loop or function that the machine is at has run often enough.
+@inline(never)
+fn State.hot_place(mut l: State) needs { C } {
+    let f = l.frames[l.frames.len() - 1]
+    let pc = f.pc.to_u64()
+    let i = l.code[pc]
+    l.code[pc] = with_count(i, l.tracer.param[P_HOT_LOOP] << l.tracer.tired)
+    if l.too_many() || !l.tracer.on || l.tracer.flush || l.tracer.recorder.on || l.tracer.telling || l.hooked {
+        // not now: go on behind it
+        l.frames[l.frames.len() - 1].pc = f.pc + 1
+        return
+    }
+    l.begin_record(f.pc, NO_EXIT, 0, i & 127 == M_FUNC)
+}
+
+/// Follows a side exit that is taken often: from what its shot holds.
+fn State.start_side(mut l: State, e: u32) needs { C } {
+    let way = l.tracer.ways[e.to_u64()]
+    let from = way.trace.to_u64()
+    let root = l.tracer.traces[from].root
+    if l.too_many() { return }
+    if l.tracer.traces[root.to_u64()].sides >= l.tracer.param[P_MAX_SIDE] { l.tracer.ways[e.to_u64()].hits = NEVER_HOT; return }
+    let s = l.tracer.traces[from].t.shots[way.shot.to_u64()]
+    if s.top >= 0 { return }
+    let level = l.tracer.words[l.tracer.depth][W_LEVEL.to_u64()]
+    if way.again != 0 {
+        // everything is in the stack
+        l.begin_record(s.pc, e, root, false)
+        l.tracer.recorder.again = way.again
+        return
+    }
+    // the frame that the trace began in is the first one here too
+    let f = l.frames[level]
+    let pc = l.frames[l.frames.len() - 1].pc
+    let proto = l.closures[f.closure.to_u64()].proto
+    let inner: Vec<Frame> = l.frames[level + 1..].to_vec()
+    l.begin_record(pc, e, root, false)
+    l.tracer.recorder.level = level
+    l.tracer.recorder.origin = f.base.to_u64()
+    l.tracer.recorder.calls = [Called { closure: f.closure, proto, func: f.func.to_i32() - f.base.to_i32(), base: 0, top: (f.top - f.base).to_i32(), pc: f.pc }]
+    let base = f.base.to_i32()
+    for g in inner {
+        let p = l.closures[g.closure.to_u64()].proto
+        let of = l.tracer.recorder.t.k(V_FUNC, g.closure.to_i64())
+        l.tracer.recorder.calls.push(Called { closure: g.closure, of, proto: p, func: g.func.to_i32() - base, base: g.base.to_i32() - base, top: g.top.to_i32() - base, pc: g.pc, want: g.want, after: g.after, extra: if g.after == .Register { g.extra.to_i32() - base } else { 0 } })
+    }
+    let top = l.tracer.recorder.last().top
+    l.tracer.recorder.height = top
+    let given: Vec<u32> = []
+    let r = std.mem.replace(mut l.tracer.recorder, Recorder { on: true })
+    let known = r.sow(l.tracer.traces[from].t, way, l.tracer.seeds[way.seeds.to_u64()..way.seeds_end.to_u64()].to_vec())
+    l.tracer.recorder = move r
+    for i in 0..s.count {
+        let h = l.tracer.traces[from].t.held[(s.first + i).to_u64()]
+        let x = l.tracer.traces[from].t.at(h.step)
+        let place = l.tracer.places[(way.first + i).to_u64()]
+        if place >= IN_VALUE && place != NO_PLACE {
+            // a result whose type nobody has looked at
+            let v = l.answer_at(l.tracer.depth, (place - IN_VALUE).to_u64())
+            let y = l.tracer.recorder.t.add(Step { op: I_GIVEN, ty: type_of(v), b: place - IN_VALUE })
+            given.push(y)
+            l.tracer.recorder.slots[slot_index(h.slot)] = y
+            continue
+        }
+        if x.op == I_BOX {
+            let p = l.tracer.traces[from].t.at(x.a)
+            let bits = if p.op == I_K { l.tracer.recorder.t.k_int(p.low) } else if known[x.a.to_u64()] != 0 { known[x.a.to_u64()] } else { l.tracer.recorder.t.kept(p, place) }
+            l.tracer.recorder.slots[slot_index(h.slot)] = l.tracer.recorder.t.emit_step(Step { op: I_BOX, ty: V_USER, a: bits, low: x.low })
+            continue
+        }
+        let at = if x.op == I_K { l.tracer.recorder.t.k(x.ty, x.low) } else if x.ty <= V_TRUE { l.tracer.recorder.t.k_type(x.ty) } else if known[h.step.to_u64()] != 0 { known[h.step.to_u64()] } else { l.tracer.recorder.t.kept(x, place) }
+        if x.ty == V_INT { at = l.tracer.recorder.t.float_of(at) }
+        else if x.ty == V_NUM && x.op != I_K { let _ = l.tracer.recorder.t.note(at, l.stack[(f.base.to_i64() + h.slot.to_i64()).to_u64()]) }
+        l.tracer.recorder.slots[slot_index(h.slot)] = at
+    }
+    if given.len() > 0 {
+        let r = std.mem.replace(mut l.tracer.recorder, Recorder { on: true })
+        let e = r.shoot(mut l, pc)
+        for x in given { r.t.steps[x.to_u64()].exit = e }
+        l.tracer.recorder = move r
+    }
+}
+
+/// A value that an earlier trace has left at a place.
+fn Trace.kept(mut t: Trace, x: Step, place: u32) -> u32 {
+    let i = t.last[I_KEPT.to_u64()]
+    while i != 0 {
+        let s = t.at(i)
+        if s.kept == place + 1 { return i }
+        i = s.before
+    }
+    t.add(Step { op: I_KEPT, ty: x.ty, kept: place + 1, half: x.half, low: x.low, high: x.high })
+}
+
+@inline(never) fn Recorder.fail(mut r: Recorder, move why: str) -> Course { r.trouble = why; .Fail }
+
+/// Deals with one instruction, before it is done.
+fn Recorder.follow(mut r: Recorder, mut l: State, pc: u32) -> Course needs { C } {
+    let level = r.level + r.calls.len() - 1
+    if l.runs != r.runs || l.thread != r.thread || l.frames.len() != level + 1 || pc != r.pc || l.hooked { return r.fail("unexpected way") }
+    let fresh = r.count == 0
+    r.pc_now = pc
+    r.count += 1
+    if r.asked != 0 && !r.after_request(mut l, pc) { return r.fail("results of a call") }
+    r.open_before = r.open
+    if r.t.steps.len() > l.tracer.param[P_MAX_RECORD].to_u64() { return r.fail("trace too long") }
+    let i = l.tracer.shadow[pc.to_u64()]
+    let op = i & 127
+    if op == M_LOOP || op == M_FUNC || op == M_TRACE {
+        r.pc = pc + 1
+        if fresh { return .Next }
+        return r.at_head(mut l, pc, i)
+    }
+    r.instruction(mut l, i, pc)
+}
+
+/// At the head of a loop or function.
+fn Recorder.at_head(mut r: Recorder, mut l: State, pc: u32, i: u64) -> Course {
+    let root = r.way == NO_EXIT && !r.landing || r.again != 0
+    if root && pc == r.start && r.calls.len() == 1 && !r.whole { return r.close_loop(mut l, pc) }
+    let there = i & 127 == M_TRACE
+    let was = if there { l.tracer.traces[i >> 32].was } else { i }
+    if was & 127 == M_FUNC {
+        let me = r.last().proto
+        let same: u32 = 0
+        for c in r.calls { if c.proto == me { same += 1 } }
+        if r.whole && pc == r.start && same > l.tracer.param[P_CALL_UNROLL] - 1 { return r.link_to(mut l, pc, l.tracer.traces.len().to_u32()) }
+        if there && (same > 1 || r.calls.len() == 1 || !root && l.tracer.traces[i >> 32].t.ending != END_LEAVE) { return r.link_to(mut l, pc, (i >> 32).to_u32()) }
+        return .Next
+    }
+    if there && !root {
+        let id = (i >> 32).to_u32()
+        let of = r.left_early(l, pc)
+        if of == 0 || r.calls.len() > 1 { return r.link_to(mut l, pc, id) }
+        // that trace would be left at once each time: there is to be another one for this loop
+        let next = l.tracer.traces[of.to_u64()].again
+        if next != 0 { return r.link_to(mut l, pc, next) }
+        let _ = r.store_all(mut l, pc)
+        r.t.ending = END_LEAVE
+        r.t.again = of
+        r.t.end_shot = r.shoot(mut l, pc)
+        return .Stop
+    }
+    if root { return r.fail("inner loop in root trace") }
+    r.unrolled += 1
+    if r.unrolled > l.tracer.param[P_LOOP_UNROLL] { return r.fail("loop unroll limit reached") }
+    .Next
+}
+
+/// The trace of the loop at `pc` that this one left by a check which lasts for all its rounds, or 0.
+fn Recorder.left_early(r: Recorder, l: State, pc: u32) -> u32 {
+    let e = r.way
+    if r.again != 0 || e == NO_EXIT { return 0 }
+    loop {
+        let w = l.tracer.ways[e.to_u64()]
+        let from = w.trace.to_u64()
+        if l.tracer.traces[from].t.ending == END_LOOP {
+            if l.tracer.traces[from].pc != pc { return 0 }
+            for i in l.tracer.traces[from].t.lasting { if i == w.step { return w.trace } }
+            return 0
+        }
+        e = l.tracer.traces[from].way
+        if e == NO_EXIT { return 0 }
+    }
+}
+
+/// Goes on with a trace that is there, or with this one again, for the function on top.
+fn Recorder.link_to(mut r: Recorder, mut l: State, pc: u32, id: u32) -> Course {
+    if r.in_event() {
+        // the machine counts how deep these are
+        r.t.ending = END_LEAVE
+        r.t.end_shot = r.shoot(mut l, pc)
+        return .Stop
+    }
+    if r.calls.len() > 1 {
+        // not from an earlier state: the machine is to get further
+        let e = r.shoot(mut l, pc)
+        let room = (r.last().top + 1).to_u32()
+        let _ = r.t.add(Step { op: I_ROOM, ty: V_NONE, a: r.calls.len().to_u32() - 1, b: room, exit: e })
+    }
+    if id.to_u64() < l.tracer.traces.len() && r.enter_loop(mut l, pc, id) { return .Stop }
+    let s = r.store_all(mut l, pc)
+    if r.calls.len() > 1 { r.t.calls_of = s }
+    r.t.ending = END_LINK
+    r.t.link = id
+    .Stop
+}
+
+/// Puts all registers that were changed in the stack, for a trace that begins with loading them. Gives the shot of them.
+fn Recorder.store_all(mut r: Recorder, mut l: State, pc: u32) -> u32 {
+    let s = r.shoot(mut l, pc)
+    let held = r.t.shots[s.to_u64()]
+    let boxes = false
+    for h in held.first..held.first + held.count { let x = r.t.held[h.to_u64()].step; if r.t.op(x) == I_BOX { r.shot = s; r.changed = false; let _ = r.solid(mut l, x); boxes = true } }
+    if boxes { s = r.shoot(mut l, pc) }
+    let shot = r.t.shots[s.to_u64()]
+    for h in shot.first..shot.first + shot.count {
+        let x = r.t.held[h.to_u64()]
+        let _ = r.t.add(Step { op: I_PUT, ty: V_NONE, a: as_field(x.slot), b: x.step })
+    }
+    s
+}
+
+/// The loop is at its beginning again.
+fn Recorder.close_loop(mut r: Recorder, mut l: State, pc: u32) -> Course {
+    let ends: Vec<(i32, u32, u32)> = []
+    for i in 0..ALL_SLOTS { if r.slots[i] != 0 { ends.push((i.to_i32() - LOW_SLOTS, r.starts[i], r.slots[i])) } }
+    let (steps, shots, held) = (r.t.steps.len(), r.t.shots.len(), r.t.held.len())
+    let around = r.t.around.len()
+    if r.t.unroll(ends) && !r.t.turns_to_box() { r.t.ending = END_LOOP; return .Stop }
+    // the kinds of values change from round to round: go through the stack
+    if TELLS && l.tracer.tell { r.trouble = "rounds differ" }
+    r.t.cut(steps.to_u32())
+    r.t.shots.truncate(shots)
+    r.t.held.truncate(held)
+    r.t.around.truncate(around)
+    r.t.late = []
+    r.t.ends = []
+    r.t.recalls = []
+    r.t.loop_at = 0
+    r.t.broken = false
+    let _ = r.store_all(mut l, pc)
+    r.t.ending = END_LINK
+    r.t.link = l.tracer.traces.len().to_u32()
+    .Stop
+}
+
+/// The shot to leave with from here, before the instruction at hand has done anything.
+fn Recorder.now(mut r: Recorder, mut l: State) -> u32 {
+    if r.shot == 0 || r.changed { r.shot = r.shoot(mut l, r.pc_now); r.changed = false }
+    r.shot
+}
+
+/// Writes down the state with `pc` as the next instruction.
+fn Recorder.shoot(mut r: Recorder, mut l: State, pc: u32) -> u32 {
+    let first = r.t.held.len().to_u32()
+    let calls = r.t.around.len().to_u32()
+    let deep = r.calls.len()
+    let own: [u64; 4] = [0; 4]
+    for k in 0..deep {
+        let c = r.calls[k]
+        let last = k + 1 == deep
+        let needs = l.needed(c.proto, if last { pc } else { c.pc })
+        if !last && (r.calls[k + 1].after == .Test || r.calls[k + 1].after == .TestNot) {
+            // it goes on at one of two places
+            let i = l.tracer.shadow[c.pc.to_u64() - 1]
+            let entry = l.protos[c.proto.to_u64()].ready.entry
+            let more = l.needed(c.proto, entry + (c.pc - 1 - entry & 0xFFFF0000) + (i >> 32).to_u32())
+            for j in 0u64..4 { needs[j] = needs[j] | more[j] }
+        }
+        // of a function that waits, the registers from the call on are not its own
+        let end = if !last { r.calls[k + 1].func } else if r.open >= 0 { r.open } else { c.top }
+        if k == 0 { own = needs }
+        if k > 0 {
+            let i = slot_index(c.func)
+            // the collector finds the function there
+            if r.slots[i] != 0 && r.slots[i] != r.loads[i] { r.t.held.push(Held { slot: c.func, step: r.slots[i] }) }
+            // more arguments than there are names for
+            for j in c.func + 1..c.base { r.hold(j) }
+        }
+        for j in 0..end - c.base { if reads_bit(needs, j.to_u64()) || r.open >= 0 && last { r.hold(c.base + j) } }
+        if deep > 1 { r.t.around.push(Frame { kind: .Lua, func: if k == 0 { 0 } else { c.func.to_u32() }, base: c.base.to_u32(), top: c.top.to_u32(), pc: c.pc, closure: c.closure, want: c.want, after: c.after, extra: as_field(c.extra) }) }
+    }
+    r.t.shots.push(Shot { first, count: r.t.held.len().to_u32() - first, calls, depth: if deep > 1 { deep.to_u32() } else { 0 }, pc, top: r.open, needs: own })
+    (r.t.shots.len() - 1).to_u32()
+}
+
+@inline fn Recorder.hold(mut r: Recorder, j: i32) {
+    let i = slot_index(j)
+    let x = r.slots[i]
+    if x != 0 && x != r.loads[i] { r.t.held.push(Held { slot: j, step: if r.t.op(x) == I_I2F { r.t.at(x).a } else { x } }) }
+}

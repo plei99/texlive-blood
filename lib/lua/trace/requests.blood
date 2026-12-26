@@ -1,0 +1,340 @@
+/// What a trace asks the machine for: whatever makes or searches things, and calls of native functions.
+///
+/// The arguments are in the words from `W_ARGS` on, two for each, and so are the results afterwards. All other values that the trace
+/// still needs are in words too, or in what its shots hold.
+namespace lua
+
+/// A new table, with room for the numbers in `high`: 24 bits for the fields, and 24 for the items. The bits above are the number of a
+/// table in `Tracer.shapes` that has all the keys already, or 0.
+const ASK_TABLE: u32 = 1
+/// Stores argument 2 under argument 1 in table `a`, and gives what is there.
+const ASK_PUT: u32 = 2
+const ASK_GET: u32 = 3
+/// Calls a native function, argument 1, whose number is in the lower half of `high`; bits from 32 on count the results, and bit 40 says
+/// that their number must be this one. The first kind changes no table; both do nothing if they fail.
+const ASK_PURE: u32 = 4
+const ASK_DEED: u32 = 5
+/// The same as the machine does it, with all frames in place. The function is register `a` there.
+const ASK_CALL: u32 = 6
+/// Joins its arguments to a string.
+const ASK_JOIN: u32 = 7
+/// The length of table `a`.
+const ASK_LENGTH: u32 = 8
+/// Whether argument 1 is less than argument 2, or not greater if `high` is 1, or the same if it is 2; all are strings.
+const ASK_ORDER: u32 = 9
+/// Stores the arguments in table `a` as items from `high` + 1 on.
+const ASK_ITEMS: u32 = 10
+/// The number that string argument 1 stands for, or nil.
+const ASK_NUMBER: u32 = 11
+/// The part of string argument 1 from its place argument 2 to argument 3.
+const ASK_PART: u32 = 12
+/// The object of C that `I_BOX` stands for: argument 1 with the word `high`.
+const ASK_BOX: u32 = 13
+/// A new object of C, all zeros: `high` is its first word with `OBJECT`.
+const ASK_OBJECT: u32 = 14
+const OBJECT: i64 = 1 << 63
+
+const MOST_ARGS: u64 = 32
+
+/// Whether a request may change any table, not only the one it is about.
+fn asks_change_tables(n: u32) -> bool { n == ASK_DEED || n == ASK_CALL }
+
+/// What became of a request.
+@derive(Copy, Eq)
+enum Answer {
+    /// The trace goes on.
+    Done
+    /// Nothing has happened: the machine is to do the instruction itself.
+    Refused
+    /// It is done, but there are more or fewer results than the trace wants, in `State.stack` from `Tracer.left_at` on.
+    Left
+    /// The machine has done all of the instruction, and goes on itself.
+    Settled
+}
+
+/// Does what step `s` asks for.
+fn State.fulfil(mut l: State, depth: u64, s: Step, way: Way, call: (mut State, u32, Call) -> u64) -> Answer needs { C } fails { Raise } {
+    let table = (l.tracer.words[depth][W_ABOUT.to_u64()] & 0xFFFFFFFF).to_u32()
+    match s.low.to_u32() {
+        ASK_TABLE | ASK_OBJECT => {
+            if s.high < 0 && l.spent + l.strings.spent > l.limit { return .Refused }
+            let id = l.table_of_kind(s.high)
+            l.put_answer(depth, 0, if s.high < 0 { .User(id) } else { .Table(id) })
+            l.fill_reserve(s.high)
+        }
+        ASK_PUT => {
+            let (k, v) = (l.answer_at(depth, 0), l.answer_at(depth, 1))
+            if k is .Nil || k is .Float(f) && f != f { return .Refused }
+            l.raw_set(table, k, v)
+        }
+        ASK_GET => { let k = l.answer_at(depth, 0); let v = l.raw_get(table, k); l.put_answer(depth, 0, v) }
+        ASK_LENGTH => { let n = l.tables[table.to_u64()].length(); l.put_answer(depth, 0, .Int(n)) }
+        ASK_PART => {
+            let w: [u64] = l.tracer.words[depth][W_ARGS.to_u64()..W_ARGS.to_u64() + 6]
+            let id = (w[1] & 0xFFFFFFFF).to_u32()
+            let n = l.strings.len(id)
+            let from = std.num.max(from_end(std.f64.from_bits(w[3]).to_i64(), n), 1)
+            let to = std.num.min(from_end(std.f64.from_bits(w[5]).to_i64(), n), n.to_i64())
+            let made = if from > to { l.strings.part(id, 0, 0) } else { l.strings.part(id, from.to_u64() - 1, to.to_u64()) }
+            let out = l.tracer.words[depth].slice_mut(W_ARGS.to_u64(), W_ARGS.to_u64() + 2)
+            out[0] = V_STR.to_u64()
+            out[1] = made.to_u64()
+        }
+        ASK_ORDER => {
+            let (x, y) = (l.answer_at(depth, 0), l.answer_at(depth, 1))
+            let yes = if s.high == 2 { l.strings.same(x, y) } else { l.compare(x, y, s.high == 1) ?? false }
+            l.put_answer(depth, 0, Value.of_bool(yes))
+        }
+        ASK_BOX => {
+            // the collector can't run in the middle of an instruction
+            if l.spent + l.strings.spent > l.limit { return .Refused }
+            let v = l.boxed(s.high, l.tracer.words[depth][(W_ARGS + 1).to_u64()])
+            l.put_answer(depth, 0, v)
+        }
+        ASK_NUMBER => { let v = l.number_in(l.answer_at(depth, 0)); l.put_answer(depth, 0, v) }
+        ASK_JOIN => {
+            let out = std.mem.take(mut l.buffer)
+            out.clear()
+            for i in 0..s.b.to_u64() { l.push_text(mut out, l.answer_at(depth, i)) }
+            let v = l.text_value(out)
+            l.buffer = move out
+            l.put_answer(depth, 0, v)
+        }
+        ASK_ITEMS => {
+            let at = l.room_above(depth, way)
+            l.stack[at] = .Table(table)
+            for i in 0..s.b.to_u64() { l.stack[at + 1 + i] = l.answer_at(depth, i) }
+            l.set_list(at, s.b.to_u64(), s.high.to_u64())
+        }
+        ASK_CALL => { return l.call_for(depth, s, way, call)? }
+        _ => { return l.run_for(depth, s, way) }
+    }
+    .Done
+}
+
+/// The words for each kind of table, or object of C, in `Tracer.reserve`, and how many kinds there may be.
+const RESERVE_ROOM: u64 = 64
+const RESERVE_KINDS: u64 = 60
+
+/// Has a list for tables of a kind, if there is room for one more.
+fn State.have_reserve(mut l: State, kind: i64) {
+    for (k, _) in l.tracer.reserve_of { if k == kind { return } }
+    if l.tracer.reserve_of.len() < RESERVE_KINDS { l.tracer.reserve_of.push((kind, 1u32)) }
+}
+
+/// Makes tables of a kind for later, each time twice as many.
+fn State.fill_reserve(mut l: State, kind: i64) {
+    for i in 0..l.tracer.reserve_of.len() {
+        let (k, n) = l.tracer.reserve_of[i]
+        if k != kind { continue }
+        l.tracer.reserve_of[i] = (k, std.num.min(n * 2, RESERVE_ROOM.to_u32() - 1))
+        for j in 1..n.to_u64() + 1 {
+            if l.spent + l.strings.spent > l.limit { return }
+            l.tracer.reserve[i * RESERVE_ROOM + j] = l.table_of_kind(kind)
+            l.tracer.reserve[i * RESERVE_ROOM] = j.to_u32()
+        }
+        return
+    }
+}
+
+fn State.empty_reserve(mut l: State) { for i in 0..l.tracer.reserve_of.len() { l.tracer.reserve[i * RESERVE_ROOM] = 0 } }
+
+fn State.table_of_kind(mut l: State, kind: i64) -> u32 {
+    if kind < 0 {
+        let words: Vec<u64> = Vec.filled(1 + std.num.max((kind >> 32 & 0x7FFFFFFF) + 7 >> 3, 1).to_u64(), 0)
+        words[0] = (kind ^ OBJECT).to_u64()
+        return if l.new_cdata(CD_FFI, move words) is .User(u) { u } else { NONE }
+    }
+    let shape = (kind >> 48).to_u64()
+    if shape == 0 { l.new_table((kind >> 24 & 0xFFFFFF).to_u64(), (kind & 0xFFFFFF).to_u64()) } else { l.new_shaped(shape) }
+}
+
+/// A new table like number `n` of those that have only keys.
+fn State.new_shaped(mut l: State, n: u64) -> u32 {
+    let items = l.tracer.shapes[n].t.array.len()
+    let last_free = l.tracer.shapes[n].t.last_free
+    if l.take_idle(items, l.tracer.shapes[n].nodes.len()) is .Some(i) {
+        let nodes = l.tables[i.to_u64()].nodes.slice_mut(0, l.tracer.shapes[n].nodes.len())
+        let _ = nodes.copy_from(l.tracer.shapes[n].nodes)
+        l.tables[i.to_u64()].last_free = last_free
+        return i
+    }
+    let nodes: Vec<Node> = l.tracer.shapes[n].nodes[0..].to_vec()
+    l.spent += 96 + items * 16 + nodes.len() * 40
+    l.place_table(Table { array: Vec.filled(items, .Nil), nodes: move nodes, last_free, mark: l.strings.live, jit: true })
+}
+
+/// Gives the new table `x` of this trace, number `id` now, its field `name` from the start, as it stores that first. The place of the
+/// field's node.
+fn Recorder.shape_field(mut r: Recorder, mut l: State, x: u32, id: u32, name: u32) -> Option<u64> {
+    let s = r.t.at(x)
+    if !r.t.is_new(s) || r.t.is_changed(x) { return .None }
+    let ask = r.t.at(s.a)
+    let shape = (ask.high >> 48).to_u64()
+    if shape == 0 {
+        let t = id.to_u64()
+        for n in l.tables[t].nodes { if !(n.key is .Nil) { return .None } }
+        if l.tables[t].nodes.is_empty() || l.tracer.shapes.len() > 4000 { return .None }
+        shape = l.tracer.shapes.len()
+        l.tracer.shapes.push(KeySet { t: Table { array: Vec.filled(l.tables[t].array.len(), .Nil), nodes: Vec.filled(l.tables[t].nodes.len(), NO_NODE), last_free: l.tables[t].last_free, jit: true } })
+    }
+    // the others have to stay where they are
+    let before: Vec<Node> = l.tracer.shapes[shape].t.nodes[0..].to_vec()
+    let last_free = l.tracer.shapes[shape].t.last_free
+    let key: Value = .Str(name)
+    let _ = l.tracer.shapes[shape].t.jit_put(l.strings, key, .True)
+    let at = l.tracer.shapes[shape].t.find_name(name)
+    let good = at != NOWHERE && l.tracer.shapes[shape].t.nodes.len() == before.len() && before.len() == l.tables[id.to_u64()].nodes.len()
+    if !good {
+        l.tracer.shapes[shape].t.nodes = move before
+        l.tracer.shapes[shape].t.last_free = last_free
+        return .None
+    }
+    let nodes: Vec<Node> = l.tracer.shapes[shape].t.nodes[0..].to_vec()
+    for n in mut nodes { n.value = .Nil }
+    l.tracer.shapes[shape].nodes = move nodes
+    l.empty_reserve()
+    r.t.steps[s.a.to_u64()].high = ask.high & 0xFFFFFFFFFFFF | shape.to_i64() << 48
+    for i in 0..before.len() {
+        if i != at && l.tracer.shapes[shape].t.nodes[i].name != before[i].name {
+            // an earlier one has moved: the next try begins with all of them
+            let made = r.t.shots[ask.exit.to_u64()].pc
+            l.tracer.shapes_of.push((made, shape.to_u32()))
+            r.trouble = "fields of a new table move"
+            r.t.broken = true
+            break
+        }
+    }
+    .Some(at)
+}
+
+/// Whether anything but the stores of its first fields may have happened to the nodes of the new table `x`.
+fn Trace.is_changed(t: Trace, x: u32) -> bool {
+    if t.changed_at(Step { op: I_NLEN, ty: V_INT, a: x }) > t.at(x).a { return true }
+    let i = t.last[I_FIND.to_u64()]
+    while i > x { if t.table_of(i) == x { return true }; i = t.at(i).before }
+    false
+}
+
+/// The first register above everything that the trace of an exit uses.
+fn State.room_above(mut l: State, depth: u64, way: Way) -> u64 {
+    let at = l.tracer.words[depth][W_BASE.to_u64()] + l.tracer.traces[way.trace.to_u64()].height.to_u64() + 1
+    l.need(at + MOST_ARGS + 8)
+    at
+}
+
+/// Runs a native function that needs no frame and calls nothing.
+fn State.run_for(mut l: State, depth: u64, s: Step, way: Way) -> Answer needs { C } {
+    let id = (s.high & 0xFFFFFFFF).to_u32()
+    let at = l.room_above(depth, way)
+    let n = s.b.to_u64()
+    for i in 0..n { l.stack[at + i] = l.answer_at(depth, i) }
+    if l.stack[at] is .Func(c) && l.closures[c.to_u64()].native != id { return .Refused }
+    let floor = l.frames.len()
+    let failed = false
+    let given = l.native(id, at, n - 1) catch { Raise { } => { failed = true; 0 } }
+    if failed {
+        // the machine will meet the error again, and with the right frames
+        l.frames.truncate(floor)
+        l.error = .Nil
+        return .Refused
+    }
+    if given == DEFER { return .Refused }
+    l.take_results(depth, s, at, given)
+}
+
+fn State.take_results(mut l: State, depth: u64, s: Step, at: u64, given: u64) -> Answer {
+    let n = (s.high >> 32 & 0xFF).to_u64()
+    if s.high >> 40 & 1 == 1 && given != n {
+        l.tracer.left_at = at
+        l.tracer.left = given
+        return .Left
+    }
+    for i in 0..n { l.put_answer(depth, i, if i < given { l.stack[at + i] } else { .Nil }) }
+    .Done
+}
+
+/// Calls a native function as the machine would.
+fn State.call_for(mut l: State, depth: u64, s: Step, way: Way, call: (mut State, u32, Call) -> u64) -> Answer needs { C } fails { Raise } {
+    let id = (s.high & 0xFFFFFFFF).to_u32()
+    let n = s.b.to_u64() - 1
+    let after = l.tracer.traces[way.trace.to_u64()].t.shots[s.c.to_u64()].pc
+    // who runs no Lua needs only the frames
+    let quiet = id >= FIRST_BIT && id < FIRST_CALLING || id >= N_IO && id < N_OS
+    if !quiet { l.restore_registers(depth, way) }
+    l.restore_calls(depth, way)
+    let last = l.frames.len() - 1
+    l.frames[last].pc = after
+    let slot = (l.tracer.words[depth][W_BASE.to_u64()] + (l.tracer.words[depth][W_ABOUT.to_u64()] & 0xFFFFFFFF))
+    l.check_stack(slot + n + 16)?
+    for i in 0..n + 1 { l.stack[slot + i] = l.answer_at(depth, i) }
+    let given: u64 = DEFER
+    if id < FIRST_FLOW { given = l.native(id, slot, n) catch { Raise { } => RAISED } }
+    if given == DEFER {
+        l.frames.push(Frame { kind: .Native, func: slot.to_u32(), base: slot.to_u32() + 1, top: (slot + n + 1).to_u32(), pc: id, want: 0, depth: l.depth })
+        l.need(slot + n + 32)
+        given = if id < HOST { l.calling_function(id, Call { func: slot, count: n }, call)? } else { call(mut l, id, Call { func: slot, count: n }) }
+    }
+    if given == RAISED {
+        if quiet { l.restore_registers(depth, way) }
+        fail Raise { }
+    }
+    if l.frames.len() > last + 1 {
+        l.no_integers(slot, given)
+        l.frames.truncate(last + 1)
+    }
+    if l.hooked || l.tracer.flush || !l.tracer.on || l.take_results(depth, s, slot, given) == .Left {
+        if quiet {
+            // these may be where the results are now
+            let found: Vec<Value> = l.stack[slot..slot + given].to_vec()
+            l.restore_registers(depth, way)
+            for i in 0..given { l.stack[slot + i] = found[i] }
+        }
+        if s.high & RESULT_AWAY != 0 { l.stack[(l.tracer.words[depth][W_BASE.to_u64()].to_i64() + (s.high >> 48)).to_u64()] = if given > 0 { l.stack[slot] } else { .Nil } }
+        l.settle(slot, given, if s.high >> 40 & 1 == 1 { -1 } else { s.high >> 32 & 0xFF })
+        return .Settled
+    }
+    l.depth = l.tracer.words[depth][W_NEST.to_u64()].to_u32()
+    .Done
+}
+
+/// Writes down a request, about table `a` or 0, with its arguments.
+fn Recorder.request(mut r: Recorder, mut l: State, kind: u32, a: u32, high: i64, given: [u32]) -> u32 {
+    let args: Vec<u32> = [r.solid(mut l, x) for x in given]
+    let e = r.now(mut l)
+    for i in 0..args.len() { let _ = r.t.emit(I_ARG, V_NONE, i.to_u32(), args[i], 0) }
+    r.asked = r.t.add(Step { op: I_ASK, ty: V_NONE, a, b: args.len().to_u32(), exit: e, low: kind.to_i64(), high })
+    r.asked
+}
+
+/// Result 0 of the last request, whose type is known.
+fn Recorder.result(mut r: Recorder, ty: u8) -> u32 { r.t.add(Step { op: I_GIVEN, ty, a: r.asked, b: 0, c: 1 }) }
+
+/// After the instruction with a request: its results, and the state to go on from in the machine if the trace can't.
+fn Recorder.after_request(mut r: Recorder, mut l: State, pc: u32) -> bool {
+    let ask = r.asked
+    r.asked = 0
+    let given: Vec<u32> = []
+    if r.given {
+        r.given = false
+        let at = r.origin.to_i64() + r.given_at.to_i64()
+        let open = r.given_want < 0
+        let n = if open { l.top.to_i64() - at } else { r.given_want.to_i64() }
+        if n > MOST_ARGS.to_i64() { return false }
+        for i in 0..n {
+            let ty = type_of(l.stack[(at + i).to_u64()])
+            let x = r.t.add(Step { op: I_GIVEN, ty, a: ask, b: i.to_u32() })
+            given.push(x)
+            r.slots[slot_index(r.given_at + i.to_i32())] = x
+        }
+        r.open = if open { r.given_at + n.to_i32() } else { -1 }
+        r.t.steps[ask.to_u64()].high |= n << 32 | (if open { 1i64 << 40 } else { 0 })
+    }
+    let s = r.shoot(mut l, pc)
+    if !r.t.fits_after(s, ask) { return false }
+    r.t.steps[ask.to_u64()].c = s
+    for x in given { r.t.steps[x.to_u64()].exit = s }
+    r.shot = s
+    r.changed = false
+    true
+}

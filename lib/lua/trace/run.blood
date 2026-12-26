@@ -1,0 +1,780 @@
+/// Traces: machine code for the paths that a program takes most, and what goes on between them and the machine.
+///
+/// A loop or function that has run often enough is followed once while the machine runs it (`record`). What it did becomes a trace, a
+/// straight piece of machine code that checks at each point whether things are as they were then, and leaves if not. An exit that is
+/// taken often gets a trace of its own.
+///
+/// Machine code doesn't call Blood. When it needs something it can't do, it leaves with the number of an exit that asks for it, and is
+/// entered again behind that. All that both sides share is in `Tracer.words`; what a trace has in registers when it leaves is there too.
+namespace lua
+
+/// Places in `Tracer.words`: where the lists of the state are; then the registers, arguments and results of requests, and other values.
+const W_STACK: u32 = 0
+const W_CELLS: u32 = 1
+const W_TABLES: u32 = 2
+const W_TEXTS: u32 = 3
+const W_SIZES: u32 = 4
+const W_CLOSURES: u32 = 5
+const W_LINKS: u32 = 6
+const W_FRAMES: u32 = 7
+/// The first register of the function that runs, and its frame's number: while a trace runs `X_BASE` and `X_FRAME` have them.
+const W_BASE: u32 = 8
+const W_LEVEL: u32 = 9
+/// The table that a request is about.
+const W_ABOUT: u32 = 11
+/// Where the lists of frames and registers end: the size in bytes, of which `enter` makes the place.
+const W_FRAMES_END: u32 = 12
+const W_STACK_END: u32 = 13
+/// The long strings.
+const W_LONGS: u32 = 14
+/// The exit by which it left.
+const W_WAY: u32 = 15
+const W_USERS: u32 = 16
+/// The short strings by their hash, see `Strings`, and which bits of a hash count.
+const W_BUCKETS: u32 = 17
+const W_CHAIN: u32 = 18
+/// `Tracer.reserve`.
+const W_RESERVE: u32 = 19
+/// `Tracer.fibers`.
+const W_FIBERS: u32 = 20
+const W_BUCKET_MASK: u32 = 21
+/// The thread that runs, and `State.depth` and `State.runs`; the first of the others that hopped, see `hop.blood`.
+const W_THREAD: u32 = 22
+const W_DEPTH: u32 = 23
+/// `State.depth` when the code was left: that of the frame that the trace is in.
+const W_NEST: u32 = 10
+const W_RUNS: u32 = 24
+const W_FIRST_FIBER: u32 = 25
+const W_REGISTERS: u32 = 26
+const W_ARGS: u32 = 90
+const W_SPILL: u32 = 154
+const SPILLS: u64 = 256
+const WORD_COUNT: u64 = 410
+const CLOSURE_SIZE: u64 = 36
+
+const FEW_FRAMES: u64 = 64
+
+/// How many bytes of machine code there may be.
+const CODE_ROOM: u64 = 2097152
+
+/// A compiled trace.
+struct Compiled {
+    /// Its number of the instruction it stands for, and that instruction; not for side traces.
+    pc: u32 = 0
+    was: u64 = 0
+    /// The trace that began in the machine, the one whose exit it begins at, and that exit.
+    root: u32 = 0
+    parent: u32 = 0
+    way: u32 = 0
+    proto: u32 = 0
+    at: u64 = 0
+    size: u32 = 0
+    /// Its exits in `Tracer.ways`.
+    first: u32 = 0
+    count: u32 = 0
+    /// How many side traces belong to it.
+    sides: u32 = 0
+    /// Registers that it uses, counted from the first of its function.
+    height: u32 = 0
+    /// How it goes on: a word of `LINKS`. And where in the code its rounds begin, if it has any.
+    kind: u32 = 0
+    head: u32 = 0
+    /// What its rounds take from before them, and where that is: (step, place).
+    entry: Vec<(u32, u32)> = []
+    /// One more trace of the same loop, for those that leave this one early.
+    again: u32 = 0
+    /// Whether it needs room for more frames.
+    deep: bool = false
+    /// Whether it begins where a coroutine goes on, see `hop.blood`.
+    landing: bool = false
+    /// Whether the collector has marked what it uses.
+    seen: bool = false
+    t: Trace = Trace { }
+}
+
+/// So many hits has an exit that never gets a trace.
+const NEVER_HOT: u32 = 0x80000000
+
+/// An exit of a trace.
+@derive(Copy)
+struct Way {
+    trace: u32
+    shot: u32
+    /// Its places in `Tracer.places`.
+    first: u32
+    /// The jump to it, and its own code.
+    at: u64
+    stub: u64
+    /// How often it was taken, and the trace that goes on there.
+    hits: u32 = 0
+    /// How often it was tried in vain to give it one.
+    tries: u32 = 0
+    next: u32 = 0
+    /// For a request: the step that has it, else 0.
+    ask: u32 = 0
+    /// The step that leaves here.
+    step: u32 = 0
+    /// The trace of a loop that is to get one more, from here on.
+    again: u32 = 0
+    /// What else the registers have there, in `Tracer.seeds`.
+    seeds: u32 = 0
+    seeds_end: u32 = 0
+}
+
+/// The keys of a new table, in one that has `true` everywhere, and the nodes that a new one gets.
+struct KeySet { t: Table, nodes: Vec<Node> = [] }
+
+@derive(Copy)
+struct UserPlaces { words: i64 = 0, data: i64 = 0, kind: i64 = 0, meta: i64 = 0, size: u32 = 0 }
+
+struct Tracer {
+    on: bool = false
+    /// Set if the system gives no memory for code.
+    refused: bool = false
+    /// The memory for code, how much of it is used, and the common pieces: into a trace, out of it, and out with a request.
+    room: u64 = 0
+    used: u64 = 0
+    common: u64 = 0
+    enter: u64 = 0
+    leave: u64 = 0
+    leave_asking: u64 = 0
+    /// The code of `HELP_PART` and `HELP_HOP`.
+    part: u64 = 0
+    hop: u64 = 0
+    /// Where in a table `absent` is.
+    absent_at: u32 = 0
+    /// Where in userdata its words, its number and its kind are, counted from `env`, and its size; 0 if that isn't known, and then traces leave values of C alone.
+    user: UserPlaces = UserPlaces { }
+    /// Whether a trace may call functions of C, and what these left as `errno`.
+    calls_c: bool = false
+    errno: u32 = 0
+    /// The results of a call that aren't what the trace expects, see `Answer`.
+    left_at: u64 = 0
+    left: u64 = 0
+    /// Words for each of the traces that wait for others.
+    words: Vec<Vec<u64>> = []
+    depth: u64 = 0
+    traces: Vec<Compiled> = []
+    ways: Vec<Way> = []
+    places: Vec<u32> = []
+    seeds: Vec<u32> = []
+    /// Tables that have the keys of those that traces make. Number 0 is none.
+    shapes: Vec<KeySet> = []
+    /// The instructions that make some of them.
+    shapes_of: Vec<(u32, u32)> = []
+    /// New tables that traces take without asking: for each kind of request, see `ASK_TABLE`, a list of `RESERVE_ROOM` words that begins with
+    /// the number of those left. For the collector they are like others that nothing refers to, and it empties the lists.
+    reserve: Vec<u32> = []
+    /// Those kinds, and how many of each to make the next time.
+    reserve_of: Vec<(i64, u32)> = []
+    /// For `hop.blood`: whether any trace ends in a hop, the threads, the places where one may arrive, and where the code of traces has the
+    /// place of the trace that begins there.
+    hopping: bool = false
+    fibers: Vec<u64> = []
+    landings: Vec<Landing> = []
+    hops: Vec<(u32, u64)> = []
+    /// Traces are to be thrown away as soon as none runs.
+    flush: bool = false
+    /// How often there were too many of them. Each time makes the compiler wait twice as long.
+    tired: u32 = 0
+    /// Counted up whenever all are thrown away.
+    era: u32 = 0
+    recorder: Recorder = Recorder { }
+    /// The code with which the machine runs while it is followed.
+    shadow: Vec<u64> = []
+    needed: Vec<Needed> = []
+    /// Where functions of C's library are.
+    c_places: Vec<(str, u64)> = []
+    /// Places where no trace could be made, and how often that was tried.
+    failures: Vec<(u32, u32)> = []
+    /// Whether to say what happens, for work on this.
+    tell: bool = false
+    /// The functions that `jit.attach` has set, which of them there are, what they still have to hear, and whether they are told now.
+    listeners: [Value; 4] = [.Nil; 4]
+    listening: u32 = 0
+    news: Vec<News> = []
+    telling: bool = false
+    /// How many microseconds are between two calls of the profiler's function, or 0, and when it was called last.
+    sampling: u64 = 0
+    sampled: u64 = 0
+    /// The settings of `jit.opt.start`.
+    param: [u32; 15] = [1000, 4000, 500, 100, 500, 0, 56, 10, 4, 4, 15, 3, 2, 64, 512]
+}
+
+/// The names of the settings, and the places of those that are used here. The others belong to what the original has in another way.
+const PARAMS: str = "maxtrace maxrecord maxirconst maxside maxsnap minstitch hotloop hotexit tryside instunroll loopunroll callunroll recunroll sizemcode maxmcode"
+/// After so many traces each further one must be needed twice as often.
+const FEW_TRACES: u64 = 32
+const P_MAX_TRACE: u64 = 0
+const P_MAX_RECORD: u64 = 1
+const P_MAX_SIDE: u64 = 3
+const P_MAX_SNAP: u64 = 4
+const P_HOT_LOOP: u64 = 6
+const P_HOT_EXIT: u64 = 7
+const P_TRY_SIDE: u64 = 8
+const P_LOOP_UNROLL: u64 = 10
+const P_CALL_UNROLL: u64 = 11
+
+/// Changes a setting; false if there is none of this name.
+pub fn State.set_trace_param(mut l: State, name: [u8], n: u32) -> bool {
+    for i in 0u32..15 {
+        if !std.bytes.eq(name, std.bytes.of_str(word_at(PARAMS, i))) { continue }
+        l.tracer.param[i.to_u64()] = n
+        if i.to_u64() == P_HOT_LOOP { for c in mut l.code { if c & 127 == M_LOOP || c & 127 == M_FUNC { c = with_count(c, if c & 127 == M_FUNC { n * 2 } else { n }) } } }
+        return true
+    }
+    false
+}
+
+/// Turns the compiler on, if the system lets a program make code.
+pub fn State.start_tracing(mut l: State) needs { C } {
+    if l.tracer.on || l.tracer.refused { return }
+    if TELLS { l.tracer.tell = C.getenv(c"LUA_TELL") != 0 }
+    if l.tracer.room == 0 && !l.make_room() { l.tracer.refused = true; return }
+    l.tracer.on = true
+    l.change_code(l.hooked)
+}
+
+pub fn State.stop_tracing(mut l: State) needs { C } {
+    if !l.tracer.on { return }
+    l.tracer.on = false
+    l.change_code(l.hooked)
+}
+
+/// Gets memory for code and writes the common pieces there.
+fn State.make_room(mut l: State) -> bool needs { C } {
+    // for reading, writing and running, private, no file, and only one of the last two at a time
+    let at = C.mmap(0, CODE_ROOM, 7, 0x1802, -1, 0)
+    if at == 0 || at > 0xFFFFFFFFFFFF0000 { return false }
+    let far = how_far(at)
+    if far == 0 { return false }
+    let m: Vec<u32> = []
+    // enter(words, to), with the places of the lists on the stack: keeps the registers that belong to the caller
+    place(mut m, 0xA9B67BFD)
+    for j in 0u32..5 { place(mut m, 0xA9000000 | (2 + j * 2) << 15 | (20 + j * 2) << 10 | 31 << 5 | 19 + j * 2) }
+    for j in 0u32..4 { place(mut m, 0x6D000000 | (12 + j * 2) << 15 | (9 + j * 2) << 10 | 31 << 5 | 8 + j * 2) }
+    place(mut m, 0xAA0003F3)
+    for j in 0u32..12 {
+        // tables are known by the place of a list in them
+        let (r, w) = if j == 0 { (2u32, W_STACK) } else if j == 2 { (X_TABLES, W_TABLES) } else if j > 7 { (10u32, W_BUCKETS + j - 8) } else { (9u32, [W_STACK, W_CELLS, W_TABLES, W_TEXTS, W_SIZES, W_CLOSURES, W_LINKS, W_FRAMES][j.to_u64()]) }
+        place(mut m, A_LDR | (160 / 8 + far + j) << 10 | 31 << 5 | r)
+        if j == 2 { place(mut m, 0xD100E000 | X_TABLES << 5 | X_TABLES) }
+        place(mut m, A_STR | w << 10 | X_WORDS << 5 | r)
+    }
+    // here x2 has the place of the stack, x9 that of the frames
+    place(mut m, A_LDR | W_BASE << 10 | X_WORDS << 5 | X_BASE)
+    place(mut m, A_ADD | X_BASE << 16 | 4 << 10 | 2 << 5 | X_BASE)
+    place(mut m, A_LDR | W_LEVEL << 10 | X_WORDS << 5 | X_FRAME)
+    place(mut m, 0xD2800000 | CLOSURE_SIZE.to_u32() << 5 | X_OTHER)
+    place(mut m, 0x9B000000 | X_OTHER << 16 | 9 << 10 | X_FRAME << 5 | X_FRAME)
+    for (w, of) in [(W_FRAMES_END, 9u32), (W_STACK_END, 2)] {
+        place(mut m, A_LDR | w << 10 | X_WORDS << 5 | X_OTHER)
+        place(mut m, three(A_ADD, X_OTHER, X_OTHER, of))
+        place(mut m, A_STR | w << 10 | X_WORDS << 5 | X_OTHER)
+    }
+    place(mut m, 0xD61F0000 | 1 << 5)
+    l.tracer.leave = at + m.len() * 4
+    place(mut m, 0x91000000 | W_REGISTERS * 8 << 10 | X_WORDS << 5 | X_OTHER)
+    for j in [0u32, 2, 4, 6, 8, 10, 12, 14, 22, 24, 26, 28] { place(mut m, 0xA9000000 | j << 15 | (j + 1) << 10 | X_OTHER << 5 | j) }
+    for j in 0u32..15 { place(mut m, 0x6D000000 | (32 + j * 2) << 15 | (j * 2 + 1) << 10 | X_OTHER << 5 | j * 2) }
+    l.tracer.leave_asking = at + m.len() * 4
+    place(mut m, A_STR | W_WAY << 10 | X_WORDS << 5 | X_PASS)
+    // what the two registers have, as numbers
+    place(mut m, A_LDR | W_STACK << 10 | X_WORDS << 5 | 2)
+    place(mut m, three(A_SUB, 2, X_BASE, 2))
+    place(mut m, 0xD344FC00 | 2 << 5 | 2)
+    place(mut m, A_STR | W_BASE << 10 | X_WORDS << 5 | 2)
+    place(mut m, A_LDR | W_FRAMES << 10 | X_WORDS << 5 | 2)
+    place(mut m, three(A_SUB, 2, X_FRAME, 2))
+    place(mut m, 0xD2800000 | CLOSURE_SIZE.to_u32() << 5 | 3)
+    place(mut m, three(A_UDIV, 2, 2, 3))
+    place(mut m, A_STR | W_LEVEL << 10 | X_WORDS << 5 | 2)
+    place(mut m, 0xAA1F03E0)
+    for j in 0u32..5 { place(mut m, 0xA9400000 | (2 + j * 2) << 15 | (20 + j * 2) << 10 | 31 << 5 | 19 + j * 2) }
+    for j in 0u32..4 { place(mut m, 0x6D400000 | (12 + j * 2) << 15 | (9 + j * 2) << 10 | 31 << 5 | 8 + j * 2) }
+    place(mut m, 0xA8CA7BFD)
+    place(mut m, A_RET)
+    l.tracer.part = at + m.len() * 4
+    for i in HELP_PART { place(mut m, i) }
+    l.tracer.hop = at + m.len() * 4
+    for i in HELP_HOP { place(mut m, i) }
+    l.tracer.landings = Vec.filled(LANDINGS, Landing { })
+    l.tracer.enter = at
+    l.tracer.room = at
+    l.tracer.common = (m.len() * 4 + 63) & ~63
+    l.tracer.used = l.tracer.common
+    l.tracer.traces = [Compiled { }]
+    l.tracer.shapes.push(KeySet { t: Table { array: [], nodes: [] } })
+    l.tracer.reserve = Vec.filled(RESERVE_ROOM * RESERVE_KINDS, 0u32)
+    write_code(at, m)
+    // a program may be stopped from running what it wrote: then the layout below is wrong too
+    l.tracer.words.push(Vec.filled(WORD_COUNT, 0u64))
+    let known = l.layout_is_known()
+    if known { l.find_user_places() }
+    if TELLS { l.say("layout $known") }
+    known
+}
+
+/// Not in place: there are many of these.
+@inline(never) fn place(mut m: Vec<u32>, i: u32) { m.push(i) }
+
+/// How many words the arguments on the stack are away for code that is entered by `enter_code`, or 0 if they aren't found: it looks for a
+/// number that is the first of them.
+fn how_far(at: u64) -> u32 needs { C } {
+    let mark: u64 = 0x5EA2C4F1D3B79681
+    // x9 goes up the stack until it has the number in words[0]; the way is put in words[1]
+    write_code(at, [0xF9400008u32, 0x910003E9, 0xD2800002, 0xF862792A, 0xEB08015F, 0x540000A0, 0x91000442, 0xF104005F, 0x54FFFF63, 0xD2800002, 0xF9000402, 0xAA1F03E0, A_RET])
+    let words: Vec<u64> = [mark, 0]
+    let _ = C.try_code(words, at, 1, 8, at, 0, 0, 0, mark)
+    words[1].to_u32()
+}
+
+/// For work on this.
+fn State.say(l: State, what: str) needs { C } { if l.tracer.tell { let m = std.bytes.of_str(what); m.push(10); let _ = write_fully(2, m) } }
+
+fn write_code(at: u64, code: Vec<u32>) needs { C } {
+    C.protect_code(0)
+    let _ = C.write_code(at, code, code.len() * 4)
+    C.protect_code(1)
+    C.renew_code(at, code.len() * 4)
+}
+
+/// Whether values, tables, frames and closures lie in memory as the code of traces has it.
+fn State.layout_is_known(mut l: State) -> bool needs { C } {
+    let probe: Vec<Value> = [.Nil, .False, .True, .Int(3), .Float(1.5), .Str(5), .Table(6), .Func(7), .Native(8), .User(9), .Light(10), .Thread(11), .Cell(12)]
+    let out: Vec<u64> = Vec.filled(probe.len() * 2, 0u64)
+    if std.mem.size_of<Value>() != 16 || std.mem.size_of<Node>() != 40 || std.mem.size_of<Table>() != 64 || std.mem.size_of<Closure>() != CLOSURE_SIZE || std.mem.size_of<Frame>() != CLOSURE_SIZE || std.mem.size_of<LongText>() != 32 { return false }
+    let _ = C.copy_words(mut out, C.values_at(probe, 0, 0), probe.len() * 16)
+    for i in 0..probe.len() {
+        let (ty, bits) = if probe[i] is .Int(n) { (V_INT, n) } else { split_value(probe[i]) }
+        if (out[i * 2] & 255).to_u8() != ty || ty > V_TRUE && (out[i * 2 + 1] & (if ty == V_NUM || ty == V_INT || ty == V_LIGHT { 0xFFFFFFFFFFFFFFFF } else { 0xFFFFFFFF })).to_i64() != bits { return false }
+    }
+    // a table with an array of 3, 4 nodes and marks in the other fields
+    let t: Vec<Table> = [Table { array: Vec.filled(3, .Nil), nodes: Vec.filled(4, NO_NODE), meta: 0x1234, absent: 0x55, index: [0x4321] }]
+    let of = C.tails_at(t[0].index, 0, 0) - 56
+    let w: Vec<u64> = Vec.filled(8, 0u64)
+    let _ = C.copy_words(mut w, of, 64)
+    let array = C.values_at(t[0].array, 0, 0)
+    // the small fields come in an order of the compiler's
+    for i in 60u32..64 { if w[7] >> (i - 56) * 8 & 255 == 0x55 { l.tracer.absent_at = i } }
+    w[0] == array && w[1] == 3 && w[4] == 4 && w[6] & 0xFFFFFFFF == 0x1234 && w[7] & 0xFFFFFFFF == 0x4321 && l.tracer.absent_at != 0 && t[0].mark == 0
+}
+
+/// Goes into machine code, until it leaves or asks; gives the number of the exit.
+@inline(always)
+fn State.go_into(mut l: State, at: u64) -> u32 needs { C } {
+    let d = l.tracer.depth - 1
+    if !l.users.is_empty() { l.tracer.words[d][W_USERS.to_u64()] = C.tails_at(l.users[0].env, 0, 0) }
+    if !l.strings.long.is_empty() { l.tracer.words[d][W_LONGS.to_u64()] = C.tails_at(l.strings.long[0].here, 0, 0) - 24 }
+    l.tracer.words[d][W_BUCKET_MASK.to_u64()] = l.strings.buckets.len() - 1
+    if l.tracer.calls_c { l.flush_all(); let _ = C.write_code(C.errno_at(), [l.tracer.errno], 4) }
+    let _ = C.enter_code(l.tracer.words[d], at, 1, 8, l.tracer.enter, 0, 0, 0, l.stack, l.cells, l.tables[0].index, l.strings.text, l.strings.size, l.closures, l.links, l.frames, l.strings.buckets, l.strings.chain, l.tracer.reserve, l.tracer.fibers)
+    if l.tracer.calls_c { let n: Vec<u64> = [0]; let _ = C.copy_words(mut n, C.errno_at(), 4); l.tracer.errno = n[0].to_u32() }
+    l.tracer.words[d][W_WAY.to_u64()].to_u32()
+}
+
+/// The machine has met an instruction that is there for the compiler: one that counts, stands for a trace or is being recorded.
+@inline(never)
+fn State.traced(mut l: State, call: (mut State, u32, Call) -> u64) -> () needs { C } fails { Raise } {
+    // the machine is behind it; with the place before it one more value would live in `step`
+    let last = l.frames.len() - 1
+    let pc = l.frames[last].pc - 1
+    let i = l.code[pc.to_u64()]
+    if i & 127 != M_TRACE && i & 127 != M_RECORD && i >> 32 > 1 {
+        l.code[pc.to_u64()] = i - (1 << 32)
+        return
+    }
+    l.frames[last].pc = pc
+    match i & 127 {
+        M_TRACE => l.run_trace((i >> 32).to_u32(), call)?
+        M_RECORD => l.record(pc, call)
+        _ => l.hot_place()
+    }
+    if !l.tracer.news.is_empty() { l.tell_news(call)? }
+}
+
+/// Runs trace `id` for the function on top, whose next instruction is the one that the trace stands for.
+@inline(never)
+fn State.run_trace(mut l: State, id: u32, call: (mut State, u32, Call) -> u64) -> () needs { C } fails { Raise } {
+    let level = l.frames.len() - 1
+    let f = l.frames[level]
+    if f.base.to_u64() + l.tracer.traces[id.to_u64()].height.to_u64() + 1000 > STACK_LIMIT || l.depth.to_u64() + DEEPEST >= l.depth_limit().to_u64() {
+        // the machine sees when the stack is full, or the calls too deep
+        l.frames[level].pc = f.pc + 1
+        return
+    }
+    let tracer_depth = l.tracer.depth
+    if l.tracer.words.len() <= tracer_depth { l.tracer.words.push(Vec.filled(WORD_COUNT, 0u64)) }
+    l.tracer.depth += 1
+    let w = l.tracer.words[tracer_depth].slice_mut(0, WORD_COUNT)
+    w[W_BASE.to_u64()] = f.base.to_u64()
+    w[W_LEVEL.to_u64()] = level
+    let at = l.tracer.traces[id.to_u64()].at
+    loop {
+        if l.tracer.hopping { l.note_fiber(tracer_depth) }
+        if l.tracer.traces[id.to_u64()].deep || l.tracer.hopping { l.make_frames(l.tracer.words[tracer_depth][W_LEVEL.to_u64()] + 1) }
+        l.tracer.words[tracer_depth][W_FRAMES_END.to_u64()] = l.frames.len() * CLOSURE_SIZE
+        l.tracer.words[tracer_depth][W_STACK_END.to_u64()] = std.num.min(l.stack.len() - 256, STACK_LIMIT) * 16
+        let e = l.go_into(at)
+        if l.tracer.hopping && l.tracer.words[tracer_depth][W_FIRST_FIBER.to_u64()] != 1 { l.settle_fibers(tracer_depth) }
+        l.tracer.words[tracer_depth][W_NEST.to_u64()] = l.depth.to_u64()
+        let way = l.tracer.ways[e.to_u64()]
+        if way.ask == FOR_ROOM { l.tracer.traces[id.to_u64()].deep = true }
+        if way.ask == 0 || way.ask == FOR_ROOM {
+            l.tracer.depth = tracer_depth
+            l.leave_by(tracer_depth, e, way)
+            return
+        }
+        at = l.answer(e, way, call) catch { Raise { } => { l.tracer.depth = tracer_depth; fail Raise { } } }
+        if at == 0 { l.tracer.depth = tracer_depth; return }
+    }
+}
+
+/// Room for calls that a trace makes: frames without a meaning, up to a few more than `n`. Most of them are dropped when it is left.
+fn State.make_frames(mut l: State, n: u64) {
+    if l.frames.len() >= n + FEW_FRAMES / 2 { return }
+    let f = l.frames[0]
+    while l.frames.len() < n + FEW_FRAMES { l.frames.push(f) }
+    l.need(l.frames[n - 1].top.to_u64() + FEW_FRAMES * 30)
+}
+
+/// The lower half with its sign.
+@overflow(wrap) @inline(always) fn low_half(x: u64) -> u64 { x.to_u32().to_i32().to_i64().to_u64() }
+
+/// The value at a place, of a type.
+fn State.kept_value(mut l: State, depth: u64, t: u32, step: u32, place: u32) -> Value {
+    let s = l.tracer.traces[t.to_u64()].t.at(step)
+    if s.op == I_K { return value_of(s.ty, s.low.to_u64()) }
+    if place >= IN_VALUE && place != NO_PLACE { return l.answer_at(depth, (place - IN_VALUE).to_u64()) }
+    if s.ty <= V_TRUE { return value_of(s.ty, 0) }
+    let k = if s.op == I_BOX { l.tracer.traces[t.to_u64()].t.at(s.a) } else { s }
+    let word = if k.op == I_K { k.low.to_u64() } else { l.tracer.words[depth][(if place >= IN_WORD { W_SPILL + place - IN_WORD } else { W_REGISTERS + place }).to_u64()] }
+    let bits = if s.ty == V_INT && s.low >= SMALLEST && s.high <= LARGEST_INT { low_half(word) } else { word }
+    if s.op == I_BOX { l.boxed(s.low, bits) } else { value_of(s.ty, bits) }
+}
+
+/// Value `i` of the arguments or results of a request.
+fn State.answer_at(l: State, depth: u64, i: u64) -> Value {
+    let at = W_ARGS.to_u64() + i * 2
+    let ty = (l.tracer.words[depth][at] & 255).to_u8()
+    if ty == V_INT { .Int(l.tracer.words[depth][at + 1].to_i64()) } else { value_of(ty, l.tracer.words[depth][at + 1]) }
+}
+
+fn State.put_answer(mut l: State, depth: u64, i: u64, v: Value) {
+    let (ty, bits) = if v is .Int(n) { (V_INT, n) } else { split_value(v) }
+    let at = W_ARGS.to_u64() + i * 2
+    l.tracer.words[depth][at] = ty.to_u64()
+    l.tracer.words[depth][at + 1] = bits.to_u64()
+}
+
+/// Puts the machine in the state that a shot of a trace says.
+fn State.restore(mut l: State, depth: u64, way: Way) {
+    l.restore_registers(depth, way)
+    l.restore_calls(depth, way)
+}
+
+fn State.restore_registers(mut l: State, depth: u64, way: Way) {
+    let t = way.trace.to_u64()
+    let s = l.tracer.traces[t].t.shots[way.shot.to_u64()]
+    let base = l.tracer.words[depth][W_BASE.to_u64()]
+    l.need(base + l.tracer.traces[t].height.to_u64())
+    for i in 0..s.count {
+        let h = l.tracer.traces[t].t.held[(s.first + i).to_u64()]
+        let v = l.kept_value(depth, way.trace, h.step, l.tracer.places[(way.first + i).to_u64()])
+        l.stack[(base.to_i64() + h.slot.to_i64()).to_u64()] = v
+    }
+}
+
+fn State.restore_calls(mut l: State, depth: u64, way: Way) {
+    let t = way.trace.to_u64()
+    let s = l.tracer.traces[t].t.shots[way.shot.to_u64()]
+    let base = l.tracer.words[depth][W_BASE.to_u64()]
+    let level = l.tracer.words[depth][W_LEVEL.to_u64()]
+    l.depth = l.tracer.words[depth][W_NEST.to_u64()].to_u32()
+    // a call that the trace asked for may have left frames
+    l.frames.truncate(level + 1)
+    if s.depth == 0 { l.frames[level].pc = s.pc } else {
+        for i in 0..s.depth {
+            let f = l.tracer.traces[t].t.around[(s.calls + i).to_u64()]
+            if i == 0 { l.frames[level].pc = f.pc } else {
+                f.func += base.to_u32()
+                f.base += base.to_u32()
+                f.top += base.to_u32()
+                if f.after != .Values {
+                    f.depth = l.depth
+                    l.depth += 1
+                    if f.after == .Register { f.extra += base.to_u32() }
+                }
+                l.frames.push(f)
+            }
+        }
+        let last = l.frames.len() - 1
+        l.frames[last].pc = s.pc
+    }
+    if s.top >= 0 { l.top = base + s.top.to_u64() }
+}
+
+/// Goes on in the machine after exit `e`.
+fn State.leave_by(mut l: State, depth: u64, e: u32, way: Way) needs { C } {
+    if TELLS && l.tracer.tell { l.say("leaves by $e of ${way.trace}, shot ${way.shot}, number ${e - l.tracer.traces[way.trace.to_u64()].first}") }
+    if l.hears(HEARS_EXIT) { l.tracer.news.push(News { of: HEARS_EXIT, trace: way.trace, pc: e - l.tracer.traces[way.trace.to_u64()].first }) }
+    l.restore(depth, way)
+    if l.tracer.flush && depth == 0 { l.flush_traces(); return }
+    let hits = if way.hits < NEVER_HOT { way.hits + 1 } else { way.hits }
+    l.tracer.ways[e.to_u64()].hits = hits
+    if (hits >= l.tracer.param[P_HOT_EXIT] << (l.tracer.tired + std.num.min(l.tracer.traces.len() / FEW_TRACES, 7).to_u32()) || way.again != 0) && hits < NEVER_HOT && l.tracer.on && !l.hooked && !l.tracer.telling && !l.tracer.recorder.on { l.start_side(e) }
+}
+
+/// Does what a trace asks for. Gives where to go on in its code, or 0 if the machine goes on.
+fn State.answer(mut l: State, e: u32, way: Way, call: (mut State, u32, Call) -> u64) -> u64 needs { C } fails { Raise } {
+    let depth = l.tracer.depth - 1
+    let s = l.tracer.traces[way.trace.to_u64()].t.at(way.ask)
+    match l.fulfil(depth, s, way, call)? {
+        .Done => {}
+        .Refused => {
+            // as if nothing had happened; the machine does it, or finds what is wrong
+            l.restore(depth, way)
+            l.collect_after(way)?
+            return 0
+        }
+        .Settled => { return 0 }
+        .Left => {
+            let (at, n) = (l.tracer.left_at, l.tracer.left)
+            let found: Vec<Value> = l.stack[at..at + n].to_vec()
+            l.restore(depth, l.tracer.ways[e.to_u64() + 1])
+            let to = l.top - (s.high >> 32 & 0xFF).to_u64()
+            l.need(to + n)
+            for i in 0..n { l.stack[to + i] = found[i] }
+            l.top = to + n
+            return 0
+        }
+    }
+    if s.c != 0 && l.spent + l.strings.spent > l.limit {
+        l.restore(depth, l.tracer.ways[e.to_u64() + 1])
+        l.collect_after(l.tracer.ways[e.to_u64() + 1])?
+        return 0
+    }
+    way.stub
+}
+
+/// Lets the collector run if it is time for it, now that all is where the machine has it at an exit.
+fn State.collect_after(mut l: State, way: Way) -> () needs { C } fails { Raise } {
+    if l.spent + l.strings.spent <= l.limit { return }
+    let last = l.frames.len() - 1
+    l.safepoint(std.num.max(l.frames[last].top.to_u64(), if l.tracer.traces[way.trace.to_u64()].t.shots[way.shot.to_u64()].top >= 0 { l.top } else { 0 }))?
+}
+
+/// Marks what the traces of functions in use refer to; whether there was anything new.
+fn State.mark_traces(mut l: State) -> bool {
+    let found = false
+    for i in 1..l.tracer.traces.len() {
+        if l.tracer.traces[i].seen || l.protos[l.tracer.traces[i].proto.to_u64()].mark != l.strings.live { continue }
+        l.tracer.traces[i].seen = true
+        found = true
+        for s in l.tracer.traces[i].t.steps { if s.op == I_K && s.ty >= V_STR { l.mark(s.object()) } }
+    }
+    if l.tracer.recorder.on { for s in l.tracer.recorder.t.steps { if s.op == I_K && s.ty >= V_STR { l.mark(s.object()) } } }
+    if found { l.spread_marks() }
+    found
+}
+
+/// The object that a constant stands for, if any; there may be more in the upper half of a string's.
+fn Step.object(s: Step) -> Value { if s.ty > V_CELL || s.low & 0xFFFFFFFF == NONE.to_i64() { .Nil } else { value_of(s.ty, s.low.to_u64() & 0xFFFFFFFF) } }
+
+fn Ready.has(r: Ready, pc: u32) -> bool { pc >= r.entry && pc - r.entry < r.length }
+
+/// A function's code is gone, and with it its traces.
+fn State.drop_traces(mut l: State, proto: u32, r: Ready) {
+    for t in mut l.tracer.traces { if t.proto == proto { t.was = 0 } }
+    for n in mut l.tracer.needed { if r.has(n.entry) { n.entry = NONE; n.bits = [] } }
+    for s in mut l.tracer.shapes_of { if r.has(s.0) { s.0 = NONE } }
+    for f in mut l.tracer.failures { if r.has(f.0) { f.0 = NONE } }
+}
+
+/// Something that traces take for granted has changed.
+fn State.known_changed(mut l: State) { if (ONLY_JIT || WITH_JIT) && (l.tracer.traces.len() > 1 || l.tracer.recorder.on) { l.flush_traces() } }
+
+/// Everything known about the machine's code is out of date, as there is new code now.
+fn State.forget_code(mut l: State) {
+    for t in mut l.tracer.traces { t.was = 0 }
+    l.flush_traces()
+    l.tracer.needed = []
+    l.tracer.failures = []
+}
+
+/// Has all traces thrown away, as there are too many.
+fn State.start_over(mut l: State) {
+    l.tracer.flush = true
+    if l.tracer.tired < 12 { l.tracer.tired += 2 }
+}
+
+/// `jit.flush`: throws all traces away, and forgets that there were ever too many.
+pub fn State.renew_traces(mut l: State) { l.tracer.tired = 0; l.flush_traces() }
+
+/// Throws all traces away.
+fn State.flush_traces(mut l: State) {
+    if l.tracer.recorder.on { l.tracer.recorder.t.broken = true }
+    if l.tracer.depth > 0 { l.tracer.flush = true; return }
+    l.tracer.flush = false
+    l.tracer.era += 1
+    if l.hears(HEARS_TRACE) && l.tracer.traces.len() > 1 { l.tracer.news.push(News { of: HEARS_TRACE, what: "flush" }) }
+    for i in 0..l.tracer.traces.len() {
+        let (pc, was) = (l.tracer.traces[i].pc.to_u64(), l.tracer.traces[i].was)
+        if was != 0 && l.code[pc] & 127 == M_TRACE { l.code[pc] = with_count(was, l.tracer.param[P_HOT_LOOP] << l.tracer.tired) }
+    }
+    // number 0 stands for none
+    l.tracer.traces = [Compiled { }]
+    l.tracer.ways = []
+    l.tracer.places = []
+    l.tracer.seeds = []
+    l.tracer.shapes.truncate(1)
+    l.tracer.shapes_of = []
+    l.empty_reserve()
+    l.tracer.reserve_of = []
+    l.forget_landings()
+    l.tracer.used = l.tracer.common
+}
+
+@inline(always) fn with_count(i: u64, n: u32) -> u64 { i & 0xFFFFFFFF | n.to_u64() << 32 }
+
+/// Makes machine code of what the recorder has, and puts it to use. False if that isn't possible.
+fn State.finish_trace(mut l: State, move done: Trace, move made: Compiled) -> bool needs { C } {
+    let t = move done
+    t.sweep()
+    let m = Machine.new(t.steps.len())
+    m.absent_at = l.tracer.absent_at
+    m.start = l.tracer.room + l.tracer.used
+    m.part = l.tracer.part
+    m.hop = l.tracer.hop
+    for s in t.steps { if s.live && s.op == I_ASK && (s.low == ASK_TABLE.to_i64() || s.low == ASK_OBJECT.to_i64()) { l.have_reserve(s.high) } }
+    m.reserve_of = l.tracer.reserve_of.clone()
+    m.user = l.tracer.user
+    m.plan(t)
+    m.plan_halves(t)
+    // what the trace before left has its registers from the start
+    for i in 1..t.steps.len().to_u32() { if t.at(i).live && t.at(i).kept != 0 { m.step(t, i) } }
+    for i in 1..t.steps.len().to_u32() {
+        if t.at(i).live && t.at(i).kept == 0 { m.step(t, i) }
+        if !m.good { return false }
+    }
+    m.at = t.steps.len().to_u32()
+    for i in 1..t.steps.len().to_u32() { t.steps[i.to_u64()].half = m.is_half(t, i) }
+    let id = l.tracer.traces.len().to_u32()
+    let first = l.tracer.ways.len().to_u32()
+    let at = l.tracer.room + l.tracer.used
+    let hop: u64 = 0
+    match t.ending {
+        END_HOP => { hop = m.end_hop(t) }
+        END_LOOP => m.end_loop(t)
+        END_ENTER => {
+            let list: Vec<(u32, u32)> = []
+            for (place, x) in t.moves { let from = m.source(t, x); list.push((place, from)) }
+            m.move_all(t, list)
+            let (to, head) = (l.tracer.traces[t.link.to_u64()].at, l.tracer.traces[t.link.to_u64()].head)
+            m.put(0x14000000 | jump_field(at + m.out.len() * 4, to + head.to_u64()))
+        }
+        END_LINK => {
+            if t.calls_of != 0 { m.push_frames(t, t.calls_of) }
+            let to = if t.link == id { at } else { l.tracer.traces[t.link.to_u64()].at }
+            m.put(0x14000000 | jump_field(at + m.out.len() * 4, to))
+        }
+        _ => {
+            m.note_exit(t, t.end_shot, 0)
+            m.put(0x14000000)
+        }
+    }
+    if !m.good { return false }
+    m.write_asides()
+    // the exits
+    let ways: Vec<Way> = []
+    let ask: u32 = 0
+    for i in 0..m.branches.len() {
+        let b = m.branches[i]
+        let e = first + i.to_u32()
+        let here = m.out.len()
+        let seeds = l.tracer.seeds.len().to_u32() + b.seeds
+        let seeds_end = l.tracer.seeds.len().to_u32() + (if i + 1 < m.branches.len() { m.branches[i + 1].seeds } else { m.seeds.len().to_u32() })
+        if b.ask != 0 && b.ask != FOR_ROOM {
+            // two of them for one request; the first has the place to go on
+            let j = b.at.to_u64()
+            let again = i > 0 && m.branches[i - 1].ask != 0 && m.branches[i - 1].at == b.at
+            if !again {
+                m.out[j] = 0x52800000 | (e & 0xFFFF) << 5 | X_PASS
+                m.out[j + 1] = 0x72A00000 | (e >> 16) << 5 | X_PASS
+                m.out[j + 2] = 0x14000000 | jump_field(at + (j + 2) * 4, l.tracer.leave_asking)
+            }
+            ways.push(Way { trace: id, shot: b.shot, first: l.tracer.places.len().to_u32() + b.first, at: at + j * 4, stub: at + (j + 3) * 4, ask: b.ask, step: b.step, seeds, seeds_end })
+            continue
+        }
+        let j = b.at.to_u64()
+        let by = (here - j).to_u32()
+        m.out[j] |= if m.out[j] >> 26 == 5 { by } else { by << 5 }
+        ways.push(Way { trace: id, shot: b.shot, first: l.tracer.places.len().to_u32() + b.first, at: at + j * 4, stub: at + here * 4, hits: if b.ask != 0 { NEVER_HOT } else { 0 }, ask: b.ask, step: b.step, again: if b.step.to_u64() == t.steps.len() { t.again } else { 0 }, seeds, seeds_end })
+        if hop != 0 && b.step.to_u64() == t.steps.len() { ways[i].hits = NEVER_HOT }
+        m.put(0x52800000 | (e & 0xFFFF) << 5 | X_PASS)
+        if e >> 16 != 0 { m.put(0x72A00000 | (e >> 16) << 5 | X_PASS) }
+        m.put(0x14000000 | jump_field(at + m.out.len() * 4, l.tracer.leave))
+    }
+    // constants
+    if m.out.len() & 1 != 0 { m.put(0) }
+    let pool = m.out.len().to_u32()
+    for x in m.pool { m.put((x & 0xFFFFFFFF).to_u32()); m.put((x >> 32).to_u32()) }
+    if hop != 0 {
+        m.out[hop] |= (m.out.len() - hop).to_u32() << 5
+        let to = l.landing_at(t.hop.pc)
+        l.tracer.hops.push((t.hop.pc, at + m.out.len() * 4))
+        l.tracer.hopping = true
+        m.put((to & 0xFFFFFFFF).to_u32())
+        m.put((to >> 32).to_u32())
+    }
+    for (from, i) in m.loads { m.out[from.to_u64()] |= (pool + i * 2 - from) << 5 }
+    let size = m.out.len() * 4
+    if l.tracer.used + size + 64 > CODE_ROOM || size > 1000000 { l.start_over(); return false }
+    write_code(at, m.out)
+    if TELLS { l.say("trace $id at pc ${made.pc}, exit ${made.way}, ending ${t.ending} ${t.link}, $size bytes") }
+    l.show_trace(t, m.out)
+    l.tracer.used += (size + 15) & ~15
+    for w in ways { l.tracer.ways.push(w) }
+    for p in m.places { l.tracer.places.push(p) }
+    for p in m.seeds { l.tracer.seeds.push(p) }
+    made.at = at
+    made.size = size.to_u32()
+    made.first = first
+    made.count = ways.len().to_u32()
+    made.head = m.top * 4
+    made.entry = std.mem.take(mut m.entry)
+    made.t = move t
+    let (root, way, pc, landing) = (made.root, made.way, made.pc, made.landing)
+    l.tracer.traces.push(move made)
+    if way != NO_EXIT {
+        // the parent's exit leads here now
+        l.tracer.ways[way.to_u64()].next = id
+        let w = l.tracer.ways[way.to_u64()]
+        l.tracer.traces[root.to_u64()].sides += 1
+        let code: Vec<u32> = [0x14000000 | jump_field(w.stub, at)]
+        write_code(w.stub, code)
+    } else if landing { l.set_landing(pc, id, at) } else { l.code[pc.to_u64()] = M_TRACE | id.to_u64() << 32 }
+    true
+}
+
+/// The distance of a jump, as its instruction has it.
+@overflow(wrap)
+fn jump_field(from: u64, to: u64) -> u32 { ((to - from) >> 2).to_u32() & 0x3FFFFFF }
+
+/// Writes what is seldom needed: a product that is 0 has no sign if both factors are whole numbers of 32 bits.
+@overflow(wrap)
+fn Machine.write_asides(mut m: Machine) {
+    for a in m.asides {
+        let here = m.out.len().to_u32()
+        m.out[a.from.to_u64()] |= (here - a.from) << 5
+        let backs: Vec<u32> = []
+        for x in [a.x, a.y] {
+            m.put(0x1E7E0000 | x << 5 | X_PASS)
+            backs.push(m.out.len().to_u32())
+            m.put(0x54000001)
+        }
+        m.put(two(A_FMOV_IN, a.to, X_ZERO))
+        for b in backs { m.out[b.to_u64()] |= (a.back - b & 0x7FFFF) << 5 }
+        m.put(0x14000000 | (a.back - m.out.len().to_u32() & 0x3FFFFFF))
+    }
+}

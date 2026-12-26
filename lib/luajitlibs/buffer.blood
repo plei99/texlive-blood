@@ -1,32 +1,74 @@
 /// LuaJIT 2.1 `string.buffer` library (`require("string.buffer")`).
 namespace luajitlibs
 
+/// Its places are always filled, up to where it ends, because `reserve` lends the free ones to the program.
 struct SBuf {
     data: Vec<u8> = []
-    pos: u64 = 0
+    from: u64 = 0
+    to: u64 = 0
+    /// Holds what `set` gave, without room for more. The original points to that itself.
+    given: bool = false
 }
 
-fn SBuf.len(b: SBuf) -> u64 { b.data.len() - b.pos }
+const LONGEST_BUFFER: u64 = 0x7FFFFF00
+const LEAST_BUFFER: u64 = 32
+
+@inline(always) fn SBuf.len(b: SBuf) -> u64 { b.to - b.from }
+@inline(always) fn SBuf.rest(b: SBuf) -> [u8] { b.data[b.from..b.to] }
 
 fn SBuf.reset(mut b: SBuf) {
-    b.data.clear()
-    b.pos = 0
+    if b.given { b = SBuf { } }
+    b.from = 0
+    b.to = 0
 }
 
-fn SBuf.compact(mut b: SBuf) {
-    if b.pos == 0 { return }
-    let rem = b.data.len() - b.pos
-    if rem == 0 { b.data.clear(); b.pos = 0; return }
-    b.data.copy_within(0, b.pos, rem)
-    b.data.truncate(rem)
-    b.pos = 0
+/// Takes `n` bytes from the front, or all there are.
+fn SBuf.skip(mut b: SBuf, n: u64) {
+    b.from += std.num.min(n, b.len())
+    if b.from == b.to && !b.given { b.reset() }
 }
+
+fn SBuf.grow(mut b: SBuf, size: u64) {
+    let room = std.num.max(b.data.len(), LEAST_BUFFER)
+    while room < size { room *= 2 }
+    let more = Vec.filled(room, 0u8)
+    let part = more.slice_mut(0, b.to)
+    part.copy_from(b.data[0..b.to])
+    b.data = move more
+    b.given = false
+}
+
+/// Makes room for `n` bytes behind the others. The sizes are those of the original, which `reserve` shows.
+@inline(never)
+fn SBuf.extend(mut b: SBuf, n: u64) {
+    let size = b.data.len()
+    if b.len() + n > size { b.grow(b.len() + n) }
+    else if b.given || b.from < size >> 3 { b.grow(b.to + n); return }
+    if b.from > 0 {
+        b.data.copy_within(0, b.from, b.len())
+        b.to -= b.from
+        b.from = 0
+    }
+}
+
+@inline(always) fn SBuf.room(mut b: SBuf, n: u64) { if n > b.data.len() - b.to { b.extend(n) } }
+
+fn SBuf.put(mut b: SBuf, text: [u8]) {
+    b.room(text.len)
+    let part = b.data.slice_mut(b.to, b.to + text.len)
+    part.copy_from(text)
+    b.to += text.len
+}
+
+/// Where the byte `i` is, for C.
+fn SBuf.address(b: SBuf, i: u64) -> u64 needs { Libc } { if b.data.is_empty() { 0 } else { Libc.address_of_bytes(b.data, 0, 0) + i } }
 
 fn open_buffer_preload(mut l: lua.State, mut jl: JitLibs) {
     let m = l.new_table(0, 16)
     l.set_name(m, "__index", .Table(m))
-    l.add_functions(m, N_BUF + 4, "reset free reserve commit skip set put get ref tostring encode decode __len __tostring __concat")
-    l.set_name(m, "putf", .Native(N_BUF_CALL))
+    l.add_functions(m, N_BUF + 4, "reset free reserve commit skip set putcdata get ref - encode decode __len __tostring __concat")
+    l.add_functions(m, N_BUF_CALL, "putf put")
+    l.set_name(m, "tostring", l.get_name(m, "__tostring"))
     l.set_str_field(m, "__metatable", "buffer")
     jl.buf_meta = m
     let _ = l.hold(.Table(m))
@@ -37,390 +79,386 @@ fn check_buf(mut l: lua.State, c: lua.Call, i: u64) -> u64 fails { lua.Raise } {
     l.check_user(c, i, KIND_BUFFER, "buffer")?
 }
 
-fn new_buf_user(mut l: lua.State, mut jl: JitLibs, cap: u64) -> lua.Value {
-    let b = SBuf { data: Vec.with_capacity<u8>(cap) }
-    let id = jl.buffers.len()
-    jl.buffers.push(move b)
-    l.new_user(KIND_BUFFER, id, jl.buf_meta)
+/// A size as argument `i`.
+fn size_argument(mut l: lua.State, c: lua.Call, i: u64) -> u64 fails { lua.Raise } {
+    let v = l.arg(c, i)
+    let n: i64 = -1
+    if l.is_jit_num(v) { n = (l.to_real(v) ?? 0.0).to_i32().to_i64() }
+    else if l.cdata_kind(v) is lua.CD_I64 | lua.CD_U64 { n = l.words(v)[0].to_i64() }
+    else { l.want_type(c, i, "number")? }
+    if n < 0 || n > LONGEST_BUFFER.to_i64() { l.bad_argument(i, "number out of range")? }
+    n.to_u64()
 }
 
-/// Forgets what was read once nothing is left.
-fn SBuf.tidy(mut b: SBuf) { if b.pos >= b.data.len() { b.reset() } }
-
-@inline(never)
-fn SBuf.rest(b: SBuf) -> Vec<u8> { b.data[b.pos..b.data.len()].to_vec() }
+/// Strictly a string.
+fn text_argument(mut l: lua.State, c: lua.Call, i: u64) -> lua.Value fails { lua.Raise } {
+    if !(l.arg(c, i) is .Str(_)) { l.want_type(c, i, "string")? }
+    l.arg(c, i)
+}
 
 /// The text of a string, a number or a buffer.
 fn JitLibs.bytes_of(jl: JitLibs, mut l: lua.State, v: lua.Value) -> Option<Vec<u8>> {
-    if l.user_data(v, KIND_BUFFER) is .Some(i) { return .Some(jl.buffers[i].rest()) }
+    if l.user_data(v, KIND_BUFFER) is .Some(i) { return .Some(jl.buffers[i].rest().to_vec()) }
     if v is .Str(_) || l.is_jit_num(v) { .Some(l.text(l.text_or_number(v) ?? .Nil).to_vec()) } else { .None }
 }
 
-fn buffer_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 fails { lua.Raise } {
+/// Makes a buffer. What it keeps for `encode` and `decode` are the lists of names and of metatables, and where each is in them.
+fn JitLibs.new_buffer(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> lua.Value fails { lua.Raise } {
+    let options: u64 = 1
+    let b = SBuf { }
+    if c.count > 0 && !(l.arg(c, 1) is .Table(_)) {
+        options = 2
+        let n = if l.arg(c, 1) is .Nil { 0u64 } else { size_argument(mut l, c, 1)? }
+        if n > 0 { b.grow(n) }
+    }
+    let words: lua.Value = .Nil
+    if c.count >= options {
+        let t = l.check_table(c, options)?
+        let kept = l.new_table(0, 0)
+        words = .Table(kept)
+        for i in 0u64..2 {
+            let .Table(list) = l.get_name(t, ["dict", "metatable"][i]) else { continue }
+            let places = l.new_table(0, 0)
+            l.set_item(kept, i.to_i64() + 1, .Table(list))
+            l.set_item(kept, i.to_i64() + 3, .Table(places))
+            for k in 1..l.items(list) + 1 {
+                let v = l.item(list, k.to_i64())
+                let fits = if i == 0 { v is .Str(_) } else { v is .Table(_) }
+                if fits { if l.raw_get(places, v) is .Nil { l.raw_set(places, v, .Float(k.to_f64())) } }
+                else if !(v is .False) { l.complain("bad options table")? }
+            }
+        }
+    }
+    l.weigh(b.data.len() + 100)
+    let id = jl.buffers.len()
+    if jl.free_buffers.try_pop() is .Some(i) { id = i; jl.buffers[id] = move b } else { jl.buffers.push(move b) }
+    let u = l.new_user(KIND_BUFFER, id, jl.buf_meta)
+    l.set_user_value(u, words)
+    u
+}
+
+/// Gives a pointer to byte `i` of a buffer, and a count.
+fn JitLibs.give_bytes(mut jl: JitLibs, mut l: lua.State, c: lua.Call, idx: u64, i: u64, n: u64) -> u64 needs { Libc } {
+    let (p, at) = jl.ffi.make(mut l, CT_BYTE_PTR, 8, 0x30000)
+    store(at, 8, jl.buffers[idx].address(i))
+    l.give_two(c, p, .Float(n.to_f64()))
+}
+
+fn buffer_function(mut l: lua.State, mut jl: JitLibs, id: u32, c: lua.Call) -> u64 needs { Own } fails { lua.Raise } {
+    jl.ffi.begin()
     match id - N_BUF {
-        0 => {
-            // preload loader for string.buffer
-            let t = l.module(N_BUF + 1, "new encode decode")
-            l.give(c, .Table(t))
-        }
-        1 => {
-            // buffer.new([size | options])
-            let cap: u64 = 0
-            if l.arg(c, 1) is .Float(f) && f > 0.0 { cap = f.to_u64() }
-            else if l.arg(c, 1) is .Int(n) && n > 0 { cap = n.to_u64() }
-            let u = new_buf_user(mut l, mut jl, cap)
-            l.give(c, u)
-        }
+        // the module itself
+        0 => { let t = l.module(N_BUF + 1, "new encode decode"); return l.give(c, .Table(t)) }
+        1 => { let u = jl.new_buffer(mut l, c)?; return l.give(c, u) }
         2 => {
-            // buffer.encode(obj)
+            l.check_any(c, 1)?
             let out: Vec<u8> = []
-            sbuf_encode(mut l, l.arg(c, 1), mut out, 0)?
-            l.give_text(c, out)
+            jl.encode(mut l, .Nil, l.arg(c, 1), mut out, 0)?
+            return l.give_text(c, out)
         }
         3 => {
-            // buffer.decode(str)
-            let s = l.check_text(c, 1)?
+            let s = text_argument(mut l, c, 1)?
             let b = l.text(s).to_vec()
-            let pos: u64 = 0
-            let v = sbuf_decode(mut l, b, mut pos, 0)?
-            l.give(c, v)
-        }
-        4 => {
-            // :reset()
-            let idx = check_buf(mut l, c, 1)?
-            jl.buffers[idx].reset()
-            l.give(c, l.arg(c, 1))
-        }
-        5 => {
-            // :free()
-            let idx = check_buf(mut l, c, 1)?
-            jl.buffers[idx] = SBuf { }
-            l.give(c, l.arg(c, 1))
-        }
-        6 => {
-            // :reserve(size) -> ptr, len (simplified: reserves capacity)
-            let idx = check_buf(mut l, c, 1)?
-            let sz = l.check_int(c, 2)?
-            if sz > 0 { jl.buffers[idx].data.reserve(sz.to_u64()) }
-            l.give_two(c, .Light(0), .Float(sz.to_f64()))
-        }
-        7 => {
-            // :commit(len)
-            let _ = check_buf(mut l, c, 1)?
-            l.give(c, l.arg(c, 1))
-        }
-        8 => {
-            // :skip(len)
-            let idx = check_buf(mut l, c, 1)?
-            let n = l.check_int(c, 2)?
-            if n > 0 {
-                jl.buffers[idx].pos += std.num.min(n.to_u64(), jl.buffers[idx].len())
-                jl.buffers[idx].tidy()
-            }
-            l.give(c, l.arg(c, 1))
-        }
-        9 => {
-            // :set(str [, len])
-            let idx = check_buf(mut l, c, 1)?
-            let s = l.check_text(c, 2)?
-            let bytes = l.text(s).to_vec()
-            let len = if l.arg(c, 3) is .Nil { bytes.len() } else { std.num.min(l.check_int(c, 3)?.to_u64(), bytes.len()) }
-            jl.buffers[idx].reset()
-            jl.buffers[idx].data.push_bytes(bytes[0..len])
-            l.give(c, l.arg(c, 1))
-        }
-        10 => {
-            // :put(...)
-            let idx = check_buf(mut l, c, 1)?
-            for i in 2..c.count + 1 {
-                let v = l.arg(c, i)
-                if v is .Str(_) { jl.buffers[idx].data.push_bytes(l.text(v)) }
-                else if jl.bytes_of(mut l, v) is .Some(more) { jl.buffers[idx].data.push_bytes(more)
-                } else {
-                    l.want_type(c, i, "string or buffer")?
-                }
-            }
-            l.give(c, l.arg(c, 1))
-        }
-        11 => {
-            // :get([len...])
-            let idx = check_buf(mut l, c, 1)?
-            if c.count == 1 {
-                let s = l.text_value(jl.buffers[idx].rest())
-                jl.buffers[idx].reset()
-                return l.give(c, s)
-            }
-            let out_n: u64 = 0
-            for i in 2..c.count + 1 {
-                let v = l.arg(c, i)
-                let avail = jl.buffers[idx].len()
-                let take: u64 = if v is .Nil { avail } else {
-                    let n = l.check_int(c, i)?
-                    if n < 0 { 0 } else { std.num.min(n.to_u64(), avail) }
-                }
-                let p = jl.buffers[idx].pos
-                let s = l.text_value(jl.buffers[idx].data[p..p + take])
-                jl.buffers[idx].pos = p + take
-                l.give_at(c, out_n, s)
-                out_n += 1
-            }
-            jl.buffers[idx].tidy()
-            out_n
-        }
-        12 => {
-            // :ref() -> ptr, len
-            let idx = check_buf(mut l, c, 1)?
-            l.give_two(c, .Light(0), .Float(jl.buffers[idx].len().to_f64()))
-        }
-        13 | 17 => {
-            // :tostring() / __tostring
-            let idx = check_buf(mut l, c, 1)?
-            l.give_text(c, jl.buffers[idx].rest())
-        }
-        14 => {
-            // :encode(obj)
-            let idx = check_buf(mut l, c, 1)?
-            jl.buffers[idx].compact()
-            let out: Vec<u8> = []
-            sbuf_encode(mut l, l.arg(c, 2), mut out, 0)?
-            jl.buffers[idx].data.push_bytes(out)
-            l.give(c, l.arg(c, 1))
-        }
-        15 => {
-            // :decode()
-            let idx = check_buf(mut l, c, 1)?
-            let bytes = jl.buffers[idx].data.clone()
-            let pos = jl.buffers[idx].pos
-            let v = sbuf_decode(mut l, bytes, mut pos, 0)?
-            jl.buffers[idx].pos = pos
-            jl.buffers[idx].tidy()
-            l.give(c, v)
-        }
-        16 => {
-            // __len
-            let idx = check_buf(mut l, c, 1)?
-            l.give(c, .Float(jl.buffers[idx].len().to_f64()))
+            let at: u64 = 0
+            let v = decode(mut l, .Nil, b, mut at, 0)?
+            if at < b.len() { l.complain("left-over data in buffer")? }
+            return l.give(c, v)
         }
         18 => {
             // __concat
             let out: Vec<u8> = []
             for i in 1u64..3 {
-                let v = l.arg(c, i)
-                if jl.bytes_of(mut l, v) is .Some(more) { out.push_bytes(more)
-                } else { l.complain("attempt to concatenate unsupported value")? }
+                if jl.bytes_of(mut l, l.arg(c, i)) is .Some(more) { out.push_bytes(more)
+                } else { l.complain("attempt to concatenate a ${l.type_name_of(l.arg(c, i))} value")? }
             }
-            l.give_text(c, out)
+            return l.give_text(c, out)
         }
-        _ => 0
+        _ => {}
     }
+    let idx = check_buf(mut l, c, 1)?
+    match id - N_BUF {
+        4 => jl.buffers[idx].reset()
+        5 => jl.buffers[idx] = SBuf { }
+        6 => {
+            // reserve(size) -> pointer, count
+            let n = size_argument(mut l, c, 2)?
+            if jl.buffers[idx].len() + n > LONGEST_BUFFER { l.trouble("not enough memory")? }
+            jl.buffers[idx].room(n)
+            return jl.give_bytes(mut l, c, idx, jl.buffers[idx].to, jl.buffers[idx].data.len() - jl.buffers[idx].to)
+        }
+        7 => {
+            // commit(count)
+            let n = size_argument(mut l, c, 2)?
+            if n > jl.buffers[idx].data.len() - jl.buffers[idx].to { l.bad_argument(2, "number out of range")? }
+            jl.buffers[idx].to += n
+            l.weigh(n)
+        }
+        8 => jl.buffers[idx].skip(size_argument(mut l, c, 2)?)
+        9 => {
+            // set(string) or set(cdata, size)
+            let v = l.arg(c, 2)
+            let bytes = if l.is_cdata(v) { jl.bytes_there(mut l, c)? } else { l.text(text_argument(mut l, c, 2)?).to_vec() }
+            let to = bytes.len()
+            jl.buffers[idx] = SBuf { data: move bytes, to, given: true }
+        }
+        10 => {
+            // putcdata(cdata, size)
+            if !l.is_cdata(l.arg(c, 2)) { l.want_type(c, 2, "cdata")? }
+            let bytes = jl.bytes_there(mut l, c)?
+            l.weigh(bytes.len())
+            jl.buffers[idx].put(bytes)
+        }
+        11 => {
+            // get([size...])
+            let n = std.num.max(c.count, 2) - 1
+            for i in 0..n {
+                let most = if l.arg(c, i + 2) is .Nil { LONGEST_BUFFER } else { size_argument(mut l, c, i + 2)? }
+                let b = jl.buffers[idx]
+                let s = l.text_value(b.data[b.from..b.from + std.num.min(most, b.len())])
+                jl.buffers[idx].from += std.num.min(most, b.len())
+                l.give_at(c, i, s)
+            }
+            jl.buffers[idx].skip(0)
+            return n
+        }
+        12 => return jl.give_bytes(mut l, c, idx, jl.buffers[idx].from, jl.buffers[idx].len())
+        17 => return l.give_text(c, jl.buffers[idx].rest())
+        14 => {
+            l.check_any(c, 2)?
+            let out: Vec<u8> = []
+            jl.encode(mut l, l.user_value(l.arg(c, 1)), l.arg(c, 2), mut out, 0)?
+            l.weigh(out.len())
+            jl.buffers[idx].put(out)
+        }
+        15 => {
+            let at: u64 = 0
+            let v = decode(mut l, l.user_value(l.arg(c, 1)), jl.buffers[idx].rest(), mut at, 0)?
+            jl.buffers[idx].from += at
+            return l.give(c, v)
+        }
+        // __len
+        _ => return l.give(c, .Float(jl.buffers[idx].len().to_f64()))
+    }
+    l.give(c, l.arg(c, 1))
 }
 
-fn buffer_calling(mut l: lua.State, id: u32, c: lua.Call) -> CallAction fails { lua.Raise } {
+/// The bytes that arguments 2 and 3 stand for, an address and a size.
+fn JitLibs.bytes_there(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> Vec<u8> needs { Own } fails { lua.Raise } {
+    let at = jl.scalar_argument(mut l, c, 2, CT_CVOID_PTR)?
+    bytes_at(at, size_argument(mut l, c, 3)?)
+}
+
+/// First half of `putf` and `put`, which may have to run what the program has written.
+fn JitLibs.buffer_calling(mut jl: JitLibs, mut l: lua.State, id: u32, c: lua.Call) -> CallAction fails { lua.Raise } {
+    let idx = check_buf(mut l, c, 1)?
     if id == N_BUF_CALL {
-        // :putf(fmt, ...)
-        let _ = check_buf(mut l, c, 1)?
-        let fmt_fn = l.get_name(l.globals, "string")
-        if fmt_fn is .Table(st) {
-            let f = l.get_name(st, "format")
-            let args: Vec<lua.Value> = []
-            let nargs = if c.count > 1 { c.count - 1 } else { 0 }
-            for i in 0..nargs { args.push(l.arg(c, 2 + i)) }
-            return .BufPutf { func: f, args }
-        }
-        return .Done(l.give(c, l.arg(c, 1)))
+        let _ = text_argument(mut l, c, 2)?
+        return .BufPutf
     }
-    .Done(0)
+    for i in 2..c.count + 1 {
+        let v = l.arg(c, i)
+        if v is .Str(_) { l.weigh(l.text(v).len); jl.buffers[idx].put(l.text(v)); continue }
+        if l.user_data(v, KIND_BUFFER) is .Some(other) && other == idx { l.bad_argument(i, "cannot put buffer into itself")? }
+        if l.is_jit_num(v) { jl.scratch.clear(); l.push_number(mut jl.scratch, v); jl.buffers[idx].put(jl.scratch); continue }
+        if jl.bytes_of(mut l, v) is .Some(more) { l.weigh(more.len()); jl.buffers[idx].put(more); continue }
+        let show: lua.Value = if l.metatable(v) is .Some(m) { l.get_name(m, "__tostring") } else { .Nil }
+        if show is .Nil { l.want_type(c, i, "string/number/__tostring")? }
+        // what comes before it is there now
+        let none = l.text_value("")
+        for k in 2..i { l.put(c.func + k, none) }
+        return .BufPut { func: show, i }
+    }
+    .Done(l.give(c, l.arg(c, 1)))
 }
 
 /// Second half of `putf`, with the text it made as argument 2.
 fn JitLibs.end_putf(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> u64 fails { lua.Raise } {
     let idx = check_buf(mut l, c, 1)?
-    jl.buffers[idx].data.push_bytes(l.text(l.arg(c, 2)))
+    l.weigh(l.text(l.arg(c, 2)).len)
+    jl.buffers[idx].put(l.text(l.arg(c, 2)))
     l.give(c, l.arg(c, 1))
 }
 
-// ---- LuaJIT `string.buffer` binary serializer (lj_serialize.c tags) ----
+// ---- Values as bytes, in the original's format ----
 
 const SER_NIL: u8 = 0
 const SER_FALSE: u8 = 1
 const SER_TRUE: u8 = 2
 const SER_NULL: u8 = 3
-const SER_LIGHTUD32: u8 = 4
-const SER_LIGHTUD64: u8 = 5
+const SER_LIGHT_32: u8 = 4
+const SER_LIGHT_64: u8 = 5
 const SER_INT: u8 = 6
 const SER_NUM: u8 = 7
-const SER_TAB: u8 = 8 // +1..+7 for compact array/hash sizes
-const SER_INT64: u8 = 16
-const SER_UINT64: u8 = 17
+/// Plus 1 with a hash part, plus 2 with an array part from 0, plus 4 with one from 1.
+const SER_TABLE: u8 = 8
+const SER_META: u8 = 14
+const SER_NAME: u8 = 15
+const SER_I64: u8 = 16
+const SER_U64: u8 = 17
 const SER_COMPLEX: u8 = 18
-const SER_STR: u8 = 32
+const SER_TEXT: u64 = 32
+const DEEPEST: u32 = 100
 
-fn ser_uleb(mut out: Vec<u8>, v_in: u64) {
-    let v = v_in
-    while v >= 0x80 { out.push((v & 0x7F | 0x80).to_u8()); v = v >> 7 }
-    out.push(v.to_u8())
+/// A count: one byte, two or five.
+@overflow(wrap)
+fn push_count(mut out: Vec<u8>, n: u64) {
+    if n < 0xE0 { out.push(n.to_u8()) }
+    else if n < 0x1FE0 { out.push((0xE0 | n - 0xE0 >> 8).to_u8()); out.push((n - 0xE0 & 255).to_u8()) }
+    else { out.push(255); push_little(mut out, n, 4) }
 }
 
-fn ser_u32(mut out: Vec<u8>, v: u32) {
-    out.push((v & 255).to_u8())
-    out.push((v >> 8 & 255).to_u8())
-    out.push((v >> 16 & 255).to_u8())
-    out.push((v >> 24 & 255).to_u8())
-}
+fn push_little(mut out: Vec<u8>, bits: u64, size: u64) { for i in 0..size { out.push((bits >> i * 8 & 255).to_u8()) } }
 
-fn ser_u64(mut out: Vec<u8>, v: u64) {
-    ser_u32(mut out, (v & 0xFFFFFFFF).to_u32())
-    ser_u32(mut out, (v >> 32).to_u32())
-}
+/// The table under `i` of what a buffer keeps.
+fn kept_table(l: lua.State, words: lua.Value, i: i64) -> Option<u32> { if words is .Table(k) && l.item(k, i) is .Table(t) { .Some(t) } else { .None } }
 
-fn sbuf_encode(mut l: lua.State, v: lua.Value, mut out: Vec<u8>, depth: u32) -> () fails { lua.Raise } {
-    if depth > 100 { l.complain("table overflow")? }
+/// Writes a value; `words` is what the buffer keeps.
+fn JitLibs.encode(mut jl: JitLibs, mut l: lua.State, words: lua.Value, v: lua.Value, mut out: Vec<u8>, depth: u32) -> () needs { Libc } fails { lua.Raise } {
     match v {
         .Nil => out.push(SER_NIL)
         .False => out.push(SER_FALSE)
         .True => out.push(SER_TRUE)
-        .Int(n) => {
-            if n >= -2147483648 && n <= 2147483647 { out.push(SER_INT); ser_u32(mut out, n.to_i32().to_u32()) }
-            else { out.push(SER_NUM); ser_u64(mut out, n.to_f64().to_bits()) }
-        }
-        .Float(f) => {
-            let n = f.to_i64()
-            if n >= -2147483648 && n <= 2147483647 && n.to_f64() == f && !(f == 0.0 && f.to_bits() >> 63 == 1) {
-                out.push(SER_INT)
-                ser_u32(mut out, n.to_i32().to_u32())
-            } else {
-                out.push(SER_NUM)
-                ser_u64(mut out, f.to_bits())
-            }
+        .Int(_) | .Float(_) => {
+            let f = l.to_real(v) ?? 0.0
+            if lua.is_whole_32(f) { out.push(SER_INT); push_little(mut out, f.to_i32().to_u32().to_u64(), 4) }
+            else { out.push(SER_NUM); push_little(mut out, f.to_bits(), 8) }
         }
         .Str(_) => {
-            let b = l.text(v)
-            ser_uleb(mut out, SER_STR.to_u64() + b.len)
-            out.push_bytes(b)
+            push_count(mut out, SER_TEXT + l.text(v).len)
+            out.push_bytes(l.text(v))
         }
         .Light(p) => {
-            if p == 0 { out.push(SER_NULL) } else { out.push(SER_LIGHTUD64); ser_u64(mut out, p) }
-        }
-        .User(_) if l.is_cdata(v) => {
-            let k = l.cdata_kind(v)
-            if k == lua.CD_I64 { out.push(SER_INT64); ser_u64(mut out, l.words(v)[0]) }
-            else if k == lua.CD_U64 { out.push(SER_UINT64); ser_u64(mut out, l.words(v)[0]) }
-            else if k == lua.CD_COMPLEX {
-                out.push(SER_COMPLEX)
-                ser_u64(mut out, l.words(v)[0])
-                ser_u64(mut out, l.words(v)[1])
-            } else { l.complain("cannot serialize cdata")? }
+            if p == 0 { out.push(SER_NULL) }
+            else if p >> 32 == 0 { out.push(SER_LIGHT_32); push_little(mut out, p, 4) }
+            else { out.push(SER_LIGHT_64); push_little(mut out, p, 8) }
         }
         .Table(t) => {
-            let pairs: Vec<(lua.Value, lua.Value)> = []
-            let place: u64 = 0
-            while l.next_pair(t, mut place) is .Some(kv) { pairs.push(kv) }
-            if pairs.is_empty() {
-                out.push(SER_TAB)
-                return
+            if depth >= DEEPEST { l.complain("too deep to serialize")? }
+            if l.metatable(v) is .Some(m) && kept_table(l, words, 4) is .Some(places) && l.raw_get(places, .Table(m)) is .Float(k) {
+                out.push(SER_META)
+                push_count(mut out, k.to_u64() - 1)
             }
-            // Emit as hash table tag (SER_TAB + 1) with count + key/val pairs
-            out.push(SER_TAB + 1)
-            ser_uleb(mut out, pairs.len())
-            for (k, val) in pairs {
-                sbuf_encode(mut l, k, mut out, depth + 1)?
-                sbuf_encode(mut l, val, mut out, depth + 1)?
+            let items: Vec<lua.Value> = []
+            let pairs: Vec<(lua.Value, lua.Value)> = []
+            let size = l.array_size(t)
+            let place: u64 = 0
+            while l.next_pair(t, mut place) is .Some((k, x)) {
+                if place > size { pairs.push((k, x)); continue }
+                while items.len() < place - 1 { items.push(.Nil) }
+                items.push(x)
+            }
+            let first: u64 = if items.is_empty() || !(items[0] is .Nil) { 0 } else { 1 }
+            out.push(SER_TABLE + if pairs.is_empty() { 0u8 } else { 1 } + if items.is_empty() { 0u8 } else if first == 0 { 2 } else { 4 })
+            if !items.is_empty() { push_count(mut out, items.len()) }
+            if !pairs.is_empty() { push_count(mut out, pairs.len()) }
+            for i in first..items.len() { jl.encode(mut l, words, items[i], mut out, depth + 1)? }
+            // the original goes from the end
+            while pairs.try_pop() is .Some((k, x)) {
+                if k is .Str(_) && kept_table(l, words, 3) is .Some(places) && l.raw_get(places, k) is .Float(n) {
+                    out.push(SER_NAME)
+                    push_count(mut out, n.to_u64() - 1)
+                } else { jl.encode(mut l, words, k, mut out, depth + 1)? }
+                jl.encode(mut l, words, x, mut out, depth + 1)?
             }
         }
-        _ => l.complain("cannot serialize ${l.type_name_of(v)}")?
+        _ => {
+            if l.is_cdata(v) {
+                let s = jl.ffi.source(l, v)
+                let t = jl.ffi.get(s.id)
+                if t.sort() == T_NUM && t.is_whole(true) && t.size == 8 {
+                    out.push(if t.info & F_UNSIGNED != 0 { SER_U64 } else { SER_I64 })
+                    push_little(mut out, s.bits, 8)
+                    return
+                }
+                if t.is_complex() && t.size == 16 {
+                    out.push(SER_COMPLEX)
+                    out.push_bytes(bytes_at(s.at, 16))
+                    return
+                }
+            }
+            l.complain("cannot serialize '${l.type_name_of(v)}'")?
+        }
     }
 }
 
-fn deser_byte(b: [u8], mut pos: u64) -> u8 {
-    if pos >= b.len { return 0 }
-    pos += 1
-    b[pos - 1]
+/// `size` bytes at `at`, which moves on, as a number.
+fn take_little(mut l: lua.State, b: [u8], mut at: u64, size: u64) -> u64 fails { lua.Raise } {
+    if size > b.len - at { l.complain("unexpected end of buffer")? }
+    let bits: u64 = 0
+    for i in 0..size { bits = bits | b[at + i].to_u64() << i * 8 }
+    at += size
+    bits
 }
 
-@overflow(wrap)
-fn deser_uleb(b: [u8], mut pos: u64) -> u64 {
-    let v: u64 = 0
-    let sh: u64 = 0
-    while pos < b.len {
-        let c = b[pos]
-        pos += 1
-        v = v | (c & 0x7F).to_u64() << sh
-        if c < 0x80 { break }
-        sh += 7
-    }
+fn take_count(mut l: lua.State, b: [u8], mut at: u64) -> u64 fails { lua.Raise } {
+    let n = take_little(mut l, b, mut at, 1)?
+    if n < 0xE0 { n } else if n == 255 { take_little(mut l, b, mut at, 4)? } else { (n & 31) * 256 + take_little(mut l, b, mut at, 1)? + 0xE0 }
+}
+
+/// Word `i` of the names or metatables that a buffer keeps.
+fn take_word(mut l: lua.State, words: lua.Value, which: i64, b: [u8], mut at: u64) -> lua.Value fails { lua.Raise } {
+    let i = take_count(mut l, b, mut at)? + 1
+    let v: lua.Value = if kept_table(l, words, which) is .Some(t) { l.item(t, i.to_i64()) } else { .Nil }
+    if !(if which == 1 { v is .Str(_) } else { v is .Table(_) }) { l.complain("cannot deserialize dictionary index $i")? }
     v
 }
 
-fn deser_u32(b: [u8], mut pos: u64) -> u32 {
-    let a = deser_byte(b, mut pos).to_u32()
-    let x = deser_byte(b, mut pos).to_u32()
-    let c = deser_byte(b, mut pos).to_u32()
-    let d = deser_byte(b, mut pos).to_u32()
-    a | x << 8 | c << 16 | d << 24
-}
+fn hex_byte(n: u64) -> str { "0x${"0123456789abcdef"[n / 16..n / 16 + 1]}${"0123456789abcdef"[n % 16..n % 16 + 1]}" }
 
-fn deser_u64(b: [u8], mut pos: u64) -> u64 {
-    let lo = deser_u32(b, mut pos).to_u64()
-    let hi = deser_u32(b, mut pos).to_u64()
-    lo | hi << 32
-}
-
-fn sbuf_decode(mut l: lua.State, b: [u8], mut pos: u64, depth: u32) -> lua.Value fails { lua.Raise } {
-    if depth > 100 { l.complain("table overflow")? }
-    if pos >= b.len { l.complain("buffer access out of range")? }
-    let tag = deser_uleb(b, mut pos)
-    if tag >= SER_STR.to_u64() {
-        let len = tag - SER_STR.to_u64()
-        if pos + len > b.len { l.complain("buffer access out of range")? }
-        let s = l.text_value(b[pos..pos + len])
-        pos += len
-        return s
+/// Reads a value.
+fn decode(mut l: lua.State, words: lua.Value, b: [u8], mut at: u64, depth: u32) -> lua.Value fails { lua.Raise } {
+    let tag = take_count(mut l, b, mut at)?
+    if tag >= SER_TEXT {
+        let n = tag - SER_TEXT
+        if n > b.len - at { l.complain("unexpected end of buffer")? }
+        at += n
+        return l.text_value(b[at - n..at])
     }
     match tag.to_u8() {
         SER_NIL => .Nil
         SER_FALSE => .False
         SER_TRUE => .True
         SER_NULL => .Light(0)
-        SER_LIGHTUD32 => .Light(deser_u32(b, mut pos).to_u64())
-        SER_LIGHTUD64 => .Light(deser_u64(b, mut pos))
-        SER_INT => .Float(deser_u32(b, mut pos).to_i32().to_f64())
-        SER_NUM => .Float(std.f64.from_bits(deser_u64(b, mut pos)))
-        SER_INT64 => l.new_i64(deser_u64(b, mut pos).to_i64())
-        SER_UINT64 => l.new_u64(deser_u64(b, mut pos))
+        SER_LIGHT_32 => .Light(take_little(mut l, b, mut at, 4)?)
+        SER_LIGHT_64 => .Light(take_little(mut l, b, mut at, 8)?)
+        SER_INT => .Float(take_little(mut l, b, mut at, 4)?.to_u32().to_i32().to_f64())
+        SER_NUM => .Float(std.f64.from_bits(take_little(mut l, b, mut at, 8)?))
+        SER_I64 => { let n = take_little(mut l, b, mut at, 8)?; l.new_i64(n.to_i64()) }
+        SER_U64 => { let n = take_little(mut l, b, mut at, 8)?; l.new_u64(n) }
         SER_COMPLEX => {
-            let re = std.f64.from_bits(deser_u64(b, mut pos))
-            let im = std.f64.from_bits(deser_u64(b, mut pos))
-            l.new_complex(re, im)
+            let re = take_little(mut l, b, mut at, 8)?
+            let im = take_little(mut l, b, mut at, 8)?
+            l.new_complex(std.f64.from_bits(re), std.f64.from_bits(im))
         }
-        SER_TAB => .Table(l.new_table(0, 0))
-        9 => {
-            // hash only
-            let nh = deser_uleb(b, mut pos)
-            let t = l.new_table(0, nh)
-            for _ in 0..nh {
-                let k = sbuf_decode(mut l, b, mut pos, depth + 1)?
-                let v = sbuf_decode(mut l, b, mut pos, depth + 1)?
-                l.raw_set(t, k, v)
+        SER_NAME => take_word(mut l, words, 1, b, mut at)?
+        SER_TABLE | 9 | 10 | 11 | 12 | 13 | SER_META => {
+            if depth >= DEEPEST { l.complain("too deep to serialize")? }
+            let kind = tag
+            let meta: lua.Value = .Nil
+            if tag == SER_META.to_u64() {
+                meta = take_word(mut l, words, 2, b, mut at)?
+                kind = take_count(mut l, b, mut at)?
+                if kind < SER_TABLE.to_u64() || kind >= SER_META.to_u64() { l.complain("cannot deserialize tag ${hex_byte(kind)}")? }
             }
-            .Table(t)
-        }
-        10 | 11 | 12 | 13 | 14 | 15 => {
-            let kind = tag - SER_TAB.to_u64()
-            let na: u64 = if kind & 2 != 0 { deser_uleb(b, mut pos) } else { 0 }
-            let nh: u64 = if kind & 1 != 0 { deser_uleb(b, mut pos) } else { 0 }
-            let t = l.new_table(na, nh)
-            let start: u64 = if kind & 4 != 0 { 0 } else { 1 }
-            for i in start..na {
-                let v = sbuf_decode(mut l, b, mut pos, depth + 1)?
+            let items: u64 = if kind >= 10 { take_count(mut l, b, mut at)? } else { 0 }
+            let pairs: u64 = if kind & 1 != 0 { take_count(mut l, b, mut at)? } else { 0 }
+            // no more than the bytes that are left can hold
+            let t = l.new_table(std.num.min(items, b.len - at), std.num.min(pairs, b.len - at))
+            if meta is .Table(m) { l.set_metatable(.Table(t), m) }
+            for i in (if kind >= 12 { 1u64 } else { 0 })..items {
+                let v = decode(mut l, words, b, mut at, depth + 1)?
                 l.raw_set(t, .Float(i.to_f64()), v)
             }
-            for _ in 0..nh {
-                let k = sbuf_decode(mut l, b, mut pos, depth + 1)?
-                let v = sbuf_decode(mut l, b, mut pos, depth + 1)?
+            for _ in 0..pairs {
+                let k = decode(mut l, words, b, mut at, depth + 1)?
+                if k is .Nil { l.complain("table index is nil")? }
+                if k is .Float(f) && f != f { l.complain("table index is NaN")? }
+                if !(l.raw_get(t, k) is .Nil) { l.complain("duplicate table key")? }
+                let v = decode(mut l, words, b, mut at, depth + 1)?
                 l.raw_set(t, k, v)
             }
             .Table(t)
         }
-        _ => { l.complain("bad serialized data")?; .Nil }
+        _ => { l.complain("cannot deserialize tag ${hex_byte(tag)}")?; .Nil }
     }
 }

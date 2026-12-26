@@ -1,0 +1,209 @@
+/// Coroutines in traces. A trace ends where it calls `resume`, `yield` or a function made by `wrap`, and one may begin where such a call
+/// is done: a landing. From one to the other the machine code goes by itself, see `HELP_HOP`: all values are in the stacks then, so that
+/// it only has to exchange the places of these, the results and the frames of the calls. The lists of the state are put right when it leaves.
+namespace lua
+
+/// What is known of each thread while it waits, `FIBER` words in `Tracer.fibers`, by the place in bytes: where its machine code goes on, or
+/// 0 if only the machine can do that; the frame of the function that called; its lists and their ends; who resumed it; `State.runs`; and the
+/// next one of those that the state doesn't know about yet, plus 2, or 1 at the end, or 0 if it isn't one of them.
+const FIBER: u64 = 16
+const F_ON: u32 = 0
+const F_FRAME: u32 = 8
+const F_STACK: u32 = 16
+const F_FRAMES: u32 = 32
+const F_RESUMER: u32 = 48
+const F_RUNS: u32 = 56
+const F_NEXT: u32 = 64
+
+/// The kinds of frames that wait.
+const K_YIELD: u32 = 4
+const K_RESUME: u32 = 5
+const K_WRAP: u32 = 6
+
+/// The call that a trace ends with: the native function's number, the function's register, how many arguments and results it has, and what
+/// comes after it.
+@derive(Copy)
+struct Hop { id: u32 = 0, slot: i32 = 0, n: u32 = 0, want: u32 = 0, pc: u32 = 0 }
+
+/// A place after such a call: how often it still has to be reached before it gets a trace, and that trace.
+@derive(Copy)
+struct Landing { pc: u32 = 0xFFFFFFFF, left: u32 = 0, tries: u32 = 0, trace: u32 = 0 }
+
+const LANDINGS: u64 = 256
+
+/// Ends the trace with such a call. Its function is in register `func`, `n` arguments behind it.
+fn Recorder.hop(mut r: Recorder, mut l: State, id: u32, func: i32, n: i32, want: i32) -> Course {
+    if n < 0 || n > 20 || want < 0 || want > 20 || r.open >= 0 { return r.fail("coroutine with a list of open length") }
+    if r.in_event() { return r.fail("coroutine in a metamethod") }
+    let args: Vec<u32> = []
+    for j in 0..n + 1 { let x = r.at(mut l, func + j); args.push(r.solid(mut l, x)) }
+    if r.calls.len() > 1 {
+        let e = r.now(mut l)
+        let _ = r.t.add(Step { op: I_ROOM, ty: V_NONE, a: r.calls.len().to_u32() - 1, b: (r.last().top + 1).to_u32(), exit: e })
+    }
+    // also what nobody reads any more: the program may look at the variables of a coroutine that waits
+    for k in 0..r.calls.len() {
+        let c = r.calls[k]
+        let end = if k + 1 < r.calls.len() { r.calls[k + 1].func } else { func }
+        let needs = l.needed(c.proto, if k + 1 < r.calls.len() { c.pc } else { r.pc_now })
+        for j in c.base..end {
+            let i = slot_index(j)
+            let x = r.slots[i]
+            if x != 0 && x != r.loads[i] && r.t.op(x) != I_BOX && !reads_bit(needs, (j - c.base).to_u64()) { let _ = r.t.add(Step { op: I_PUT, ty: V_NONE, a: as_field(j), b: x }) }
+        }
+    }
+    let s = r.store_all(mut l, r.pc_now)
+    for j in 0..n + 1 { let _ = r.t.add(Step { op: I_PUT, ty: V_NONE, a: as_field(func + j), b: args[j.to_u64()] }) }
+    if r.calls.len() > 1 { r.t.calls_of = s }
+    r.t.ending = END_HOP
+    r.t.hop = Hop { id, slot: func - r.last().base, n: n.to_u32(), want: want.to_u32(), pc: r.pc }
+    // if it can't be done here, the machine has the call still before it, with everything in place
+    r.t.shots.push(Shot { first: r.t.held.len().to_u32(), count: 0, calls: 0, depth: 0, pc: r.pc_now, top: if r.open_before >= 0 { func - r.last().base + n + 1 } else { -1 } })
+    r.t.end_shot = (r.t.shots.len() - 1).to_u32()
+    .Stop
+}
+
+/// The end of the trace's code for that. Gives where in it the place to go on at is loaded.
+fn Machine.end_hop(mut m: Machine, t: Trace) -> u64 {
+    if t.calls_of != 0 { m.push_frames(t, t.calls_of) }
+    let h = t.hop
+    m.add_to(0, X_BASE, h.slot.to_i64() * 16)
+    m.constant(1, h.n.to_u64())
+    m.constant(2, h.want.to_u64())
+    m.constant(3, h.pc.to_u64())
+    let at = m.out.len()
+    m.put(0x58000000 | 4)
+    m.constant(5, (match h.id { N_YIELD => K_YIELD, N_RESUME => K_RESUME, _ => K_WRAP }).to_u64())
+    m.constant(6, h.id.to_u64())
+    m.put(0x94000000 | jump_field(m.start + m.out.len() * 4, m.hop))
+    m.note_exit(t, t.end_shot, 0)
+    m.put(0x14000000)
+    at
+}
+
+/// `begin` for a call in the code of a function, which may as well only change to another thread.
+@inline(never)
+fn State.begin_or_hop(mut l: State, slot: u64, n: u64, want: i32, call: (mut State, u32, Call) -> u64) -> Exit needs { C } fails { Raise } {
+    if !l.is_jit() || !l.hop(slot, n, want) { return l.begin(slot, n, want, .Values, 0)? }
+    if l.landed && l.tracer.on {
+        l.try_landing(call)?
+        if !l.tracer.news.is_empty() { l.tell_news(call)? }
+    }
+    .Go
+}
+
+/// The machine has just gone to another thread, and is where a trace may begin.
+fn State.try_landing(mut l: State, call: (mut State, u32, Call) -> u64) -> () needs { C } fails { Raise } {
+    if l.hooked || l.tracer.recorder.on || l.tracer.telling || l.tracer.flush { return }
+    let last = l.frames.len() - 1
+    let pc = l.frames[last].pc
+    let i = pc.to_u64() & LANDINGS - 1
+    let x = l.tracer.landings[i]
+    if x.pc == pc && x.trace != 0 { return l.run_trace(x.trace, call)? }
+    if x.pc != pc {
+        if x.trace == 0 { l.tracer.landings[i] = Landing { pc, left: l.tracer.param[P_HOT_LOOP] << l.tracer.tired } }
+        return
+    }
+    if x.left > 1 { l.tracer.landings[i].left = x.left - 1; return }
+    if x.tries > 9 || l.too_many() { return }
+    l.tracer.landings[i].tries = x.tries + 1
+    l.tracer.landings[i].left = l.tracer.param[P_HOT_LOOP] << (x.tries + 1 + l.tracer.tired)
+    l.begin_record(pc, NO_EXIT, 0, false)
+    l.tracer.recorder.landing = true
+}
+
+/// Trace `id`, whose code is at `at`, begins at the landing `pc`.
+fn State.set_landing(mut l: State, pc: u32, id: u32, at: u64) needs { C } {
+    let i = pc.to_u64() & LANDINGS - 1
+    l.tracer.landings[i] = Landing { pc, trace: id }
+    for (p, place) in l.tracer.hops { if p == pc { write_code(place, [(at & 0xFFFFFFFF).to_u32(), (at >> 32).to_u32()]) } }
+}
+
+/// Where the trace of a landing is, or 0.
+fn State.landing_at(l: State, pc: u32) -> u64 {
+    let x = l.tracer.landings[pc.to_u64() & LANDINGS - 1]
+    if x.pc == pc && x.trace != 0 { l.tracer.traces[x.trace.to_u64()].at } else { 0 }
+}
+
+fn State.forget_landings(mut l: State) {
+    if !l.tracer.hopping { return }
+    for x in mut l.tracer.landings { x = Landing { } }
+    l.tracer.hops = []
+    l.tracer.hopping = false
+    for i in 0..l.tracer.fibers.len() / FIBER { l.tracer.fibers[i * FIBER] = 0 }
+}
+
+/// The lists of thread `t` may change: machine code can't go on there.
+@inline(always)
+fn State.forget_fiber(mut l: State, t: u32) { if t.to_u64() * FIBER < l.tracer.fibers.len() { l.tracer.fibers[t.to_u64() * FIBER] = 0 } }
+
+/// The machine has just suspended thread `t`: machine code may go on there if that place has a trace. Its lists stay as they are until then.
+@inline(never)
+fn State.offer_fiber(mut l: State, t: u32) needs { C } {
+    let u = t.to_u64()
+    let n = l.threads[u].frames.len()
+    if l.tracer.fibers.len() < (u + 1) * FIBER || n < 2 || l.threads[u].frames[n - 1].want < 0 || l.threads[u].frames[n - 2].kind != .Lua { return }
+    let on = l.landing_at(l.threads[u].frames[n - 2].pc)
+    if on == 0 { return }
+    let resumer = if t == 0 { NONE.to_u64() } else { l.threads[u].resumer.to_u64() }
+    let (stack, frames) = (C.values_at(l.threads[u].stack, 0, 0), C.frames_at(l.threads[u].frames, 0, 0))
+    let f = l.tracer.fibers.slice_mut(u * FIBER, u * FIBER + FIBER)
+    f[F_ON.to_u64() / 8] = on
+    f[F_FRAME.to_u64() / 8] = frames + (n - 2) * CLOSURE_SIZE
+    f[F_STACK.to_u64() / 8] = stack
+    f[F_STACK.to_u64() / 8 + 1] = stack + std.num.min(l.threads[u].stack.len() - 256, STACK_LIMIT) * 16
+    f[F_FRAMES.to_u64() / 8] = frames
+    f[F_FRAMES.to_u64() / 8 + 1] = frames + n * CLOSURE_SIZE
+    f[F_RUNS.to_u64() / 8] = l.runs.to_u64()
+    f[F_RESUMER.to_u64() / 8] = resumer
+}
+
+/// Tells the machine code of the running thread.
+fn State.note_fiber(mut l: State, d: u64) {
+    while l.tracer.fibers.len() < l.threads.len() * FIBER { l.tracer.fibers.push(0) }
+    let t = l.thread.to_u64()
+    l.tracer.words[d][W_THREAD.to_u64()] = t
+    l.tracer.words[d][W_DEPTH.to_u64()] = l.depth.to_u64()
+    l.tracer.words[d][W_RUNS.to_u64()] = l.runs.to_u64()
+    l.tracer.words[d][W_FIRST_FIBER.to_u64()] = 1
+    l.tracer.fibers[t * FIBER] = 0
+    l.tracer.fibers[t * FIBER + F_RESUMER.to_u64() / 8] = if t == 0 { NONE.to_u64() } else { l.threads[t].resumer.to_u64() }
+}
+
+/// Makes the state what it would be if the machine had done the hops of the machine code that was just left.
+@inline(never)
+fn State.settle_fibers(mut l: State, d: u64) needs { C } {
+    let now = l.tracer.words[d][W_THREAD.to_u64()].to_u32()
+    if now != l.thread { l.switch_to(now) }
+    let i = l.tracer.words[d][W_FIRST_FIBER.to_u64()]
+    l.tracer.words[d][W_FIRST_FIBER.to_u64()] = 1
+    while i != 1 {
+        let u = i - 2
+        let f = l.tracer.fibers.slice_mut(u * FIBER, u * FIBER + FIBER)
+        i = f[F_NEXT.to_u64() / 8]
+        f[F_NEXT.to_u64() / 8] = 0
+        if u == now.to_u64() { continue }
+        let (frame, frames, resumer) = (f[F_FRAME.to_u64() / 8], f[F_FRAMES.to_u64() / 8], f[F_RESUMER.to_u64() / 8])
+        let n = (frame - frames) / CLOSURE_SIZE + 2
+        put_frames(mut l.threads[u].frames, n, frames)
+        l.threads[u].status = if l.threads[u].frames[n - 1].kind == .Yield { .Suspended } else { .Normal }
+        if u != 0 { l.threads[u].resumer = resumer.to_u32() }
+        if C.frames_at(l.threads[u].frames, 0, 0) != frames { l.forget_fiber(u.to_u32()) }
+    }
+    l.threads[now.to_u64()].status = .Running
+    if now != 0 { l.threads[now.to_u64()].resumer = l.tracer.fibers[now.to_u64() * FIBER + F_RESUMER.to_u64() / 8].to_u32() }
+    l.depth = l.tracer.words[d][W_DEPTH.to_u64()].to_u32()
+    let n = l.tracer.words[d][W_LEVEL.to_u64()] + 1
+    if l.frames.len() < n { put_frames(mut l.frames, n, l.tracer.words[d][W_FRAMES.to_u64()]) }
+}
+
+/// Makes the list `n` frames long: those that are missing were written behind its end, at `from` and on.
+fn put_frames(mut list: Vec<Frame>, n: u64, from: u64) needs { C } {
+    let had = list.len()
+    if had < n {
+        let more: Vec<Frame> = Vec.filled(n - had, Frame { kind: .Lua, func: 0, base: 0, top: 0, want: 0 })
+        let _ = C.copy_frames(mut more, from + had * CLOSURE_SIZE, (n - had) * CLOSURE_SIZE)
+        for f in more { list.push(f) }
+    }
+    list.truncate(n)
+}

@@ -1,0 +1,596 @@
+/// The machine code of each kind of step.
+namespace lua
+
+fn Machine.step(mut m: Machine, t: Trace, i: u32) {
+    let s = t.at(i)
+    m.at = i
+    m.locked = 0
+    if s.kept != 0 {
+        // where the trace before left it
+        let p = s.kept - 1
+        if p < IN_WORD { m.settle_in(i, p); if s.half && m.full[i.to_u64()] { m.put(two(A_SXTW, p, p)) } } else {
+            while m.owner.len() <= (p - IN_WORD).to_u64() { m.owner.push(0) }
+            m.owner[(p - IN_WORD).to_u64()] = i
+            m.word[i.to_u64()] = p - IN_WORD + 1
+            if s.half && m.full[i.to_u64()] { m.word_op(true, X_PASS, p - IN_WORD); m.put(two(A_SXTW, X_PASS, X_PASS)); m.word_op(false, X_PASS, p - IN_WORD) }
+        }
+        return
+    }
+    match s.op {
+        I_NOP | I_K => { return }
+        I_LOOP => { m.begin_loop(t); return }
+        I_SLOT => { m.read_value(t, s, X_BASE, from_field(s.a).to_i64() * 16); return }
+        I_FADD | I_FSUB | I_FMUL | I_FDIV => {
+            let (x, y) = m.two_of(t, s)
+            let d = m.make_near(t, s.a)
+            m.put(three(match s.op { I_FADD => A_FADD, I_FSUB => A_FSUB, I_FMUL => A_FMUL, _ => A_FDIV }, d & 31, x & 31, y & 31))
+        }
+        I_FNEG | I_FABS | I_FSQRT | I_FFLOOR | I_FCEIL => {
+            let x = m.get(t, s.a)
+            m.done_with(t, s)
+            let d = m.make_near(t, s.a)
+            m.put(two(match s.op { I_FNEG => A_FNEG, I_FABS => A_FABS, I_FSQRT => A_FSQRT, I_FFLOOR => A_FFLOOR, _ => A_FCEIL }, d & 31, x & 31))
+        }
+        I_FMIN | I_FMAX => {
+            let (x, y) = m.two_of(t, s)
+            m.put(0x1E602000 | (y & 31) << 16 | (x & 31) << 5)
+            let d = m.make_near(t, s.a)
+            m.put(0x1E600C00 | (y & 31) << 16 | (if s.op == I_FMIN { FLESS } else { ABOVE }) << 12 | (x & 31) << 5 | d & 31)
+        }
+        I_UNSIGNED => {
+            let p = m.get(t, s.a)
+            let (x, y) = (m.get(t, s.b), m.get(t, s.c))
+            m.done_with(t, s)
+            m.locked = 1u64 << x | 1u64 << y | (if m.is_unused(s.a) { 0u64 } else { 1u64 << p })
+            let d = m.make_near(t, s.a)
+            if d != p { m.put(move_float(d & 31, p & 31)) }
+            m.put(0x1E602008 | (d & 31) << 5)
+            m.asides.push(Aside { from: m.out.len().to_u32(), back: m.out.len().to_u32() + 1, to: d & 31, x: x & 31, y: y & 31 })
+            m.put(0x54000000)
+        }
+        I_MATH => { m.call_c(t, s) }
+        I_I2F => {
+            let x = m.get(t, s.a)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.put(two(if t.in_32(s.a) { A_SCVTF_32 } else { A_SCVTF }, d & 31, x))
+        }
+        I_F2I => {
+            let x = m.get(t, s.a)
+            // JavaScript's conversion tells whether it is exact
+            m.put(0x1E7E0000 | (x & 31) << 5 | X_PASS)
+            m.leave_unless(t, IS, s.exit)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.put(two(A_SXTW, d, X_PASS))
+        }
+        I_F2W => {
+            let x = m.get(t, s.a) & 31
+            m.put(two(A_FCVTZS, X_PASS, x))
+            // sbfx for the bits, and both comparisons for one jump
+            m.put(0x93400000 | (WIDE_BITS.to_u32() - 1) << 10 | X_PASS << 5 | X_OTHER)
+            m.put(two(A_SCVTF, D_PASS, X_PASS))
+            m.put(0x1E602000 | x << 16 | D_PASS << 5)
+            m.put(0xFA400000 | X_OTHER << 16 | IS << 12 | X_PASS << 5)
+            m.leave_unless(t, IS, s.exit)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.put(0xAA0003E0 | X_PASS << 16 | d)
+        }
+        I_BITS => {
+            let (x, y) = m.two_of(t, s)
+            m.put(three(A_FADD, D_PASS, x & 31, y & 31))
+            let d = m.make(t)
+            m.put(two(A_FMOV_OUT_32, d, D_PASS))
+            if m.full[i.to_u64()] { m.put(two(A_SXTW, d, d)) }
+        }
+        I_ADD | I_SUB | I_MUL => {
+            if s.op == I_ADD && t.is_k(s.b) && t.at(s.b).low.unsigned_abs() < 1 << 24 {
+                let x = m.get(t, s.a)
+                m.done_with(t, s)
+                let d = m.make_near(t, s.a)
+                m.add_to(d, x, t.at(s.b).low)
+                return
+            }
+            let (x, y) = m.two_of(t, s)
+            let d = m.make_near(t, s.a)
+            m.put(three(match s.op { I_ADD => A_ADD, I_SUB => A_SUB, _ => A_MUL }, d, x, y))
+        }
+        I_MOD => { m.remainder(t, s) }
+        I_BOUND | I_COUNT => {
+            let x = m.get(t, s.a)
+            m.done_with(t, s)
+            let d = m.make_near(t, s.a)
+            if d != x { m.put(0xAA0003E0 | x << 16 | d) }
+        }
+        I_AND | I_OR | I_XOR | I_SHL | I_SHR | I_SAR | I_ROL | I_ROR | I_NOT | I_SWAP | I_LOW => { m.bits(t, s) }
+        I_CHECK => {
+            let k = t.at(s.b)
+            let width: u32 = if m.is_half(t, s.a) || m.is_half(t, s.b) { 0x80000000 } else { 0 }
+            if k.op == I_K && k.low.unsigned_abs() < 4096 {
+                let x = m.get(t, s.a)
+                m.put(((if k.low < 0 { 0xB100001Fu32 } else { 0xF100001F }) ^ width) | k.low.unsigned_abs().to_u32() << 10 | x << 5)
+            } else {
+                let (x, y) = (m.get(t, s.a), m.get(t, s.b))
+                m.put(three(A_SUBS ^ width, X_ZERO, x, y))
+            }
+            m.leave_unless(t, s.c, s.exit)
+            m.done_with(t, s)
+        }
+        I_FCHECK => {
+            if t.is_k(s.b) && t.at(s.b).low == 0 {
+                let x = m.get(t, s.a)
+                m.put(0x1E602008 | (x & 31) << 5)
+            } else {
+                let (x, y) = (m.get(t, s.a), m.get(t, s.b))
+                m.put(0x1E602000 | (y & 31) << 16 | (x & 31) << 5)
+            }
+            m.leave_unless(t, s.c, s.exit)
+            m.done_with(t, s)
+        }
+        I_META if s.b == 1 => {
+            let x = m.get(t, s.a)
+            m.user_at(x)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.memory(A_LDR_32, d, X_OTHER, m.user.meta)
+        }
+        I_ALEN | I_ARRAY | I_NLEN | I_NODES | I_META => {
+            let x = m.get(t, s.a)
+            m.put(A_ADD | x << 16 | 6 << 10 | X_TABLES << 5 | X_PASS)
+            m.done_with(t, s)
+            let d = m.make(t)
+            match s.op {
+                I_META => m.memory(A_LDR_32, d, X_PASS, 48)
+                _ => m.memory(A_LDR, d, X_PASS, match s.op { I_ARRAY => 0, I_ALEN => 8, I_NODES => 24, _ => 32 })
+            }
+        }
+        I_AGET | I_ASET => {
+            let a = m.get(t, s.a)
+            let by: i64 = 0
+            if t.is_k(s.b) && t.at(s.b).low < 255 { by = t.at(s.b).low * 16 } else {
+                let x = m.get(t, s.b)
+                m.put(A_ADD | x << 16 | 4 << 10 | a << 5 | X_OTHER)
+                a = X_OTHER
+            }
+            if s.op == I_AGET { m.read_value(t, s, a, by); return }
+            m.write_value(t, s.c, a, by, s.whole)
+            m.done_with(t, s)
+        }
+        I_NODE => {
+            let a = m.get(t, s.a)
+            let k = t.at(s.c).low.to_u64()
+            let (name, by) = ((k & 0xFFFFFFFF).to_u32(), (k >> 32).to_i64() * 40)
+            m.memory(A_LDR_32, X_PASS, a, by + 32)
+            if name < 4096 { m.compare_small(X_PASS, name.to_i64()) } else {
+                m.constant(X_OTHER, name.to_u64())
+                m.put(three(A_SUBS_32, X_ZERO, X_PASS, X_OTHER))
+            }
+            m.leave_unless(t, IS, s.exit)
+            m.done_with(t, s)
+            let d = m.make_near(t, s.a)
+            if by != 0 || d != a { m.add_to(d, a, by) }
+        }
+        I_FIND => { m.find_name(t, s) }
+        I_NGET => { let a = m.get(t, s.a); m.read_value(t, s, a, 0); return }
+        I_NKEY => { let a = m.get(t, s.a); m.read_value(t, s, a, 16); return }
+        I_NEXT => { m.find_next(t, s) }
+        I_SPOT => {
+            // a + 40 * b
+            let (a, b) = m.two_of(t, s)
+            m.put(A_ADD | b << 16 | 2 << 10 | b << 5 | X_PASS)
+            let d = m.make(t)
+            m.put(A_ADD | X_PASS << 16 | 3 << 10 | a << 5 | d)
+        }
+        I_FRAME => {
+            let d = m.make(t)
+            m.memory(A_LDR_32, X_PASS, X_FRAME, 8)
+            m.memory(A_LDR_32, X_OTHER, X_FRAME, 4)
+            m.put(three(A_SUB, d, X_PASS, X_OTHER))
+        }
+        I_BACK => { m.go_back(t, s) }
+        I_ROOM => {
+            for (of, end, n) in [(X_FRAME, W_FRAMES_END, s.a * CLOSURE_SIZE.to_u32()), (X_BASE, W_STACK_END, s.b * 16)] {
+                if n == 0 { continue }
+                m.word_at(X_OTHER, end)
+                m.add_to(X_PASS, of, n.to_i64())
+                m.put(three(A_SUBS, X_ZERO, X_PASS, X_OTHER))
+                m.note_exit(t, s.exit, FOR_ROOM)
+                m.put(0x54000000 | NOT_BELOW)
+            }
+        }
+        I_TURN => {
+            m.constant(X_PASS, s.low.to_u64())
+            m.memory(A_STR_32, X_PASS, X_FRAME, 20)
+            m.memory(A_LDR_32, X_PASS, X_FRAME, 8)
+            m.add_to(X_PASS, X_PASS, s.high)
+            m.memory(A_STR_32, X_PASS, X_FRAME, 12)
+            m.put(0xD2800000 | 1 << 5 | X_PASS)
+            m.memory(A_STRB, X_PASS, X_FRAME, 2)
+        }
+        I_NSET => {
+            let a = m.get(t, s.a)
+            m.write_value(t, s.c, a, 0, s.whole)
+            m.done_with(t, s)
+        }
+        I_CGET | I_CSET => {
+            let a = m.get(t, s.a)
+            m.word_at(X_OTHER, W_CELLS)
+            m.put(A_ADD | a << 16 | 4 << 10 | X_OTHER << 5 | X_OTHER)
+            if s.op == I_CGET { m.read_value(t, s, X_OTHER, 0); return }
+            m.write_value(t, s.c, X_OTHER, 0, s.whole)
+            m.done_with(t, s)
+        }
+        I_LINK => {
+            // links[closure.links + b]
+            let a = m.get(t, s.a)
+            m.word_at(X_OTHER, W_CLOSURES)
+            m.constant(X_PASS, CLOSURE_SIZE)
+            m.put(0x9B000000 | X_PASS << 16 | X_OTHER << 10 | a << 5 | X_OTHER)
+            m.memory(A_LDR_32, X_PASS, X_OTHER, 8)
+            m.word_at(X_OTHER, W_LINKS)
+            m.put(A_ADD | X_PASS << 16 | 2 << 10 | X_OTHER << 5 | X_OTHER)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.memory(A_LDR_32, d, X_OTHER, s.b.to_i64() * 4)
+        }
+        I_ENV => {
+            let a = m.get(t, s.a)
+            m.word_at(X_OTHER, W_CLOSURES)
+            m.constant(X_PASS, CLOSURE_SIZE)
+            m.put(0x9B000000 | X_PASS << 16 | X_OTHER << 10 | a << 5 | X_OTHER)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.memory(A_LDR_32, d, X_OTHER, 32)
+        }
+        I_CLOSURE => { let d = m.make(t); m.memory(A_LDR_32, d, X_FRAME, 20) }
+        I_TOUCH => {
+            let x = m.get(t, s.a)
+            m.put(A_ADD | x << 16 | 6 << 10 | X_TABLES << 5 | X_PASS)
+            m.memory(A_STRB, X_ZERO, X_PASS, m.absent_at.to_i64())
+            m.done_with(t, s)
+        }
+        I_PUT => { m.write_value(t, s.b, X_BASE, from_field(s.a).to_i64() * 16, false); m.done_with(t, s) }
+        I_ARG if s.c != 0 => { m.pass_word(t, s) }
+        I_ARG => { m.write_value(t, s.b, X_WORDS, (W_ARGS + s.a * 2).to_i64() * 8, false); m.done_with(t, s) }
+        I_ASK => { m.ask(t, s) }
+        I_GIVEN => { m.read_value(t, s, X_WORDS, (W_ARGS + s.b * 2).to_i64() * 8); return }
+        I_ITEMS => { m.find_length(t, s) }
+        I_SLEN | I_TEXT => {
+            let x = m.get(t, s.a)
+            m.word_at(X_OTHER, if s.b == 1 { W_LONGS } else if s.op == I_SLEN { W_SIZES } else { W_TEXTS })
+            if s.b == 1 {
+                // 32 bytes each, without the highest bit of the number
+                m.put(0xD3400000 | 59 << 16 | 30 << 10 | x << 5 | X_PASS)
+                m.put(three(A_ADD, X_OTHER, X_OTHER, X_PASS))
+            } else if s.op == I_TEXT {
+                // 40 bytes each
+                m.put(A_ADD | x << 16 | 2 << 10 | x << 5 | X_PASS)
+            }
+            m.done_with(t, s)
+            let d = m.make(t)
+            if s.b == 1 { m.memory(A_LDR, d, X_OTHER, if s.op == I_SLEN { 8 } else { 0 }) }
+            else if s.op == I_SLEN { m.put(0x38606800 | x << 16 | X_OTHER << 5 | d) }
+            else { m.put(A_ADD | X_PASS << 16 | 3 << 10 | X_OTHER << 5 | d) }
+        }
+        I_BYTE => {
+            let (x, y) = m.two_of(t, s)
+            let d = m.make(t)
+            m.put(0x38606800 | y << 16 | x << 5 | d)
+        }
+        _ => { m.foreign(t, s) }
+    }
+}
+
+/// Returns to the calling function.
+fn Machine.go_back(mut m: Machine, t: Trace, s: Step) {
+    let link: u32 = 30
+    // an ordinary call, by a function of the program, whose frame is the one before
+    m.memory(A_LDRB, X_PASS, X_FRAME, 1)
+    m.compare_small(X_PASS, 0)
+    m.leave_unless(t, IS, s.exit)
+    m.memory(A_LDR_32, X_PASS, X_FRAME, -20)
+    m.constant(link, s.low.to_u64())
+    m.put(three(A_SUBS_32, X_ZERO, X_PASS, link))
+    m.leave_unless(t, IS, s.exit)
+    if s.a != 0 {
+        // how far its registers are from those of the caller depends on how many arguments it got
+        m.memory(A_LDR_32, X_PASS, X_FRAME, 8)
+        m.memory(A_LDR_32, link, X_FRAME, -28)
+        m.put(three(A_SUB, X_PASS, X_PASS, link))
+        m.compare_small(X_PASS, s.high)
+        m.leave_unless(t, IS, s.exit)
+    }
+    m.add_to(X_FRAME, X_FRAME, -36)
+    m.add_to(X_BASE, X_BASE, 0 - s.high * 16)
+}
+
+/// Puts the frames of the calls that shot `shot` is in where the machine has them, and makes the last one the running function. All
+/// values are in the stack already.
+fn Machine.push_frames(mut m: Machine, t: Trace, shot: u32) {
+    let s = t.shots[shot.to_u64()]
+    let (base, link) = (15u32, 30u32)
+    m.word_at(base, W_STACK)
+    m.put(three(A_SUB, base, X_BASE, base))
+    m.put(0xD344FC00 | base << 5 | base)
+    for i in 0..s.depth {
+        let f = t.around[(s.calls + i).to_u64()]
+        if i > 0 {
+            m.add_to(X_FRAME, X_FRAME, 36)
+            m.add_to(X_PASS, base, f.func.to_i64())
+            m.put(pair_32(X_ZERO, X_PASS, X_FRAME, 0))
+            m.add_to(X_PASS, base, f.base.to_i64())
+            m.add_to(link, base, f.top.to_i64())
+            m.put(pair_32(X_PASS, link, X_FRAME, 8))
+            m.constant(X_PASS, f.closure.to_u64())
+            m.constant(link, f.want.to_i64().to_u64())
+            m.put(pair_32(X_PASS, link, X_FRAME, 20))
+            m.memory(A_STR, X_ZERO, X_FRAME, 28)
+        }
+        if i + 1 < s.depth { m.constant(X_PASS, f.pc.to_u64()); m.memory(A_STR_32, X_PASS, X_FRAME, 16) }
+        else { m.add_to(X_BASE, X_BASE, f.base.to_i64() * 16) }
+    }
+}
+
+fn Machine.word_at(mut m: Machine, r: u32, w: u32) { m.put(A_LDR | w << 10 | X_WORDS << 5 | r) }
+
+/// The registers of `a` and `b`, which may then be used for the result.
+fn Machine.two_of(mut m: Machine, t: Trace, s: Step) -> (u32, u32) {
+    let x = m.get(t, s.a)
+    let y = m.get(t, s.b)
+    m.done_with(t, s)
+    (x, y)
+}
+
+fn Machine.remainder(mut m: Machine, t: Trace, s: Step) {
+    let n = t.at(s.b).low.to_u64()
+    if n & n - 1 == 0 && n < 1 << 31 {
+        let x = m.get(t, s.a)
+        m.done_with(t, s)
+        let d = m.make_near(t, s.a)
+        if mask_fields((n - 1).to_u32()) is .Some(f) { m.put(0x12000000 | f | x << 5 | d) } else { m.put(0xD2800000 | d) }
+        return
+    }
+    let x = m.get(t, s.a)
+    let y = m.get(t, s.b)
+    m.put(three(A_SDIV, X_PASS, x, y))
+    m.put(0x9B008000 | y << 16 | x << 10 | X_PASS << 5 | X_PASS)
+    if t.at(s.a).low < 0 {
+        m.put(three(A_ADD, X_OTHER, X_PASS, y))
+        m.put(0xF100001F | X_PASS << 5)
+        m.put(0x9A800000 | X_PASS << 16 | LESS << 12 | X_OTHER << 5 | X_PASS)
+    }
+    m.done_with(t, s)
+    let d = m.make(t)
+    m.put(0xAA0003E0 | X_PASS << 16 | d)
+}
+
+/// Operations on 32 bits. Results are kept with their sign in all 64.
+fn Machine.bits(mut m: Machine, t: Trace, s: Step) {
+    let plain = s.low >= 0
+    let one = s.op >= I_NOT
+    // with the signs of both in all 64 bits already, the result has it too
+    let full = m.full[m.at.to_u64()]
+    if full && (!plain && s.op <= I_XOR && t.in_32(s.a) && t.in_32(s.b) && !m.is_half(t, s.b) || s.op == I_NOT && t.in_32(s.a)) && !m.is_half(t, s.a) {
+        let fields: Option<u32> = if s.op != I_NOT && t.is_k(s.b) { mask_fields_64(t.at(s.b).low.to_u64()) } else { .None }
+        let x = m.get(t, s.a)
+        let y = if s.op == I_NOT || fields is .Some(_) { x } else { m.get(t, s.b) }
+        m.done_with(t, s)
+        let d = m.make_near(t, s.a)
+        let op = match s.op { I_AND => A_AND_32, I_OR => A_OR_32, I_XOR => A_XOR_32, _ => 0x2A2003E0 }
+        m.put(if fields is .Some(f) { (match s.op { I_AND => 0x92000000u32, I_OR => 0xB2000000, _ => 0xD2000000 }) | f | x << 5 | d }
+            else if s.op == I_NOT { 0xAA2003E0 | x << 16 | d } else { three(op | 0x80000000, d, x, y) })
+        return
+    }
+    if !one && t.is_k(s.b) {
+        let k = t.at(s.b).low.to_u32()
+        let f: Option<u32> = if s.op <= I_XOR { mask_fields(k) } else { .Some(0) }
+        if f is .Some(fields) {
+            let x = m.get(t, s.a)
+            m.done_with(t, s)
+            let d = m.make_near(t, s.a)
+            let n = k & 31
+            // shifts are moves of a field; the one to the right with the sign gives all 64 bits
+            m.put(match s.op {
+                I_AND => 0x12000000 | fields | x << 5 | d
+                I_OR => 0x32000000 | fields | x << 5 | d
+                I_XOR => 0x52000000 | fields | x << 5 | d
+                I_SHL => if plain { 0x53000000 | (32 - n & 31) << 16 | (31 - n) << 10 | x << 5 | d } else { 0x93400000 | (64 - n) << 16 | (31 - n) << 10 | x << 5 | d }
+                I_SHR => 0x53000000 | n << 16 | 31 << 10 | x << 5 | d
+                I_SAR => 0x93400000 | n << 16 | 31 << 10 | x << 5 | d
+                _ => 0x13800000 | x << 16 | n << 10 | x << 5 | d
+            })
+            if full && !plain && s.op != I_SHL && s.op != I_SAR { m.put(two(A_SXTW, d, d)) }
+            return
+        }
+    }
+    let x = m.get(t, s.a)
+    let y = if one { 0 } else { m.get(t, s.b) }
+    m.done_with(t, s)
+    // turning left by n is turning right by -n
+    if s.op == I_ROL { m.put(0x4B0003E0 | y << 16 | X_OTHER); y = X_OTHER }
+    let d = m.make_near(t, s.a)
+    m.put(match s.op {
+        I_AND => three(A_AND_32, d, x, y)
+        I_OR => three(A_OR_32, d, x, y)
+        I_XOR => three(A_XOR_32, d, x, y)
+        I_SHL => three(A_LSL_32, d, x, y)
+        I_SHR => three(A_LSR_32, d, x, y)
+        I_SAR => three(A_ASR_32, d, x, y)
+        I_ROL | I_ROR => three(A_ROR_32, d, x, y)
+        I_NOT => 0x2A2003E0 | x << 16 | d
+        I_SWAP => two(A_REV_32, d, x)
+        _ => if full { two(A_SXTW, d, x) } else { 0x2A0003E0 | x << 16 | d }
+    })
+    if full && !plain && s.op != I_LOW { m.put(two(A_SXTW, d, d)) }
+}
+
+/// Follows the chain of nodes for a name. `b` is not 0.
+@overflow(wrap)
+fn Machine.find_name(mut m: Machine, t: Trace, s: Step) {
+    let a = m.get(t, s.a)
+    let n = m.get(t, s.b)
+    let k = m.get(t, s.c)
+    let link: u32 = 30
+    m.add_to(X_PASS, n, -1)
+    m.put(three(A_AND, X_PASS, X_PASS, k))
+    let from = m.out.len().to_u32()
+    // place = a + 40 * i
+    m.put(A_ADD | X_PASS << 16 | 2 << 10 | X_PASS << 5 | X_OTHER)
+    m.put(A_ADD | X_OTHER << 16 | 3 << 10 | a << 5 | X_OTHER)
+    m.memory(A_LDR_32, link, X_OTHER, 32)
+    m.put(three(A_SUBS_32, X_ZERO, link, k))
+    m.put(0x54000000 | 5 << 5 | IS)
+    m.memory(A_LDR_32, X_PASS, X_OTHER, 36)
+    m.put(three(A_SUBS, X_ZERO, X_PASS, n))
+    m.put(0x54000000 | (from - m.out.len().to_u32() & 0x7FFFF) << 5 | BELOW)
+    m.put(0xD2800000 | X_OTHER)
+    m.done_with(t, s)
+    let d = m.make(t)
+    m.put(0xAA0003E0 | X_OTHER << 16 | d)
+}
+
+/// Goes through a table from place `b` on.
+@overflow(wrap)
+fn Machine.find_next(mut m: Machine, t: Trace, s: Step) {
+    let link: u32 = 30
+    let (x, p) = (m.get(t, s.a), m.get(t, s.b))
+    let size = m.take(t, false, 0)
+    m.locked |= 1u64 << size
+    let of = m.take(t, false, 0)
+    m.put(A_ADD | x << 16 | 6 << 10 | X_TABLES << 5 | X_OTHER)
+    m.put(0xAA0003E0 | p << 16 | link)
+    m.memory(A_LDR, size, X_OTHER, 8)
+    m.memory(A_LDR, of, X_OTHER, 0)
+    // items: 7 instructions
+    let first = m.out.len().to_u32()
+    m.put(three(A_SUBS, X_ZERO, link, size))
+    m.put(0x54000000 | 7 << 5 | NOT_BELOW)
+    m.put(A_ADD | link << 16 | 4 << 10 | of << 5 | X_PASS)
+    m.memory(A_LDRB, X_PASS, X_PASS, 0)
+    m.add_to(link, link, 1)
+    m.put(0x34000000 | (first - m.out.len().to_u32() & 0x7FFFF) << 5 | X_PASS)
+    m.add_to(link, link, -1)
+    m.put(0x14000000 | 15)
+    // nodes, of 40 bytes
+    m.memory(A_LDR, of, X_OTHER, 32)
+    m.put(three(A_ADD, of, of, size))
+    m.memory(A_LDR, X_PASS, X_OTHER, 24)
+    m.put(three(A_SUB, X_OTHER, link, size))
+    m.put(A_ADD | X_OTHER << 16 | 2 << 10 | X_OTHER << 5 | X_OTHER)
+    m.put(A_ADD | X_OTHER << 16 | 3 << 10 | X_PASS << 5 | X_PASS)
+    let next = m.out.len().to_u32()
+    m.put(three(A_SUBS, X_ZERO, link, of))
+    m.put(0x54000000 | 6 << 5 | NOT_BELOW)
+    // the type, and on to the next node
+    m.put(0x38400400 | 40 << 12 | X_PASS << 5 | X_OTHER)
+    m.add_to(link, link, 1)
+    m.put(0x34000000 | (next - m.out.len().to_u32() & 0x7FFFF) << 5 | X_OTHER)
+    m.add_to(link, link, -1)
+    m.put(0x14000000 | 2)
+    m.put(0x92800000 | link)
+    m.done_with(t, s)
+    let d = m.make(t)
+    m.put(0xAA0003E0 | link << 16 | d)
+}
+
+/// Looks for the length of a table as the machine does: the last item, or if that is nil, by halves.
+@overflow(wrap)
+fn Machine.find_length(mut m: Machine, t: Trace, s: Step) {
+    // between `link`, which has something or is 0, and `end`, which has nothing
+    let link: u32 = 30
+    let x = m.get(t, s.a)
+    let end = m.take(t, false, 0)
+    m.locked |= 1u64 << end
+    let of = m.take(t, false, 0)
+    m.put(A_ADD | x << 16 | 6 << 10 | X_TABLES << 5 | X_OTHER)
+    m.memory(A_LDR, end, X_OTHER, 8)
+    m.memory(A_LDR, of, X_OTHER, 0)
+    m.put(0xD2800000 | link)
+    m.put(0xF1000400 | end << 5 | end)
+    m.put(0x54000000 | 16 << 5 | AT_MOST)
+    m.put(A_ADD | end << 16 | 4 << 10 | of << 5 | X_PASS)
+    m.memory(A_LDRB, X_PASS, X_PASS, 0)
+    m.put(0x35000000 | 12 << 5 | X_PASS)
+    // 11 instructions
+    m.put(three(A_SUB, X_PASS, end, link))
+    m.put(0xF100041F | X_PASS << 5)
+    m.put(0x54000000 | 12 << 5 | AT_MOST)
+    m.put(three(A_ADD, X_PASS, end, link))
+    m.put(0xD341FC00 | X_PASS << 5 | X_PASS)
+    m.put(A_ADD | X_PASS << 16 | 4 << 10 | of << 5 | X_OTHER)
+    m.memory(A_LDRB, X_OTHER, X_OTHER, 0)
+    m.compare_small(X_OTHER, 0)
+    m.put(0x9A800000 | end << 16 | IS << 12 | X_PASS << 5 | end)
+    m.put(0x9A800000 | link << 16 | IS_NOT << 12 | X_PASS << 5 | link)
+    m.put(0x14000000 | (0u32 - 10 & 0x3FFFFFF))
+    // the array is full
+    m.put(0xAA0003E0 | end << 16 | link)
+    m.memory(A_LDR, X_PASS, X_OTHER, 32)
+    m.put(0xF100001F | X_PASS << 5)
+    m.leave_unless(t, IS, s.exit)
+    m.done_with(t, s)
+    let d = m.make(t)
+    m.put(0xAA0003E0 | link << 16 | d)
+}
+
+/// Calls a function of C's library on floats.
+fn Machine.call_c(mut m: Machine, t: Trace, s: Step) {
+    // from registers: words of what isn't needed any more are used again below
+    for x in [s.a, s.b] { if x != 0 && !t.is_k(x) { let _ = m.get(t, x) } }
+    let (x, y) = (m.source(t, s.a), if s.b != 0 { m.source(t, s.b) } else { 0 })
+    m.done_with(t, s)
+    // registers keep what they have until they are used for something else
+    m.clear(t, (WHOLE_SET | FLOAT_SET) & ~SAFE_SET)
+    m.move_all(t, if s.b != 0 { [(32, x), (33, y)] } else { [(32, x)] })
+    m.constant(X_PASS, s.low.to_u64())
+    m.put(0xD63F0000 | X_PASS << 5)
+    m.settle_in(m.at, 32)
+    m.locked = 0
+}
+
+/// Leaves for the machine to do something, and goes on after that.
+fn Machine.ask(mut m: Machine, t: Trace, s: Step) {
+    if s.a != 0 { let x = m.get(t, s.a); m.put(A_STR | W_ABOUT << 10 | X_WORDS << 5 | x) }
+    m.done_with(t, s)
+    // whatever may still be needed waits in words
+    if s.exit != 0 { m.keep_held(t, s.exit) }
+    m.clear(t, WHOLE_SET | FLOAT_SET)
+    // 'helpers.blood' may do it, or the trace leaves
+    if s.low == ASK_PART.to_i64() {
+        m.put(0x94000000 | jump_field(m.start + m.out.len() * 4, m.part))
+        m.put(0x35000000 | 4 << 5)
+    }
+    if s.low == ASK_TABLE.to_i64() || s.low == ASK_OBJECT.to_i64() { m.take_table(s.high) }
+    m.note_exit(t, s.exit, m.at)
+    if s.c != 0 { m.note_exit(t, s.c, m.at) }
+    // the number of the exit is put in later; where to go on is the instruction after these three
+    m.put(0)
+    m.put(0)
+    m.put(0)
+}
+
+/// Takes a new table from the reserve, if there is one, and goes on after the request.
+fn Machine.take_table(mut m: Machine, kind: i64) {
+    for i in 0..m.reserve_of.len() {
+        let (k, _) = m.reserve_of[i]
+        if k != kind { continue }
+        m.word_at(0, W_RESERVE)
+        if i > 0 { m.add_to(0, 0, (i * RESERVE_ROOM * 4).to_i64()) }
+        m.memory(A_LDR_32, 1, 0, 0)
+        m.put(0x34000000 | 6 << 5 | 1)
+        // the last one
+        m.put(0xB8607800 | 1 << 16 | 0 << 5 | 2)
+        m.put(0x51000400 | 1 << 5 | 1)
+        m.memory(A_STR_32, 1, 0, 0)
+        m.put(A_STR | (W_ARGS + 1) << 10 | X_WORDS << 5 | 2)
+        m.put(0x14000004)
+        return
+    }
+}
+
+/// Stores the values that a shot holds.
+fn Machine.keep_held(mut m: Machine, t: Trace, shot: u32) {
+    let s = t.shots[shot.to_u64()]
+    for h in s.first..s.first + s.count { m.store(t, t.held[h.to_u64()].step) }
+}

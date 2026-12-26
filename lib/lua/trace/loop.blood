@@ -1,0 +1,166 @@
+/// Loops, and what a trace doesn't need.
+namespace lua
+
+/// Makes the rounds of a loop from its first one, which is all there is so far. `ends` are the values that registers have after it, each
+/// with the step that loaded it at the start: (register, start, end). False if the rounds differ in the kinds of values.
+fn Trace.unroll(mut t: Trace, ends: Vec<(i32, u32, u32)>) -> bool {
+    let n = t.steps.len().to_u32()
+    let shots = t.shots.len()
+    let turned: Vec<u32> = Vec.filled(n.to_u64(), 0u32)
+    let new_shots: Vec<u32> = Vec.filled(shots, 0u32)
+    t.broken = false
+    t.ends = ends.clone()
+    for (_, start, end) in ends { if start != 0 { if t.ty(start) != t.ty(end) { return false }; turned[start.to_u64()] = end } }
+    t.loop_at = t.add(Step { op: I_LOOP, ty: V_NONE, live: true })
+    for i in 1..n {
+        let s = t.at(i)
+        if s.op == I_SLOT && next_of(turned, i) == i { t.lasting.push(i) }
+        if s.op == I_NOP || s.op == I_K || s.op == I_SLOT || s.op == I_KEPT { continue }
+        let r = refs(s.op)
+        let c = s
+        if r & 1 != 0 { c.a = next_of(turned, s.a) }
+        if r & 2 != 0 { c.b = next_of(turned, s.b) }
+        if r & 4 != 0 { c.c = next_of(turned, s.c) }
+        if s.op == I_GIVEN && s.exit != 0 {
+            // its exit holds the others that come after it
+            c.exit = 0
+            let made = t.add(c)
+            turned[i.to_u64()] = made
+            t.late.push((made, s.exit))
+            continue
+        }
+        if can_leave(s) && s.exit != 0 {
+            let old = s.exit.to_u64()
+            if new_shots[old] == 0 { new_shots[old] = t.turn_shot(s.exit, turned, ends) }
+            c.exit = new_shots[old]
+        }
+        if s.op == I_ASK && s.c != 0 {
+            // it may hold results of this very request, which have no step yet
+            c.c = 0
+            let made = t.add(c)
+            turned[i.to_u64()] = made
+            t.late.push((made, s.c))
+            continue
+        }
+        let made = t.emit_step(c)
+        if t.broken { return false }
+        if made != i { turned[i.to_u64()] = made }
+        if made < t.loop_at { t.lasting.push(i) }
+        if made != 0 && t.ty(made) != s.ty && s.ty != V_NONE { return false }
+    }
+    let late = std.mem.take(mut t.late)
+    for (made, shot) in late {
+        let old = shot.to_u64()
+        if new_shots[old] == 0 { new_shots[old] = t.turn_shot(shot, turned, ends) }
+        let to = new_shots[old]
+        let asks = t.op(made) == I_ASK
+        if !t.fits_after(to, if asks { made } else { t.at(made).a }) { return false }
+        if asks { t.steps[made.to_u64()].c = to } else { t.steps[made.to_u64()].exit = to }
+    }
+    // what is known of a number must hold for all that come in its place
+    for i in 1..n {
+        let to = turned[i.to_u64()]
+        if to != 0 && t.ty(i) == V_INT && (t.at(to).low < t.at(i).low || t.at(to).high > t.at(i).high) { return false }
+    }
+    t.turned = move turned
+    true
+}
+
+/// Whether the loop needs an object from the round before that hasn't been made: that has no register.
+fn Trace.turns_to_box(mut t: Trace) -> bool {
+    t.sweep()
+    for (_, next) in t.turns { if t.op(next) == I_BOX { return true } }
+    false
+}
+
+fn next_of(turned: Vec<u32>, x: u32) -> u32 { if x != 0 && turned[x.to_u64()] != 0 { turned[x.to_u64()] } else { x } }
+
+/// Whether a shot holds nothing that is made after request `ask`, but for its results.
+fn Trace.fits_after(t: Trace, shot: u32, ask: u32) -> bool {
+    let s = t.shots[shot.to_u64()]
+    for h in s.first..s.first + s.count {
+        let x = t.held[h.to_u64()].step
+        if x > ask && !t.is_k(x) && !(t.op(x) == I_GIVEN && t.at(x).a == ask) { return false }
+    }
+    true
+}
+
+/// The integer that a float was made from, if any: exits need no float.
+@inline fn Trace.behind(t: Trace, x: u32) -> u32 { if t.op(x) == I_I2F { t.at(x).a } else { x } }
+
+/// A shot as it is one round later: what the round before left in registers is held too.
+fn Trace.turn_shot(mut t: Trace, shot: u32, turned: Vec<u32>, ends: Vec<(i32, u32, u32)>) -> u32 {
+    let s = t.shots[shot.to_u64()]
+    let first = t.held.len().to_u32()
+    for h in s.first..s.first + s.count {
+        let x = t.held[h.to_u64()]
+        t.held.push(Held { slot: x.slot, step: t.behind(next_of(turned, x.step)) })
+    }
+    for (slot, start, end) in ends {
+        if start == end || slot < 0 || slot > 255 || s.needs[(slot >> 6).to_u64()] >> (slot & 63).to_u64() & 1 == 0 { continue }
+        let there = false
+        for h in s.first..s.first + s.count { if t.held[h.to_u64()].slot == slot { there = true; break } }
+        if !there { t.held.push(Held { slot, step: t.behind(end) }) }
+    }
+    let made = s
+    made.first = first
+    made.count = t.held.len().to_u32() - first
+    t.shots.push(made)
+    (t.shots.len() - 1).to_u32()
+}
+
+/// Finds what is needed: checks, what changes something, and all that these use. Values from before a loop that the loop uses go on
+/// to those of the next round.
+fn Trace.sweep(mut t: Trace) {
+    let n = t.steps.len().to_u32()
+    let open: Vec<(u32, bool)> = []
+    let in_loop: Vec<bool> = Vec.filled(n.to_u64(), false)
+    let shots: Vec<u8> = Vec.filled(t.shots.len(), 0u8)
+    for i in 0..n { t.steps[i.to_u64()].live = false }
+    for i in 1..n { if t.at(i).kept == 0 && has_effect(t.at(i)) { open.push((i, t.loop_at != 0 && i > t.loop_at)) } }
+    for (_, x) in t.moves { open.push((x, false)) }
+    if t.ending == END_LEAVE { t.open_shot(t.end_shot, false, mut open, mut shots) }
+    t.turns = []
+    while open.try_pop() is .Some((i, looping)) {
+        let k = i.to_u64()
+        if t.op(i) == I_BOX {
+            // it has no code: what is in it goes round
+            if t.steps[k].live && (!looping || in_loop[k]) { continue }
+            t.steps[k].live = true
+            if looping { in_loop[k] = true; if t.turn(i) != i { open.push((t.turn(i), true)) } }
+            open.push((t.at(i).a, looping))
+            continue
+        }
+        let early = t.loop_at != 0 && i < t.loop_at
+        if t.steps[k].live && (!looping || !early || in_loop[k]) { continue }
+        let new = !t.steps[k].live
+        t.steps[k].live = true
+        if looping && early && !in_loop[k] {
+            in_loop[k] = true
+            let next = t.turn(i)
+            if next != i && !t.is_k(i) {
+                t.turns.push((i, next))
+                open.push((next, true))
+            }
+        }
+        if !new { continue }
+        let s = t.at(i)
+        if s.kept != 0 { continue }
+        let r = refs(s.op)
+        let inner = t.loop_at != 0 && i > t.loop_at
+        if r & 1 != 0 && s.a != 0 { open.push((s.a, inner)) }
+        if r & 2 != 0 && s.b != 0 { open.push((s.b, inner)) }
+        if r & 4 != 0 && s.c != 0 { open.push((s.c, inner)) }
+        if can_leave(s) { t.open_shot(s.exit, inner, mut open, mut shots) }
+        if s.op == I_ASK && s.c != 0 { t.open_shot(s.c, inner, mut open, mut shots) }
+    }
+    if t.loop_at != 0 { t.steps[t.loop_at.to_u64()].live = true }
+}
+
+fn Trace.open_shot(t: Trace, shot: u32, inner: bool, mut open: Vec<(u32, bool)>, mut seen: Vec<u8>) {
+    let bit: u8 = if inner { 2 } else { 1 }
+    if seen[shot.to_u64()] & bit != 0 { return }
+    seen[shot.to_u64()] |= bit
+    let s = t.shots[shot.to_u64()]
+    for h in s.first..s.first + s.count { open.push((t.held[h.to_u64()].step, inner)) }
+}

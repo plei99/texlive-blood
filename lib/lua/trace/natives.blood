@@ -1,0 +1,258 @@
+/// Calls of native functions in traces. The simplest ones become a few steps, the others requests.
+namespace lua
+
+/// How a native function can be asked for: 0 if it can't.
+fn native_kind(id: u32) -> u32 {
+    if id >= HOST { return if id >= FIRST_INNER && id < FIRST_INNER + 32 { 0 } else { ASK_CALL } }
+    if id < N_COROUTINE {
+        return match id {
+            2 | 3 | 4 | 5 | 6 | 7 | 9 | 10 | 11 | 13 | 22 => ASK_PURE
+            8 | 12 => ASK_DEED
+            0 | 16 | 17 | 18 | 19 | 21 | 23 => ASK_CALL
+            _ => 0
+        }
+    }
+    if id < N_TABLE { return ASK_CALL }
+    if id < N_STRING { return match id { N_CONCAT | 41 | 43 | N_UNPACK | N_GETN | N_TABLE_NEW => ASK_PURE, N_FOREACH | N_FOREACHI => ASK_CALL, _ => ASK_DEED } }
+    if id < N_IO { return ASK_PURE }
+    if id < N_OS { return ASK_CALL }
+    if id < N_DEBUG { return if id == N_EXIT { 0 } else { ASK_CALL } }
+    if id < FIRST_FLOW && id >= N_PACKAGE { return ASK_CALL }
+    // getinfo and traceback
+    if id == N_DEBUG + 1 || id == N_DEBUG + 2 { return 0 }
+    0
+}
+
+/// What register `j`, counted from the trace's first one, has.
+fn Recorder.at(mut r: Recorder, mut l: State, j: i32) -> u32 {
+    let of = r.last().base
+    if j >= of { return r.get(mut l, (j - of).to_u64()) }
+    r.slots[slot_index(j)]
+}
+
+/// Puts the results of a call at register `func`.
+fn Recorder.results(mut r: Recorder, func: i32, want: i32, list: [u32]) -> Course {
+    let n = list.len.to_i32()
+    for j in 0..(if want < 0 { n } else { want }) { r.slots[slot_index(func + j)] = if j < n { list[j.to_u64()] } else { r.t.k_type(V_NIL) } }
+    r.open = if want < 0 { func + n } else { -1 }
+    .Next
+}
+
+/// A call of native function `id` with `n` arguments behind register `func`. `values` has the function and what they are now.
+fn Recorder.native(mut r: Recorder, mut l: State, id: u32, func: i32, values: [Value], want: i32, n: i32) -> Course needs { C } {
+    if n < 0 || n >= MOST_ARGS.to_i32() { return r.fail("too many arguments") }
+    if id == N_YIELD || id == N_RESUME { return r.hop(mut l, id, func, n, want) }
+    let args: Vec<u32> = []
+    for j in 0..n + 1 { args.push(r.at(mut l, func + j)) }
+    if r.inline_native(mut l, id, args[1..], values[1..]) is .Some(list) { return r.results(func, want, list) }
+    if r.asks() { return .Ask }
+    if r.trouble.len > 0 { return .Fail }
+    let kind = native_kind(id)
+    if kind == 0 { return r.fail("native function $id") }
+    if want >= MOST_ARGS.to_i32() { return r.fail("too many results") }
+    r.ask_native(mut l, kind, id, args, func, want)
+    .Next
+}
+
+fn Recorder.ask_native(mut r: Recorder, mut l: State, kind: u32, id: u32, args: [u32], func: i32, want: i32) {
+    let a = if kind == ASK_CALL { r.t.k_int(func.to_i64()) } else { 0 }
+    let _ = r.request(mut l, kind, a, id.to_i64(), args)
+    r.given = true
+    r.given_at = func
+    r.given_want = want
+    r.open = -1
+    r.commit()
+}
+
+/// Remembers whether the float that step `x` loads is a whole number now, see `I_F2W`.
+fn Trace.note(mut t: Trace, x: u32, v: Value) -> u32 {
+    if v is .Float(f) && !t.is_k(x) && f.floor() == f && f.abs() < (1i64 << WIDE_BITS - 1).to_f64() { t.steps[x.to_u64()].whole = true }
+    x
+}
+
+/// What a sum of whole numbers can be, if all that it is made of was whole when it was loaded.
+fn Trace.sum_within(t: Trace, x: u32, deep: u32) -> Option<(i64, i64)> {
+    let s = t.at(x)
+    if s.op == I_I2F { s = t.at(s.a) } else if s.op == I_K {
+        let f = t.num_of(x)
+        if f.abs() > 4503599627370496.0 || f.floor() != f || f == 0.0 && f.to_bits() != 0 { return .None }
+        return .Some((f.to_i64(), f.to_i64()))
+    } else if s.op == I_FADD || s.op == I_FSUB {
+        if deep == 0 { return .None }
+        if t.sum_within(s.a, deep - 1) is .Some(p) && t.sum_within(s.b, deep - 1) is .Some(q) {
+            let (l, h) = if s.op == I_FADD { (p.0 + q.0, p.1 + q.1) } else { (p.0 - q.1, p.1 - q.0) }
+            return if l > -EXACT && h < EXACT { .Some((l, h)) } else { .None }
+        }
+        return .None
+    } else { return if s.whole { .Some((0 - (1i64 << WIDE_BITS - 1), (1i64 << WIDE_BITS - 1) - 1)) } else { .None } }
+    if s.low > -EXACT && s.high < EXACT { .Some((s.low, s.high)) } else { .None }
+}
+
+/// Such a sum as an integer, and whether that stands for the float too from now on: not if the float may be a negative 0.
+fn Recorder.sum_of(mut r: Recorder, mut l: State, x: u32) -> (u32, bool) {
+    let s = r.t.at(x)
+    if s.op == I_I2F { return (s.a, true) }
+    if s.op == I_K { return (r.t.k_int(r.t.num_of(x).to_i64()), true) }
+    if s.op != I_FADD && s.op != I_FSUB {
+        let e = r.now(mut l)
+        return (r.t.emit_check(I_F2W, V_INT, x, 0, 0, e), false)
+    }
+    let (p, first) = r.sum_of(mut l, s.a)
+    let (q, second) = r.sum_of(mut l, s.b)
+    let n = r.t.emit(if s.op == I_FADD { I_ADD } else { I_SUB }, V_INT, p, q, 0)
+    if !first && (s.op == I_FSUB || !second) { return (n, false) }
+    let y = r.t.float_of(n)
+    for i in 0..slot_index(r.height) { if r.slots[i] == x { r.slots[i] = y } }
+    (n, true)
+}
+
+/// The lowest 32 bits of a number.
+fn Recorder.low_bits(mut r: Recorder, mut l: State, x: u32) -> u32 {
+    if r.t.op(x) is I_FADD | I_FSUB && r.t.sum_within(x, 6) is .Some(_) { return r.t.emit(I_LOW, V_INT, r.sum_of(mut l, x).0, 0, 0) }
+    r.t.emit(I_BITS, V_INT, x, r.t.k_num(6755399441055744.0), 0)
+}
+
+/// The results of a call that needs no request; `None` if this one does. The arguments are `x`, and `values` now.
+fn Recorder.inline_native(mut r: Recorder, mut l: State, id: u32, x: [u32], values: [Value]) -> Option<Vec<u32>> needs { C } {
+    let n = x.len
+    if id >= FIRST_BIT && id < FIRST_BIT + 11 {
+        for y in x { if r.t.ty(y) == V_USER { return r.foreign_bits(mut l, id - FIRST_BIT, x, values) } }
+        for y in x { if r.t.ty(y) != V_NUM { return .None } }
+        let which = id - FIRST_BIT
+        if n == 0 || which >= 5 && which < 10 && n < 2 { return .None }
+        let a = r.low_bits(mut l, x[0])
+        let made: u32 = match which {
+            0 => a
+            1 => r.t.emit(I_NOT, V_INT, a, 0, 0)
+            10 => r.t.emit(I_SWAP, V_INT, a, 0, 0)
+            2 | 3 | 4 => {
+                for y in x[1..] { let b = r.low_bits(mut l, y); a = r.t.emit(if which == 2 { I_AND } else if which == 3 { I_OR } else { I_XOR }, V_INT, a, b, 0) }
+                a
+            }
+            _ => { let b = r.low_bits(mut l, x[1]); r.t.emit(match which { 5 => I_SHL, 6 => I_SHR, 7 => I_SAR, 8 => I_ROL, _ => I_ROR }, V_INT, a, b, 0) }
+        }
+        return .Some([r.t.float_of(made)])
+    }
+    if id >= N_MATH && id < N_BITS { return r.inline_math(mut l, id - N_MATH, x) }
+    if n == 0 { return .None }
+    let v = values[0]
+    if id >= HOST { return r.foreign_native(mut l, id, x, values) }
+    let ty = r.t.ty(x[0])
+    match id {
+        1 => { if ty == V_USER && l.is_cdata(v) { let _ = r.opened(mut l, x[0], v) }; if ty != V_USER || l.is_cdata(v) { return .Some([r.t.k_value(l.text_value(l.type_name_of(v)))]) } }
+        N_TOSTRING => { if ty == V_STR { return .Some([x[0]]) } }
+        N_TONUMBER => { if ty == V_NUM && n == 1 { return .Some([x[0]]) }; if n == 1 && l.is_cdata(v) { return r.foreign_number(mut l, x[0], v) } }
+        14 => { if v.truthy() { return .Some(x.to_vec()) } }
+        7 => { if ty == V_TABLE && n > 1 { return .Some([r.raw_get(mut l, x[0], v, x[1], values[1])]) } }
+        N_SELECT => {
+            if v is .Str(s) && r.t.is_k(x[0]) && l.strings.len(s) == 1 && l.strings.get(s)[0] == '#' { return .Some([r.t.k_num((n - 1).to_f64())]) }
+            if v is .Float(f) && r.t.is_k(x[0]) && f >= 1.0 { return .Some(if f >= n.to_f64() { [] } else { x[f.to_u64()..].to_vec() }) }
+        }
+        13 => {
+            if v is .Table(_) {
+                let m = r.meta(mut l, x[0], v)
+                if m == NONE { return .Some([r.t.k_type(V_NIL)]) }
+                let (y, shown) = r.event(mut l, m, E_METATABLE)
+                return .Some([if shown is .Nil { r.t.k(V_TABLE, m.to_i64()) } else { y }])
+            }
+        }
+        N_PAIRS | N_IPAIRS => {
+            if v is .Table(_) {
+                let m = r.meta(mut l, x[0], v)
+                if m != NONE && !r.no_event(mut l, m, if id == N_PAIRS { E_PAIRS } else { E_IPAIRS }) { return .None }
+                let step = r.t.k(V_NATIVE, (if id == N_PAIRS { N_NEXT } else { N_IPAIRS_STEP }).to_i64())
+                return .Some([step, x[0], if id == N_PAIRS { r.t.k_type(V_NIL) } else { r.t.k_num(0.0) }])
+            }
+        }
+        N_LEN => { if v is .Str(s) { return .Some([r.t.float_of(r.text_length(mut l, x[0], s))]) } }
+        65 => {
+            if v is .Str(_) && (n == 2 || n == 3) && values[1] is .Float(f) && is_whole_32(f) && (n == 2 || values[2] is .Float(g) && is_whole_32(g)) {
+                let i = r.whole(mut l, x[1])
+                let j = if n > 2 { r.whole(mut l, x[2]) } else { r.t.k_int(-1) }
+                let _ = r.request(mut l, ASK_PART, 0, 0, [x[0], i, j])
+                return .Some([r.result(V_STR)])
+            }
+        }
+        70 => { if v is .Str(s) && n <= 3 { return r.bytes(mut l, x, s, values) } }
+        42 => {
+            // at the end of a table
+            if v is .Table(t) && n == 2 {
+                let i = r.t.emit(I_ADD, V_INT, r.item_count(mut l, x[0], v), r.t.k_int(1), 0)
+                let at = (l.tables[t.to_u64()].length() + 1).to_f64()
+                r.raw_set(mut l, x[0], t, r.t.float_of(i), .Float(at), x[1])
+                return .Some([])
+            }
+        }
+        45 => {
+            if v is .Table(t) && n == 1 {
+                let last = l.tables[t.to_u64()].length()
+                if last == 0 || last.to_u64() >= l.tables[t.to_u64()].array.len() { return .None }
+                let i = r.item_count(mut l, x[0], v)
+                r.check(mut l, i, IS_NOT, r.t.k_int(0))
+                let k = r.t.float_of(i)
+                let y = r.raw_get(mut l, x[0], v, k, .Float(last.to_f64()))
+                r.raw_set(mut l, x[0], t, k, .Float(last.to_f64()), r.t.k_type(V_NIL))
+                return .Some([y])
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Makes sure that string `x` is a short one or a long one, as it is now; whether it is long.
+fn Recorder.long(mut r: Recorder, mut l: State, x: u32, s: u32) -> u32 {
+    if !r.t.is_k(x) { r.check(mut l, x, if s < LONG { BELOW } else { NOT_BELOW }, r.t.k_int(LONG.to_i64())) }
+    if s < LONG { 0 } else { 1 }
+}
+
+/// The length of string `x`.
+fn Recorder.text_length(mut r: Recorder, mut l: State, x: u32, s: u32) -> u32 {
+    if r.t.is_k(x) { return r.t.k_int(l.strings.len(s).to_i64()) }
+    let kind = r.long(mut l, x, s)
+    r.t.emit(I_SLEN, V_INT, x, kind, 0)
+}
+
+/// `string.byte`, for a few bytes whose number is the same each time.
+fn Recorder.bytes(mut r: Recorder, mut l: State, x: [u32], s: u32, values: [Value]) -> Option<Vec<u32>> {
+    let n = x.len
+    let size = l.strings.len(s).to_f64()
+    let from = if n > 1 { values[1] } else { Value.Float(1.0) }
+    let to = if n > 2 { values[2] } else { from }
+    let (.Float(f), .Float(g)) = (from, to) else { return .None }
+    if !is_whole_32(f) || !is_whole_32(g) || f < 1.0 || g < f || g - f > 7.0 { return .None }
+    let i = if n > 1 { r.whole(mut l, x[1]) } else { r.t.k_int(1) }
+    let j = if n > 2 { r.whole(mut l, x[2]) } else { i }
+    let length = r.text_length(mut l, x[0], s)
+    r.check(mut l, i, ABOVE, r.t.k_int(0))
+    if f > size {
+        r.check(mut l, i, ABOVE, length)
+        return .Some([])
+    }
+    if g > size { return .None }
+    let count = (g - f).to_i64()
+    r.check(mut l, r.t.emit(I_SUB, V_INT, j, i, 0), IS, r.t.k_int(count))
+    r.check(mut l, j, AT_MOST, length)
+    let kind = r.long(mut l, x[0], s)
+    let text = r.t.emit(I_TEXT, V_PLACE, x[0], kind, 0)
+    .Some([r.t.float_of(r.t.emit(I_BYTE, V_INT, text, r.t.emit(I_ADD, V_INT, i, r.t.k_int(k - 1), 0), 0)) for k in 0..count + 1])
+}
+
+fn Recorder.inline_math(mut r: Recorder, mut l: State, which: u32, x: [u32]) -> Option<Vec<u32>> needs { C } {
+    let n = x.len
+    if n == 0 { return .None }
+    for y in x { if r.t.ty(y) != V_NUM { return .None } }
+    let op: u8 = match which { 0 => I_FABS, 4 => I_FCEIL, 9 => I_FFLOOR, 20 => I_FSQRT, _ => 0 }
+    if op != 0 { return .Some([r.t.emit(op, V_NUM, x[0], 0, 0)]) }
+    if which == 13 || which == 14 {
+        let best = x[0]
+        for y in x[1..] { best = r.t.emit(if which == 13 { I_FMAX } else { I_FMIN }, V_NUM, best, y, 0) }
+        return .Some([best])
+    }
+    if which == 6 || which == 16 { return .Some([r.t.emit(I_FMUL, V_NUM, x[0], r.t.k_num(if which == 6 { 57.29577951308232 } else { 0.017453292519943295 }), 0)]) }
+    if which == 3 || which == 32 && n > 1 { return .Some([r.c_function(mut l, "atan2", x[0], if which == 3 { r.t.k_num(1.0) } else { x[1] })]) }
+    if (which == 10 || which == 26) && n > 1 { return .Some([r.c_function(mut l, if which == 10 { "fmod" } else { "pow" }, x[0], x[1])]) }
+    let name = match which { 1 => "acos", 2 => "asin", 5 => "cos", 7 => "exp", 12 => if n == 1 { "log" } else { "" }, 19 => "sin", 21 => "tan", 23 => "cosh", 24 => "sinh", 25 => "tanh", 29 => "log10", _ => "" }
+    if name.len == 0 { return .None }
+    .Some([r.c_function(mut l, name, x[0], 0)])
+}

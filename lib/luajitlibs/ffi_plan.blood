@@ -1,0 +1,315 @@
+/// What traces have to know of values of C: how `lib/lua/trace/foreign.blood` can do itself what these libraries would do.
+/// The answers are made while the instruction is about to run, with the values it has. `.None`, or an answer of `P_NONE`, means that only
+/// the interpreter can do it.
+namespace luajitlibs
+
+/// How an operand is reached, and of which kind it is.
+@derive(Copy)
+struct Reach { by: i64 = lua.BY_VALUE, kind: i64 = 0 }
+
+/// The kind of a scalar of type `i`, and the word before it if Lua gets it as an object.
+fn FfiState.kind_of(f: FfiState, i: u32) -> Option<(i64, u64)> {
+    let t = f.get(i)
+    let boxed = i.to_u64() | t.size.to_u64() << 32
+    match t.sort() {
+        T_NUM if t.size <= 8 && t.size != 0 => {
+            let size = t.size.trailing_zeros().to_i64()
+            if t.is_bool() { return if size == 0 { .Some((lua.K_BOOL | lua.K_UNSIGNED, 0)) } else { .None } }
+            if t.is_real() { return .Some((size | lua.K_REAL, 0)) }
+            let kind = size | (if t.info & F_UNSIGNED != 0 { lua.K_UNSIGNED } else { 0 })
+            .Some(if size == 3 { (kind | lua.K_BOXED, if i == CT_I64 || i == CT_U64 { i.to_u64() } else { boxed }) } else { (kind, 0) })
+        }
+        T_ENUM => { let (kind, _) = f.kind_of(t.child())?; if t.size == 4 { .Some((kind | lua.K_BOXED, boxed)) } else { .None } }
+        T_PTR if !t.is_ref() && t.size == 8 => .Some((3 | lua.K_BOXED | lua.K_ADDRESS, boxed))
+        _ => .None
+    }
+}
+
+/// How the machine code gets what `source` tells of a value; with it its type.
+fn FfiState.reach_of(mut f: FfiState, l: lua.State, v: lua.Value) -> Option<(Reach, u32)> {
+    match v {
+        .Float(x) => return .Some((Reach { }, number_source(x).id))
+        .True | .False => return .Some((Reach { }, CT_BOOL))
+        .Nil => return .Some((Reach { }, CT_VOID_PTR))
+        _ => {}
+    }
+    if !l.is_cdata(v) { return .None }
+    let id = type_in(l, v)
+    if id == CT_TYPE || id == CT_CF64 { return .None }
+    let t = f.get(id)
+    let referred = t.is_ref()
+    let i = f.raw(if referred { t.child() } else { id })
+    t = f.get(i)
+    if t.is_plain_array() || t.sort() == T_STRUCT { return .Some((Reach { by: if referred { lua.BY_WORD } else { lua.BY_PLACE }, kind: 3 | lua.K_ADDRESS }, i)) }
+    if referred { return .None }
+    let (kind, _) = f.kind_of(i)?
+    // small numbers are objects only if somebody has asked for that
+    if kind & (lua.K_REAL | lua.K_BOOL) != 0 || kind & 3 < 2 { return .None }
+    .Some((Reach { by: lua.BY_WORD, kind }, if t.sort() == T_ENUM { t.child() } else { i }))
+}
+
+/// Whether a value can become one of type `d`, a scalar, and how; `how` is as for `put`.
+fn FfiState.way_to(mut f: FfiState, l: lua.State, d: u32, v: lua.Value, how: u32) -> Option<Reach> {
+    let (r, id) = f.reach_of(l, v)?
+    let t = f.get(d)
+    let u = f.get(id)
+    if t.sort() == T_PTR {
+        if v is .Nil { return .Some(r) }
+        if v is .True | .False { return .None }
+        if u.sort() == T_PTR || u.is_plain_array() || u.sort() == T_STRUCT { return if f.compatible(d, id, how) { .Some(r) } else { .None } }
+        return if how & TO_CAST != 0 && u.sort() == T_NUM { .Some(r) } else { .None }
+    }
+    if v is .Nil { return .None }
+    if t.is_bool() && !(v is .True | .False) { return .None }
+    if u.sort() == T_NUM || how & TO_CAST != 0 && t.is_whole(true) && t.size == 8 { .Some(r) } else { .None }
+}
+
+fn answer_plan(mut l: lua.State, c: lua.Call, v: lua.Value, list: [i64]) -> u64 {
+    l.give_at(c, 0, v)
+    for i in 0..list.len { l.give_at(c, i + 1, .Light(list[i].to_u64())) }
+    list.len + 1
+}
+
+fn JitLibs.plan(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> u64 needs { Own } fails { lua.Raise } {
+    let v = l.arg(c, 2)
+    let w = l.arg(c, 3)
+    let value: lua.Value = .Nil
+    let list: Option<Vec<i64>> = .None
+    match (l.to_real(l.arg(c, 1)) ?? 0.0).to_u32() {
+        lua.PLAN_GET => { let p = jl.ffi.plan_place(mut l, c, v, w, .None)?; value = p.0; list = .Some(p.1.clone()) }
+        lua.PLAN_SET => { let p = jl.ffi.plan_place(mut l, c, v, w, .Some(l.arg(c, 4)))?; value = p.0; list = .Some(p.1.clone()) }
+        lua.PLAN_COMPUTE => {
+            let event = (l.to_real(v) ?? 0.0).to_u32()
+            if event != V_LEN && event != V_CONCAT { list = jl.ffi.plan_operator(mut l, event, w, l.arg(c, 4)) }
+            if list is .None { value = jl.ffi.plan_event(mut l, event, [w, l.arg(c, 4)]) }
+            if !(value is .Nil) { list = .Some([lua.P_META]) }
+        }
+        lua.PLAN_CALL => {
+            value = jl.plan_meta_call(mut l, v)
+            list = if value is .Nil { jl.plan_call(mut l, c, v) } else { .Some([lua.P_META]) }
+        }
+        lua.PLAN_NEW => { if jl.ffi.plan_type(mut l, v)? is .Some(id) { list = jl.ffi.plan_new(mut l, c, id) } }
+        lua.PLAN_NUMBER => list = .Some(jl.ffi.plan_number(l, v))
+        _ => list = jl.ffi.plan_cast(mut l, v, w)?
+    }
+    if list is .Some(p) { if !p.is_empty() { return answer_plan(mut l, c, value, p) } }
+    answer_plan(mut l, c, .Nil, [lua.P_NONE])
+}
+
+/// What `v[key]` is, or what becomes of it if `new` is stored there: as `find`, but without reading anything.
+fn FfiState.plan_place(mut f: FfiState, mut l: lua.State, c: lua.Call, v: lua.Value, key: lua.Value, new: Option<lua.Value>) -> (lua.Value, Vec<i64>) needs { Own } fails { lua.Raise } {
+    if l.user_data(v, KIND_CLIB) is .Some(_) {
+        if !(key is .Str(_)) { return (.Nil, []) }
+        let s = f.symbol(mut l, lua.Call { func: c.func + 1, count: 2 })?
+        let (id, at) = f.variable(l, s) ?? return if new is .None { (s, [lua.P_VALUE]) } else { (.Nil, []) }
+        return (.Nil, f.plan_scalar(l, id, lua.BY_ADDRESS, 0, at.to_i64(), 0, at, new) ?? [])
+    }
+    if !l.is_cdata(v) { return (.Nil, []) }
+    let id = type_in(l, v)
+    let by = lua.BY_PLACE
+    let at = place_of(l, v)
+    let q: u32 = 0
+    if f.get(id).is_ref() { by = lua.BY_WORD; at = load(at, 8); id = f.get(id).child() }
+    loop {
+        while f.get(id).sort() == T_ATTRIB {
+            if f.get(id).is_attrib(A_QUAL) { q = q | f.get(id).size & F_CONST }
+            id = f.get(id).child()
+        }
+        let t = f.get(id)
+        let counts = key is .Float(_) || l.cdata_kind(key) is lua.CD_I64 | lua.CD_U64
+        if counts && t.points() {
+            let size = f.size_of(t.child())
+            if size == NO_SIZE || size == 0 || t.sort() == T_ARRAY && !t.is_plain_array() || t.sort() == T_PTR && by == lua.BY_WORD { return (.Nil, []) }
+            if t.sort() == T_PTR { by = lua.BY_WORD; at = load(at, 8) }
+            let n = if key is .Float(x) { x.to_i64() } else { l.words(key)[0].to_i64() }
+            return (.Nil, f.plan_scalar(l, t.child(), by, size.to_i64(), 0, q, at.wrapping_add(n.to_u64().wrapping_mul(size.to_u64())), new) ?? [])
+        }
+        if key is .Str(_) && t.sort() == T_STRUCT {
+            let (i, offset, more) = f.find_field(id, str.from_utf8_lossy(l.text(key)))
+            if i != 0 {
+                let field = f.get(i)
+                if field.sort() == T_CONSTVAL && new is .None { return (f.constant_value(field), [lua.P_VALUE]) }
+                if field.sort() != T_FIELD || f.get(field.child()).is_ref() { return (.Nil, []) }
+                return (.Nil, f.plan_scalar(l, field.child(), by, 0, offset.to_i64(), (q | more) & F_CONST, at.wrapping_add(offset.to_u64()), new) ?? [])
+            }
+        }
+        if t.sort() != T_PTR || f.get(f.raw_child(id)).sort() != T_STRUCT { break }
+        if by == lua.BY_WORD { return (.Nil, []) }
+        by = lua.BY_WORD
+        at = load(at, 8)
+        id = t.child()
+    }
+    if id == CT_TYPE { return (.Nil, []) }
+    let m = f.meta_field(mut l, id, if new is .None { "__index" } else { "__newindex" })
+    if m is .Nil { return (.Nil, []) }
+    (m, [lua.P_META])
+}
+
+/// The answer for a thing of type `id` in memory, which is at `now`.
+fn FfiState.plan_scalar(mut f: FfiState, l: lua.State, id: u32, by: i64, scale: i64, offset: i64, q: u32, now: u64, new: Option<lua.Value>) -> Option<Vec<i64>> needs { Libc } {
+    let (i, more) = f.stripped(id)
+    let t = f.get(i)
+    if new is .Some(v) {
+        if (q | more) & F_CONST != 0 { return .None }
+        let (kind, _) = f.kind_of(i)?
+        let r = f.way_to(l, if t.sort() == T_ENUM { t.child() } else { i }, v, 0)?
+        return .Some([lua.P_MEMORY, by, kind, 0, scale, offset, r.by, r.kind])
+    }
+    if t.is_plain_array() || t.sort() == T_STRUCT { return .Some([lua.P_MEMORY, by, lua.K_HERE, (f.reference_to(id).to_u64() | 8 << 32).to_i64(), scale, offset]) }
+    let (kind, head) = f.kind_of(i)?
+    .Some([lua.P_MEMORY, by, kind, head.to_i64(), scale, offset, if kind & lua.K_BOOL != 0 { load(now, 1).to_i64() } else { 0 }])
+}
+
+/// The answer for operator `event`: as `compute`.
+fn FfiState.plan_operator(mut f: FfiState, mut l: lua.State, event: u32, v: lua.Value, w: lua.Value) -> Option<Vec<i64>> needs { Libc } {
+    let ((a, i), (b, j)) = (f.reach_of(l, v)?, f.reach_of(l, w)?)
+    if v is .True | .False || w is .True | .False { return .None }
+    let (t, u) = (f.get(i), f.get(j))
+    let (o, good) = f.operands(mut l, [v, w], event == V_EQ)
+    if !good { return .None }
+    if t.sort() == T_NUM && u.sort() == T_NUM {
+        let big = t.info & F_UNSIGNED != 0 && t.size == 8 || u.info & F_UNSIGNED != 0 && u.size == 8
+        let truth = if event < V_ADD { if f.compute(mut l, event, o)? is .True { 1i64 } else { 0 } } else if f.sixty_four(o[1], CT_I64) != 0 { 1 } else { 0 }
+        return .Some([lua.P_PLAIN, if big { CT_U64.to_i64() } else { CT_I64.to_i64() }, 0, a.by, a.kind, b.by, b.kind, truth])
+    }
+    let points = t.points()
+    let also = u.points()
+    if points && also {
+        if event == V_EQ || (event is V_LT | V_LE) && f.compatible(i, j, TO_ANY) {
+            return .Some([lua.P_PLAIN, CT_U64.to_i64(), 0, a.by, a.kind, b.by, b.kind, if f.compute(mut l, event, o)? is .True { 1 } else { 0 }])
+        }
+        if event != V_SUB || !f.compatible(i, j, TO_ANY) { return .None }
+        let size = f.size_of(t.child())
+        if size == 0 || size == NO_SIZE { return .None }
+        return .Some([lua.P_APART, CT_I64.to_i64(), size.to_i64(), a.by, a.kind, b.by, b.kind, 0])
+    }
+    let turned = also && t.sort() == T_NUM && event == V_ADD
+    if !turned && !(points && u.sort() == T_NUM && (event is V_ADD | V_SUB)) { return .None }
+    let item = f.get(if turned { j } else { i }).child()
+    let size = f.size_of(item)
+    if size == NO_SIZE || size == 0 { return .None }
+    .Some([lua.P_POINTER, (f.pointer_to(item).to_u64() | 8 << 32).to_i64(), size.to_i64(), a.by, a.kind, b.by, b.kind, if turned { 1 } else { 0 }])
+}
+
+fn FfiState.plan_number(mut f: FfiState, l: lua.State, v: lua.Value) -> Vec<i64> {
+    let (r, id) = f.reach_of(l, v) ?? return []
+    if f.get(id).sort() == T_NUM { [lua.P_PLAIN, r.by, r.kind] } else { [lua.P_VALUE] }
+}
+
+/// The answer for a scalar of type `id` that is made from `v`.
+fn FfiState.plan_made(mut f: FfiState, l: lua.State, id: u32, v: lua.Value, how: u32) -> Option<Vec<i64>> {
+    let i = f.raw(id)
+    let t = f.get(i)
+    // one with attributes is made with these
+    if id != i { return .None }
+    let (kind, head) = f.kind_of(i)?
+    if kind & (lua.K_REAL | lua.K_BOOL) != 0 || kind & 3 < 2 { return .None }
+    if head == 0 { head = id.to_u64() | t.size.to_u64() << 32 }
+    let r = f.way_to(l, if t.sort() == T_ENUM { t.child() } else { i }, v, how)?
+    .Some([lua.P_PLAIN, kind, head.to_i64(), r.by, r.kind])
+}
+
+/// The type that the first argument of `ffi.cast` or `ffi.new` says.
+fn FfiState.plan_type(mut f: FfiState, mut l: lua.State, kind: lua.Value) -> Option<u32> fails { lua.Raise } {
+    if kind is .Str(_) {
+        let p = CParser { src: l.text(kind).to_vec(), params: [], mode: M_ABSTRACT | M_KNOWN_ONLY }
+        return .Some(f.parse(mut p) catch { BadC { .. } => return .None })
+    }
+    if type_in(l, kind) == CT_TYPE { .Some(named_type_in(l, kind)) } else { .None }
+}
+
+/// The answer for `ffi.cast`.
+fn FfiState.plan_cast(mut f: FfiState, mut l: lua.State, kind: lua.Value, v: lua.Value) -> Option<Vec<i64>> fails { lua.Raise } {
+    let id = f.plan_type(mut l, kind)? ?? return .None
+    if type_in(l, v) == id { return .Some([lua.P_SAME]) }
+    f.plan_made(l, id, v, TO_CAST)
+}
+
+/// The answer for a new object of type `id` with the values from argument 3 on: as `new_object` makes it.
+fn FfiState.plan_new(mut f: FfiState, mut l: lua.State, c: lua.Call, id: u32) -> Option<Vec<i64>> {
+    if c.count == 3 && f.plan_made(l, id, l.arg(c, 3), 0) is .Some(p) { return .Some(p) }
+    let i = f.raw(id)
+    let t = f.get(i)
+    let (info, size) = f.info_of(id)
+    if t.sort() != T_STRUCT && !t.is_plain_array() || info & F_VLA != 0 || (info >> 16 & 15) > 3 || size > 1024 { return .None }
+    if f.metas.lookup(id) is .Some(m) { if !(l.get_name(m, "__gc") is .Nil) { return .None } }
+    let out: Vec<i64> = [lua.P_MADE, id.to_i64() | size.to_i64() << 32]
+    let n: u64 = 3
+    if n > c.count { return .Some(out) }
+    if t.sort() != T_STRUCT || t.info & F_UNION != 0 { return .None }
+    let next = t.sib
+    while next != 0 && n <= c.count {
+        let field = f.get(next)
+        next = field.sib
+        if field.is_attrib(A_SUBTYPE) || field.sort() == T_BITFIELD { return .None }
+        if field.sort() != T_FIELD || field.name == 0 { continue }
+        let d = f.raw(field.child())
+        let u = f.get(d)
+        let v = l.arg(c, n)
+        // a structure may be the whole
+        if n == 3 && c.count == 3 && l.is_cdata(v) { return .None }
+        let (kind, _) = f.kind_of(d)?
+        let r = f.way_to(l, if u.sort() == T_ENUM { u.child() } else { d }, v, 0)?
+        for x in [field.size.to_i64(), kind, r.by, r.kind] { out.push(x) }
+        n += 1
+    }
+    if n <= c.count { .None } else { .Some(out) }
+}
+
+/// The metamethod for an operator that C has nothing to say to.
+fn FfiState.plan_event(mut f: FfiState, mut l: lua.State, event: u32, v: [lua.Value; 2]) -> lua.Value needs { Libc } {
+    if v[0] is .Str(_) || v[1] is .Str(_) { return .Nil }
+    let (o, good) = f.operands(mut l, v, event == V_EQ)
+    if good && event != V_LEN && event != V_CONCAT && f.compute(mut l, event, o) is .Some(_) { return .Nil }
+    for x in v {
+        if !l.is_cdata(x) { continue }
+        let m = f.event_of(mut l, type_in(l, x), event_name(event))
+        if !(m is .Nil) { return m }
+    }
+    .Nil
+}
+
+/// The metamethod for a call of `v`, which gets the same arguments.
+fn JitLibs.plan_meta_call(mut jl: JitLibs, mut l: lua.State, v: lua.Value) -> lua.Value {
+    if !l.is_cdata(v) { return .Nil }
+    let id = type_in(l, v)
+    if id == CT_TYPE { return jl.ffi.meta_field(mut l, jl.ffi.behind(named_type_in(l, v)), "__new") }
+    let i = jl.ffi.raw(id)
+    if jl.ffi.get(i).sort() == T_PTR { i = jl.ffi.raw_child(i) }
+    if jl.ffi.get(i).sort() == T_FUNC { .Nil } else { jl.ffi.meta_field(mut l, jl.ffi.behind(id), "__call") }
+}
+
+/// The answer for a call of `v` with the arguments behind it.
+fn JitLibs.plan_call(mut jl: JitLibs, mut l: lua.State, c: lua.Call, v: lua.Value) -> Option<Vec<i64>> needs { Own } {
+    if !l.is_cdata(v) { return .None }
+    let id = type_in(l, v)
+    if id == CT_TYPE {
+        id = named_type_in(l, v)
+        return .Some(jl.ffi.plan_new(mut l, c, id) ?? [lua.P_NEW])
+    }
+    let i = jl.ffi.raw(id)
+    if jl.ffi.get(i).sort() == T_PTR { i = jl.ffi.raw_child(i) }
+    let t = jl.ffi.get(i)
+    // a function that C could call would find no machine that runs
+    if t.sort() != T_FUNC || t.info & F_VARARG != 0 || jl.ffi.live != 0 { return .None }
+    let r = jl.ffi.raw(t.child())
+    let out: Vec<i64> = [lua.P_MEMORY, load(place_of(l, v), 8).to_i64()]
+    if jl.ffi.get(r).sort() == T_VOID { out.push(lua.K_VOID); out.push(0) } else {
+        let (kind, head) = jl.ffi.kind_of(r)?
+        if kind & lua.K_BOOL != 0 { return .None }
+        out.push(kind)
+        out.push(head.to_i64())
+    }
+    let next = t.sib
+    while next != 0 && jl.ffi.get(next).sort() == T_ATTRIB { next = jl.ffi.get(next).sib }
+    for n in 3..c.count + 1 {
+        if next == 0 { return .None }
+        let d = jl.ffi.raw(jl.ffi.get(next).child())
+        next = jl.ffi.get(next).sib
+        let (kind, _) = jl.ffi.kind_of(d)?
+        let w = jl.ffi.way_to(l, if jl.ffi.get(d).sort() == T_ENUM { jl.ffi.get(d).child() } else { d }, l.arg(c, n), 0)?
+        for x in [kind, w.by, w.kind] { out.push(x) }
+    }
+    if next != 0 { return .None }
+    .Some(out)
+}

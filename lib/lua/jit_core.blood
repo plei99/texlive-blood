@@ -67,7 +67,7 @@ fn Prng.seed(mut rs: Prng, seed: f64) needs { C } {
 
 /// LuaJIT `LJ_DUALNUM` helpers: exact 32-bit int multiply/negate produce `+0.0`, never `-0.0`.
 @inline(always)
-fn jit_is_i32(x: f64) -> bool { x.to_i32().to_f64() == x && x.to_bits() != 0x8000000000000000 && x != -2147483648.0 }
+fn jit_is_i32(x: f64) -> bool { x.to_i32().to_f64() == x && x.to_bits() != 0x8000000000000000 }
 
 @inline(always)
 fn jit_mul(x: f64, y: f64) -> f64 {
@@ -142,7 +142,7 @@ pub fn State.env_of(l: State, v: Value) -> u32 {
             if e == NONE { l.globals } else { e }
         }
         .User(u) => {
-            let e = l.users[u.to_u64()].env
+            let e = l.users[u.to_u64()].env[0]
             if e == NONE { l.globals } else { e }
         }
         _ => NONE
@@ -338,6 +338,8 @@ fn parse_jit_in_base(s: [u8], base: u64) -> Option<f64> {
 
 /// The number of `bit.tobit`; those of `bnot band bor bxor lshift rshift arshift rol ror` follow. The host has these functions, but of two
 /// plain numbers the machine works them out itself.
+/// From here on functions may run Lua; those from `FIRST_BIT` to here don't.
+pub const FIRST_CALLING: u32 = 8500
 pub const FIRST_BIT: u32 = 8000
 /// The first of the functions of the library `ffi` that no traceback shows once they call others: 19 metamethods of C
 /// values, of which only the eighth, for calls, is shown, after them three that stand between C and Lua, and one number for
@@ -435,7 +437,7 @@ fn float_to_u64_wrap(f: f64) -> u64 {
 }
 
 /// Whether LuaJIT has a number as a whole one of 32 bits, as far as its value tells.
-pub fn is_whole_32(f: f64) -> bool { f > -2147483648.0 && f < 2147483648.0 && f.to_i32().to_f64() == f && (f != 0.0 || f.to_bits() == 0) }
+pub fn is_whole_32(f: f64) -> bool { f >= -2147483648.0 && f < 2147483648.0 && f.to_i32().to_f64() == f && (f != 0.0 || f.to_bits() == 0) }
 
 @overflow(wrap)
 fn State.as_cdata_u64(l: State, v: Value) -> Option<u64> {
@@ -860,8 +862,7 @@ fn Table.jit_rehash(mut t: Table, s: Strings, extra: Value) -> u64 {
 fn Table.jit_resize(mut t: Table, s: Strings, array: u64, hsize: u64) -> u64 {
     let before = t.array.len()
     if array > before {
-        t.array.reserve(array - before)
-        for _ in before..array { t.array.push(.Nil) }
+        if before > 0 { widen_to(mut t.array, array, .Nil) } else { t.array = Vec.filled(array, .Nil) }
     }
     let old = std.mem.take(mut t.nodes)
     t.nodes = Vec.filled(hsize, NO_NODE)
@@ -952,20 +953,111 @@ pub fn State.set_registry(mut l: State, name: str, v: Value) {
 /// Whether `v` is a LuaJIT 2.1 state's number value (helper for `luajitlibs`).
 pub fn State.is_jit_num(l: State, v: Value) -> bool { v is .Int(_) | .Float(_) }
 
+/// How many items and nodes a new table for `narr` and `nrec` has.
+fn jit_sizes(narr: u64, nrec: u64) -> (u64, u64) {
+    let hbits: u64 = if nrec == 0 { 0 } else if nrec == 1 { 1 } else { 1 + lj_fls((nrec - 1).to_u32()) }
+    (if narr > 0 { narr + 1 } else { 0 }, if hbits == 0 { 0 } else { 1u64 << hbits })
+}
+
 /// Allocates a table with LuaJIT `table.new(narr, nrec)` sizing.
 pub fn State.new_table_jit(mut l: State, narr: u64, nrec: u64) -> u32 {
-    let asize = if narr > 0 { narr + 1 } else { 0 }
-    let hbits: u64 = if nrec == 0 { 0 } else if nrec == 1 { 1 } else { 1 + lj_fls((nrec - 1).to_u32()) }
-    let hsize = if hbits == 0 { 0 } else { 1u64 << hbits }
+    let (asize, hsize) = jit_sizes(narr, nrec)
+    if l.is_jit() && l.take_idle(asize, hsize) is .Some(i) {
+        let nodes = l.tables[i.to_u64()].nodes.slice_mut(0, hsize)
+        for j in 0..hsize { nodes[j] = NO_NODE }
+        l.tables[i.to_u64()].last_free = hsize.to_u32()
+        return i
+    }
     let t = Table { array: [], nodes: [], mark: l.strings.live, jit: l.is_jit() }
     l.spent += 96
     if asize > 0 || hsize > 0 {
         l.spent += if (ONLY_JIT || WITH_JIT && t.jit) { t.jit_resize(l.strings, asize, hsize) } else { t.resize(l.strings, narr, nrec) }
     }
+    l.place_table(move t)
+}
+
+/// The kind of a small table, whose memory is kept when it isn't used any more; `None` for others.
+fn idle_kind(items: u64, nodes: u64) -> Option<u64> {
+    if items > 8 || items + nodes == 0 { return .None }
+    .Some(items * 4 + match nodes { 0 => 0, 2 => 1, 4 => 2, 8 => 3, _ => return .None })
+}
+
+/// Gives back the memory of tables that were not used again since the last collection.
+fn State.drop_idle(mut l: State) {
+    while l.idle_tables.len() < 36 { l.idle_tables.push([]) }
+    for k in 0u64..36 {
+        while l.idle_tables[k].try_pop() is .Some(i) {
+            l.tables[i.to_u64()] = Table { array: [], nodes: [] }
+            l.free_tables.push(i)
+        }
+    }
+}
+
+/// A free table of these sizes, new but for what is in its nodes.
+fn State.take_idle(mut l: State, items: u64, nodes: u64) -> Option<u32> {
+    let k = idle_kind(items, nodes) ?? return .None
+    if l.idle_tables.is_empty() { return .None }
+    let i = l.idle_tables[k].try_pop() ?? return .None
+    let live = l.strings.live
+    l.spent += 96 + items * 16 + nodes * 40
+    let t = l.tables.slice_mut(i.to_u64(), i.to_u64() + 1)
+    for j in 0..items { t[0].array[j] = .Nil }
+    t[0].meta = NONE
+    t[0].index = [0]
+    t[0].absent = 0
+    t[0].watched = false
+    t[0].mark = live
+    .Some(i)
+}
+
+fn State.place_table(mut l: State, move t: Table) -> u32 {
     if l.free_tables.try_pop() is .Some(i) {
         l.tables[i.to_u64()] = move t
         return i
     }
     l.tables.push(move t)
     (l.tables.len() - 1).to_u32()
+}
+
+/// Calls `resume`, `yield` or a function made by `wrap` at `slot` in the most usual case: from one Lua function that waits to another
+/// one. False if it is another case, and then nothing has happened.
+@inline(never)
+fn State.hop(mut l: State, slot: u64, n: u64, want: i32) -> bool needs { C } {
+    if l.hooked { return false }
+    let id = match l.stack[slot] { .Native(id) => id, .Func(c) => l.closures[c.to_u64()].native, _ => return false }
+    let from = l.thread
+    let f = Frame { kind: .Yield, after: .Values, func: slot.to_u32(), base: slot.to_u32() + 1, top: (slot + n + 1).to_u32(), pc: id, closure: NONE, want, depth: l.depth }
+    let (to, src, count) = (from, slot + 1, n)
+    if id == N_YIELD {
+        if from == 0 || l.in_native_call() { return false }
+        to = l.threads[from.to_u64()].resumer
+        let last = l.threads[to.to_u64()].frames.len()
+        if last == 0 || l.threads[to.to_u64()].frames[last - 1].after != .Values { return false }
+        l.threads[from.to_u64()].status = .Suspended
+    } else {
+        let co: Value = if id == N_WRAPPED { f.kind = .Wrap; l.upvalue(slot, 0) } else if id == N_RESUME && n > 0 { f.kind = .Resume; src += 1; count -= 1; l.stack[slot + 1] } else { return false }
+        let .Thread(t) = co else { return false }
+        to = t
+        let last = l.threads[to.to_u64()].frames.len()
+        if l.threads[to.to_u64()].status != .Suspended || last == 0 || l.threads[to.to_u64()].frames[last - 1].after != .Values || l.depth >= l.depth_limit() - 1 { return false }
+        l.threads[from.to_u64()].status = .Normal
+        l.threads[to.to_u64()].resumer = from
+    }
+    l.frames.push(f)
+    l.switch_to(to)
+    l.threads[to.to_u64()].status = .Running
+    let last = l.frames.len() - 1
+    let g = l.frames[last]
+    l.frames.truncate(last)
+    let at = g.func.to_u64()
+    l.need(at + count + 2)
+    l.depth = if id == N_YIELD { g.depth } else { l.depth + 1 }
+    let first = at
+    if g.kind == .Resume { l.stack[at] = .True; first += 1 }
+    for i in 0..count { l.stack[first + i] = l.threads[from.to_u64()].stack[src + i] }
+    let given = first + count - at
+    if g.want != 1 || given == 0 { l.settle(at, given, g.want.to_i64()) }
+    l.landed = g.want >= 0
+    if (ONLY_JIT || WITH_JIT) && l.tracer.hopping { l.offer_fiber(from) }
+    true
 }

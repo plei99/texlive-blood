@@ -11,7 +11,7 @@ pub struct Waiting {
     /// One: it is too big to be handed around.
     job: Vec<ccall.Job>
     result: Result
-    /// `FfiState.busy` before the call.
+    /// Where `FfiState.busy` from before the call is.
     busy: u64
     errno: i32
 }
@@ -182,10 +182,14 @@ fn JitLibs.call_c(mut jl: JitLibs, mut l: lua.State, c: lua.Call, id: u32, at: u
         ccall.Reach.call(mut quiet)
     }
     l.flush_all()
-    if jl.ffi.slots != 0 { return .C(Waiting { job: [job], result: r, busy, errno: jl.ffi.errno }) }
-    store(Libc.errno(), 4, jl.ffi.errno.to_u32().to_u64())
+    if jl.ffi.live != 0 {
+        job.slots = jl.ffi.callbacks[0].at
+        jl.ffi.busy_before.push(busy)
+        return .C(Waiting { job: [job], result: r, busy: jl.ffi.busy_before.len() - 1, errno: l.c_errno() })
+    }
+    store(Libc.errno(), 4, l.c_errno().to_u32().to_u64())
     ccall.Reach.call(mut job)
-    jl.ffi.errno = load(Libc.errno(), 4).to_u32().to_i32()
+    l.keep_errno(load(Libc.errno(), 4).to_u32().to_i32())
     .Done(jl.ffi.give_result(mut l, c, r, r.bits_of(job)))
 }
 
@@ -218,9 +222,9 @@ fn finish_c(mut l: lua.State, c: lua.Call, w: Waiting, call: (mut lua.State, u32
     let failed = false
     store(Libc.errno(), 4, w.errno.to_u32().to_u64())
     ccall.Reach.answered(mut job) { slot, mut r =>
-        // after an error there is nothing but 0 for C, until it comes back and the error goes on
+        // after an error C is left; if that can't be, there is nothing but 0 for it until it comes back
         if !failed { answer(mut l, slot, mut r, call) catch { lua.Raise { } => failed = true } }
-        if failed { r = ccall.Registers.none() }
+        if failed { r = ccall.Registers.none(); r.leave = true }
     }
     let errno = load(Libc.errno(), 4)
     let error = l.error
@@ -262,7 +266,10 @@ fn answer(mut l: lua.State, slot: u32, mut r: ccall.Registers, call: (mut lua.St
 
 // ---- Functions for C ----
 
-fn slot_bit(i: u32) -> u64 { 1u64 << i.to_u64() }
+/// How many slots the original has, and how many ours takes for functions that are arguments, before it uses the oldest one again.
+const MOST_CALLBACKS: u32 = 508
+const MOST_LENT: u32 = 48
+const NO_SLOT: u32 = 0xFFFFFFFF
 
 /// The type of function that a pointer of type `d` leads to, if C can call Lua by it, else 0.
 fn FfiState.callback_type(f: FfiState, d: u32) -> u32 {
@@ -299,21 +306,25 @@ fn FfiState.callback(mut f: FfiState, mut l: lua.State, d: u32, v: lua.Value, pa
         f.called = l.registry_table("ffi.callbacks")
     }
     let real = f.get(f.raw_child(id)).is_real()
-    let (from, to) = if real { (ccall.WHOLE_SLOTS, ccall.WHOLE_SLOTS + ccall.REAL_SLOTS) } else { (0u32, ccall.WHOLE_SLOTS) }
-    let (free, old, best) = (to, to, to)
-    for i in from..to {
+    let kind: u64 = if real { 1 } else { 0 }
+    let (from, end) = (if real { ccall.WHOLE_SLOTS } else { 0u32 }, f.ends[kind])
+    let (free, old, best) = (NO_SLOT, NO_SLOT, NO_SLOT)
+    for i in from..end {
         let b = f.callbacks[i.to_u64()]
-        if f.slots & slot_bit(i) == 0 { if free == to { free = i }; continue }
+        if !f.slots.has(i) { if free == NO_SLOT { free = i }; continue }
         if b.kept { continue }
         if passed && b.id == id && l.same(l.item(f.called, i.to_i64() + 1), v) { best = i }
-        if f.busy & slot_bit(i) == 0 && (old == to || b.age < f.callbacks[old.to_u64()].age) { old = i }
+        if !f.busy.has(i) && (old == NO_SLOT || b.age < f.callbacks[old.to_u64()].age) { old = i }
     }
-    if best == to { best = if free < to { free } else { old } }
-    if best == to { l.complain("too many callbacks")? }
+    if best == NO_SLOT { best = if f.live < MOST_CALLBACKS && !(passed && f.passed >= MOST_LENT && old != NO_SLOT) { if free != NO_SLOT { free } else { end } } else { old } }
+    if best == NO_SLOT { l.complain("too many callbacks")? }
+    if f.live == 0 { l.flush_callers() }
+    f.ends[kind] = std.num.max(end, best + 1)
     f.age += 1
-    f.slots = f.slots | slot_bit(best)
+    if f.slots.has(best) { f.passed -= 1 } else { f.live += 1 }
+    f.slots.add(best)
     // two arguments of one call need a place each
-    if passed { f.busy = f.busy | slot_bit(best) }
+    if passed { f.busy.add(best); f.passed += 1 }
     let at = f.callbacks[best.to_u64()].at
     f.callbacks[best.to_u64()] = Callback { at, id, kept: !passed, age: f.age }
     l.set_item(f.called, best.to_i64() + 1, v)
@@ -329,8 +340,8 @@ fn FfiState.change_callback(mut f: FfiState, mut l: lua.State, c: lua.Call, set:
     if f.get(f.raw(type_in(l, cb))).sort() == T_PTR {
         let at = load(place_of(l, cb), 8)
         for i in 0..f.callbacks.len() {
-            if f.callbacks[i].at != at || f.slots & slot_bit(i.to_u32()) == 0 { continue }
-            if !set { f.slots = f.slots & ~slot_bit(i.to_u32()) }
+            if f.callbacks[i].at != at || !f.slots.has(i.to_u32()) { continue }
+            if !set { f.slots.drop(i.to_u32()); f.live -= 1; if !f.callbacks[i].kept { f.passed -= 1 } }
             l.set_item(f.called, i.to_i64() + 1, if set { v } else { .Nil })
             return
         }
@@ -340,10 +351,10 @@ fn FfiState.change_callback(mut f: FfiState, mut l: lua.State, c: lua.Call, set:
 
 /// C called a function: gives it, and its arguments from the registers.
 fn FfiState.asked(mut f: FfiState, mut l: lua.State, c: lua.Call) -> u64 needs { Libc } fails { lua.Raise } {
-    f.errno = load(Libc.errno(), 4).to_u32().to_i32()
+    l.keep_errno(load(Libc.errno(), 4).to_u32().to_i32())
     let slot = (l.to_real(l.arg(c, 1)) ?? 0.0).to_u32()
-    if f.slots & slot_bit(slot) == 0 { l.complain("bad callback")? }
-    f.busy = f.busy | slot_bit(slot)
+    if !f.slots.has(slot) { l.complain("bad callback")? }
+    f.busy.add(slot)
     let r = ccall.Registers.none()
     for i in 0u64..24 {
         let .Light(n) = l.arg(c, i + 2) else { continue }
@@ -377,14 +388,14 @@ fn JitLibs.answered(mut jl: JitLibs, mut l: lua.State, c: lua.Call) -> lua.Value
         if t.is_whole(false) { n = t.extend(n) }
     }
     l.flush_all()
-    store(Libc.errno(), 4, jl.ffi.errno.to_u32().to_u64())
+    store(Libc.errno(), 4, l.c_errno().to_u32().to_u64())
     .Light(n)
 }
 
 /// After a call that could lead back to Lua.
 fn FfiState.done(mut f: FfiState, mut l: lua.State, c: lua.Call) -> u64 needs { Libc } {
-    if l.arg(c, 1) is .Light(busy) { f.busy = busy }
-    if l.arg(c, 2) is .Light(errno) { f.errno = errno.to_u32().to_i32() }
+    if l.arg(c, 1) is .Light(i) { f.busy = f.busy_before[i]; f.busy_before.truncate(i) }
+    if l.arg(c, 2) is .Light(errno) { l.keep_errno(errno.to_u32().to_i32()) }
     let id = (l.to_real(l.arg(c, 3)) ?? 0.0).to_u32()
     let .Light(bits) = l.arg(c, 4) else { return 0 }
     let t = f.get(id)

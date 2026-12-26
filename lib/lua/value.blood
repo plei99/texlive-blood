@@ -1,7 +1,7 @@
 namespace lua
 
 /// A Lua value: small and copied freely. Everything bigger lives in one of the `State`'s arenas and is named by its place there.
-@derive(Copy)
+@repr(C, u8) @derive(Copy)
 pub enum Value {
     Nil
     False
@@ -72,19 +72,25 @@ fn exact_int(f: f64) -> Option<i64> {
     .None
 }
 
+/// A long string. What follows it shows the machine code of traces where it is.
+@repr(C)
+struct LongText { text: Vec<u8>, here: [u32; 2] = [0; 2] }
+
+/// The hash of a short string, and the next one in the same bucket, or the next free place.
+@repr(C)
+struct Link { hash: u32, next: u32 }
+
 /// The strings: short ones are kept once each, so that equal ones have equal numbers; long ones as they come.
 struct Strings {
     /// `SHORT` bytes for each short string, zeros after its end.
     text: Vec<u8>
     size: Vec<u8>
-    hash: Vec<u32>
-    /// The next one in the same bucket, or the next free place.
-    next: Vec<u32>
+    chain: Vec<Link>
     mark: Vec<u8>
     buckets: Vec<u32>
     count: u64 = 0
     free: u32 = 0xFFFFFFFF
-    long: Vec<Vec<u8>>
+    long: Vec<LongText>
     long_hash: Vec<u32>
     long_mark: Vec<u8>
     long_free: Vec<u32>
@@ -102,7 +108,7 @@ const NONE: u32 = 0xFFFFFFFF
 const FIXED: u8 = 3
 
 fn Strings.new() -> Strings {
-    Strings { text: [], size: [], hash: [], next: [], mark: [], buckets: Vec.filled(1024, NONE), long: [], long_hash: [], long_mark: [], long_free: [] }
+    Strings { text: [], size: [], chain: [], mark: [], buckets: Vec.filled(1024, NONE), long: [], long_hash: [], long_mark: [], long_free: [] }
 }
 
 @overflow(wrap) @inline(always)
@@ -136,18 +142,18 @@ fn Strings.get(s: Strings, id: u32) -> [u8] {
         let i = id.to_u64()
         let at = i * SHORT
         s.text[at..at + s.size[i].to_u64()]
-    } else { s.long[(id - LONG).to_u64()] }
+    } else { s.long[(id - LONG).to_u64()].text }
 }
 
-fn Strings.len(s: Strings, id: u32) -> u64 { if id < LONG { s.size[id.to_u64()].to_u64() } else { s.long[(id - LONG).to_u64()].len() } }
+fn Strings.len(s: Strings, id: u32) -> u64 { if id < LONG { s.size[id.to_u64()].to_u64() } else { s.long[(id - LONG).to_u64()].text.len() } }
 
 @inline(always)
 fn Strings.same_long(s: Strings, a: u32, b: u32) -> bool { a >= LONG && b >= LONG && s.equal_long(a, b) }
 
 @inline(never)
 fn Strings.equal_long(s: Strings, a: u32, b: u32) -> bool {
-    let x: [u8] = s.long[(a - LONG).to_u64()]
-    let y: [u8] = s.long[(b - LONG).to_u64()]
+    let x: [u8] = s.long[(a - LONG).to_u64()].text
+    let y: [u8] = s.long[(b - LONG).to_u64()].text
     x.len == y.len && std.bytes.eq(x, y)
 }
 
@@ -166,12 +172,12 @@ fn Strings.keep(mut s: Strings, move v: Vec<u8>) -> u32 {
     s.spent += v.len() + 64
     if s.long_free.try_pop() is .Some(i) {
         let at = i.to_u64()
-        s.long[at] = move v
+        s.long[at] = LongText { text: move v }
         s.long_hash[at] = 0
         s.long_mark[at] = s.live
         return i + LONG
     }
-    s.long.push(move v)
+    s.long.push(LongText { text: move v })
     s.long_hash.push(0)
     s.long_mark.push(s.live)
     (s.long.len() - 1).to_u32() + LONG
@@ -179,7 +185,7 @@ fn Strings.keep(mut s: Strings, move v: Vec<u8>) -> u32 {
 
 fn Strings.hash_long(mut s: Strings, id: u32) -> u32 {
     let i = (id - LONG).to_u64()
-    if s.long_hash[i] == 0 { s.long_hash[i] = hash_of(s.long[i]) | 1 }
+    if s.long_hash[i] == 0 { s.long_hash[i] = hash_of(s.long[i].text) | 1 }
     s.long_hash[i]
 }
 
@@ -190,8 +196,8 @@ fn Strings.intern(mut s: Strings, b: [u8]) -> u32 {
     let i = s.buckets[bucket]
     while i != NONE {
         let at = i.to_u64()
-        if s.hash[at] == h && s.size[at].to_u64() == b.len && std.bytes.eq(s.text[at * SHORT..at * SHORT + b.len], b) { return i }
-        i = s.next[at]
+        if s.chain[at].hash == h && s.size[at].to_u64() == b.len && std.bytes.eq(s.text[at * SHORT..at * SHORT + b.len], b) { return i }
+        i = s.chain[at].next
     }
     s.add_short(b, h)
 }
@@ -203,8 +209,8 @@ fn Strings.find(s: Strings, b: [u8]) -> Option<u32> {
     let i = s.buckets[h.to_u64() & s.buckets.len() - 1]
     while i != NONE {
         let at = i.to_u64()
-        if s.hash[at] == h && std.bytes.eq(s.get(i), b) { return .Some(i) }
-        i = s.next[at]
+        if s.chain[at].hash == h && std.bytes.eq(s.get(i), b) { return .Some(i) }
+        i = s.chain[at].next
     }
     .None
 }
@@ -219,21 +225,20 @@ fn Strings.add_short(mut s: Strings, b: [u8], h: u32) -> u32 {
     let id = s.free
     if id != NONE {
         let at = id.to_u64()
-        s.free = s.next[at]
+        s.free = s.chain[at].next
         let room = s.text.slice_mut(at * SHORT, at * SHORT + SHORT)
         for j in 0..SHORT { room[j] = 0 }
         let _ = room.copy_from(b)
         s.size[at] = b.len.to_u8()
-        s.hash[at] = h
-        s.next[at] = first
+        s.chain[at].hash = h
+        s.chain[at].next = first
         s.mark[at] = s.live
     } else {
         id = s.size.len().to_u32()
         s.text.push_bytes(b)
         for _ in b.len..SHORT { s.text.push(0) }
         s.size.push(b.len.to_u8())
-        s.hash.push(h)
-        s.next.push(first)
+        s.chain.push(Link { hash: h, next: first })
         s.mark.push(s.live)
     }
     s.buckets[bucket] = id
@@ -247,9 +252,9 @@ fn Strings.widen(mut s: Strings) {
         let i = s.buckets[b]
         while i != NONE {
             let at = i.to_u64()
-            let after = s.next[at]
-            let to = s.hash[at].to_u64() & n - 1
-            s.next[at] = wide[to]
+            let after = s.chain[at].next
+            let to = s.chain[at].hash.to_u64() & n - 1
+            s.chain[at].next = wide[to]
             wide[to] = i
             i = after
         }
@@ -265,11 +270,11 @@ fn Strings.sweep(mut s: Strings) -> u64 {
         let last = NONE
         while i != NONE {
             let at = i.to_u64()
-            let after = s.next[at]
+            let after = s.chain[at].next
             if s.mark[at] == live || s.mark[at] == FIXED { last = i } else {
-                if last == NONE { s.buckets[b] = after } else { s.next[last.to_u64()] = after }
+                if last == NONE { s.buckets[b] = after } else { s.chain[last.to_u64()].next = after }
                 s.mark[at] = 0
-                s.next[at] = s.free
+                s.chain[at].next = s.free
                 s.free = i
                 s.count -= 1
             }
@@ -278,9 +283,9 @@ fn Strings.sweep(mut s: Strings) -> u64 {
     }
     let kept = s.count * 64
     for i in 0..s.long.len() {
-        if s.long_mark[i] == live || s.long_mark[i] == FIXED { kept += s.long[i].len() + 64 }
+        if s.long_mark[i] == live || s.long_mark[i] == FIXED { kept += s.long[i].text.len() + 64 }
         else if s.long_mark[i] != 0 {
-            s.long[i] = []
+            s.long[i] = LongText { text: [] }
             s.long_mark[i] = 0
             s.long_free.push(i.to_u32())
         }
@@ -288,4 +293,4 @@ fn Strings.sweep(mut s: Strings) -> u64 {
     kept
 }
 
-fn Strings.hollow() -> Strings { Strings { text: [], size: [], hash: [], next: [], mark: [], buckets: [], long: [], long_hash: [], long_mark: [], long_free: [] } }
+fn Strings.hollow() -> Strings { Strings { text: [], size: [], chain: [], mark: [], buckets: [], long: [], long_hash: [], long_mark: [], long_free: [] } }

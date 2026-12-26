@@ -1,0 +1,844 @@
+/// Values of C in traces: memory read and written, and arithmetic with 64 bits.
+///
+/// What a type means is known only to the library `ffi`. While an instruction with such a value is recorded, the library is asked for a
+/// plan of it: which memory it reaches, and what is there. The steps then check that the value has this type, and do the rest themselves.
+/// Whole numbers of 64 bits and addresses are kept as such, and made objects (`I_BOX`) only for who looks at them.
+namespace lua
+
+/// The function that gives the plans; the question is its first argument. Its first result is a value, the others are numbers.
+pub const FFI_PLAN: u32 = 8246
+const FFI_NEW: u32 = 8201
+const FFI_CAST: u32 = 8202
+
+/// Questions: what `x[k]` is, what `x[k] = v` does, an operator (a metamethod's number, and two values), a call, what a number is made of,
+/// what a cast makes, and what a type with values makes.
+pub const PLAN_GET: u32 = 1
+pub const PLAN_SET: u32 = 2
+pub const PLAN_COMPUTE: u32 = 3
+pub const PLAN_CALL: u32 = 4
+pub const PLAN_NUMBER: u32 = 5
+pub const PLAN_CAST: u32 = 6
+pub const PLAN_NEW: u32 = 7
+
+/// What the first number of an answer says: nothing is known; for memory `way kind head scale offset`, and for storing what `Source` tells;
+/// the value is a constant; it is that of a metamethod; what there was to do was described by the numbers that follow; an address and
+/// a number to go on; the difference of two addresses; a new object, as `ffi.new` makes it; the value itself; a new object with the
+/// first word `head`, and `offset kind way kind` for each value that is stored in it.
+pub const P_NONE: i64 = 0
+pub const P_MEMORY: i64 = 1
+pub const P_VALUE: i64 = 2
+pub const P_META: i64 = 3
+pub const P_PLAIN: i64 = 4
+pub const P_POINTER: i64 = 5
+pub const P_APART: i64 = 6
+pub const P_NEW: i64 = 7
+pub const P_SAME: i64 = 8
+pub const P_MADE: i64 = 9
+
+/// How memory or a number is reached: it is the Lua value itself, the object's word, or its place; or the address is known.
+pub const BY_VALUE: i64 = 0
+pub const BY_WORD: i64 = 1
+pub const BY_PLACE: i64 = 2
+pub const BY_ADDRESS: i64 = 3
+
+/// Kinds of what is in memory: the lowest two bits are its size as a power of 2. `K_BOXED` is an object of its own for Lua, with the word
+/// `head`; `K_HERE` something that is only referred to, and `K_VOID` is no result.
+pub const K_UNSIGNED: i64 = 4
+pub const K_REAL: i64 = 8
+pub const K_BOOL: i64 = 16
+pub const K_BOXED: i64 = 32
+pub const K_HERE: i64 = 64
+pub const K_ADDRESS: i64 = 128
+pub const K_VOID: i64 = 255
+
+const HEAD_I64: i64 = 11
+const HEAD_U64: i64 = 12
+
+/// An answer of the library.
+struct Plan { question: u32, about: Vec<(u8, i64)>, value: Value = .Nil, list: Vec<i64> = [] }
+
+/// `errno` as the last call of C left it.
+pub fn State.c_errno(l: State) -> i32 { l.tracer.errno.to_i32() }
+pub fn State.keep_errno(mut l: State, n: i32) { l.tracer.errno = n.to_u32() }
+
+/// C may call Lua from now on, which traces know nothing of.
+pub fn State.flush_callers(mut l: State) { if l.tracer.calls_c || l.tracer.recorder.on { l.tracer.calls_c = false; l.flush_traces() } }
+
+/// The object that `I_BOX` stands for.
+fn State.boxed(mut l: State, head: i64, bits: u64) -> Value {
+    if head == HEAD_I64 { return l.new_i64(bits.to_i64()) }
+    if head == HEAD_U64 { return l.new_u64(bits) }
+    l.new_cdata(CD_FFI, [head.to_u64(), if head >> 32 == 8 { bits } else { bits & 0xFFFFFFFF }])
+}
+
+/// Finds out where the parts of userdata are, from their neighbour `env`.
+fn State.find_user_places(mut l: State) needs { C } {
+    let size = std.mem.size_of<UserData>()
+    // the middle one has the others around it
+    let probe: Vec<UserData> = [UserData { meta: if i == 1 { 0x2468ACE1 } else { 0 }, kind: if i == 1 { 0x13579BDF } else { 0 }, data: if i == 1 { 0x1122334455667788 } else { 0 }, words: [5] } for i in 0..3]
+    let w: Vec<u64> = Vec.filled(size / 4, 0u64)
+    let env = C.tails_at(probe[1].env, 0, 0)
+    if size % 8 != 0 || env % 4 != 0 || C.tails_at(probe[2].env, 0, 0) - env != size { return }
+    let from = env - size & ~7
+    let _ = C.copy_words(mut w, from, size * 2)
+    let at = C.words_at(probe[1].words, 0, 0)
+    let p = UserPlaces { size: size.to_u32() }
+    let found: u32 = 0
+    for i in 0..w.len() {
+        let here = (from + i * 8).to_i64() - env.to_i64()
+        if w[i] == 0x1122334455667788 { p.data = here; found = found | 1 }
+        if w[i] == at { p.words = here; found = found | 2 }
+        for half in 0u64..2 {
+            let word = w[i] >> half * 32 & 0xFFFFFFFF
+            if word == 0x13579BDF { p.kind = here + half.to_i64() * 4; found = found | 4 }
+            if word == 0x2468ACE1 { p.meta = here + half.to_i64() * 4; found = found | 8 }
+        }
+    }
+    if found == 15 { l.tracer.user = p }
+}
+
+// ---- Questions ----
+
+fn Recorder.asks(r: Recorder) -> bool { r.question != 0 }
+
+/// The place of an answer in `plans`. If there is none yet the instruction ends with `unanswered`.
+fn Recorder.planned(mut r: Recorder, l: State, question: u32, about: [Value]) -> Option<u64> {
+    for i in 0..r.plans.len() {
+        if r.plans[i].question != question || r.plans[i].about.len() != about.len { continue }
+        let same = true
+        for j in 0..about.len { let (ty, bits) = split_value(about[j]); if r.plans[i].about[j].0 != ty || r.plans[i].about[j].1 != bits { same = false } }
+        if same { return .Some(i) }
+    }
+    if l.tracer.user.size == 0 || r.plans.len() > 8 { return .None }
+    r.question = question
+    r.about = about.to_vec()
+    .None
+}
+
+fn Recorder.unanswered(mut r: Recorder) -> Course { if r.question != 0 { .Ask } else { r.fail("value of C") } }
+
+/// Has the library answer.
+fn State.ask_library(mut l: State, mut r: Recorder, call: (mut State, u32, Call) -> u64) {
+    let last = l.frames.len() - 1
+    let at = std.num.max(l.top, l.frames[last].top.to_u64()) + 4
+    let n = r.about.len()
+    l.need(at + n + 80)
+    l.stack[at] = .Nil
+    l.stack[at + 1] = .Float(r.question.to_f64())
+    for i in 0..n { l.stack[at + 2 + i] = r.about[i] }
+    let given = call(mut l, FFI_PLAN, Call { func: at, count: n + 1 })
+    let p = Plan { question: r.question, about: [split_value(v) for v in r.about] }
+    if given == RAISED { l.error = .Nil; p.list = [P_NONE] } else {
+        p.value = l.stack[at]
+        p.list = [if l.stack[at + i] is .Light(b) { b.to_i64() } else { 0 } for i in 1..given]
+    }
+    for i in at..at + n + 80 { l.stack[i] = .Nil }
+    r.question = 0
+    r.plans.push(move p)
+}
+
+// ---- Objects ----
+
+/// Makes sure that `x` is what it is now.
+fn Recorder.fixed(mut r: Recorder, mut l: State, x: u32, v: Value) { if !r.t.is_k(x) { r.check(mut l, x, IS, r.t.k_value(v)) } }
+
+/// Makes sure that `x` is a value of C of the type that `v` has. Gives how far its own memory is from its first word.
+fn Recorder.opened(mut r: Recorder, mut l: State, x: u32, v: Value) -> u32 {
+    let .User(u) = v else { return 0 }
+    let data = l.users[u.to_u64()].data
+    let first = if data >= CD_FFI { l.users[u.to_u64()].words[0] } else { 0 }
+    let to = if data == CD_FFI { 8 + (first >> 16 & 0xFFFF).to_u32() * 8 } else { 0 }
+    if r.t.is_k(x) { return to }
+    r.check(mut l, r.t.emit(I_SORT, V_INT, x, 0, 0), IS, r.t.k_int(sort_with(data)))
+    if data >= CD_FFI { r.check(mut l, r.t.emit(I_HEAD, V_INT, x, 0, 0), IS, r.t.k_int((first & 0xFFFFFFFF).to_i64())) }
+    to
+}
+
+fn sort_with(data: u64) -> i64 { KIND_CDATA.to_i64() | data.to_i64() << 32 }
+
+/// The number or address that an object of a type that was looked at has, and the address of its memory.
+fn Recorder.word(mut r: Recorder, l: State, x: u32, v: Value, to: u32) -> u32 {
+    if v is .User(u) && r.t.is_k(x) { return r.t.k_int(l.users[u.to_u64()].words[(to / 8).to_u64()].to_i64()) }
+    r.t.emit(I_WORD, V_INT, x, 0, to)
+}
+fn Recorder.memory(mut r: Recorder, l: State, x: u32, v: Value, to: u32) -> u32 needs { C } {
+    if v is .User(u) && r.t.is_k(x) { return r.t.k_int((C.words_at(l.users[u.to_u64()].words, 0, 0) + to.to_u64()).to_i64()) }
+    r.t.emit(I_PLACE, V_INT, x, 0, to)
+}
+
+/// The whole number that a value of C is or refers to, with 64 bits.
+fn Recorder.operand(mut r: Recorder, mut l: State, x: u32, v: Value, by: i64, kind: i64) -> u32 needs { C } {
+    let to = r.opened(mut l, x, v)
+    if by == BY_PLACE { return r.memory(l, x, v, to) }
+    r.widened(r.word(l, x, v, to), kind)
+}
+
+/// A number of a kind as all 64 bits, from its lowest ones.
+fn Recorder.widened(mut r: Recorder, n: u32, kind: i64) -> u32 {
+    let bits = 8i64 << (kind & 3)
+    if bits == 64 { return n }
+    if kind & K_UNSIGNED != 0 { return r.t.emit(I_WIDE, V_INT, n, r.t.k_int((1i64 << bits) - 1), I_AND.to_u32()) }
+    if bits == 32 { return r.t.emit(I_LOW, V_INT, n, 0, 0) }
+    let by = r.t.k_int(32 - bits)
+    r.t.emit(I_SAR, V_INT, r.t.emit(I_SHL, V_INT, n, by, 0), by, 0)
+}
+
+/// A number of Lua, `f` now, as one with 64 bits.
+fn Recorder.as_64(mut r: Recorder, mut l: State, x: u32, f: f64, unsigned: bool) -> u32 {
+    if r.t.whole(x) is .Some(i) && (!unsigned || r.t.in_32(i) || r.t.at(i).low >= 0) { return i }
+    if is_whole_32(f) { return r.whole(mut l, x) }
+    if !unsigned { return r.t.emit(I_CUT, V_INT, x, 0, 0) }
+    if r.t.is_k(x) { return r.t.k_int(f.to_u64().to_i64()) }
+    if !(f >= 0.0) { r.trouble = "negative number without a sign"; return 0 }
+    let e = r.now(mut l)
+    let _ = r.t.emit_check(I_FCHECK, V_NONE, r.t.k_num(0.0), x, FMOST, e)
+    r.t.emit(I_CUT, V_INT, x, 0, 3)
+}
+
+/// The same with at most 32 bits.
+fn Recorder.as_32(mut r: Recorder, mut l: State, x: u32, f: f64, unsigned: bool) -> u32 {
+    if !unsigned { return r.t.emit(I_CUT, V_INT, x, 0, 1) }
+    if r.t.whole(x) is .Some(i) && (r.t.in_32(i) || r.t.at(i).low >= 0 && r.t.at(i).high <= 0xFFFFFFFF) { return i }
+    if is_whole_32(f) { return r.whole(mut l, x) }
+    if r.t.is_k(x) { return r.t.k_int(f.to_u32().to_i64()) }
+    if !(f >= 2147483648.0) { r.trouble = "negative number without a sign"; return 0 }
+    let e = r.now(mut l)
+    let _ = r.t.emit_check(I_FCHECK, V_NONE, r.t.k_num(2147483647.0), x, FLESS, e)
+    r.t.emit(I_CUT, V_INT, x, 0, 2)
+}
+
+/// Value `x`, reached by `by` as one of kind `from`, made one of kind `to`; 0 if that isn't done here.
+fn Recorder.converted(mut r: Recorder, mut l: State, x: u32, v: Value, by: i64, from: i64, to: i64) -> u32 needs { C } {
+    if by == BY_VALUE {
+        return match v {
+            .Float(f) => if to & K_REAL != 0 { x } else if to & 3 == 3 { r.as_64(mut l, x, f, to & K_UNSIGNED != 0) } else { r.as_32(mut l, x, f, to & 7 == 6) }
+            .True => if to & K_REAL != 0 { r.t.k_num(1.0) } else { r.t.k_int(1) }
+            .False => if to & K_REAL != 0 { r.t.k_num(0.0) } else { r.t.k_int(0) }
+            .Nil => r.t.k_int(0)
+            _ => 0
+        }
+    }
+    let n = r.operand(mut l, x, v, by, from)
+    if to & K_REAL != 0 { r.t.emit(I_W2F, V_NUM, n, 0, if from & 7 == 7 { 1 } else { 0 }) } else { n }
+}
+
+fn Recorder.box(mut r: Recorder, n: u32, head: i64) -> u32 { r.t.emit_step(Step { op: I_BOX, ty: V_USER, a: n, low: head }) }
+
+/// `x` as something that can be stored: an object that was only thought of is made, for everybody who has it.
+fn Recorder.solid(mut r: Recorder, mut l: State, x: u32) -> u32 {
+    let s = r.t.at(x)
+    if s.op != I_BOX { return x }
+    let e = r.now(mut l)
+    let _ = r.t.emit(I_ARG, V_NONE, 0, s.a, 1)
+    let ask = r.t.add(Step { op: I_ASK, ty: V_NONE, b: 1, exit: e, low: ASK_BOX.to_i64(), high: s.low })
+    let y = r.t.add(Step { op: I_GIVEN, ty: V_USER, a: ask, c: 1 })
+    for i in 0..slot_index(r.height) + 1 { if r.slots[i] == x { r.slots[i] = y } }
+    y
+}
+
+/// A new object of C with `x` in it, as an answer has it; 0 if that isn't done here.
+fn Recorder.object(mut r: Recorder, mut l: State, p: [i64], x: [u32], values: [Value]) -> u32 needs { C } {
+    let list: Vec<u32> = []
+    for j in 0..x.len {
+        let y = r.converted(mut l, x[j], values[j], p[4 + j * 4], p[5 + j * 4], p[3 + j * 4])
+        if y == 0 { return 0 }
+        list.push(y)
+    }
+    let e = r.now(mut l)
+    let ask = r.t.add(Step { op: I_ASK, ty: V_NONE, exit: e, low: ASK_OBJECT.to_i64(), high: p[1] | OBJECT })
+    let y = r.t.add(Step { op: I_GIVEN, ty: V_USER, a: ask, c: 1 })
+    let at = r.t.emit(I_PLACE, V_INT, y, 0, 8)
+    for j in 0..x.len { let _ = r.t.emit_step(Step { op: I_STORE, ty: V_NONE, a: at, c: list[j], exit: r.t.lay(Lay { offset: p[2 + j * 4], scale: 0, kind: p[3 + j * 4] }) }) }
+    y
+}
+
+// ---- What Lua does with them ----
+
+/// Calls the metamethod `m` of a type for `x`, which are `values` now.
+fn Recorder.foreign_event(mut r: Recorder, mut l: State, m: Value, x: [u32], values: [Value], after: After, to: u64) -> Course needs { C } {
+    for i in 0..x.len { if l.is_cdata(values[i]) { let _ = r.opened(mut l, x[i], values[i]) } }
+    r.call_event(mut l, r.constant(m), m, x, values, after, to)
+}
+
+/// The number behind a key.
+fn Recorder.index_of(mut r: Recorder, mut l: State, y: u32, k: Value) -> u32 needs { C } {
+    if k is .Float(f) { return r.as_64(mut l, y, f, false) }
+    r.word(l, y, k, r.opened(mut l, y, k))
+}
+
+/// The memory that a plan tells of, as the operands of `I_LOAD`.
+fn Recorder.reached(mut r: Recorder, mut l: State, x: u32, v: Value, y: u32, k: Value, p: [i64]) -> Step needs { C } {
+    let s = Step { op: I_LOAD, ty: V_INT }
+    let lay = Lay { offset: p[5], scale: p[4], kind: p[2] }
+    if p[1] == BY_ADDRESS { r.fixed(mut l, x, v); s.a = r.t.k_int(p[5]); lay.offset = 0 } else {
+        let to = r.opened(mut l, x, v)
+        s.a = if p[1] == BY_WORD { r.word(l, x, v, to) } else { r.memory(l, x, v, to) }
+    }
+    if p[4] != 0 { s.b = r.index_of(mut l, y, k) } else if !r.t.is_k(y) { r.check(mut l, y, IS, r.t.k_value(k)) }
+    s.exit = r.t.lay(lay)
+    s
+}
+
+/// What Lua gets for a word of a kind.
+fn Recorder.shown(mut r: Recorder, n: u32, kind: i64, head: i64) -> u32 {
+    if kind & K_REAL != 0 { n } else if kind & K_BOXED != 0 { r.box(n, head) } else { r.t.float_of(n) }
+}
+
+/// Register `a` = `x[y]`.
+fn Recorder.foreign_index(mut r: Recorder, mut l: State, x: u32, v: Value, y: u32, k: Value, a: u64) -> Course needs { C } {
+    let .User(_) = v else { return r.fail("indexing something else") }
+    let i = r.planned(l, PLAN_GET, [v, k]) ?? return r.unanswered()
+    let p = r.plans[i].list.clone()
+    let value = r.plans[i].value
+    match p[0] {
+        P_MEMORY => {
+            let s = r.reached(mut l, x, v, y, k, p)
+            if p[2] & K_HERE != 0 {
+                let at = s.a
+                if s.b != 0 { at = r.t.emit(I_ADD, V_INT, at, r.t.emit(I_MUL, V_INT, s.b, r.t.k_int(p[4]), 0), 0) }
+                at = r.t.emit(I_ADD, V_INT, at, r.t.k_int(r.t.lays[s.exit.to_u64()].offset), 0)
+                r.set(a, r.box(at, p[3]))
+                return .Next
+            }
+            if p[2] & K_REAL != 0 { s.ty = V_NUM }
+            let n = r.t.emit_step(s)
+            if p[2] & K_BOOL != 0 {
+                let yes = p[6] != 0
+                r.check(mut l, n, if yes { IS_NOT } else { IS }, r.t.k_int(0))
+                r.set(a, r.t.k_type(if yes { V_TRUE } else { V_FALSE }))
+                return .Next
+            }
+            r.set(a, r.shown(n, p[2], p[3]))
+        }
+        P_VALUE => {
+            r.fixed(mut l, x, v)
+            if !r.t.is_k(y) { r.check(mut l, y, IS, r.t.k_value(k)) }
+            r.set(a, r.constant(value))
+        }
+        P_META => {
+            // another name may be that of a field
+            if k is .Str(_) { r.fixed(mut l, y, k) }
+            if is_function(value) { return r.foreign_event(mut l, value, [x, y], [v, k], .Register, a) }
+            let _ = r.opened(mut l, x, v)
+            return r.index(mut l, r.constant(value), value, y, k, a)
+        }
+        _ => { return r.fail("indexing a value of C") }
+    }
+    .Next
+}
+
+/// `x[y] = z`, which is `value` now.
+fn Recorder.foreign_store(mut r: Recorder, mut l: State, x: u32, v: Value, y: u32, k: Value, z: u32, value: Value) -> Course needs { C } {
+    let .User(_) = v else { return r.fail("storing in something else") }
+    let i = r.planned(l, PLAN_SET, [v, k, value]) ?? return r.unanswered()
+    let p = r.plans[i].list.clone()
+    let m = r.plans[i].value
+    if p[0] == P_META {
+        if k is .Str(_) { r.fixed(mut l, y, k) }
+        if is_function(m) { return r.foreign_event(mut l, m, [x, y, z], [v, k, value], .Nothing, 0) }
+        let _ = r.opened(mut l, x, v)
+        return r.set_index(mut l, r.constant(m), m, y, k, z, value)
+    }
+    if p[0] != P_MEMORY || p[2] & K_HERE != 0 { return r.fail("storing in a value of C") }
+    let s = r.reached(mut l, x, v, y, k, p)
+    s.c = r.converted(mut l, z, value, p[6], p[7], p[2])
+    if s.c == 0 { return r.fail("storing in a value of C") }
+    s.op = I_STORE
+    s.ty = V_NONE
+    let _ = r.t.emit_step(s)
+    r.commit()
+    .Next
+}
+
+/// Two more operators for `foreign_compute`.
+const U_LEN: u32 = 100
+const U_CONCAT: u32 = 101
+
+/// Register `a` = `x op y`, where one of them is a value of C.
+fn Recorder.foreign_compute(mut r: Recorder, mut l: State, op: u32, x: u32, y: u32, v: Value, w: Value, a: u64) -> Course needs { C } {
+    let event = match op { B_ADD => 8.0, B_SUB => 9.0, B_MUL => 10.0, B_DIV => 11.0, B_MOD => 12.0, B_POW => 13.0, A_UNM => 14.0, U_LEN => 3.0, _ => 6.0 }
+    let i = r.planned(l, PLAN_COMPUTE, [.Float(event), v, w]) ?? return r.unanswered()
+    let p = r.plans[i].list.clone()
+    if p[0] == P_META { return r.foreign_event(mut l, r.plans[i].value, [x, y], [v, w], .Register, a) }
+    if p[0] != P_PLAIN && p[0] != P_POINTER && p[0] != P_APART { return r.fail("arithmetic on a value of C") }
+    let to = if p[1] == HEAD_U64 { 3 | K_UNSIGNED } else { 3i64 }
+    let m = r.converted(mut l, x, v, p[3], p[4], to)
+    let n = r.converted(mut l, y, w, p[5], p[6], to)
+    if m == 0 || n == 0 { return r.fail("arithmetic on a value of C") }
+    let zero = r.t.k_int(0)
+    match p[0] {
+        P_POINTER => {
+            // the address is the first one, or for bit 0 of the last number the second
+            let (at, by) = if p[7] != 0 { (n, m) } else { (m, n) }
+            let far = r.t.emit(I_MUL, V_INT, by, r.t.k_int(p[2]), 0)
+            r.set(a, r.box(r.t.emit(if op == B_SUB { I_SUB } else { I_ADD }, V_INT, at, far, 0), p[1]))
+        }
+        P_APART => {
+            let q = r.t.emit(I_DIV, V_INT, r.t.emit(I_SUB, V_INT, m, n, 0), r.t.k_int(p[2]), 0)
+            r.set(a, r.t.float_of(r.t.emit(I_LOW, V_INT, q, 0, 0)))
+        }
+        _ => {
+            let unsigned: u32 = if p[1] == HEAD_U64 { 1 } else { 0 }
+            let z = match op {
+                B_ADD => r.t.emit(I_ADD, V_INT, m, n, 0)
+                B_SUB => r.t.emit(I_SUB, V_INT, m, n, 0)
+                B_MUL => r.t.emit(I_MUL, V_INT, m, n, 0)
+                B_DIV | B_MOD => {
+                    if p[7] == 0 { return r.fail("division by 0") }
+                    r.check(mut l, n, IS_NOT, zero)
+                    r.t.emit(if op == B_DIV { I_DIV } else { I_REM }, V_INT, m, n, unsigned)
+                }
+                A_UNM => r.t.emit(I_SUB, V_INT, zero, m, 0)
+                _ => { return r.fail("power of a value of C") }
+            }
+            r.set(a, r.box(z, p[1]))
+        }
+    }
+    .Next
+}
+
+fn Recorder.foreign_compare(mut r: Recorder, mut l: State, op: u64, x: u32, y: u32, v: Value, w: Value, sense: bool, pc: u32, i: u64) -> Course needs { C } {
+    let at = r.planned(l, PLAN_COMPUTE, [.Float(match op { M_EQ => 2.0, M_LT => 4.0, _ => 5.0 }), v, w]) ?? return r.unanswered()
+    let p = r.plans[at].list.clone()
+    if p[0] == P_META { return r.foreign_event(mut l, r.plans[at].value, [x, y], [v, w], .Test, 0) }
+    if p[0] != P_PLAIN { return r.fail("comparison of a value of C") }
+    let unsigned = p[1] == HEAD_U64
+    let to = if unsigned { 3 | K_UNSIGNED } else { 3i64 }
+    let m = r.converted(mut l, x, v, p[3], p[4], to)
+    let n = r.converted(mut l, y, w, p[5], p[6], to)
+    if m == 0 || n == 0 { return r.fail("comparison of a value of C") }
+    let yes = p[7] != 0
+    let e = r.branch(mut l, yes, sense, pc, i)
+    let c = if op == M_EQ { if yes { IS } else { IS_NOT } }
+        else if !unsigned { if op == M_LT { if yes { LESS } else { AT_LEAST } } else if yes { AT_MOST } else { ABOVE } }
+        else if (op == M_LT) == yes { BELOW } else { NOT_BELOW }
+    // `m <= n` without a sign is that `n` is not below `m`
+    let turned = unsigned && op == M_LE
+    let _ = r.t.emit_check(I_CHECK, V_NONE, if turned { n } else { m }, if turned { m } else { n }, c, e)
+    .Next
+}
+
+/// Calls something of C behind register `func` with `n` arguments; `values` has it and them.
+fn Recorder.foreign_call(mut r: Recorder, mut l: State, x: u32, v: Value, func: i32, values: [Value], want: i32, n: i32) -> Course needs { C } {
+    if !l.is_cdata(v) { return r.fail("call of something else") }
+    if n < 0 || n >= MOST_ARGS.to_i32() - 2 { return r.fail("too many arguments") }
+    let at = r.planned(l, PLAN_CALL, values) ?? return r.unanswered()
+    let p = r.plans[at].list.clone()
+    let args: Vec<u32> = [r.at(mut l, func + 1 + j) for j in 0..n]
+    if p[0] == P_PLAIN {
+        // a number of a type
+        let _ = r.opened(mut l, x, v)
+        let y = r.converted(mut l, args[0], values[1], p[3], p[4], p[1])
+        if y == 0 { return r.fail("conversion") }
+        return r.results(func, want, [r.box(y, p[2])])
+    }
+    if p[0] == P_META {
+        let _ = r.opened(mut l, x, v)
+        return r.call_through(mut l, r.constant(r.plans[at].value), r.plans[at].value, func, values, want, n)
+    }
+    if p[0] == P_MADE {
+        let _ = r.opened(mut l, x, v)
+        let y = r.object(mut l, p, args, values[1..])
+        return if y == 0 { r.fail("conversion") } else { r.results(func, want, [y]) }
+    }
+    if p[0] == P_NEW {
+        let list: Vec<u32> = [r.t.k(V_NATIVE, FFI_NEW.to_i64()), x]
+        for y in args { list.push(y) }
+        r.ask_native(mut l, ASK_CALL, FFI_NEW, list, func, want)
+        return .Next
+    }
+    if p[0] != P_MEMORY { return r.fail("call of a value of C") }
+    let to = r.opened(mut l, x, v)
+    if !r.t.is_k(x) { r.check(mut l, r.t.emit(I_WORD, V_INT, x, 0, to), IS, r.t.k_int(p[1])) }
+    let passed: Vec<(u32, u32, u32)> = []
+    let (wholes, reals) = (0u32, 0u32)
+    for j in 0..args.len() {
+        let kind = p[4 + j * 3]
+        let y = r.converted(mut l, args[j], values[j + 1], p[5 + j * 3], p[6 + j * 3], kind)
+        if y == 0 { return r.fail("argument for C") }
+        if kind & K_REAL != 0 { passed.push((8 + reals, y, if kind & 3 == 2 { 4 } else { 3 })); reals += 1 }
+        else { passed.push((wholes, if kind & 3 < 2 { r.widened(y, kind) } else { y }, 2)); wholes += 1 }
+    }
+    if wholes > 8 || reals > 8 { return r.fail("too many arguments for C") }
+    for (to, y, how) in passed { let _ = r.t.emit(I_ARG, V_NONE, to, y, how) }
+    let kind = p[2]
+    let y = r.t.add(Step { op: I_CALL, ty: if kind == K_VOID { V_NONE } else if kind & K_REAL != 0 { V_NUM } else { V_INT }, a: r.t.k_int(p[1]), b: wholes | reals << 4, c: kind.to_u32(), low: LEAST_64, high: MOST_64 })
+    r.commit()
+    l.tracer.calls_c = true
+    if kind == K_VOID { return r.results(func, want, []) }
+    if kind & K_REAL == 0 { y = r.widened(y, kind) }
+    r.results(func, want, [r.shown(y, kind, p[3])])
+}
+
+/// The library `bit` with values of C among the arguments.
+fn Recorder.foreign_bits(mut r: Recorder, mut l: State, which: u32, x: [u32], values: [Value]) -> Option<Vec<u32>> needs { C } {
+    if which > 10 || which >= 5 && which < 10 && x.len < 2 { return .None }
+    let count = if which >= 2 && which < 5 { x.len } else { 1 }
+    if which >= 5 && which < 10 && r.t.ty(x[0]) != V_USER { return .None }
+    let plans: Vec<(i64, i64)> = []
+    let head = HEAD_I64
+    for i in 0..(if which >= 5 && which < 10 { 2 } else { count }) {
+        if values[i] is .Float(_) { plans.push((BY_VALUE, 0)); continue }
+        if !l.is_cdata(values[i]) { return .None }
+        let at = r.planned(l, PLAN_NUMBER, [values[i]])?
+        if r.plans[at].list[0] != P_PLAIN { return .None }
+        let (by, kind) = (r.plans[at].list[1], r.plans[at].list[2])
+        if kind & 7 == 7 && i < count { head = HEAD_U64 }
+        plans.push((by, kind))
+    }
+    let list: Vec<u32> = []
+    for i in 0..plans.len() {
+        let y = if plans[i].0 == BY_VALUE && i >= count { r.low_bits(mut l, x[i]) } else { r.converted(mut l, x[i], values[i], plans[i].0, plans[i].1, if head == HEAD_U64 { 7 } else { 3 }) }
+        if y == 0 { return .None }
+        list.push(y)
+    }
+    let n = list[0]
+    if which == 0 { return .Some([r.t.float_of(r.t.emit(I_LOW, V_INT, n, 0, 0))]) }
+    let op = match which { 1 => I_NOT, 2 => I_AND, 3 => I_OR, 4 => I_XOR, 5 => I_SHL, 6 => I_SHR, 7 => I_SAR, 8 => I_ROL, 9 => I_ROR, _ => I_SWAP }
+    if list.len() == 1 && op != I_NOT && op != I_SWAP { return .Some([r.box(n, head)]) }
+    if op == I_NOT || op == I_SWAP { n = r.t.emit(I_WIDE, V_INT, n, 0, op.to_u32()) }
+    for i in 1..list.len() { n = r.t.emit(I_WIDE, V_INT, n, list[i], op.to_u32()) }
+    .Some([r.box(n, head)])
+}
+
+/// `tonumber` of a value of C.
+fn Recorder.foreign_number(mut r: Recorder, mut l: State, x: u32, v: Value) -> Option<Vec<u32>> needs { C } {
+    let at = r.planned(l, PLAN_NUMBER, [v])?
+    let p = r.plans[at].list.clone()
+    if p[0] == P_VALUE { let _ = r.opened(mut l, x, v); return .Some([r.t.k_type(V_NIL)]) }
+    if p[0] != P_PLAIN || p[2] & K_REAL != 0 { return .None }
+    let n = r.operand(mut l, x, v, p[1], p[2])
+    .Some([r.t.emit(I_W2F, V_NUM, n, 0, if p[2] & 7 == 7 { 1 } else { 0 })])
+}
+
+/// The functions of `ffi` that need no request.
+fn Recorder.foreign_native(mut r: Recorder, mut l: State, id: u32, x: [u32], values: [Value]) -> Option<Vec<u32>> needs { C } {
+    if id != FFI_NEW && (id != FFI_CAST || x.len != 2) { return .None }
+    let at = r.planned(l, if id == FFI_NEW { PLAN_NEW } else { PLAN_CAST }, values)?
+    let p = r.plans[at].list.clone()
+    if p[0] != P_PLAIN && p[0] != P_SAME && p[0] != P_MADE { return .None }
+    if values[0] is .Str(_) { r.fixed(mut l, x[0], values[0]) } else { let _ = r.opened(mut l, x[0], values[0]) }
+    if p[0] == P_SAME { let _ = r.opened(mut l, x[1], values[1]); return .Some([x[1]]) }
+    if p[0] == P_MADE { let y = r.object(mut l, p, x[1..], values[1..]); return if y == 0 { .None } else { .Some([y]) } }
+    let y = r.converted(mut l, x[1], values[1], p[3], p[4], p[1])
+    if y == 0 { return .None }
+    .Some([r.box(y, p[2])])
+}
+
+// ---- Steps ----
+
+/// What a shot holds of step `x`: for an object that was only thought of what is in it.
+@inline(always) fn Trace.inside(t: Trace, x: u32) -> u32 { if t.op(x) == I_BOX { t.at(x).a } else { x } }
+
+/// The word before the number of an object that this trace made, and the number, or 0 if that is in memory.
+fn Trace.box_of(t: Trace, x: u32) -> Option<(i64, u32)> {
+    let s = t.at(x)
+    if s.op == I_BOX { return .Some((s.low, s.a)) }
+    if s.op != I_GIVEN || s.c != 1 || s.a == 0 || t.op(s.a) != I_ASK { return .None }
+    if t.at(s.a).low == ASK_OBJECT.to_i64() { return .Some((t.at(s.a).high ^ OBJECT, 0)) }
+    if t.at(s.a).low != ASK_BOX.to_i64() { return .None }
+    .Some((t.at(s.a).high, t.at(s.a - 1).b))
+}
+
+@overflow(wrap)
+fn wide_result(op: u8, x: i64, y: i64) -> i64 {
+    let (a, b) = (x.to_u64(), y.to_u64())
+    let n = b & 63
+    let r: u64 = match op {
+        I_AND => a & b
+        I_OR => a | b
+        I_XOR => a ^ b
+        I_SHL => a << n
+        I_SHR => a >> n
+        I_SAR => (x >> n.to_i64()).to_u64()
+        I_ROL => a << n | a >> (64 - n & 63)
+        I_ROR => a >> n | a << (64 - n & 63)
+        I_NOT => ~a
+        _ => bits_result(I_SWAP, (a >> 32).to_i64(), 0).to_u64() & 0xFFFFFFFF | bits_result(I_SWAP, x, 0).to_u64() << 32
+    }
+    r.to_i64()
+}
+
+@overflow(wrap)
+fn Trace.fold_foreign(mut t: Trace, mut s: Step) -> Option<u32> {
+    match s.op {
+        I_SORT => {
+            if t.box_of(s.a) is .Some((head, _)) { return .Some(t.k_int(sort_with(match head { HEAD_I64 => CD_I64, HEAD_U64 => CD_U64, _ => CD_FFI }))) }
+            step_within(mut s, LEAST_64, MOST_64)
+        }
+        I_HEAD => {
+            if t.box_of(s.a) is .Some((head, _)) { return .Some(t.k_int(head & 0xFFFFFFFF)) }
+            step_within(mut s, 0, 0xFFFFFFFF)
+        }
+        I_WORD => {
+            if t.box_of(s.a) is .Some((_, n)) && n != 0 { return .Some(n) }
+            step_within(mut s, LEAST_64, MOST_64)
+        }
+        I_PLACE => {
+            if t.box_of(s.a) is .Some((_, n)) && n != 0 { t.broken = true; return .Some(t.k_int(0)) }
+            step_within(mut s, LEAST_64, MOST_64)
+        }
+        I_LOAD | I_STORE => {
+            t.simplify_place(mut s)
+            let (low, high) = range_of(t.lays[s.exit.to_u64()].kind)
+            step_within(mut s, low, high)
+        }
+        I_DIV | I_REM => {
+            let (x, y) = (t.at(s.a), t.at(s.b))
+            if t.is_k(s.a) && t.is_k(s.b) && y.low != 0 {
+                return .Some(t.k_int(if s.c == 1 { (if s.op == I_DIV { x.low.to_u64() / y.low.to_u64() } else { x.low.to_u64() % y.low.to_u64() }).to_i64() } else if s.op == I_DIV { cdata_div_i64(x.low, y.low) } else { cdata_mod_i64(x.low, y.low) }))
+            }
+            if t.is_k(s.b) && y.low == 1 { return .Some(if s.op == I_DIV { s.a } else { t.k_int(0) }) }
+            if t.is_k(s.b) && y.low > 1 && y.low & (y.low - 1) == 0 && (s.c == 1 || x.low >= 0) {
+                let n = y.low.to_u64().trailing_zeros().to_i64()
+                return .Some(t.emit(I_WIDE, V_INT, s.a, t.k_int(if s.op == I_DIV { n } else { y.low - 1 }), (if s.op == I_DIV { I_SHR } else { I_AND }).to_u32()))
+            }
+            step_within(mut s, LEAST_64, MOST_64)
+        }
+        I_WIDE => {
+            let op = s.c.to_u8()
+            let one = op >= I_NOT
+            if op <= I_XOR && t.is_k(s.a) { let x = s.a; s.a = s.b; s.b = x }
+            if t.is_k(s.a) && (one || t.is_k(s.b)) { return .Some(t.k_int(wide_result(op, t.at(s.a).low, if one { 0 } else { t.at(s.b).low }))) }
+            step_within(mut s, LEAST_64, MOST_64)
+            if one || !t.is_k(s.b) { return .None }
+            let y = t.at(s.b).low
+            let x = t.at(s.a)
+            if op >= I_SHL {
+                let n = y & 63
+                if n == 0 { return .Some(s.a) }
+                if n != y { s.b = t.k_int(n) }
+                if op == I_SHR { step_within(mut s, 0, (0xFFFFFFFFFFFFFFFFu64 >> n.to_u64()).to_i64()) }
+            } else if op == I_AND {
+                if y == 0 { return .Some(s.b) }
+                if y == -1 || y > 0 && y & (y + 1) == 0 && x.low >= 0 && x.high <= y { return .Some(s.a) }
+                if y > 0 { step_within(mut s, 0, y) }
+            } else if y == 0 { return .Some(s.a) }
+        }
+        I_W2F => {
+            let x = t.at(s.a)
+            if t.is_k(s.a) { return .Some(t.k_num(if s.c == 1 { x.low.to_u64().to_f64() } else { x.low.to_f64() })) }
+            if x.low >= (if s.c == 1 { 0 } else { -EXACT }) && x.high <= EXACT { return .Some(t.float_of(s.a)) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Takes what is known of an address apart, so that the same place looks the same.
+@overflow(wrap)
+fn Trace.simplify_place(mut t: Trace, mut s: Step) {
+    let p = t.lays[s.exit.to_u64()]
+    loop {
+        let o = t.at(s.a)
+        // not over the start of a loop: see `I_ADD`
+        let free = t.loop_at == 0 || s.a > t.loop_at
+        if o.op == I_ADD && t.is_k(o.b) && free { p.offset += t.at(o.b).low; s.a = o.a; continue }
+        if s.b == 0 && o.op == I_ADD && t.op(o.b) == I_MUL && t.is_k(t.at(o.b).b) && t.at(t.at(o.b).b).low > 0 && t.at(t.at(o.b).b).low < 1 << 32 && free {
+            p.scale = t.at(t.at(o.b).b).low
+            s.b = t.at(o.b).a
+            s.a = o.a
+            continue
+        }
+        if s.b != 0 {
+            let n = t.at(s.b)
+            if n.op == I_K { p.offset += n.low * p.scale; s.b = 0; continue }
+            if n.op == I_ADD && t.is_k(n.b) && (t.loop_at == 0 || s.b > t.loop_at) { p.offset += t.at(n.b).low * p.scale; s.b = n.a; continue }
+        }
+        break
+    }
+    if s.b == 0 { p.scale = 0 }
+    s.exit = t.lay(p)
+    if s.op == I_STORE && p.kind & K_REAL == 0 && p.kind & 3 <= 2 && t.op(s.c) == I_LOW { s.c = t.at(s.c).a }
+}
+
+/// The number of a `Lay`.
+fn Trace.lay(mut t: Trace, p: Lay) -> u32 {
+    let i: u64 = 0
+    while i < t.lays.len() && t.lays[i] != p { i += 1 }
+    if i == t.lays.len() { t.lays.push(p) }
+    i.to_u32()
+}
+
+/// What the loads of a kind can give.
+fn range_of(kind: i64) -> (i64, i64) {
+    let bits = 8i64 << (kind & 3)
+    if bits == 64 { (LEAST_64, MOST_64) } else if kind & K_UNSIGNED != 0 { (0, (1i64 << bits) - 1) } else { (0 - (1i64 << bits - 1), (1i64 << bits - 1) - 1) }
+}
+
+/// What a load would give, if an earlier step has it.
+fn Trace.known_word(t: Trace, s: Step) -> Option<u32> {
+    let p = t.lays[s.exit.to_u64()]
+    let limit = t.last[I_CALL.to_u64()]
+    let i = t.last[I_ASK.to_u64()]
+    while i > limit { if asks_change_tables(t.at(i).low.to_u32()) { limit = i; break }; i = t.at(i).before }
+    i = t.last[I_STORE.to_u64()]
+    while i > limit {
+        let o = t.at(i)
+        if o.a == s.a && o.b == s.b && o.exit == s.exit {
+            let (low, high) = range_of(p.kind)
+            if p.kind == 3 | K_REAL || p.kind & K_REAL == 0 && t.at(o.c).low >= low && t.at(o.c).high <= high { return .Some(o.c) }
+            limit = i
+            break
+        }
+        let q = t.lays[o.exit.to_u64()]
+        let apart = o.a == s.a && o.b == s.b && q.scale == p.scale && (q.offset + (1i64 << (q.kind & 3)) <= p.offset || p.offset + (1i64 << (p.kind & 3)) <= q.offset)
+        if !apart { limit = i; break }
+        i = o.before
+    }
+    i = t.last[I_LOAD.to_u64()]
+    while i > std.num.max(limit, std.num.max(s.a, s.b)) {
+        let o = t.at(i)
+        if o.a == s.a && o.b == s.b && o.exit == s.exit { return .Some(i) }
+        i = o.before
+    }
+    .None
+}
+
+// ---- Machine code ----
+
+/// Stores an argument, `a`, without a type or, for `c` 1, as an address.
+fn Machine.pass_word(mut m: Machine, t: Trace, s: Step) {
+    let at = (W_ARGS + s.a * 2).to_i64() * 8
+    let x = m.get(t, s.b)
+    if s.c == 4 { m.put(two(0x1E624000, D_PASS, x & 31)); m.memory(0xBD000000, D_PASS, X_WORDS, at + 8) }
+    else { m.memory(if s.c == 3 { A_STR_D } else { A_STR }, x & 31, X_WORDS, at + 8) }
+    if s.c == 1 { m.put(0xD2800000 | V_LIGHT.to_u32() << 5 | X_PASS); m.memory(A_STRB, X_PASS, X_WORDS, at) }
+    m.done_with(t, s)
+}
+
+/// The base and offset of the memory that `I_LOAD` and `I_STORE` are about.
+fn Machine.place_for(mut m: Machine, t: Trace, s: Step) -> u32 {
+    let a = m.get(t, s.a)
+    if s.b == 0 { return a }
+    let x = m.get(t, s.b)
+    let scale = t.lays[s.exit.to_u64()].scale.to_u64()
+    if scale & (scale - 1) == 0 { m.put(A_ADD | x << 16 | scale.trailing_zeros().to_u32() << 10 | a << 5 | X_OTHER) } else {
+        m.constant(X_PASS, scale)
+        m.put(0x9B000000 | X_PASS << 16 | a << 10 | x << 5 | X_OTHER)
+    }
+    X_OTHER
+}
+
+/// The place of userdata `x` in `X_OTHER`.
+fn Machine.user_at(mut m: Machine, x: u32) {
+    m.word_at(X_OTHER, W_USERS)
+    m.constant(X_PASS, m.user.size.to_u64())
+    m.put(0x9B000000 | X_PASS << 16 | X_OTHER << 10 | x << 5 | X_OTHER)
+}
+
+fn Machine.foreign(mut m: Machine, t: Trace, s: Step) {
+    match s.op {
+        I_BOX => { m.done_with(t, s) }
+        I_SORT | I_HEAD | I_WORD | I_PLACE => {
+            let x = m.get(t, s.a)
+            m.user_at(x)
+            m.done_with(t, s)
+            let d = m.make(t)
+            if s.op == I_SORT {
+                m.memory(A_LDR_32, X_PASS, X_OTHER, m.user.kind)
+                m.memory(A_LDR, d, X_OTHER, m.user.data)
+                m.put(A_ADD | d << 16 | 32 << 10 | X_PASS << 5 | d)
+                return
+            }
+            m.memory(A_LDR, X_OTHER, X_OTHER, m.user.words)
+            match s.op {
+                I_HEAD => m.memory(A_LDR_32, d, X_OTHER, 0)
+                I_WORD => m.memory(A_LDR, d, X_OTHER, s.c.to_i64())
+                _ => m.add_to(d, X_OTHER, s.c.to_i64())
+            }
+        }
+        I_LOAD => {
+            let n = m.place_for(t, s)
+            m.done_with(t, s)
+            let d = m.make(t)
+            let kind = (t.lays[s.exit.to_u64()].kind & 255).to_u32()
+            let by = t.lays[s.exit.to_u64()].offset
+            if kind & 11 == 10 { m.memory(0xBD400000, D_PASS, n, by); m.put(two(0x1E22C000, d & 31, D_PASS)); return }
+            let signed = kind & 4 == 0
+            m.memory(if kind & 8 != 0 { A_LDR_D } else { match kind & 3 { 0 => if signed { 0x39800000 } else { A_LDRB }, 1 => if signed { 0x79800000 } else { 0x79400000 }, 2 => if signed { 0xB9800000 } else { A_LDR_32 }, _ => A_LDR } }, d & 31, n, by)
+        }
+        I_STORE => {
+            let kind = (t.lays[s.exit.to_u64()].kind & 255).to_u32()
+            let by = t.lays[s.exit.to_u64()].offset
+            let zero = kind & 8 == 0 && t.is_k(s.c) && t.at(s.c).low == 0
+            let v = if zero { X_ZERO } else { m.get(t, s.c) }
+            let n = m.place_for(t, s)
+            if kind & 11 == 10 { m.put(two(0x1E624000, D_PASS, v & 31)); m.memory(0xBD000000, D_PASS, n, by) }
+            else { m.memory(if kind & 8 != 0 { A_STR_D } else { match kind & 3 { 0 => A_STRB, 1 => 0x79000000, 2 => A_STR_32, _ => A_STR } }, v & 31, n, by) }
+            m.done_with(t, s)
+        }
+        I_DIV | I_REM => {
+            let (x, y) = m.two_of(t, s)
+            m.put(three(if s.c == 1 { 0x9AC00800 } else { A_SDIV }, X_PASS, x, y))
+            let d = m.make(t)
+            m.put(if s.op == I_DIV { 0xAA0003E0 | X_PASS << 16 | d } else { 0x9B008000 | y << 16 | x << 10 | X_PASS << 5 | d })
+        }
+        I_WIDE => { m.wide(t, s) }
+        I_W2F => {
+            let x = m.get(t, s.a)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.put(two(if s.c == 1 { 0x9E630000 } else { A_SCVTF }, d & 31, x))
+        }
+        I_CUT => {
+            let x = m.get(t, s.a)
+            m.done_with(t, s)
+            let d = m.make(t)
+            m.put(two(match s.c { 1 => A_FCVTZS_32, 2 => 0x1E790000, 3 => 0x9E790000, _ => A_FCVTZS }, d, x & 31))
+            if s.c == 1 { m.put(two(A_SXTW, d, d)) }
+        }
+        I_CALL => {
+            m.clear(t, (WHOLE_SET | FLOAT_SET) & ~SAFE_SET)
+            for j in 0..s.b & 15 { m.memory(A_LDR, j, X_WORDS, (W_ARGS + j * 2 + 1).to_i64() * 8) }
+            for j in 0..s.b >> 4 { m.memory(A_LDR_D, j, X_WORDS, (W_ARGS + (8 + j) * 2 + 1).to_i64() * 8) }
+            m.constant(X_PASS, t.at(s.a).low.to_u64())
+            m.put(0xD63F0000 | X_PASS << 5)
+            if s.ty == V_NONE { return }
+            if s.c & 11 == 10 { m.put(two(0x1E22C000, 0, 0)) }
+            m.settle_in(m.at, if s.ty == V_NUM { 32 } else { 0 })
+            m.locked = 0
+        }
+        _ => { m.good = false }
+    }
+}
+
+/// Operations on all 64 bits.
+fn Machine.wide(mut m: Machine, t: Trace, s: Step) {
+    let op = s.c.to_u8()
+    let x = m.get(t, s.a)
+    if op >= I_SHL && op <= I_ROR && t.is_k(s.b) {
+        m.done_with(t, s)
+        let d = m.make_near(t, s.a)
+        let n = (t.at(s.b).low & 63).to_u32()
+        m.put(x << 5 | d | match op {
+            I_SHL => 0xD3400000 | (64 - n & 63) << 16 | (63 - n) << 10
+            I_SHR => 0xD3400000 | n << 16 | 63 << 10
+            I_SAR => 0x93400000 | n << 16 | 63 << 10
+            I_ROL => 0x93C00000 | x << 16 | (64 - n & 63) << 10
+            _ => 0x93C00000 | x << 16 | n << 10
+        })
+        return
+    }
+    if op == I_AND && t.is_k(s.b) && t.at(s.b).low == 0xFFFFFFFF {
+        m.done_with(t, s)
+        let d = m.make_near(t, s.a)
+        m.put(0x2A0003E0 | x << 16 | d)
+        return
+    }
+    let y = if op >= I_NOT { 0 } else { m.get(t, s.b) }
+    m.done_with(t, s)
+    if op == I_ROL { m.put(0xCB0003E0 | y << 16 | X_OTHER); y = X_OTHER }
+    let d = m.make_near(t, s.a)
+    m.put(match op {
+        I_AND => three(A_AND, d, x, y)
+        I_OR => three(0xAA000000, d, x, y)
+        I_XOR => three(0xCA000000, d, x, y)
+        I_SHL => three(0x9AC02000, d, x, y)
+        I_SHR => three(0x9AC02400, d, x, y)
+        I_SAR => three(0x9AC02800, d, x, y)
+        I_ROL | I_ROR => three(0x9AC02C00, d, x, y)
+        I_NOT => 0xAA2003E0 | x << 16 | d
+        _ => two(0xDAC00C00, d, x)
+    })
+}

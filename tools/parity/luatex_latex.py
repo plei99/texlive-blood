@@ -55,6 +55,7 @@ def cases(ways):
 
 
 def main():
+    global KEPT
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-k', default='')
     ap.add_argument('-v', action='store_true', help='show whole differences')
@@ -65,6 +66,7 @@ def main():
     luatex.engine_option(ap)
     o = ap.parse_args()
     luatex.use_engine(o.engine)
+    KEPT += '-' + o.engine if luatex.LUAJIT else ''  # each engine reads only its own formats
     if luatex.LUAJIT:
         # neither program can read the files as they are
         lua51.write(os.path.join(luatex.ROOT, 'texlive-release/texmf-dist'), os.path.join(KEPT, 'lua51'))
