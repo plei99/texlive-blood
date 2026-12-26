@@ -1,0 +1,133 @@
+/// Which registers a function still reads at each of its instructions. What it doesn't need not be put back when a trace is left.
+namespace lua
+
+
+@inline(always) fn with_bit(mut b: [u64; 4], r: u64) { b[r >> 6 & 3] |= 1 << (r & 63) }
+@inline(always) fn without_bit(mut b: [u64; 4], r: u64) { b[r >> 6 & 3] &= ~(1 << (r & 63)) }
+@inline(always) fn reads_bit(b: [u64; 4], r: u64) -> bool { b[r >> 6 & 3] >> (r & 63) & 1 == 1 }
+
+/// Sets or clears all bits from `r` on.
+fn from_bit(mut b: [u64; 4], r: u64, on: bool) {
+    for i in r..256 { if on { with_bit(mut b, i) } else { without_bit(mut b, i) } }
+}
+
+/// What a function needs, for each instruction, once it was looked at.
+struct Needed { entry: u32, bits: Vec<[u64; 4]> }
+
+/// The registers read from instruction `pc` on, in a function whose code begins at `entry`.
+fn State.needed(mut l: State, proto: u32, pc: u32) -> [u64; 4] {
+    let entry = l.protos[proto.to_u64()].ready.entry
+    for n in l.tracer.needed { if n.entry == entry { return n.bits[(pc - entry).to_u64()] } }
+    let made = l.find_needs(proto)
+    let r = made[(pc - entry).to_u64()]
+    l.tracer.needed.push(Needed { entry, bits: move made })
+    r
+}
+
+fn State.find_needs(l: State, proto: u32) -> Vec<[u64; 4]> {
+    let entry = l.protos[proto.to_u64()].ready.entry.to_u64()
+    let n = l.protos[proto.to_u64()].ready.length.to_u64()
+    let all: Vec<[u64; 4]> = Vec.filled(n, [0; 4])
+    let more = true
+    while more {
+        more = false
+        let j = n
+        while j > 0 {
+            j -= 1
+            let i = l.real_code(entry + j)
+            let b = l.needs_before(i, j, all, n)
+            for k in 0u64..4 { if b[k] != all[j][k] { all[j] = b; more = true; break } }
+        }
+    }
+    all
+}
+
+/// The instruction at a place, even if a trace stands there.
+fn State.real_code(l: State, pc: u64) -> u64 {
+    let i = if l.tracer.recorder.on { l.tracer.shadow[pc] } else { l.code[pc] }
+    if i & 127 == M_TRACE { l.tracer.traces[i >> 32].was } else { i }
+}
+
+fn State.needs_before(l: State, i: u64, j: u64, all: Vec<[u64; 4]>, n: u64) -> [u64; 4] {
+    let (a, b, c, op) = (field(i, 8), field(i, 16), field(i, 24), i & 127)
+    let segment = j & ~(SEGMENT - 1)
+    let to = segment + (i >> 32)
+    let after: [u64; 4] = if j + 1 < n { all[j + 1] } else { [0; 4] }
+    // an instruction that may jump
+    let both = op == M_JMP || op >= M_EQ && op <= M_IFNOTSET || op >= M_EQNIL && op <= M_GEI || op == M_FORLOOP || op == M_FORUP || op == M_TFORCALL || op == M_TFORLOOP || op == M_FORPREP || op == M_MOVEIF
+    if both && to < n {
+        let there = all[to]
+        if op == M_FORLOOP || op == M_FORUP { without_bit(mut there, a + 3) }
+        if op == M_TFORCALL { from_bit(mut there, a + 3, false) }
+        if op == M_TFORLOOP { without_bit(mut there, a) }
+        if op == M_JMP || op == M_FORPREP { after = there } else {
+            if op == M_MOVEIF { after = if to + 1 < n { all[to + 1] } else { [0; 4] } }
+            for k in 0u64..4 { after[k] |= there[k] }
+        }
+    }
+    match op {
+        M_MOVE | M_JMP | M_MOVEIF | M_GETCELL => { if a != b { without_bit(mut after, a); with_bit(mut after, b) } }
+        M_LOADK | M_LOADTRUE | M_LOADFALSE | M_GETUPVAL | M_GETTABUP | M_NEWTABLE | M_GETENV => { without_bit(mut after, a) }
+        M_LOADNIL => { for r in a..a + b + 1 { without_bit(mut after, r & 255) } }
+        M_SETUPVAL | M_SETENV | M_IF | M_IFNOT | M_RETURN1 => { if op == M_RETURN1 { after = [0; 4] }; with_bit(mut after, a) }
+        M_SETCELL => { with_bit(mut after, a); with_bit(mut after, b) }
+        M_CLOSE | M_LOOP | M_FUNC | M_BAD => {}
+        M_FAR => { after = if (i >> 32) < n { all[i >> 32] } else { [0; 4] } }
+        M_SETTABUP => { if i & FLAG == 0 { with_bit(mut after, b) } }
+        M_SETFIELD | M_SETINT | M_FSETINT | M_SETINDEX => {
+            with_bit(mut after, a)
+            if i & FLAG == 0 { with_bit(mut after, b) }
+            if op == M_SETINDEX { with_bit(mut after, c) }
+        }
+        M_SELF => { without_bit(mut after, a); without_bit(mut after, a + 1); with_bit(mut after, b) }
+        M_CONCAT => { without_bit(mut after, a); for r in b..c + 1 { with_bit(mut after, r) } }
+        M_MOVES | M_UPMOVE => {
+            let next = j + 1 + (i >> 56)
+            after = if next < n { all[next] } else { [0; 4] }
+            for (to, from) in [(field(i, 40), field(i, 48)), (c, field(i, 32))] { if to != from { without_bit(mut after, to); with_bit(mut after, from) } }
+            without_bit(mut after, a)
+            if op == M_MOVES { with_bit(mut after, b) }
+        }
+        M_EQUP => {
+            // goes on behind the next instruction, or with it, or jumps
+            for x in [j + 2, to] { if x < n { for k in 0u64..4 { after[k] |= all[x][k] } } }
+            without_bit(mut after, c)
+            with_bit(mut after, a)
+        }
+        M_EQ | M_LT | M_LE => { with_bit(mut after, a); with_bit(mut after, b) }
+        M_IFSET | M_IFNOTSET => { with_bit(mut after, b) }
+        M_CALL | M_TAILCALL => {
+            from_bit(mut after, a, false)
+            if b == 0 { from_bit(mut after, a, true) } else { for r in a..a + b { with_bit(mut after, r & 255) } }
+            if i & FLAG != 0 {
+                let k = i >> 56 & 127
+                let up = i >> 63 != 0
+                // the arguments set last come first here
+                for x in 0..k {
+                    let to = a + b - 1 - x
+                    without_bit(mut after, to & 255)
+                }
+                for x in 0..(if up { k - 1 } else { k }) { with_bit(mut after, field(i, 48 - 8 * x)) }
+            }
+        }
+        M_RETURN0 => { after = [0; 4] }
+        M_RETURN => { after = [0; 4]; if b == 0 { from_bit(mut after, a, true) } else { for r in a..a + b - 1 { with_bit(mut after, r & 255) } } }
+        M_FORLOOP | M_FORUP | M_FORPREP | M_TFORCALL => { for r in a..a + 3 { with_bit(mut after, r & 255) } }
+        M_TFORLOOP => { with_bit(mut after, a + 1) }
+        M_SETLIST => { if b == 0 { from_bit(mut after, a, true) } else { for r in a..a + b + 1 { with_bit(mut after, r & 255) } } }
+        M_CLOSURE => {
+            without_bit(mut after, a)
+            for u in l.protos[i >> 32].upvals { if u.in_stack { with_bit(mut after, (u.index & 255).to_u64()) } }
+        }
+        M_VARARG => { if b == 0 { from_bit(mut after, a, false) } else { for r in a..a + b - 1 { without_bit(mut after, r & 255) } } }
+        _ => {
+            if op >= M_EQK && op <= M_GEK || op >= M_EQNIL && op <= M_GEI { with_bit(mut after, a) } else {
+                // arithmetic, fields and the like: `a` from `b`, and from `c` if that is no constant
+                without_bit(mut after, a)
+                with_bit(mut after, b)
+                if op == M_GETINDEX || op >= M_ADD && op <= M_SHR || op == M_JITMUL { with_bit(mut after, c) }
+            }
+        }
+    }
+    after
+}

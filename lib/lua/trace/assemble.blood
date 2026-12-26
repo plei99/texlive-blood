@@ -1,0 +1,436 @@
+/// Makes machine code of a trace: goes through its steps once, giving each result a register when it is made.
+///
+/// A value that has to leave its register goes to a word of `Tracer.words` and comes back when it is needed; constants are just made again.
+/// What an exit has to know is only where the values are that the interpreter goes on with; its own code is two instructions.
+namespace lua
+
+/// Where a value is: a register for integers, one for floats from 32 on, a word from `IN_WORD` on, or nowhere, for constants.
+const IN_WORD: u32 = 64
+/// The results of a request, as whole values.
+const IN_VALUE: u32 = 0x10000
+const NO_PLACE: u32 = 0xFFFFFFFF
+const NEVER: u32 = 0xFFFFFFFF
+const NO_EXIT: u32 = 0xFFFFFFFF
+
+/// The registers for integers and floats that values may have, and those of them that C's functions leave alone.
+const WHOLE_SET: u64 = 0x1FC0FFFF
+const FLOAT_SET: u64 = 0x3FFFFFFF << 32
+const SAFE_SET: u64 = 0x1FC00000 | 0xFF00 << 32
+
+/// How a trace ends: with the next round of its loop, at the start of a trace, or in the interpreter.
+const END_LOOP: u8 = 0
+const END_LINK: u8 = 1
+const END_LEAVE: u8 = 2
+
+/// An exit while the code is made: its jump, where the held values are, and the request that it belongs to.
+@derive(Copy)
+struct Branch { at: u32, shot: u32, first: u32, ask: u32 }
+
+/// The unusual part of an instruction, to be written behind the trace: a product that is 0.
+@derive(Copy)
+struct Aside { from: u32, back: u32, to: u32, x: u32, y: u32 }
+
+struct Machine {
+    out: Vec<u32> = []
+    /// For each step its register, or 255, and its word plus 1.
+    reg: Vec<u8>
+    word: Vec<u32>
+    /// The next step that needs it in a register, and the last one at whose exit it is held.
+    due: Vec<u32>
+    until: Vec<u32>
+    /// For each step when its operands are needed next.
+    later: Vec<[u32; 3]>
+    /// The register that a step's result had best be in, plus 1.
+    wish: Vec<u8>
+    who: [u32; 64] = [0; 64]
+    /// Who has the words.
+    owner: Vec<u32> = []
+    at: u32 = 0
+    locked: u64 = 0
+    branches: Vec<Branch> = []
+    places: Vec<u32> = []
+    asides: Vec<Aside> = []
+    /// Floats behind the code, and the loads of them.
+    pool: Vec<u64> = []
+    loads: Vec<(u32, u32)> = []
+    /// What the registers have when the loop begins, and where that is.
+    head: [u32; 64] = [0; 64]
+    head_words: Vec<u32> = []
+    top: u32 = 0
+    good: bool = true
+    absent_at: u32 = 0
+}
+
+/// Which of a step's `a`, `b` and `c` are steps: bits 1, 2 and 4.
+fn refs(op: u8) -> u32 {
+    match op {
+        I_NOP | I_K | I_LOOP | I_SLOT | I_KEPT | I_CLOSURE => 0
+        I_FADD | I_FSUB | I_FMUL | I_FDIV | I_FMIN | I_FMAX | I_MATH | I_BITS | I_ADD | I_SUB | I_MUL | I_MOD => 3
+        I_AND | I_OR | I_XOR | I_SHL | I_SHR | I_SAR | I_ROL | I_ROR | I_CHECK | I_FCHECK | I_AGET | I_BYTE => 3
+        I_UNSIGNED | I_ASET | I_FIND => 7
+        I_NODE | I_NSET | I_CSET => 5
+        I_ARG | I_PUT => 2
+        _ => 1
+    }
+}
+
+/// Whether a step does more than give a result.
+fn has_effect(op: u8) -> bool {
+    match op {
+        I_LOOP | I_SLOT | I_KEPT | I_GIVEN | I_CHECK | I_FCHECK | I_AGET | I_ASET | I_NODE | I_NGET | I_NSET | I_CGET | I_CSET | I_TOUCH | I_ARG | I_ASK | I_PUT => true
+        _ => false
+    }
+}
+
+@inline(always) fn is_float(ty: u8) -> bool { ty == V_NUM }
+
+fn Machine.new(n: u64) -> Machine {
+    Machine { reg: Vec.filled(n, 255u8), word: Vec.filled(n, 0u32), due: Vec.filled(n, NEVER), until: Vec.filled(n, 0u32), later: Vec.filled(n, [NEVER; 3]), wish: Vec.filled(n, 0u8) }
+}
+
+@inline fn Machine.put(mut m: Machine, i: u32) { m.out.push(i) }
+
+/// Finds out when each value is needed.
+fn Machine.plan(mut m: Machine, t: Trace) {
+    let n = t.steps.len().to_u32()
+    if t.loop_at != 0 {
+        // what the loop needs again in the next round is needed after its end
+        let i = n - 1
+        while i > t.loop_at {
+            let s = t.at(i)
+            if s.live { for x in m.operands(s) { if x != 0 && x < t.loop_at && t.turn(x) == x { m.due[x.to_u64()] = n + i - t.loop_at } } }
+            i -= 1
+        }
+        for (a, b) in t.turns { m.until[b.to_u64()] = n; if b < t.loop_at { m.due[b.to_u64()] = std.num.min(m.due[b.to_u64()], n) } }
+    }
+    let i = n - 1
+    while i > 0 {
+        let s = t.at(i)
+        if s.live {
+            let ops = m.operands(s)
+            for j in 0u64..3 { if ops[j] != 0 { m.later[i.to_u64()][j] = m.due[ops[j].to_u64()] } }
+            for x in ops { if x != 0 { m.due[x.to_u64()] = i } }
+            if can_leave(s) { m.hold(t, s.exit, i) }
+            if s.op == I_ASK && s.c != 0 { m.hold(t, s.c, i) }
+        }
+        i -= 1
+    }
+    if t.ending == END_LEAVE { m.hold(t, t.end_shot, n) }
+    if t.loop_at != 0 {
+        // held in the loop, but from before it: to the end
+        for i in 1..t.loop_at { if m.until[i.to_u64()] > t.loop_at { m.until[i.to_u64()] = n } }
+    }
+}
+
+fn Machine.hold(mut m: Machine, t: Trace, shot: u32, at: u32) {
+    let s = t.shots[shot.to_u64()]
+    for h in s.first..s.first + s.count {
+        let x = t.held[h.to_u64()].step.to_u64()
+        if m.until[x] < at { m.until[x] = at }
+    }
+}
+
+fn Machine.operands(m: Machine, s: Step) -> [u32; 3] {
+    let r = refs(s.op)
+    [if r & 1 != 0 { s.a } else { 0 }, if r & 2 != 0 { s.b } else { 0 }, if r & 4 != 0 { s.c } else { 0 }]
+}
+
+@inline fn Machine.is_gone(m: Machine, x: u32) -> bool { m.due[x.to_u64()] == NEVER && m.until[x.to_u64()] < m.at }
+
+/// A word for a value.
+fn Machine.new_word(mut m: Machine, x: u32) -> u32 {
+    for i in 0..m.owner.len() { if m.owner[i] == 0 || m.is_gone(m.owner[i]) { m.release_word(i); m.owner[i] = x; return i.to_u32() } }
+    if m.owner.len() >= SPILLS { m.good = false; return 0 }
+    m.owner.push(x)
+    (m.owner.len() - 1).to_u32()
+}
+
+fn Machine.release_word(mut m: Machine, i: u64) { let x = m.owner[i]; if x != 0 { m.word[x.to_u64()] = 0 } }
+
+/// Makes sure that a value is in a word too.
+fn Machine.store(mut m: Machine, t: Trace, x: u32) {
+    if t.is_k(x) || t.ty(x) <= V_TRUE || m.word[x.to_u64()] != 0 { return }
+    let r = m.reg[x.to_u64()]
+    if r == 255 { m.good = false; return }
+    let w = m.new_word(x)
+    m.word[x.to_u64()] = w + 1
+    m.word_op(false, r.to_u32(), w)
+}
+
+/// Loads or stores word `w`.
+fn Machine.word_op(mut m: Machine, load: bool, r: u32, w: u32) {
+    let op = if r >= 32 { if load { A_LDR_D } else { A_STR_D } } else if load { A_LDR } else { A_STR }
+    m.put(op | (W_SPILL + w) << 10 | X_WORDS << 5 | r & 31)
+}
+
+fn Machine.drop(mut m: Machine, r: u32) {
+    let x = m.who[r.to_u64()]
+    if x != 0 { m.reg[x.to_u64()] = 255 }
+    m.who[r.to_u64()] = 0
+}
+
+/// Empties a register of the kind wanted; `best` is one plus the one it had best be, or 0.
+fn Machine.take(mut m: Machine, t: Trace, float: bool, best: u32) -> u32 {
+    let set = (if float { FLOAT_SET } else { WHOLE_SET }) & ~m.locked
+    if best != 0 && set >> (best - 1) & 1 == 1 {
+        let x = m.who[(best - 1).to_u64()]
+        if x == 0 || m.is_gone(x) { m.drop(best - 1); return best - 1 }
+    }
+    let far: u32 = 0
+    let r: u32 = 64
+    let left = set
+    while left != 0 {
+        let i = left.trailing_zeros().to_u32()
+        left &= left - 1
+        let x = m.who[i.to_u64()]
+        if x == 0 || m.is_gone(x) { m.drop(i); return i }
+        let due = m.due[x.to_u64()]
+        if r == 64 || due > far || due == far && m.word[x.to_u64()] != 0 { r = i; far = due }
+    }
+    if r == 64 { m.good = false; return if float { 32 } else { 0 } }
+    m.store(t, m.who[r.to_u64()])
+    m.drop(r)
+    r
+}
+
+fn Machine.settle_in(mut m: Machine, x: u32, r: u32) {
+    m.reg[x.to_u64()] = r.to_u8()
+    m.who[r.to_u64()] = x
+    m.locked |= 1u64 << r
+}
+
+/// A register that has the value of step `x`.
+fn Machine.get(mut m: Machine, t: Trace, x: u32) -> u32 {
+    let has = m.reg[x.to_u64()].to_u32()
+    if has != 255 { m.locked |= 1u64 << has; return has }
+    let s = t.at(x)
+    let r = m.take(t, is_float(s.ty), m.wish[x.to_u64()].to_u32())
+    if s.op == I_K { m.constant(r, s.low.to_u64()) }
+    else if m.word[x.to_u64()] != 0 { m.word_op(true, r, m.word[x.to_u64()] - 1) }
+    else { m.good = false }
+    m.settle_in(x, r)
+    r
+}
+
+/// The operands are read: from now on only what is needed later counts.
+fn Machine.done_with(mut m: Machine, t: Trace, s: Step) {
+    let ops = m.operands(s)
+    for j in 0u64..3 { if ops[j] != 0 { m.due[ops[j].to_u64()] = m.later[m.at.to_u64()][j] } }
+    m.locked = 0
+}
+
+/// A register for the result of the step at hand.
+fn Machine.make(mut m: Machine, t: Trace) -> u32 { m.make_near(t, 0) }
+
+/// The same, that of operand `x` if that isn't needed any more.
+fn Machine.make_near(mut m: Machine, t: Trace, x: u32) -> u32 {
+    let wish = m.wish[m.at.to_u64()].to_u32()
+    let r = m.take(t, is_float(t.ty(m.at)), if wish != 0 { wish } else if x != 0 && m.reg[x.to_u64()] != 255 { m.reg[x.to_u64()].to_u32() + 1 } else { 0 })
+    m.settle_in(m.at, r)
+    m.locked = 0
+    r
+}
+
+/// Puts a constant in a register.
+fn Machine.constant(mut m: Machine, r: u32, bits: u64) {
+    if r >= 32 {
+        let d = r - 32
+        if bits == 0 { m.put(two(A_FMOV_IN, d, X_ZERO)) }
+        else if float_field(bits) is .Some(f) { m.put(0x1E601000 | f << 13 | d) }
+        else {
+            let i: u32 = 0
+            while i.to_u64() < m.pool.len() && m.pool[i.to_u64()] != bits { i += 1 }
+            if i.to_u64() == m.pool.len() { m.pool.push(bits) }
+            m.loads.push((m.out.len().to_u32(), i))
+            m.put(0x5C000000 | d)
+        }
+        return
+    }
+    // from zeros, or from ones
+    let ones: u32 = 0
+    for j in 0u64..4 { if bits >> 16 * j & 0xFFFF == 0xFFFF { ones += 1 } }
+    let turned = ones > 2
+    let first = true
+    for j in 0u32..4 {
+        let part = (bits >> (16 * j).to_u64() & 0xFFFF).to_u32()
+        if part == (if turned { 0xFFFF } else { 0 }) { continue }
+        m.put(if first { if turned { 0x92800000 | j << 21 | (part ^ 0xFFFF) << 5 | r } else { 0xD2800000 | j << 21 | part << 5 | r } } else { 0xF2800000 | j << 21 | part << 5 | r })
+        first = false
+    }
+    if first { m.put(if turned { 0x92800000 | r } else { 0xD2800000 | r }) }
+}
+
+/// Where a held value is.
+fn Machine.place(mut m: Machine, t: Trace, x: u32) -> u32 {
+    if t.is_k(x) || t.ty(x) <= V_TRUE { return NO_PLACE }
+    if m.reg[x.to_u64()] != 255 { return m.reg[x.to_u64()].to_u32() }
+    if m.word[x.to_u64()] == 0 {
+        if t.op(x) == I_GIVEN && t.at(x).a == m.at { return IN_VALUE + t.at(x).b }
+        m.good = false
+        return NO_PLACE
+    }
+    IN_WORD + m.word[x.to_u64()] - 1
+}
+
+/// Writes down an exit from here with a shot.
+fn Machine.note_exit(mut m: Machine, t: Trace, shot: u32, ask: u32) {
+    let s = t.shots[shot.to_u64()]
+    m.branches.push(Branch { at: m.out.len().to_u32(), shot, first: m.places.len().to_u32(), ask })
+    for h in s.first..s.first + s.count { let p = m.place(t, t.held[h.to_u64()].step); m.places.push(p) }
+}
+
+/// Leaves the trace unless condition `c` holds.
+fn Machine.leave_unless(mut m: Machine, t: Trace, c: u32, shot: u32) {
+    m.note_exit(t, shot, 0)
+    m.put(0x54000000 | opposite(c))
+}
+
+/// `r = n + by`.
+fn Machine.add_to(mut m: Machine, r: u32, n: u32, by: i64) {
+    let k = by.unsigned_abs()
+    if k < 4096 { m.put((if by < 0 { 0xD1000000u32 } else { 0x91000000 }) | k.to_u32() << 10 | n << 5 | r) }
+    else if k < 1 << 24 {
+        m.put((if by < 0 { 0xD1400000u32 } else { 0x91400000 }) | (k >> 12).to_u32() << 10 | n << 5 | r)
+        if k & 4095 != 0 { m.put((if by < 0 { 0xD1000000u32 } else { 0x91000000 }) | (k & 4095).to_u32() << 10 | r << 5 | r) }
+    } else {
+        m.constant(X_PASS, by.to_u64())
+        m.put(three(A_ADD, r, n, X_PASS))
+    }
+}
+
+/// A load or store of register `r` at `n` plus `by` bytes.
+fn Machine.memory(mut m: Machine, op: u32, r: u32, n: u32, by: i64) {
+    let size = access_size(op)
+    if by >= 0 && by & (1 << size.to_i64()) - 1 == 0 && by >> size.to_i64() < 4096 { m.put(op | (by >> size.to_i64()).to_u32() << 10 | n << 5 | r); return }
+    if by >= -256 && by < 256 { m.put(op & 0xFEFFFFFF | (by & 511).to_u32() << 12 | n << 5 | r); return }
+    m.add_to(X_OTHER, n, by)
+    m.put(op | X_OTHER << 5 | r)
+}
+
+/// Reads the value at `n` plus `by` for the step at hand, whose operand it was, after a look at its type.
+fn Machine.read_value(mut m: Machine, t: Trace, s: Step, n: u32, by: i64) {
+    m.memory(A_LDRB, X_PASS, n, by)
+    m.compare_small(X_PASS, s.ty.to_i64())
+    m.leave_unless(t, IS, s.exit)
+    m.done_with(t, s)
+    if s.ty <= V_TRUE || m.is_unused(m.at) { return }
+    let r = m.make(t)
+    m.memory(if is_float(s.ty) { A_LDR_D } else { A_LDR }, r & 31, n, by + 8)
+}
+
+fn Machine.is_unused(m: Machine, x: u32) -> bool { m.due[x.to_u64()] == NEVER && m.until[x.to_u64()] <= m.at }
+
+fn Machine.compare_small(mut m: Machine, r: u32, k: i64) { m.put(0x7100001F | (k & 4095).to_u32() << 10 | r << 5) }
+
+/// Stores the value of step `x` with its type at `n` plus `by`.
+fn Machine.write_value(mut m: Machine, t: Trace, x: u32, n: u32, by: i64) {
+    let ty = t.ty(x)
+    if ty > V_TRUE {
+        let r = m.get(t, x)
+        if ty == V_INT {
+            m.put(two(A_SCVTF, D_PASS, r))
+            m.memory(A_STR_D, D_PASS, n, by + 8)
+        } else { m.memory(if ty == V_NUM { A_STR_D } else { A_STR }, r & 31, n, by + 8) }
+    }
+    let tag = if ty == V_INT { V_NUM } else { ty }
+    if tag == 0 { m.memory(A_STRB, X_ZERO, n, by) } else {
+        m.put(0xD2800000 | tag.to_u32() << 5 | X_PASS)
+        m.memory(A_STRB, X_PASS, n, by)
+    }
+}
+
+/// Puts every value that is needed later in a word, and empties the registers in `set`.
+fn Machine.clear(mut m: Machine, t: Trace, set: u64) {
+    for r in 0u32..64 {
+        if set >> r & 1 == 0 { continue }
+        let x = m.who[r.to_u64()]
+        if x == 0 { continue }
+        if !(m.due[x.to_u64()] == NEVER && m.until[x.to_u64()] <= m.at) { m.store(t, x) }
+        m.drop(r)
+    }
+}
+
+/// Moves values, all at the same time: (to, from) places, or a constant's step in `from` with the highest bit.
+fn Machine.move_all(mut m: Machine, t: Trace, list: Vec<(u32, u32)>) {
+    let left: Vec<(u32, u32)> = [(a, b) for (a, b) in list if a != b]
+    while left.len() > 0 {
+        let any = false
+        let i: u64 = 0
+        while i < left.len() {
+            let (to, from) = left[i]
+            let blocked = false
+            for j in 0..left.len() { if j != i && left[j].1 == to { blocked = true } }
+            if blocked { i += 1; continue }
+            m.move_one(t, to, from)
+            left[i] = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            any = true
+        }
+        if !any {
+            // a circle: one of them waits in a register of its own
+            let (_, from) = left[0]
+            let spare = if from >= 32 && from < 64 { D_OTHER + 32 } else { X_OTHER }
+            m.move_one(t, spare, from)
+            for j in 0..left.len() { if left[j].1 == from { left[j] = (left[j].0, spare) } }
+        }
+    }
+}
+
+fn Machine.move_one(mut m: Machine, t: Trace, to: u32, from: u32) {
+    if from >= 0x80000000 {
+        let bits = t.at(from & 0x7FFFFFFF).low.to_u64()
+        if to < 64 { m.constant(to, bits) } else { m.constant(X_PASS, bits); m.word_op(false, X_PASS, to - IN_WORD) }
+    } else if to >= 64 {
+        if from < 64 { m.word_op(false, from, to - IN_WORD) } else { m.word_op(true, X_PASS, from - IN_WORD); m.word_op(false, X_PASS, to - IN_WORD) }
+    } else if from >= 64 { m.word_op(true, to, from - IN_WORD) }
+    else if to >= 32 { m.put(two(if from >= 32 { A_FMOV } else { A_FMOV_IN }, to - 32, from & 31)) }
+    else { m.put(if from >= 32 { two(A_FMOV_OUT, to, from - 32) } else { 0xAA0003E0 | from << 16 | to }) }
+}
+
+/// The place to move a value from.
+fn Machine.source(mut m: Machine, t: Trace, x: u32) -> u32 { if t.is_k(x) && m.reg[x.to_u64()] == 255 { x | 0x80000000 } else if t.is_k(x) { m.reg[x.to_u64()].to_u32() } else { m.place(t, x) } }
+
+/// The loop begins: from here on the registers have to be the same after each round.
+fn Machine.begin_loop(mut m: Machine, t: Trace) {
+    // what doesn't change goes to a word now if there may be too little room
+    let (whole, float) = (0u32, 0u32)
+    for i in t.loop_at + 1..t.steps.len().to_u32() { let s = t.at(i); if s.live && s.op != I_CHECK && s.op != I_FCHECK { if is_float(s.ty) { float += 1 } else { whole += 1 } } }
+    for r in 0u64..64 { let x = m.who[r]; if x != 0 && !m.is_gone(x) { if r < 32 { whole += 1 } else { float += 1 } } }
+    for r in 0u32..64 {
+        let x = m.who[r.to_u64()]
+        if x == 0 { continue }
+        if m.is_gone(x) { m.drop(r); continue }
+        let turned = t.turn(x) != x
+        if !turned && (m.due[x.to_u64()] == NEVER || (if r < 32 { whole > 23 } else { float > 30 })) { m.store(t, x) }
+        if !turned && m.due[x.to_u64()] == NEVER { m.drop(r); continue }
+        if turned && m.word[x.to_u64()] != 0 { m.owner[(m.word[x.to_u64()] - 1).to_u64()] = 0; m.word[x.to_u64()] = 0 }
+    }
+    m.head = m.who
+    for (a, b) in t.turns {
+        if m.reg[a.to_u64()] != 255 { m.wish[b.to_u64()] = m.reg[a.to_u64()] + 1 }
+        else if m.word[a.to_u64()] != 0 { m.head_words.push(a) }
+    }
+    while m.out.len() & 3 != 0 { m.put(0xD503201F) }
+    m.top = m.out.len().to_u32()
+}
+
+@overflow(wrap)
+fn Machine.end_loop(mut m: Machine, t: Trace) {
+    let list: Vec<(u32, u32)> = []
+    for r in 0u32..64 {
+        let x = m.head[r.to_u64()]
+        if x != 0 { let from = m.source(t, t.turn(x)); list.push((r, from)) }
+    }
+    for a in m.head_words { let from = m.source(t, t.turn(a)); list.push((IN_WORD + m.word[a.to_u64()] - 1, from)) }
+    m.move_all(t, list)
+    m.put(0x14000000 | (m.top - m.out.len().to_u32()) & 0x3FFFFFF)
+}
+
+/// Whether a step may end the trace.
+fn can_leave(s: Step) -> bool {
+    match s.op {
+        I_SLOT | I_CHECK | I_FCHECK | I_F2I | I_AGET | I_NODE | I_NGET | I_CGET | I_GIVEN => true
+        I_ASK => s.exit != 0
+        _ => false
+    }
+}
