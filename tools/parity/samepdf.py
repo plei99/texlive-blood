@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whether two PDF files are the same but for the numbers and places of their objects.
+"""Whether two PDF files are the same but for the numbers and places of their objects, and the numbers in names of fonts.
 
 samepdf.py A B: tells the first difference, met on the way from the trailer. As a module: `differs(a, b)` gives it, or None.
 """
@@ -8,6 +8,7 @@ import re, sys, zlib
 SPACE = b' \t\r\n\0\f'
 WORD = re.compile(rb'[^\s\0()<>\[\]{}/%]+')
 NAME = re.compile(rb'/[^\s\0()<>\[\]{}/%]*')
+FONT = re.compile(rb'(/F\d+)(?!\d)')
 REF = re.compile(rb'(\d+)[ \r\n]+(\d+)[ \r\n]+R(?![A-Za-z0-9])')
 
 
@@ -121,12 +122,30 @@ class Pdf:
         return r
 
 
+def same_text(s, t, names):
+    """Whether two streams are the same but for the names of fonts, which `names` maps, both ways."""
+    try: s, t = zlib.decompress(s), zlib.decompress(t)
+    except zlib.error: return False
+    s, t = FONT.split(s), FONT.split(t)
+    if s[::2] != t[::2]: return False
+    return all(names[0].setdefault(k, l) == l and names[1].setdefault(l, k) == k for k, l in zip(s[1::2], t[1::2]))
+
+
 def differs(a, b):
     try: x, y = Pdf(a), Pdf(b)
     except Exception as e: return f'cannot be read: {e!r}'
     keep = lambda t: {k: v for k, v in t.items() if k in (b'/Root', b'/Info', b'/ID')}
     todo, met, back = [('trailer', keep(x.trailer), keep(y.trailer))], {}, {}
-    while todo:
+    names, fonts = ({}, {}), []
+    while todo or fonts:
+        if not todo:
+            # the pages have told which names go together
+            path, v, w = fonts.pop()
+            if len(v) != len(w): return f'{path}: {list(v)} and {list(w)}'
+            for k in v:
+                if names[0].get(k, k) not in w: return f'{path}: {list(v)} and {list(w)}, {k} is {names[0].get(k)}'
+                todo.append((path[-300:] + k.decode('latin1'), v[k], w[names[0].get(k, k)]))
+            continue
         path, v, w = todo.pop()
         if isinstance(v, Ref) and isinstance(w, Ref):
             if v in met or w in back:
@@ -135,9 +154,12 @@ def differs(a, b):
             met[v], back[w] = w, v
             try: (p, s), (q, t) = x.object(v), y.object(w)
             except Exception as e: return f'{path}: {e}'
-            if s != t: return f'{path} ({v} and {w}): other streams'
+            if s != t:
+                if s is None or t is None or not same_text(s, t, names): return f'{path} ({v} and {w}): other streams'
+                p, q = {k: e for k, e in p.items() if k != b'/Length'}, {k: e for k, e in q.items() if k != b'/Length'}
             todo.append((f'{path}({v}/{w})', p, q))
         elif type(v) is not type(w): return f'{path}: {str(v)[:200]} and {str(w)[:200]}'
+        elif isinstance(v, dict) and path.endswith('/Font') and v and all(FONT.fullmatch(k) for k in v): fonts.append((path, v, w))
         elif isinstance(v, dict):
             if list(v) != list(w): return f'{path}: {list(v)} and {list(w)}'
             for k in v: todo.append((path[-300:] + k.decode('latin1'), v[k], w[k]))
