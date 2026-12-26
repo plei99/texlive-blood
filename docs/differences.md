@@ -41,7 +41,7 @@ these groups.
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |
 | `dvispc -d` | Keeps the stacks of `color` and `pdf:bcolor` in one buffer, where they overwrite each other. |
 | `dviconcat`, `dviselect` | A special of nearly 2^32 bytes makes them write a file of 1 GB. |
-| `dvilj*` | Characters above 255 index past the end of a font's table; missing Japanese fonts print uninitialised memory; truncated PK packets read zero bytes past EOF in `pk_raster`. |
+| `dvilj*` | Characters above 255 index past the end of a font's table; after 255 numbers for fonts, which a few pages of mathematics use up, the table of fonts to print as pictures is read past its end, and output changes from run to run; missing Japanese fonts print uninitialised memory; truncated PK packets read zero bytes past EOF in `pk_raster`. |
 | `disdvi` | Truncated DVI operands shift `getc() == EOF (-1)` into 64-bit `long` values (printing `282578783239935` or `"100FFFFFEFF`). |
 | `dvipos` | Damaged TFM files or incomplete `\pospxyplus` specials read uninitialised stack/heap values (`hafter`). |
 | `ps2pk` | Uses our Type 1 parser rather than X11 `type1`, so damaged `.pfb`/`.afm` files produce different error codes (`Type1OpenScalable error`). |
