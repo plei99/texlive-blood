@@ -138,3 +138,16 @@ def cases():
     yield 'hitexman-stream7', {'hitexman.pdf': hitexman_pdf}, ['hitexman.pdf', '7'], {}
     yield 'hiformat-xref', {'hiformat.pdf': hiformat_pdf}, ['hiformat.pdf', '-1'], {}
     yield 'hiformat-stream10', {'hiformat.pdf': hiformat_pdf}, ['hiformat.pdf', '10'], {}
+
+    # Damaged PDFs (xpdf diagnostics, xref reconstruction, eager filter validation, AcroForm page scan)
+    yield 'damaged-not-pdf', {'bad.pdf': b'not a pdf at all\n'}, ['bad.pdf'], {}
+    pdf_bad_xref = pdf_src.replace(b'startxref\n', b'startxreX\n')
+    yield 'damaged-xref-rebuild', {'s.pdf': pdf_bad_xref}, ['s.pdf', '-1'], {}
+    pdf_bad_filter = pdf_src.replace(b'/ASCIIHexDecode', b'/NoSuchFilter').replace(b'startxref\n', b'startxreX\n')
+    yield 'damaged-unknown-filter', {'s.pdf': pdf_bad_filter}, ['s.pdf', '4'], {}
+    pdf_missing_count = _build_pdf([
+        (1, 0, b'<< /Type /Catalog /Pages 2 0 R >>'),
+        (2, 0, b'<< /Type /Pages /Kids [] >>'),
+        (3, 0, b'<< /Length 4 >>\nstream\ntest\nendstream'),
+    ])
+    yield 'damaged-missing-count', {'s.pdf': pdf_missing_count}, ['s.pdf', '3'], {}

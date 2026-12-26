@@ -1,0 +1,248 @@
+/// `pdftosrc` extraction built on the xpdf-compatible `PdfFile` reader.
+namespace pdfparts
+
+@derive(Copy, Eq)
+pub enum SrcStatus {
+    Ok
+    InvalidPdf
+    NoCatalog
+    NoSourceObject
+    NoSourceName
+    NotStream
+}
+
+pub struct SrcDoc {
+    pub status: SrcStatus
+    pub outname: Vec<u8> = []
+    pub log: Vec<u8> = []
+    file: Option<PdfFile> = .None
+    stream: Option<PdfStream> = .None
+    notes: Notes = Notes {}
+    extract_xref: bool = false
+}
+
+@overflow(wrap)
+fn i64_to_u64(v: i64) -> u64 { v.to_u64() }
+
+fn push_u64_dec(mut out: Vec<u8>, v_in: u64) {
+    let v = v_in
+    if v == 0 { out.push('0'); return }
+    let buf: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    while v > 0 { buf[n] = '0' + (v % 10).to_u8(); v /= 10; n += 1 }
+    while n > 0 { n -= 1; out.push(buf[n]) }
+}
+
+fn push_u64_pad(mut out: Vec<u8>, v_in: u64, width: u64) {
+    let v = v_in
+    let buf: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    if v == 0 { buf[0] = '0'; n = 1 } else { while v > 0 { buf[n] = '0' + (v % 10).to_u8(); v /= 10; n += 1 } }
+    if n < width { for _ in 0..(width - n) { out.push('0') } }
+    while n > 0 { n -= 1; out.push(buf[n]) }
+}
+
+/// Runs the extra catalog/AcroForm/Outline/OptionalContent lookups that xpdf's `PDFDoc::setup` performs.
+fn finish_doc_setup(f: PdfFile, mut tree: PageTree, mut m: Notes) {
+    // Catalog::Catalog
+    let _ = f.look(tree.catalog, "Dests", mut m)
+    if f.look(tree.catalog, "Names", mut m) is .Dict(nm) {
+        let _ = f.look(nm, "Dests", mut m)
+    }
+    if f.look(tree.catalog, "URI", mut m) is .Dict(uri) {
+        let _ = f.look(uri, "Base", mut m)
+    }
+    let _ = f.look(tree.catalog, "Metadata", mut m)
+    let _ = f.look(tree.catalog, "StructTreeRoot", mut m)
+    let outline = f.look(tree.catalog, "Outlines", mut m)
+    let acro = f.look(tree.catalog, "AcroForm", mut m)
+    let _ = f.look(tree.catalog, "NeedsRendering", mut m)
+
+    // AcroForm::load scans every page and its Annots references even when /AcroForm is absent.
+    let scan_pages = true
+    if acro is .Dict(ad) {
+        let _ = f.look(ad, "XFA", mut m)
+        let _ = f.look(ad, "NeedAppearances", mut m)
+        let fields = f.look(ad, "Fields", mut m)
+        if !(fields is .Array(_)) {
+            if !(fields is .Null) { m.error("AcroForm Fields entry is wrong type") }
+            scan_pages = false
+        }
+    }
+    if scan_pages && tree.count > 0 {
+        for n in 1..(tree.count.to_u64() + 1) {
+            let pi = tree.page(f, mut m, n)
+            if f.look(tree.pages[pi].dict, "Annots", mut m) is .Array(annots) {
+                for a in annots {
+                    if a is .Ref(r) {
+                        if f.fetch(r, mut m) is .Dict(adict) {
+                            let _ = f.look(adict, "Subtype", mut m)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let oc_props = f.look(tree.catalog, "OCProperties", mut m)
+    if f.look(tree.catalog, "Names", mut m) is .Dict(nm2) {
+        let _ = f.look(nm2, "EmbeddedFiles", mut m)
+    }
+    let _ = f.look(tree.catalog, "PageLabels", mut m)
+
+    // PDFDoc::setup -> Outline::Outline (top-level sibling chain)
+    if outline is .Dict(od) {
+        if od.get("First") is .Ref(first_r) && od.get("Last") is .Ref(last_r) {
+            let cur = first_r
+            let seen: Vec<Ref> = []
+            loop {
+                let .Dict(item) = f.fetch(cur, mut m) else { break }
+                let _ = f.look(item, "Title", mut m)
+                if f.look(item, "Dest", mut m) is .Null {
+                    let _ = f.look(item, "A", mut m)
+                }
+                let _ = f.look(item, "Count", mut m)
+                let looped = false
+                for prev in seen { if prev == cur { looped = true; break } }
+                if looped { m.error("Loop detected in outline"); break }
+                seen.push(cur)
+                if cur == last_r { break }
+                if item.get("Next") is .Ref(nxt) { cur = nxt } else { break }
+            }
+        }
+    }
+
+    // PDFDoc::setup -> OptionalContent::OptionalContent
+    if oc_props is .Dict(oc) {
+        if f.look(oc, "OCGs", mut m) is .Array(ocgs) {
+            for g in ocgs {
+                if g is .Ref(r) { let _ = f.fetch(r, mut m) }
+            }
+            let _ = f.look(oc, "D", mut m)
+        }
+    }
+}
+
+struct ObjStmOffsets {
+    stm_num: i32
+    first_offset: u64
+    offsets: Vec<i32>
+}
+
+fn format_xref_table(f: PdfFile, mut m: Notes) -> Vec<u8> {
+    let limit: u64 = if f.last >= 0 { (f.last + 1).to_u64() } else { 0 }
+    if limit > f.spots.len() { limit = f.spots.len() }
+    let count: u64 = 0
+    // Matches `pdftosrc.cc`: `if (xref->getEntry(i)->offset == 0xffffffff) break;`
+    // On 64-bit, unset entries have offset -1 (0xffffffffffffffff), which does not match 0xffffffff.
+    while count < limit && f.spots[count].at != 0xFFFFFFFF { count += 1 }
+
+    let out: Vec<u8> = []
+    out.push_str("xref\n0 ")
+    push_u64_dec(mut out, count)
+    out.push(10)
+
+    let cache: Vec<ObjStmOffsets> = []
+
+    for i in 0..count {
+        let e = f.spots[i]
+        if e.kind != .Packed {
+            push_u64_pad(mut out, i64_to_u64(e.at), 10)
+            out.push(' ')
+            push_u64_pad(mut out, unsigned(e.gen), 5)
+            if e.kind == .Free { out.push_str(" f\n") } else { out.push_str(" n\n") }
+        } else {
+            let stm_num = low_half(e.at)
+            let ci: Option<u64> = .None
+            for k in 0..cache.len() {
+                if cache[k].stm_num == stm_num { ci = .Some(k); break }
+            }
+            let idx = match ci {
+                .Some(k) => k
+                .None => {
+                    let first_offset: u64 = 0
+                    let offsets: Vec<i32> = []
+                    if f.fetch(Ref { num: stm_num, gen: 0 }, mut m) is .Stream(s) {
+                        let n_obj: i32 = if f.look(s.dict, "N", mut m) is .Int(v) { v } else { 0 }
+                        let first: i32 = if f.look(s.dict, "First", mut m) is .Int(v) { v } else { 0 }
+                        first_offset = s.from + unsigned(first)
+                        let dec = f.decoded(s, mut m, 0)
+                        let lim = std.num.min(unsigned(first), dec.len())
+                        let t = PdfText.new(dec[..lim], 0, false)
+                        t.start(mut m)
+                        for _ in 0..n_obj {
+                            let _ = t.shift(mut m)
+                            let off_v = t.shift(mut m)
+                            offsets.push(if off_v is .Int(ov) { ov } else { 0 })
+                        }
+                    }
+                    cache.push(ObjStmOffsets { stm_num, first_offset, offsets })
+                    cache.len() - 1
+                }
+            }
+            let local_off: i32 = if e.gen >= 0 && e.gen.to_u64() < cache[idx].offsets.len() {
+                cache[idx].offsets[e.gen.to_u64()]
+            } else { 0 }
+            push_u64_pad(mut out, cache[idx].first_offset + unsigned(local_off), 10)
+            out.push_str(" 00000 n\n")
+        }
+    }
+    out
+}
+
+/// Opens a PDF buffer using xpdf-compatible recovery and locates the requested target without decoding it yet.
+pub fn open_source(move data: Vec<u8>, objnum: i32, objgen: i32) -> SrcDoc {
+    let m = Notes { eager_filters: true }
+    let .Some((f, tree)) = PdfFile.open(move data, mut m) else {
+        return SrcDoc { status: .InvalidPdf, log: std.mem.take(mut m.log) }
+    }
+    finish_doc_setup(f, mut tree, mut m)
+
+    let cat_obj = f.fetch(f.root, mut m)
+    let .Dict(catalog) = cat_obj else {
+        return SrcDoc { status: .NoCatalog, log: std.mem.take(mut m.log) }
+    }
+    if !f.look(catalog, "Type", mut m).named("Catalog") {
+        return SrcDoc { status: .NoCatalog, log: std.mem.take(mut m.log) }
+    }
+    if objnum < 0 {
+        let log = std.mem.take(mut m.log)
+        return SrcDoc { status: .Ok, log, file: .Some(move f), notes: move m, extract_xref: true }
+    }
+    if objnum == 0 {
+        let src_obj = f.look(catalog, "SourceObject", mut m)
+        let .Stream(s) = src_obj else {
+            return SrcDoc { status: .NoSourceObject, log: std.mem.take(mut m.log) }
+        }
+        if !f.look(s.dict, "Type", mut m).named("SourceFile") {
+            return SrcDoc { status: .NoSourceObject, log: std.mem.take(mut m.log) }
+        }
+        let sname = f.look(s.dict, "SourceName", mut m)
+        let .Text(tb) = sname else {
+            return SrcDoc { status: .NoSourceName, log: std.mem.take(mut m.log) }
+        }
+        let outname = before_nul(tb).to_vec()
+        let log = std.mem.take(mut m.log)
+        return SrcDoc { status: .Ok, outname, log, file: .Some(move f), stream: .Some(move s), notes: move m }
+    }
+    let obj = f.fetch(Ref { num: objnum, gen: objgen }, mut m)
+    let .Stream(s) = obj else {
+        return SrcDoc { status: .NotStream, log: std.mem.take(mut m.log) }
+    }
+    let log = std.mem.take(mut m.log)
+    SrcDoc { status: .Ok, log, file: .Some(move f), stream: .Some(move s), notes: move m }
+}
+
+/// Decodes the selected stream or formats the xref table; any new diagnostics are appended to `doc.log`.
+pub fn SrcDoc.read_body(mut doc: SrcDoc) -> Vec<u8> {
+    let .Some(f) = doc.file else { return [] }
+    let out: Vec<u8> = if doc.extract_xref {
+        format_xref_table(f, mut doc.notes)
+    } else if doc.stream is .Some(s) {
+        f.decoded(s, mut doc.notes, 0)
+    } else {
+        []
+    }
+    doc.log = std.mem.take(mut doc.notes.log)
+    out
+}

@@ -60,7 +60,6 @@ these groups.
 | `xsqueeze`, `squeeze` | Never end if the last line is a comment without a line end. |
 | `histretch` | On truncated `.hnt` files, `hget_section` does not check section bounds against the mapped file size, reading zero-padded mmap bytes past EOF (or crashing with `SIGBUS`). |
 | `hishrink` | On truncated BMP/PNG image headers, `GET_IMG_BUF` accepts short non-zero `fread` reads and uses stale bytes from `static img_buf[54]`. |
-| `pdftosrc` | Uses our PDF parser instead of `libxpdf`, so damaged PDFs report `Invalid PDF file` without `libxpdf` warnings or xref-table reconstruction. |
 | `synctex` | On heavily damaged `.synctex.gz` files, `Ignored record <%.20s...>` can be cut shorter in the original when its 32 KB `SYNCTEX_BUFFER_SIZE` read buffer ends mid-record. |
 | `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end; damaged OpenType/`.dfont` files and damaged JPEG/TIFF images use our SFNT/image decoders' error behavior rather than FreeType's or FreeImage's. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. After a `\pdfsetmatrix` without `\pdfsave`, the place of a destination depends on sizes that were never set; ours is the current point under the matrix. |
@@ -70,7 +69,7 @@ these groups.
 `tools/parity/mutate_tex.py` and `mutate.py` damage documents, fonts, maps and pictures and compare what the programs make of them. What is
 left are messages about the inside of a file that is damaged beyond use:
 
-- `pdftex`: the text and the place in a complaint of xpdf when a compressed stream of an included PDF file is damaged, as its reader goes on with
+- `pdftex`, `pdftosrc`: the text and the place in a complaint of xpdf when a compressed stream of an included or input PDF file is damaged, as its reader goes on with
   bytes of an earlier read. A virtual font whose packets are cut off prints part of the packet in place of the font's name.
 - `luatex`: writes the unused rest of its buffer after the damaged stream of an included PDF file.
 - XeTeX and `xdvipdfmx`: which damage in the outlines of an OpenType font is noticed first.
