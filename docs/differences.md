@@ -268,6 +268,32 @@ LuaJIT's library `ffi` works: any C function, libraries, callbacks, and structur
   `-showextraoptions`, `-diagnostics` and `-parallel`. That needs `perl` and the script in `texmf-dist`.
 - Perl's own warnings about a configuration ("isn't numeric", "uninitialized value") are not given.
 
+## biber
+
+Not the same as the original's, because it is random or says how Perl works:
+
+- What comes in the random order of Perl's hashes: the lines "Overriding locale …" and "Field 'entryset' …", warnings about several entries that a source map
+  makes, schemas (`.rng`), options and names' attributes in BibLaTeXML, and key aliases in `.bblxml`. Ours is always the same.
+- " at …/X.pm line N." after messages, and the folder in which the original unpacks itself (`--cache`). `(eval N)` in messages about replacements is the same.
+- Perl's own warnings on stderr ("isn't numeric", "uninitialized value", "Quantifier … can't match", those of `Text::Wrap`).
+- `--debug` and `--trace` log little beyond what is logged without them.
+- `HASH(0x…)` that the original writes for a list of names in some fields: ours leaves the field out.
+
+Where the original ends with an error of Perl's (exit status 25), ours goes on:
+
+- `https` sources: the release cannot load its OpenSSL. Ours fetches `http`, `https` and `ftp` with `curl`, whose errors have other words.
+- `.bblxml` with annotations or with an entry that has both `crossref` and `xref`; `--output-format=bibtex` with a BibLaTeXML source; an invalid date in BibLaTeXML; tool mode
+  whose sorting template is not called `tool`; an annotation without a value; a pattern for `nolabel` or `nolabelwidthcount` that leaves nothing of a label.
+- Source maps for BibLaTeXML with `per_type`, `map_entry_clone`, a missing node to delete or to change, or a path that is none.
+
+Limits:
+
+- `--validate-control`, `--validate-config`, `--validate-bblxml` and `--validate-bltxml` only warn that no validation is available, and `--convert-control` writes no HTML.
+- `--tool-config` says that the configuration for tool mode is part of the program.
+- Source maps for BibLaTeXML know paths of child elements, `//`, attributes, `text()` and simple conditions, not all of XPath.
+- Patterns are Perl's, without named characters (`\N{…}` with a name) and code; replacements know `$1`, `\U`, `\L` and the like, and no other variables of Perl.
+- The encodings are those of `iconv` and Perl's tables; symbol fonts and EBCDIC are unknown.
+
 ## Versions
 
 - `upmendex` and `bibtexu` sort with the system's ICU, so their logs name another version of ICU. The output is the same.
