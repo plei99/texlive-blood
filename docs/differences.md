@@ -93,6 +93,7 @@ left are messages about the inside of a file that is damaged beyond use:
   bytes of an earlier read. A virtual font whose packets are cut off prints part of the packet in place of the font's name.
 - `luatex`: writes the unused rest of its buffer after the damaged stream of an included PDF file. Lines of a font map end after 1024 bytes there.
   A control sequence of one character that isn't UTF-8 is complained about when it is printed, but not when `\detokenize` or Lua turn it into text.
+- `luatex`: a group of pages whose `/Kids` is damaged counts as one page, as only the first letters of its type are compared (`Page`, `Pages`). Here it is no page.
 - `pdftex` and `luatex`: a damaged TrueType font makes the release read outside of its tables, so that it crashes on some runs or writes other
   bytes on each: names that lie outside of the `name` table (zeros here), glyphs made of glyphs that the font doesn't have ("unexpected EOF" here).
 - XeTeX and `xdvipdfmx`: which damage in the outlines of an OpenType font is noticed first.
@@ -237,6 +238,8 @@ original nor ours can make a format of LaTeX 2026, whose Lua files are written f
 | `pdf.getfontname` and others with a font number that does not exist | Gives what lies in memory; ours gives nil. |
 | `unicode.*.byte` with an infinite number | Lets a number overflow and gives bytes from before the text. |
 | `os.kpsepopen` in a restricted shell | Leaves a file object that LuaJIT cannot collect: "ERROR in finalizer" on the terminal. |
+| `os.spawn` of a program that cannot be started | The child writes the log's buffered lines a second time. |
+| `status.list().dyn_used` | Depends on when the collector frees token objects. |
 | One C function under two names, as `mplib.get_number` and `get_numeric` | Two functions that are not equal; to ours they are one. |
 | `md5.sumhexa`, `lfs.isfile`, `lfs.isdir`, `lfs.readlink` with a wrong argument | The message names a line of `luatex-core.lua`; ours have these functions built in. |
 | `mplib` with `math_mode="double"` | The native build rounds the last digit in another way than the release's LuaTeX, with which ours agrees. |
