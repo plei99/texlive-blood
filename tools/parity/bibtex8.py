@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import bibtex
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 BX_DIR = ROOT / "vendor/texlive-20260301-source/texk/bibtex-x"
 TESTS_DIR = BX_DIR / "tests"
@@ -13,7 +15,36 @@ def _f(p: Path) -> bytes:
     return p.read_bytes()
 
 
+def mistakes():
+    """bibtex's own small cases: odd styles, databases and .aux files.
+
+    Not those with a mistake in the line of `read`: the originals show a piece of the database there."""
+    for name, files, args, env in bibtex.cases():
+        if "READ " not in str(files.get("t.bst")) and name.startswith(("aux-", "run-", "bst-", "db-", "tiny", "crlf", "small-sizes", "bad-size")):
+            yield name, files, args, env
+
+
+# Statements for one entry, `one`, in a style that has the integer variables i and n and the strings s and label.
+STATEMENTS = [
+    b'#99999999999 int.to.str$ write$ #2147483647 #1 + top$ #3000000000 \'i := i top$ i \'n := n #2 + top$',
+    b'"a\x01b\tc\x7f" duplicate$ write$ top$ "d\x02" cite$ * top$',
+    b'#10 int.to.chr$ duplicate$ empty$ top$ "x" swap$ * write$ newline$ #10 int.to.chr$ chr.to.int$ top$ #13 int.to.chr$ warning$',
+    b'", Al" duplicate$ #1 "{vv~}{ll}{, f.}" format.name$ top$ #1 "{ ll{ }}{x v}" format.name$ top$',
+    b'"A: " "t" change.case$ " BC D" "t" change.case$ * top$ " BC" "t" change.case$ top$',
+]
+
+
 def cases():
+    for name, files, args, env in mistakes():
+        yield (f"bibtex_{name}", files, ["-8", *args], env)
+    for i, s in enumerate(STATEMENTS):
+        yield (f"statements_{i}", bibtex.tiny("") | {"t.bst": (bibtex.TINY % ("FUNCTION{go}{@}", "ITERATE{go}")).encode().replace(b"@", s)}, ["-8", "t"], {})
+    for a in (["--mc", "3"], ["--m", "3"], ["--trace=3", "t"], ["--csf"], ["--stat", "--big", "--trad", "t"], ["-8M", "0", "t"], ["-8", "t.AUX"]):
+        yield ("options_" + "_".join(a), bibtex.tiny(), a, {})
+    yield ("damaged_csf", {**bibtex.tiny(), "odd.csf": (
+        b"\\lowupcase{ ^^e4 ^^0xc4\n a b \xe9 }\\lowercase { ^^ C9 ^^ e9 ^^d6 ^^F6 }\n\\ORDER{ a }\\nosuch\n{ x }\n"
+        b"\\order{ A - C\n \t D_F ^^e4 % x\n -G\n _h * \xe9"
+    )}, ["-t", "-s", "-c", "odd", "t"], {})
     # CLI options: help, version, bad options, missing aux
     yield ("help", {}, ["--help"], {})
     yield ("version", {}, ["--version"], {})

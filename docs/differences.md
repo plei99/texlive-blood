@@ -19,7 +19,8 @@ these groups.
 | Program | What the original does |
 |---|---|
 | `bibtex` | An error in the line of a style that holds `read` shows a piece of the database in place of the line; `int.to.str$` garbles -2147483648. |
-| `bibtexu` | `change.case$` loses or repeats the end of a string when a letter's other case has another number of bytes, and prints `Error in icu_toUChars` for an accented letter after a colon. Bytes that are not UTF-8 make it print debugging lines. |
+| `bibtexu` | `change.case$` loses or repeats the end of a string when a letter's other case has another number of bytes, and prints `Error in icu_toUChars` for an accented letter after a colon, or for a byte that starts no character. A string that ends within a character is read beyond its end, and `substring$` counts each broken character as three bytes and may read on past the string. |
+| `bibtex8`, `bibtexu` | After a `read` that comes before `entry`, `iterate` and `reverse` run for entries that were never set up. |
 | `upbibtex` | `is.kanji.str$` steps backwards through `str_pool` on an invalid UTF-8 lead byte (`multibytelen < 0`). |
 | `tangle` | Bytes above 127 inside strings or verbatim text are misinterpreted as two-byte tokens in `tok_mem`, reading arbitrary entries of `ilk`/`equiv` or corrupting module numbers. |
 | `weave`, `twill` | When an unmatched change-file entry is reported at EOF, `buffer[change_limit]` is not reset, so a stale `\|` from formatting section names may be echoed on the context line. |

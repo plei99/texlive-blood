@@ -4,6 +4,9 @@ import random
 import re
 from pathlib import Path
 
+import bibtex
+from bibtex8 import mistakes
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 SRC = ROOT / "vendor/texlive-20260301-source/texk"
 TESTS = SRC / "bibtex-x/tests"
@@ -86,7 +89,21 @@ def made(seed):
     return {"m.aux": aux.encode(), "made.bib": "".join(out).encode(), "made.bst": style}
 
 
+# Strings that are not UTF-8, in statements for one entry.
+STATEMENTS = [
+    b'"a\xc3b\x80c\xf5d" duplicate$ width$ top$ duplicate$ text.length$ top$ duplicate$ purify$ top$ #4 text.prefix$ top$',
+    b'"\xff Al and \xe9 Be and {\\\'\xe9}t Ce" duplicate$ num.names$ top$ duplicate$ #1 "{f. }{ll}" format.name$ top$ #3 "{f. }{ll}" format.name$ top$',
+    b'"\xe2\x80 \xf0\x9f\x98 x\xed\xa0\x80 yz" duplicate$ #1 #1 substring$ top$ duplicate$ #1 #3 substring$ top$ width$ top$',
+    b'"\xe3\x81\x22 chr.to.int$ top$ "\xe3\x81z" chr.to.int$ top$ #0 int.to.chr$ duplicate$ * top$ #65536 int.to.chr$ #55296 int.to.chr$ * top$',
+    b'"\xe3\x80\x82}" add.period$ top$ "x\x80\x82" add.period$ top$ "\xe3A\x82" add.period$ top$',
+]
+
+
 def cases():
+    for name, files, args, env in mistakes():
+        yield ("bibtex-" + name, files, args, C | env)
+    for i, s in enumerate(STATEMENTS):
+        yield ("statements-%d" % i, bibtex.tiny("") | {"t.bst": (bibtex.TINY % ("FUNCTION{go}{@}", "ITERATE{go}")).encode().replace(b"@", s)}, ["-t", "t"], C)
     for o in (["--help"], ["--version"], ["-?"], [], ["--no-such-opt"], ["-7", "x"], ["-c", "a", "x"], ["--8bit", "x"], ["-B", "-H", "x"],
               ["nothing"], ["a", "b"], ["-M", "x", "a"], ["-l"], ["-o"]):
         yield ("option" + "".join(o), {}, o, C)
