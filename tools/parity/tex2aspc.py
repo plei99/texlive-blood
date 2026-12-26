@@ -19,3 +19,5 @@ def cases():
     yield ('multi_staff', {
         'm.tex': b'\\instrumentnumber2\n\\setstaffs12\n\\startpiece\n\\Notes \\qa c|\\qa d&\\qa e\\en\n\\notes \\cu c|\\cu d&\\cu e\\en\n\\bar\n\\endpiece\n'
     }, ['m.tex'], {})
+
+    yield ('nul', {'a.tex': b'\\startpiece\n\\Notes \\qa c\0\n\\qa d\\en\n\\bar\n'}, ['a.tex'], {})

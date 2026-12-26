@@ -43,6 +43,8 @@ these groups.
 | `otfinfo` | Aborts with a C++ exception when a table points behind its end or has an unknown version; ours says `bounds error` or `format error`. |
 | `otftotfm` | Prints an uninitialised width for a glyph whose charstring fails before it sets one. |
 | `mmafm` | Names an uninitialised field number for an unknown command in the first line of an `.amcp` file, and warns for ever of an unknown part of a `PC` line; ours says `unknown command` once. |
+| `autosp`, `msxlint`, `tex2aspc` | Read on behind the end of a line when a brace of a collective note or of `\TransformNotes` is missing (ours: an error); `autosp` has room for 8 staffs; `msxlint` stays for ever at a `\def\atnextbar` without `\znotes`. |
+| `axohelp` | Looks for the numbers of a last object without any behind the end of the file. |
 | `mmpfb` | Now and then drops an interpolated number (`ItalicAngle`, `BlueScale`) with `--minimize`, as it reads it again from text without an end; the warnings "didn't interpolate" come in the order of addresses in memory, ours in the order of the font. |
 | `detex -n` | Crashes on an empty `\includeonly{}`. |
 | `dvidvi` | Mixes up the text of long specials in a buffer that is copied onto itself. |

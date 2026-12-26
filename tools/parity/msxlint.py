@@ -24,3 +24,6 @@ def cases():
     yield ('staffs_ok_and_bad', {'a.tex': b'\\instrumentnumber1\n\\setstaffs12\n\\notes \\qa c|\\qa d\\en\n\\notes \\qa c\\en\n\\notes \\qa c|\\qa d|\\qa e\\en\n'}, ['a.tex'], {})
     yield ('transform_notes', {'a.tex': b'\\TransformNotes{#2|#3&#4}{#2&#4}\n\\notes \\qa c|\\qa d&\\qa e\\en\n\\notes \\qa c|\\qa d&\\qa e\\enotes\n'}, ['a.tex'], {})
     yield ('atnextbar', {'a.tex': b'\\instrumentnumber2\n\\def\\atnextbar{\\znotes \\centerpause&\\centerpause\\en}\n'}, ['a.tex'], {})
+
+    yield ('bytes', {'a.tex': b'\\TransformNotes{\xe4#2}{#2}\n\\def\\vnotes#1\\elemskip#2\xf6{x}\n\\notes \\qa c\\en\n'}, ['a.tex'], {})
+    yield ('nul', {'a.tex': b'\\notes \\qa c\0\n\\qa d\\en\n'}, ['a.tex'], {})

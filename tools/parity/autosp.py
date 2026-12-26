@@ -30,3 +30,17 @@ def cases():
     yield ('transform_notes', {
         'tn.aspc': b'\\TransformNotes{#2|#3&#4}{#2&#4}\n\\startpiece\n\\anotes \\qa c|\\qa d&\\qa e\\en\\bar\n\\endpiece\n'
     }, ['tn.aspc'], {})
+
+    # Damaged files: lines are C strings read by fgets, and bytes go through as they are.
+    head = b'\\instrumentnumber1\n\\startpiece\n'
+    for name, data in {
+        'nul': head + b'\\anotes \\qa c\0\\qa d\n\\qa e\\en\\bar\n',
+        'long_line': head + b'\\anotes ' + b'\\qa c' * 220 + b'\\en\n',
+        'no_startpiece': b'\\anotes \\qa c\\qa d\\en\\bar\n',
+        'comma_at_end': head + b'\\anotes \\zchar{1}a,\\qa c,,\\ha d,\\en\\bar\n',
+        'bytes': b'\\TransformNotes{#2}{\xe4#2\xf6}\n' + head + b'\\setsize1{\\\xfcber}\n\\anotes \\qa c\\en\\bar\n',
+        'transform_not_hash': b'\\TransformNotes{#2|\xe4}{#2}\n',
+        'transform_not_digit': b'\\TransformNotes{#\xe4}{#2}\n',
+        'transform_brace': b'\\TransformNotes{#2}{}#2}\n' + head,
+    }.items():
+        yield (name, {'a.aspc': data}, ['-l', 'a.aspc'], {})
