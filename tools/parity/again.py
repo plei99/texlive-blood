@@ -31,7 +31,8 @@ HEAD = r'''\documentclass[11pt]{report}
 # what some of the documents have more of
 MORE = {
     'tikz': '\\usepackage{tikz}', 'booktabs': '\\usepackage{booktabs}', 'siunitx': '\\usepackage{siunitx}', 'listings': '\\usepackage{listings}', 'longtable': '\\usepackage{longtable}',
-    'caption': '\\usepackage{caption}', 'enumitem': '\\usepackage{enumitem}', 'lmodern': '\\usepackage{lmodern}', 'makeidx': '\\usepackage{makeidx}\\makeindex', 'marginpar': '', 'twocolumn': '', 'image': '', 'verbatim': ''}
+    'caption': '\\usepackage{caption}', 'enumitem': '\\usepackage{enumitem}', 'lmodern': '\\usepackage{lmodern}', 'makeidx': '\\usepackage{makeidx}\\makeindex', 'marginpar': '', 'twocolumn': '', 'image': '', 'verbatim': '',
+    'macros': r'\def\one{first}\def\two{second}\def\three{third}\let\four=x\count200=1 \count201=1 \toks200={}', 'plain macros': r'\protected\def\one{word}\edef\two{\one}\let\three=\two\def\four{}\count200=5 \count201=7 \toks200={x}'}
 
 
 def sentence(r):
@@ -60,6 +61,17 @@ def image(r):
     return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + part(b'IDAT', zlib.compress(rows)) + part(b'IEND', b'')
 
 
+def macros(r):
+    """Definitions, for good or only in a group, and what comes of them."""
+    a, b = r.choice(['one', 'two', 'three', 'four']), r.choice(['one', 'two', 'three', 'four'])
+    s = r.choice([
+        '\\def\\A{W}', '\\protected\\def\\A{W}', '\\long\\def\\A{W}', '\\edef\\A{W}', '\\let\\A=\\relax', '\\let\\A=y', '\\expandafter\\def\\csname A\\endcsname{W}', '\\edef\\five{\\B}\\def\\B{W}\\five',
+        '\\begingroup\\def\\A{W}\nP\n(\\A)\nP\n\\endgroup (\\A)', '{\\let\\A=\\B\nP\n\\global\\def\\A{W}(\\A)}(\\A)', '{\\let\\A=\\B\n\nP\n}(\\A)', '\\ifx\\A\\B yes\\else no\\fi', '(\\A, \\B)', '(\\meaning\\A)',
+        '\\advance\\count200 by 1 \\number\\count200', '\\count201=\\count200', '{\\count201=9\n\nP\n\\number\\count201}\\number\\count201', '\\toks200=\\expandafter{\\the\\toks200 W}', '\\the\\toks200',
+        '\\setbox200=\\hbox{W}', '{\\setbox200=\\hbox{\\A}\nP\n\\box200}\\copy200', '\\copy200', '{\\undefined\\count200=3 }' if not r.randrange(9) else '%', '\\write-1{\\A}', '\\begin{itemize}\\def\\A{W}\n\\item P\n\\item (\\A)\n\\end{itemize}(\\A)'])
+    return re.sub(r'\bP\b', lambda _: paragraph(r), s.replace('\\A', '\\' + a).replace('\\B', '\\' + b).replace('csname A', 'csname ' + a).replace('W', r.choice(WORDS))) + '\n'
+
+
 def rare(r, labels, has):
     """A piece of text that needs one of the packages."""
     k = r.choice(has)
@@ -72,6 +84,7 @@ def rare(r, labels, has):
     if k == 'makeidx': return sentence(r) + '\\index{%s}\n' % r.choice(WORDS)
     if k == 'marginpar': return sentence(r) + '\\marginpar{%s}\n' % r.choice(WORDS)
     if k == 'image': return '\\begin{figure}\\includegraphics[width=%dpt]{image%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(3), sentence(r))
+    if k in ('macros', 'plain macros'): return macros(r)
     if k == 'verbatim': return '\\begin{verbatim}\n%s\n  \\x{}%%$\n\\end{verbatim}\n' % sentence(r)
     return paragraph(r)
 
@@ -120,7 +133,8 @@ def edit(r, where, labels, has, undo):
         name, was, _ = undo.pop()
         open(os.path.join(where, name), 'wb').write(was)
         return 'undone in ' + name
-    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image'.split())
+    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image macro macro'.split())
+    if kind == 'macro' and not {'macros', 'plain macros'} & set(has): kind = 'word'
     if kind == 'image' and 'image' not in has: kind = 'word'
     if kind == 'image':
         name = 'image%d.png' % r.randrange(3)
@@ -141,6 +155,7 @@ def edit(r, where, labels, has, undo):
     elif kind == 'ref': lines[i] += ' See \\ref{%s}.' % r.choice(labels + ['nothing'])
     elif kind == 'cite': lines[i] += ' See \\cite{b%d}.' % r.randrange(14)
     elif kind == 'lines': lines[i] = lines[i].replace(' ', '\n' * r.randrange(1, 2) , 1)
+    elif kind == 'macro': lines[i:i] = [macros(r)]
     elif kind == 'something': lines[i:i] = ['', something(r, labels, has)]
     elif kind == 'remove': del lines[i]
     elif kind == 'error': lines[i] += ' \\undefinedthing'
