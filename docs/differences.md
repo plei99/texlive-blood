@@ -218,11 +218,10 @@ Files that hold the same but are made in another way: formats have a layout of t
 
 The library `ffi` works, callbacks included, with these limits:
 
-- At most 48 callbacks with whole results and 16 with floats exist at a time. Those made for an argument are used again, oldest first; beyond that
+- At most 512 callbacks with whole results and 512 with floats exist at a time. Those made for an argument are used again, oldest first; beyond that
   the error is "too many callbacks". Callback values are collected, where the original keeps them for ever.
-- An error in a callback goes on when C comes back; until then C gets 0. `coroutine.yield` in one is an error. A callback that C calls outside any
-  call from `ffi`, as from `atexit`, gives 0, and only 8 words of its arguments can be on the stack. A call may have 48.
-- C's variable `suboptarg` is in use during calls that may call back, so callbacks cannot use `getsubopt` across them.
+- `coroutine.yield` in a callback is an error. A callback that C calls outside any call from `ffi`, as from `atexit`, gives 0, and only 8 words of
+  its arguments can be on the stack. A call may have 48.
 - `ffi.debug()` lacks `abi`, `callbacks`, `functions`, `jit` and `types`. What only the original's own program exports is not found by `ffi.C`.
   Userdata of other libraries, passed as a pointer, is 256 zero bytes.
 
@@ -248,17 +247,31 @@ original nor ours can make a format of LaTeX 2026, whose Lua files are written f
 
 LuaJIT's library `ffi` works: any C function, libraries, callbacks, and structures by value. It has these limits, also in `texluajit` and `mfluajit`:
 
-- At most 48 callbacks with whole results and 16 with floats exist at a time, where LuaJIT has room for about 500. Those made by `ffi.cast` or
-  stored somewhere stay until `free`; those made for an argument are used again, oldest first. Beyond that the error is "too many callbacks".
-- An error in a callback goes on when C comes back; until then C gets 0. LuaJIT leaves C at once. A callback that C calls outside any call from
-  `ffi`, as from `atexit`, gives 0 and does nothing.
+- At most 508 callbacks exist at a time, LuaJIT's own number. Those made by `ffi.cast` or stored somewhere stay until `free`; those made for an
+  argument are used again, oldest first, where LuaJIT never gives them back. A callback that C calls outside any call from `ffi`, as from `atexit`,
+  gives 0 and does nothing.
 - C functions that give a structure of more than 4096 bytes: "NYI: cannot call this C function (yet)".
 - Negative whole numbers become unsigned as in C. LuaJIT does this only for numbers that it keeps as integers, and gives 0 for equal ones that it
   has computed as floats: `ffi.new("uint64_t", x)` with `x` from `-0.5-0.5`.
-- `suboptarg` is in use as in LuaTeX's library.
 
 - The order of names in `pairs` is random in LuaJIT, from run to run; so `--jithash` can only be seen in `status.luatex_hashtype`.
-- `--jiton` and `jit.on` only change what `jit.status` says: there is no compiler to machine code. Documents still take half to two thirds of the time.
+- Which numbers LuaJIT keeps as integers shows in few places, where ours go by the value: `0 * x` is `0` in ours for each whole negative `x` of 32
+  bits, but `-0` in LuaJIT if `x` came about as a float, as `-2^31` in `{-2^31}`; and `string.buffer` writes `-2^31` as an integer.
+- `#t` of a table with holes may be another of its borders, and a table that lost its names may give the rest in another order.
+- Operands of `<` and `>` may change places in "attempt to compare nil with number".
+
+`--jiton`, `jit.on` and `texluajitc`, where it is on from the start, compile loops and calls to machine code, by a compiler of our own. Results are the
+same with it and without, but what looks inside it finds other things than in LuaJIT:
+
+- Traces have other numbers, places and side exits; `jit.v` and `jit.dump` show our own steps under the names of LuaJIT's nearest ones. All traces are
+  thrown away when `jit.flush` or `ffi.metatype` is called, when a metatable of a basic type changes, and when their memory is full.
+- `jit.p` and `jit.profile` have everything run in the interpreter while they count, so what they show is where time goes there.
+- Hooks for lines and counts also see loops that are compiled in LuaJIT and run without their hook there.
+- A table or structure made in each round of a loop is always made; LuaJIT leaves out those that nothing keeps, which can make such a loop 3 to 40
+  times as fast there.
+- With macOS refusing memory for machine code, everything goes on in the interpreter without a word.
+- `texluajitc`: the traceback lacks its last line, `[C]: at 0x...`, for the program itself, and Ctrl-C ends the program without "interrupted!".
+- `buffer:set(cdata)` copies the bytes, where LuaJIT refers to them until the buffer is written to.
 
 ## Versions
 
@@ -273,9 +286,6 @@ LuaJIT's library `ffi` works: any C function, libraries, callbacks, and structur
 - `texlua`, `texluajit`: libraries written in C can be found and opened (`package.loadlib`, `package.cpath`), but their functions raise an error when called,
   because our machine does not offer Lua's C interface.
 - `texlua`: `collectgarbage("step")` does nothing until a whole collection is due, and hooks for calls and returns see only the functions written in Lua.
-- `texluajit`, `texluajitc`: Lua runs in our own machine with LuaJIT's language, libraries and bytecode; there is no compiler
-  to machine code (`jit.on` and the rest only keep their state), so loops that LuaJIT compiles take 1.3 to 38 times as long, and 1.5 times as long as in its interpreter.
-  In `string.buffer`, `reserve`, `commit` and `ref` give no pointers into the buffer, and `-i` has no prompt.
 - `luatex`: Type 1 fonts with wide characters may not be multiple-master, CID-keyed or Type 3 fonts, and `/Metrics` in them is ignored; the release's tree has none of these.
 - `luatex`, `luahbtex`: `fontloader` reads no Type 3 fonts, and names in East Asian byte encodings are empty.
 - `luatex`, `luahbtex`: fonts cut down by `luaharfbuzzsubset` have the same characters but other bytes. Without `keep_everything` they lose `GSUB`, `GPOS`, `GDEF`

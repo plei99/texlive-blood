@@ -161,6 +161,7 @@ end
 print("q", string.format("%q|%q|%q|%q|%q|%q", "a\"b\\c\nd\0e", 1.5, true, false, nil, 0))
 print("p", string.format("%p|%p|%p", nil, true, 42))
 print("c", string.format("%c%c%c", 65, 66, 67))
+print(pcall(string.format, "%d"), pcall(string.format, "%x %s", 1))
 print("s", string.format("%5s|%-5s|%.2s", "ab", "ab", "abcdef"))
 print("cd", string.format("%d|%u|%x|%X|%o", -5LL, 100ULL, 0x123456789abcdef0LL, 0xdeadbeefcafebabeULL, 64LL))
 ''',
