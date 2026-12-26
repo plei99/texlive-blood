@@ -129,6 +129,7 @@ These differ:
 | Hyphenation of characters beyond U+FFFF | Counts each twice. |
 | An accented letter set from a font of size 0 | Never ends. |
 | `\XeTeXisdefaultselector` of a Graphite font without a language | Crashes. |
+| `-output-driver` with a command that ends early | Is killed by the next write to it (signal 13), depending on timing, and leaves an empty log; here the run ends and tells the driver's return code. |
 | Some damaged Graphite fonts | Crashes. |
 | Damaged fonts | FreeType and HarfBuzz look at other tables than ours do, so some fonts are refused by one and not by the other, or show other glyphs. |
 
