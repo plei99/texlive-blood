@@ -1,0 +1,626 @@
+/// Runs the Perl of configuration files.
+namespace mk
+
+struct Scope { vars: Vars, own: Set<str> }
+
+struct Frame {
+    /// Which piece of configuration the code is from.
+    file: u64
+    scopes: Vec<Scope> = []
+    /// `local` variables' old values, with the depth of the block that ends them.
+    saved: Vec<(u64, str, Option<str>)> = []
+}
+
+struct Interpreter {
+    subs: Map<str, Sub>
+    /// The `my` variables of each piece of configuration.
+    files: Vec<Scope> = []
+    frames: Vec<Frame> = []
+    /// What the last match and its groups found.
+    groups: Vec<Option<str>> = []
+}
+
+fn Interpreter.new() -> Interpreter { Interpreter { subs: Map.new() } }
+
+/// Why code is left before its end.
+enum Way {
+    Return { value: Vec<str> }
+    Next
+    Leave
+    Die { text: str }
+    Exit { code: u8 }
+}
+
+fn empty_vars() -> Vars { Vars { texts: Map.new(), lists: Map.new(), tables: Map.new() } }
+
+fn new_scope() -> Scope { Scope { vars: empty_vars(), own: Set.new() } }
+
+/// Where a variable lives: the block, the file, or among the settings.
+@derive(Copy) enum Place { Block(u64), File(u64), Settings }
+
+/// `name` begins with its `$`, `@` or `%`.
+fn Mk.place(m: Mk, name: str) -> Place {
+    if m.perl.frames.is_empty() { return .Settings }
+    let f = m.perl.frames.len() - 1
+    let n = m.perl.frames[f].scopes.len()
+    while n > 0 {
+        n -= 1
+        if m.perl.frames[f].scopes[n].own.contains(name) { return .Block(n) }
+    }
+    let file = m.perl.frames[f].file
+    if file < m.perl.files.len() && m.perl.files[file].own.contains(name) { .File(file) } else { .Settings }
+}
+
+fn Mk.top_frame(m: Mk) -> u64 { m.perl.frames.len() - 1 }
+
+/// `$name`, or `None` if it is undefined.
+fn Mk.scalar(m: Mk, name: str) -> Option<str> needs { Os } {
+    if name.byte(0) >= '1' && name.byte(0) <= '9' {
+        let g = (std.num.parse_u64(name) ?? 0)
+        return if g < m.perl.groups.len() { m.perl.groups[g].clone() } else { .None }
+    }
+    if name == "$$" { return .Some("${Os.pid()}") }
+    match m.place("$$$name") {
+        .Block(n) => m.perl.frames[m.top_frame()].scopes[n].vars.texts.get_cloned(name)
+        .File(n) => m.perl.files[n].vars.texts.get_cloned(name)
+        .Settings => m.vars.texts.get_cloned(name)
+    }
+}
+
+fn put_text(mut v: Vars, name: str, value: Option<str>) { if value is .Some(t) { v.set(name, t) } else { let _ = v.texts.remove(name) } }
+
+fn Mk.set_scalar(mut m: Mk, name: str, value: Option<str>) {
+    match m.place("$$$name") {
+        .Block(n) => { let f = m.top_frame(); put_text(mut m.perl.frames[f].scopes[n].vars, name, value) }
+        .File(n) => { put_text(mut m.perl.files[n].vars, name, value) }
+        .Settings => { put_text(mut m.vars, name, value) }
+    }
+}
+
+fn Mk.array(m: Mk, name: str) -> Vec<str> {
+    match m.place("@$name") {
+        .Block(n) => m.perl.frames[m.top_frame()].scopes[n].vars.list(name)
+        .File(n) => m.perl.files[n].vars.list(name)
+        .Settings => m.vars.list(name)
+    }
+}
+
+fn Mk.set_array(mut m: Mk, name: str, move items: Vec<str>) {
+    match m.place("@$name") {
+        .Block(n) => { let f = m.top_frame(); m.perl.frames[f].scopes[n].vars.set_list(name, move items) }
+        .File(n) => { m.perl.files[n].vars.set_list(name, move items) }
+        .Settings => { m.vars.set_list(name, move items) }
+    }
+}
+
+fn pairs_of(v: Vars, name: str) -> std.OrderedMap<str, str> { v.tables.get_cloned(name) ?? std.OrderedMap.new() }
+
+fn Mk.hash(m: Mk, name: str) -> std.OrderedMap<str, str> needs { std.sys.Env } {
+    if name == "ENV" {
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        for (k, v) in std.sys.Env.vars() { all.insert(k.clone(), v.clone()) }
+        return all
+    }
+    match m.place("%$name") {
+        .Block(n) => pairs_of(m.perl.frames[m.top_frame()].scopes[n].vars, name)
+        .File(n) => pairs_of(m.perl.files[n].vars, name)
+        .Settings => pairs_of(m.vars, name)
+    }
+}
+
+fn Mk.set_hash(mut m: Mk, name: str, move all: std.OrderedMap<str, str>) {
+    match m.place("%$name") {
+        .Block(n) => { let f = m.top_frame(); m.perl.frames[f].scopes[n].vars.tables.insert(name.clone(), move all) }
+        .File(n) => { m.perl.files[n].vars.tables.insert(name.clone(), move all) }
+        .Settings => { m.vars.tables.insert(name.clone(), move all) }
+    }
+}
+
+fn Mk.entry(m: Mk, name: str, key: str) -> Option<str> needs { std.sys.Env } {
+    if name == "ENV" { return std.sys.Env.var(key) }
+    m.hash(name).get_cloned(key)
+}
+
+fn Mk.set_entry(mut m: Mk, name: str, key: str, value: Option<str>) needs { std.sys.Env, Os } {
+    if name == "ENV" {
+        if value is .Some(t) { set_variable(key, t) } else { unset_variable(key) }
+        return
+    }
+    let all = m.hash(name)
+    if value is .Some(t) { all.insert(key.clone(), t.clone()) } else { let _ = all.remove(key) }
+    m.set_hash(name, move all)
+}
+
+fn drop_last<T>(mut v: Vec<T>) { if v.len() > 0 { v.truncate(v.len() - 1) } }
+
+/// Runs a configuration file's code. `Exit` and `Die` come back; the rest ends the file.
+fn Mk.run_script(mut m: Mk, move s: Script, file: u64) needs { World } fails { Way } {
+    for d in move s.subs { let name = d.name.clone(); m.perl.subs.insert(move name, move d) }
+    while m.perl.files.len() <= file { m.perl.files.push(new_scope()) }
+    m.perl.frames.push(Frame { file })
+    let ended: Option<Way> = try { m.run_all(s.body)?; .None } catch { e => .Some(e) }
+    m.restore(0)
+    drop_last(mut m.perl.frames)
+    if ended is .Some(w) { if w is .Die { .. } | .Exit { .. } { fail w } }
+}
+
+/// Calls a function of the configuration, with what a rule is about in the variables it may look at.
+fn Mk.call_sub(mut m: Mk, name: str, args: Vec<str>) -> Vec<str> needs { World } fails { Way } {
+    let known = m.perl.subs.get_view(name)
+    let Option.Some(s) = known else { fail .Die { text: "Undefined subroutine &main::$name called" } }
+    let body = s.body.clone()
+    let scope = new_scope()
+    let _ = scope.own.insert("@_")
+    scope.vars.set_list("_", args.clone())
+    m.perl.frames.push(Frame { file: s.file, scopes: [move scope] })
+    let value: Vec<str> = []
+    let ended: Option<Way> = try { value = m.run_last(body)?; .None } catch { e => .Some(e) }
+    m.restore(0)
+    drop_last(mut m.perl.frames)
+    if ended is .Some(w) { match w { .Return { value: v } => { return v.clone() }, .Next | .Leave => {}, _ => { fail w } } }
+    value
+}
+
+/// Gives back the values that `local` hid in blocks at least this deep.
+fn Mk.restore(mut m: Mk, depth: u64) {
+    let f = m.top_frame()
+    while !m.perl.frames[f].saved.is_empty() && m.perl.frames[f].saved[m.perl.frames[f].saved.len() - 1].0 >= depth {
+        let (_, name, was) = m.perl.frames[f].saved.pop() ?? return
+        put_text(mut m.vars, name, was)
+    }
+}
+
+fn Mk.run_all(mut m: Mk, body: Vec<Statement>) needs { World } fails { Way } { for s in body { let _ = m.run(s)? } }
+
+/// Runs the body of a function, whose last statement gives its value.
+fn Mk.run_last(mut m: Mk, body: Vec<Statement>) -> Vec<str> needs { World } fails { Way } {
+    let value: Vec<str> = []
+    for s in body { value = m.run(s)? }
+    value
+}
+
+fn Mk.run_block(mut m: Mk, body: Vec<Statement>) -> Vec<str> needs { World } fails { Way } {
+    let f = m.top_frame()
+    m.perl.frames[f].scopes.push(new_scope())
+    let depth = m.perl.frames[f].scopes.len()
+    let value: Vec<str> = []
+    let ended: Option<Way> = try { value = m.run_last(body)?; .None } catch { e => .Some(e) }
+    m.restore(depth)
+    drop_last(mut m.perl.frames[f].scopes)
+    if ended is .Some(w) { fail w }
+    value
+}
+
+fn Mk.run(mut m: Mk, s: Statement) -> Vec<str> needs { World } fails { Way } {
+    match s {
+        .Run(e) => { return m.items(e)? }
+        .If(ways) => {
+            for w in ways { if m.truth(w.0)? { return m.run_block(w.1)? } }
+            []
+        }
+        .Block(body) => {
+            m.round(body)?
+            []
+        }
+        .While { cond, body, step } => {
+            while m.truth(cond)? {
+                if !m.round(body)? { break }
+                m.run_all(step)?
+            }
+            []
+        }
+        .Each { name, own, over, body } => {
+            // the variable stands for the item itself, so that changing it changes an array
+            let source: Option<str> = match over { .Array(n) => .Some(n.clone()), .List(l) => if l.len() == 1 { if l[0] is .Array(n) { .Some(n.clone()) } else { .None } } else { .None }, _ => .None }
+            let single: Option<str> = match over { .Scalar(n) => .Some(n.clone()), .List(l) => if l.len() == 1 { if l[0] is .Scalar(n) { .Some(n.clone()) } else { .None } } else { .None }, _ => .None }
+            let items = m.items(over)?
+            let f = m.top_frame()
+            m.perl.frames[f].scopes.push(new_scope())
+            let top = m.perl.frames[f].scopes.len() - 1
+            let _ = own
+            let _ = m.perl.frames[f].scopes[top].own.insert("$$$name")
+            let ended: Option<Way> = .None
+            for i in 0..items.len() {
+                m.perl.frames[f].scopes[top].vars.set(name, items[i])
+                let go: bool = try { m.round(body)? } catch { e => { ended = .Some(e); false } }
+                items[i] = m.perl.frames[f].scopes[top].vars.text(name)
+                if !go { break }
+            }
+            drop_last(mut m.perl.frames[f].scopes)
+            if source is .Some(n) { m.set_array(n, move items) } else if single is .Some(n) { if items.len() == 1 { m.set_scalar(n, .Some(items[0].clone())) } }
+            if ended is .Some(w) { fail w }
+            []
+        }
+    }
+}
+
+/// One round of a loop; says whether to go on.
+fn Mk.round(mut m: Mk, body: Vec<Statement>) -> bool needs { World } fails { Way } {
+    let ended: Option<Way> = try { let _ = m.run_block(body)?; .None } catch { e => .Some(e) }
+    if ended is .Some(w) { match w { .Next => { return true }, .Leave => { return false }, _ => { fail w } } }
+    true
+}
+
+fn Mk.truth(mut m: Mk, e: Expr) -> bool needs { World } fails { Way } {
+    if e is .List(all) { if all.is_empty() { return false } }
+    is_true(m.value(e)?)
+}
+
+/// Whether the expression gives something defined.
+fn Mk.defined(mut m: Mk, e: Expr) -> bool needs { World } fails { Way } {
+    match e {
+        .Scalar(n) => m.scalar(n).is_some()
+        .Array(n) => !m.array(n).is_empty()
+        .Item { array, at } => { let i = m.index(array, at.view())?; i < m.array(array).len() }
+        .Entry { hash, key } => { let k = m.value(key.view())?; m.entry(hash, k).is_some() }
+        .Call { name, args } => {
+            if name == "shift" || name == "pop" { return !m.array(array_name(args)).is_empty() }
+            if name == "undef" { return false }
+            if name.starts_with("&") { return m.perl.subs.contains(name[1..].clone()) }
+            true
+        }
+        _ => true
+    }
+}
+
+fn array_name(args: Vec<Expr>) -> str { if args.len() > 0 { if args[0] is .Array(n) { return n.clone() } }; "_" }
+
+/// The place in an array that `at` says, counted from the end if negative; past the end if there is none.
+fn Mk.index(mut m: Mk, array: str, at: Expr) -> u64 needs { World } fails { Way } {
+    let i = number_in(m.value(at)?).to_i64()
+    let n = m.array(array).len().to_i64()
+    if i < 0 { if n + i >= 0 { (n + i).to_u64() } else { std.u64.MAX } } else { i.to_u64() }
+}
+
+/// The expression's value where one is wanted.
+fn Mk.value(mut m: Mk, e: Expr) -> str needs { World } fails { Way } {
+    match e {
+        .Text(t) => t.clone()
+        .Scalar(n) => m.scalar(n) ?? ""
+        .Array(n) => "${m.array(n).len()}"
+        .Hash(n) => "${m.hash(n).len()}"
+        .Last(n) => "${m.array(n).len().to_i64() - 1}"
+        .Item { array, at } => {
+            let i = m.index(array, at.view())?
+            let all = m.array(array)
+            if i < all.len() { all[i].clone() } else { "" }
+        }
+        .Entry { hash, key } => { let k = m.value(key.view())?; m.entry(hash, k) ?? "" }
+        .Glued(parts) => {
+            let all = ""
+            for p in parts {
+                if p is .Array(n) { all.push(std.text.join(m.array(n), " ")) } else { all.push(m.value(p)?) }
+            }
+            all
+        }
+        .List(all) => {
+            let last = ""
+            for x in all { last = m.value(x)? }
+            last
+        }
+        .Pick { from, at } => {
+            let all = m.items(from.view())?
+            let i = number_in(m.value(at.view())?).to_i64()
+            if i < 0 { i += all.len().to_i64() }
+            if i >= 0 && i.to_u64() < all.len() { all[i.to_u64()].clone() } else { "" }
+        }
+        .Choose { cond, yes, no } => if m.truth(cond.view())? { m.value(yes.view())? } else { m.value(no.view())? }
+        .Unary { op, of } => m.unary(op, of.view())?
+        .Binary { op, left, right } => m.binary(op, left.view(), right.view())?
+        .Assign { op, to, value } => m.assign(op, to.view(), value.view())?
+        .Match { of, pattern, flags } => {
+            let text = m.value(of.view())?
+            let found = m.match_in(text, pattern.view(), flags, 0)?
+            if found { "1" } else { "" }
+        }
+        .Replace { of, pattern, by, flags } => m.replace(of.view(), pattern.view(), by.view(), flags)?
+        .Letters { of, from, to, drop } => {
+            let text: Vec<u8> = std.bytes.of_str(m.value(of.view())?)
+            let changed: Vec<u8> = []
+            let n: u64 = 0
+            let same = to.is_empty() && !drop
+            for x in text {
+                let i = std.bytes.find_byte(from, 0, from.len(), x)
+                if i == from.len() { changed.push(x); continue }
+                n += 1
+                if same { changed.push(x) } else if i < to.len() { changed.push(to.byte(i)) } else if !drop { changed.push(to.byte(to.len() - 1)) }
+            }
+            if !same { m.store(of.view(), .Some(std.text.from_utf8_lossy(changed)))? }
+            "$n"
+        }
+        .Output(command) => {
+            let c = m.value(command.view())?
+            m.con.flush()
+            std.text.from_utf8_lossy(host.bytes_from(c) ?? [])
+        }
+        .Call { name, args } => {
+            let all = m.call(name, args, false)?
+            if all.is_empty() { "" } else { all[all.len() - 1].clone() }
+        }
+        .Do(body) => { let all = m.run_block(body)?; if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+        .Declare { own, all, what } => {
+            m.declare(own, what)
+            if all || what.is_empty() { "" } else { m.value(what[0])? }
+        }
+        .Return(v) => { fail .Return { value: if v is .Some(x) { m.items(x.view())? } else { [] } } }
+        .Next => { fail .Next }
+        .Leave => { fail .Leave }
+    }
+}
+
+/// The expression's values where a list is wanted.
+fn Mk.items(mut m: Mk, e: Expr) -> Vec<str> needs { World } fails { Way } {
+    match e {
+        .Array(n) => m.array(n)
+        .Hash(n) => {
+            let all: Vec<str> = []
+            m.hash(n).for_each { k, v => { all.push(k.clone()); all.push(v.clone()) } }
+            all
+        }
+        .List(parts) => {
+            let all: Vec<str> = []
+            for p in parts { all.append_move(m.items(p)?) }
+            all
+        }
+        .Choose { cond, yes, no } => if m.truth(cond.view())? { m.items(yes.view())? } else { m.items(no.view())? }
+        .Call { name, args } => m.call(name, args, true)?
+        .Do(body) => m.run_block(body)?
+        .Declare { own, all, what } => {
+            m.declare(own, what)
+            let _ = all
+            let values: Vec<str> = []
+            for w in what { values.append_move(m.items(w)?) }
+            values
+        }
+        .Match { of, pattern, flags } => {
+            let text = m.value(of.view())?
+            let from: u64 = 0
+            let all: Vec<str> = []
+            let every = flags.contains("g")
+            while let_match(mut m, text, pattern.view(), flags, mut from)? {
+                if m.perl.groups.len() == 1 && !every { all.push("1") }
+                else if m.perl.groups.len() == 1 { all.push(m.perl.groups[0].clone() ?? "") }
+                else { for g in 1..m.perl.groups.len() { all.push(m.perl.groups[g].clone() ?? "") } }
+                if !every || from > text.len() { break }
+            }
+            all
+        }
+        .Output(_) => {
+            let lines: Vec<str> = []
+            for l in m.value(e)?.split("\n") { lines.push("$l\n") }
+            // the text after the last line's end is not a line if it is empty
+            let last = lines.pop() ?? ""
+            if last.len() > 1 { lines.push(last[..last.len() - 1].clone()) }
+            lines
+        }
+        .Assign { to, .. } => {
+            let one = m.value(e)?
+            match to.view() { .Array(_) | .Hash(_) | .List(_) => m.items(to.view())?, .Declare { all, what, .. } => if all { m.current(what)? } else { [one] }, _ => [one] }
+        }
+        .Binary { op, left, right } => {
+            if op == ".." {
+                let a = number_in(m.value(left.view())?).to_i64()
+                let b = number_in(m.value(right.view())?).to_i64()
+                return ["$i" for i in a..=b]
+            }
+            if op == "||" { if !m.truth(left.view())? { return m.items(right.view())? } }
+            if op == "x" { if left.view() is .List(_) {
+                let all = m.items(left.view())?
+                let many: Vec<str> = []
+                for _ in 0..std.num.clamp(number_in(m.value(right.view())?).to_i64(), 0, 100000) { many.append_cloned(all) }
+                return many
+            } }
+            [m.value(e)?]
+        }
+        _ => [m.value(e)?]
+    }
+}
+
+fn Mk.current(mut m: Mk, what: Vec<Expr>) -> Vec<str> needs { World } fails { Way } {
+    let all: Vec<str> = []
+    for w in what { all.append_move(m.items(w)?) }
+    all
+}
+
+fn Mk.declare(mut m: Mk, own: bool, what: Vec<Expr>) {
+    let f = m.top_frame()
+    let depth = m.perl.frames[f].scopes.len()
+    for w in what {
+        let name = match w { .Scalar(n) => "$$$n", .Array(n) => "@$n", .Hash(n) => "%$n", _ => "" }
+        if own {
+            if depth == 0 {
+                let file = m.perl.frames[f].file
+                let _ = m.perl.files[file].own.insert(name)
+            } else { let _ = m.perl.frames[f].scopes[depth - 1].own.insert(name) }
+        } else if w is .Scalar(n) {
+            m.perl.frames[f].saved.push((depth, n.clone(), m.vars.texts.get_cloned(n)))
+            let _ = m.vars.texts.remove(n)
+        }
+    }
+}
+
+/// Gives a variable or one of its items a value.
+fn Mk.store(mut m: Mk, to: Expr, value: Option<str>) needs { World } fails { Way } {
+    match to {
+        .Scalar(n) => { m.set_scalar(n, value) }
+        .Item { array, at } => {
+            let i = m.index(array, at.view())?
+            let all = m.array(array)
+            if i > 100000 { fail .Die { text: "Modification of non-creatable array value attempted, subscript -1" } }
+            while all.len() <= i { all.push("") }
+            all[i] = if value is .Some(v) { v.clone() } else { "" }
+            m.set_array(array, move all)
+        }
+        .Entry { hash, key } => { let k = m.value(key.view())?; m.set_entry(hash, k, value) }
+        .Declare { own, what, .. } => { m.declare(own, what); if what.len() == 1 { m.store(what[0], value)? } }
+        .Assign { to: inner, .. } => { m.store(inner.view(), value)? }
+        .List(all) => { if all.len() == 1 { m.store(all[0], value)? } }
+        _ => { fail .Die { text: "Can't modify non-lvalue subroutine call" } }
+    }
+}
+
+fn Mk.store_list(mut m: Mk, to: Expr, move values: Vec<str>) needs { World } fails { Way } {
+    match to {
+        .Array(n) => { m.set_array(n, move values) }
+        .Hash(n) => {
+            let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let i: u64 = 0
+            while i < values.len() { all.insert(values[i].clone(), if i + 1 < values.len() { values[i + 1].clone() } else { "" }); i += 2 }
+            m.set_hash(n, move all)
+        }
+        .Declare { own, what, .. } => { m.declare(own, what); m.store_each(what, move values)? }
+        .List(what) => { m.store_each(what, move values)? }
+        _ => { m.store(to, if values.is_empty() { .None } else { .Some(values[0].clone()) })? }
+    }
+}
+
+fn Mk.store_each(mut m: Mk, what: Vec<Expr>, move values: Vec<str>) needs { World } fails { Way } {
+    let i: u64 = 0
+    for w in what {
+        if w is .Array(_) | .Hash(_) { m.store_list(w, values.slice(std.num.min(i, values.len()), values.len()))?; i = values.len(); continue }
+        if w is .Call { .. } { i += 1; continue }
+        m.store(w, if i < values.len() { .Some(values[i].clone()) } else { .None })?
+        i += 1
+    }
+}
+
+fn Mk.assign(mut m: Mk, op: str, to: Expr, value: Expr) -> str needs { World } fails { Way } {
+    if op == "=" {
+        let list = match to { .Array(_) | .Hash(_) | .List(_) => true, .Declare { all, what, .. } => all || !what.is_empty() && what[0] is .Array(_) | .Hash(_), _ => false }
+        if list {
+            let values = m.items(value)?
+            let n = values.len()
+            m.store_list(to, move values)?
+            return "$n"
+        }
+        let known = m.defined(value)?
+        let v = m.value(value)?
+        m.store(to, if known { .Some(v.clone()) } else { .None })?
+        return v
+    }
+    if op == "||=" { let was = m.value(to)?; if is_true(was) { return was } }
+    if op == "&&=" { let was = m.value(to)?; if !is_true(was) { return was } }
+    if op == "//=" { if m.defined(to)? { return m.value(to)? } }
+    let result = if op.starts_with("||") || op.starts_with("&&") || op == "//=" { m.value(value)? } else {
+        if to is .Array(n) { if op == "x=" { return "" }; let _ = n }
+        m.binary(op[..op.len() - 1].clone(), to, value)?
+    }
+    m.store(to, .Some(result.clone()))?
+    result
+}
+
+fn Mk.unary(mut m: Mk, op: str, of: Expr) -> str needs { World } fails { Way } {
+    if op == "!" { return if m.truth(of)? { "" } else { "1" } }
+    if op == "neg" {
+        let t = m.value(of)?
+        if !t.is_empty() && is_word(t.byte(0)) && !(t.byte(0) >= '0' && t.byte(0) <= '9') { return "-$t" }
+        return number(0.0 - number_in(t))
+    }
+    if op == "++x" || op == "--x" || op == "x++" || op == "x--" {
+        let was = m.value(of)?
+        let next = number(number_in(was) + if op.contains("+") { 1.0 } else { -1.0 })
+        m.store(of, .Some(next.clone()))?
+        return if op.ends_with("x") { next } else if was.is_empty() { "0" } else { was }
+    }
+    let path = m.value(of)?
+    if op == "-l" { return if is_link(path) { "1" } else { "" } }
+    let Option.Some(n) = node(path) else { return "" }
+    if op == "-s" { return if n.size > 0 { "${n.size}" } else { "" } }
+    let yes = if op == "-d" { n.dir } else if op == "-f" { n.file } else if op == "-x" { n.executable } else if op == "-r" { host.may_read(path) } else if op == "-z" { n.size == 0 } else { true }
+    if yes { "1" } else { "" }
+}
+
+fn flag_text(yes: bool) -> str { if yes { "1" } else { "" } }
+
+fn Mk.binary(mut m: Mk, op: str, left: Expr, right: Expr) -> str needs { World } fails { Way } {
+    if op == "||" { let a = m.value(left)?; return if is_true(a) { a } else { m.value(right)? } }
+    if op == "&&" { let a = m.value(left)?; return if is_true(a) { m.value(right)? } else { a } }
+    if op == "//" { return if m.defined(left)? { m.value(left)? } else { m.value(right)? } }
+    let a = m.value(left)?
+    let b = m.value(right)?
+    if op == "." { a.push(b); return a }
+    if op == "eq" { return flag_text(a == b) }
+    if op == "ne" { return flag_text(a != b) }
+    if op == "lt" { return flag_text(a < b) }
+    if op == "gt" { return flag_text(a > b) }
+    if op == "le" { return flag_text(a <= b) }
+    if op == "ge" { return flag_text(a >= b) }
+    if op == "cmp" { return if a < b { "-1" } else if a == b { "0" } else { "1" } }
+    let x = number_in(a)
+    let y = number_in(b)
+    if op == "x" { let all = ""; for _ in 0..std.num.clamp(y.to_i64(), 0, 100000) { all.push(a) }; return all }
+    if op == "==" { return flag_text(x == y) }
+    if op == "!=" { return flag_text(x != y) }
+    if op == "<" { return flag_text(x < y) }
+    if op == ">" { return flag_text(x > y) }
+    if op == "<=" { return flag_text(x <= y) }
+    if op == ">=" { return flag_text(x >= y) }
+    if op == "<=>" { return if x < y { "-1" } else if x == y { "0" } else { "1" } }
+    if (op == "/" || op == "%") && y == 0.0 { fail .Die { text: "Illegal division by zero" } }
+    if op == "+" { return number(x + y) }
+    if op == "-" { return number(x - y) }
+    if op == "*" { return number(x * y) }
+    if op == "/" { return number(x / y) }
+    let i = x.to_i64()
+    let j = y.to_i64()
+    if op == "%" { if j == 0 { fail .Die { text: "Illegal modulus zero" } }; let r = i % j; return "${if r != 0 && r < 0 != j < 0 { r + j } else { r }}" }
+    let p = i.to_u64()
+    let q = j.to_u64()
+    if op == "|" { return "${p | q}" }
+    if op == "&" { return "${p & q}" }
+    if op == "^" { return "${p ^ q}" }
+    if op == ">>" { return if q > 63 { "0" } else { "${p >> q}" } }
+    if op == "<<" { return if q > 63 { "0" } else { "${p << q}" } }
+    ""
+}
+
+/// Looks for a pattern and remembers its groups.
+fn Mk.match_in(mut m: Mk, text: str, pattern: Expr, flags: str, from: u64) -> bool needs { World } fails { Way } {
+    let at = from
+    let_match(mut m, text, pattern, flags, mut at)?
+}
+
+/// Moves `from` behind the match.
+fn let_match(mut m: Mk, text: str, pattern: Expr, flags: str, mut from: u64) -> bool needs { World } fails { Way } {
+    let p = m.value(pattern)?
+    let Option.Some(r) = Regex.parse(p, flags) else { fail .Die { text: "Unknown pattern in regex: $p" } }
+    if from > text.len() { return false }
+    let Option.Some(found) = r.find(text, from) else { return false }
+    m.perl.groups = [found.group(text, g) for g in 0..r.groups]
+    from = if found.spans[0].1 > found.spans[0].0 { found.spans[0].1 } else { found.spans[0].1 + 1 }
+    true
+}
+
+fn Mk.replace(mut m: Mk, of: Expr, pattern: Expr, by: Expr, flags: str) -> str needs { World } fails { Way } {
+    // `(my $x = $y) =~ s///` changes the new variable
+    if of is .Assign { .. } | .List(_) { let _ = m.value(of)? }
+    let place: Expr = match of { .List(l) => if l.len() == 1 { l[0].clone() } else { of.clone() }, _ => of.clone() }
+    place = match place { .Assign { to, .. } => to.get(), x => x }
+    place = match place { .Declare { what, .. } => if what.len() == 1 { what[0].clone() } else { .Next }, x => x }
+    let text = m.value(place)?
+    let p = m.value(pattern)?
+    let Option.Some(r) = Regex.parse(p, flags) else { fail .Die { text: "Unknown pattern in regex: $p" } }
+    let b: [u8] = text
+    let all: Vec<u8> = []
+    let at: u64 = 0
+    let from: u64 = 0
+    let n: u64 = 0
+    while from <= b.len {
+        let Option.Some(found) = r.find(b, from) else { break }
+        let (a, z) = found.spans[0]
+        // Perl doesn't take an empty text right behind a match
+        if n > 0 && a == z && a == at { from = a + 1; continue }
+        m.perl.groups = [found.group(b, g) for g in 0..r.groups]
+        all.push_bytes(b[at..a])
+        all.push_str(m.value(by)?)
+        at = z
+        from = if z > a { z } else { z + 1 }
+        n += 1
+        if !flags.contains("g") { break }
+    }
+    all.push_bytes(b[at..])
+    let result = std.text.from_utf8_lossy(all)
+    if flags.contains("r") { return result }
+    if n > 0 { m.store(place, .Some(result))? }
+    if n > 0 { "$n" } else { "" }
+}

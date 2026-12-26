@@ -39,6 +39,7 @@ NAMES = {
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
     'luajittex': 'luajithbtex texluajit texluajitc'.split(),
     'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev texlua texluac'.split(),
+    'latexmk': [],      # the binary itself is the program
     'collate_test': ['collate_cmd'],
 }
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}

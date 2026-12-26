@@ -1,0 +1,382 @@
+/// Runs the rules until nothing changes any more.
+namespace mk
+
+const CHANGED: u64 = 0
+const CHANGED_RULES: u64 = 1
+const CHANGED_USER: u64 = 2
+const GONE_OTHER: u64 = 3
+const GONE_THIS: u64 = 4
+const GONE_USER: u64 = 5
+const NEVER_RUN: u64 = 6
+const NO_DEST: u64 = 7
+const OTHER: u64 = 8
+const TO_APPLY: u64 = 9
+
+const REASONS: [str; 10] = ["Changed files or newly in use/created", "Category 'changed_source_rules'", "Category 'changed_user'", "Category 'disappeared_gen_other'", "Category 'disappeared_gen_this'", "Category 'disappeared_user'", "Category 'never_run'", "Category 'no_dest'", "Category 'other'", "Category 'rules_to_apply'"]
+
+/// Why rules have to run.
+struct Changes { lists: Vec<Vec<str>> }
+
+fn Changes.new() -> Changes { Changes { lists: [[], [], [], [], [], [], [], [], [], []] } }
+
+fn Changes.add(mut c: Changes, kind: u64, what: str) { c.lists[kind].push(what.clone()) }
+
+fn Mk.show_changes(mut m: Mk, c: Changes, heading: str, rules_too: bool) {
+    m.con.put("$heading Reasons for rerun\n")
+    for i in 0..REASONS.len() {
+        if (i != TO_APPLY || rules_too) && !c.lists[i].is_empty() { m.con.list("${REASONS[i]}:", distinct(c.lists[i].clone())) }
+    }
+    m.con.put("\n")
+}
+
+/// Whether a rule has to run, and why. `outside` is said while waiting for changes, when no rule has just run.
+fn Mk.must_run(mut m: Mk, rule: str, mut c: Changes, outside: bool) -> bool needs { World } {
+    let r = m.at(rule)
+    let must = false
+    let primary = m.rules[r].kind == .Primary
+    let dest = m.rules[r].dest.clone()
+    if is_true(m.rules[r].due) {
+        c.add(OTHER, "Rerun of '$rule' forced or previously required:\n    Reason or flag: '${m.rules[r].due}'")
+        must = true
+    } else {
+        let deleted = m.vars.whole("user_deleted_file_treated_as_changed")
+        let deleted_counts = deleted == 1 && !m.vars.flag("preview_continuous_mode") || deleted == 2
+        m.rules[r].check_time = now()
+        let made = if dest.is_empty() { 0.0 } else { time_of(dest) }
+        for f in m.source_names(r) { m.see_change(r, f, made, if outside { 0.0 } else { m.rules[r].check_time }, mut c) }
+        if !outside {
+            for s in sorted(m.rules[r].after.keys()) {
+                if (m.passes.get_cloned(s) ?? 0) > (m.rules[r].after.get_cloned(s) ?? 0) { c.add(CHANGED_RULES, s) }
+            }
+        }
+        if !deleted_counts { c.lists[GONE_USER].clear() }
+        for k in [CHANGED, CHANGED_RULES, GONE_THIS, GONE_USER] { if !c.lists[k].is_empty() { must = true } }
+        if (m.rules[r].run_time == 0.0 || m.rules[r].result == -1) && primary { c.add(NEVER_RUN, rule); must = true }
+        if !dest.is_empty() && !exists(dest) && m.rules[r].result <= 0 && !m.rules[r].vetoed { c.add(NO_DEST, rule); must = true }
+    }
+    if !m.rules[r].source.is_empty() && !primary && !exists(m.rules[r].source) { must = false }
+    for f in c.lists[CHANGED].clone() { if !m.makers.contains(f) { c.add(CHANGED_USER, f) } }
+    m.rules[r].no_history = false
+    if rule.starts_with("biber") || rule.starts_with("bibtex") {
+        m.rules[r].vetoed = false
+        m.rules[r].missing_bibs = []
+        let bibtex = m.vars.number("bibtex_use")
+        if must && bibtex == 0.0 { m.rules[r].vetoed = true }
+        else if must && bibtex < 1.9 {
+            m.rules[r].missing_bibs = [f.clone() for f in m.source_names(r) if f.ends_with(".bib") && !exists(f)]
+            m.rules[r].vetoed = !m.rules[r].missing_bibs.is_empty()
+        }
+        if m.rules[r].vetoed { must = false; m.rules[r].result = 0 }
+    }
+    if must { c.add(TO_APPLY, rule) }
+    must
+}
+
+/// Compares a source with what was known about it.
+fn Mk.see_change(mut m: Mk, r: u64, file: str, made: f64, checked: f64, mut c: Changes) needs { World } {
+    if m.rules[r].rewritten.contains(file) { return }
+    let new = m.look(file, checked)
+    let was = m.rules[r].sources.get_cloned(file) ?? no_file()
+    if new.size < 0 {
+        if was.size < 0 { return }
+        c.add(if m.makers.get_view(file) is .Some(by) { if by == m.rules[r].name { GONE_THIS } else { GONE_OTHER } } else { GONE_USER }, file)
+    }
+    else if new.sum != was.sum || new.size != was.size && m.vars.entry("hash_calc_ignore_pattern", extension(file)) is .None { c.add(CHANGED, file) }
+    else if new.time != was.time { m.rules[r].sources.insert(file.clone(), Source { time: new.time, ..was }) }
+    if m.rules[r].no_history && new.time > made { c.add(CHANGED, file) }
+}
+
+/// Whether one of these rules or of those they need has to run.
+fn Mk.any_must_run(mut m: Mk, rules: Vec<str>, mut all: Changes) -> bool needs { World } {
+    let any = false
+    for name in m.reach(rules) {
+        let c = Changes.new()
+        if !m.must_run(name, mut c, true) { continue }
+        any = true
+        for i in 0..all.lists.len() { all.lists[i].append_cloned(c.lists[i]) }
+    }
+    any
+}
+
+/// After errors: whether the user has changed something meanwhile, so that another try makes sense.
+fn Mk.user_changed(mut m: Mk, rules: Vec<str>, mut all: Changes) -> bool needs { World } {
+    let any = false
+    for name in m.reach(rules) {
+        let c = Changes.new()
+        if !m.must_run(name, mut c, false) || c.lists[CHANGED_USER].is_empty() { continue }
+        any = true
+        all.lists[CHANGED_USER].append_cloned(c.lists[CHANGED_USER])
+        all.add(TO_APPLY, name)
+        m.rules[m.at(name)].due = "Changed user file"
+    }
+    any
+}
+
+/// Makes what was asked for. Says whether it failed.
+fn Mk.make(mut m: Mk) -> bool needs { World } fails { End } {
+    m.compile_status = -1
+    let _ = m.hook("compile_begin")?
+    m.link_rules()
+    m.passes.clear()
+    for r in 0..m.rules.len() { for k in m.rules[r].after.keys() { m.rules[r].after.insert(k.clone(), 0) } }
+    m.failure = false
+    m.missing_output = ""
+    m.all_runs = 0
+    m.too_many = false
+    m.warnings.clear()
+    let promised = false
+    let first = true
+    loop {
+        if !first { m.link_rules() }
+        first = false
+        m.runs = 0
+        m.switched = false
+        let failed_before = m.failure
+        m.failure = false
+        m.found_new = false
+        for name in m.before.clone() { if m.has_rule(name) { m.make_rule(name)? } }
+        m.make_rule(m.primary.clone())?
+        let force = m.vars.flag("force_mode")
+        if m.switched { m.con.put("=========SWITCH OF OUTPUT WAS DONE.\n"); continue }
+        if m.runs > 0 && !m.too_many {
+            promised = false
+            if force || !m.failure { continue }
+            if m.found_new { promised = true; m.tell("Error on run, but found possibility to make new source files"); continue }
+            let c = Changes.new()
+            let rules = m.before.clone()
+            rules.push(m.primary.clone())
+            if !m.user_changed(rules, mut c) { break }
+            m.tell("Some rule(s) failed, but user file(s) changed so keep trying")
+            if !m.silent() { m.show_changes(c, "", true) }
+            continue
+        }
+        if m.runs == 0 && !m.too_many && !m.failure {
+            m.failure = failed_before
+            if promised { m.con.put("But in fact no new files made\n") }
+            if m.failure && !force { break }
+        }
+        if !m.missing_output.is_empty() { m.con.warn("Failure to make '${m.missing_output}'\n"); m.failure = true; break }
+        for name in m.after.clone() { if m.has_rule(name) { m.make_rule(name)? } }
+        if m.runs == 0 || m.too_many { break }
+    }
+    if m.failure { for name in m.needed() { let r = m.at(name); m.update_sources(r, true); m.rules[r].due = "" } }
+    for name in m.odd.clone() { m.make_rule(name)? }
+    if m.dirs.out != m.dirs.copy { m.copy_results() }
+    if m.all_runs > 0 {
+        for name in m.needed() { m.update_sources(m.at(name), true) }
+        m.write_record()
+    } else { m.tell("Nothing to do for '${m.names.tex}'.") }
+    m.report()
+    for r in 0..m.rules.len() { for k in m.rules[r].after.keys() { m.rules[r].after.insert(k.clone(), m.passes.get_cloned(k) ?? 0) } }
+    m.failure
+}
+
+/// Says how it went.
+fn Mk.report(mut m: Mk) needs { World } {
+    let silent = m.silent()
+    let vetoed = [m.rules[m.at(n)].clone() for n in m.needed() if m.rules[m.at(n)].vetoed]
+    if !vetoed.is_empty() && !silent {
+        m.con.list("\nLatexmk: The following rule(s) were vetoed from being run, because of\nthe setting for the non-use/conditional use of bibtex/biber:", sorted([v.name.clone() for v in vetoed]))
+        let missing: Vec<str> = []
+        for v in vetoed { missing.append_cloned(v.missing_bibs) }
+        if m.vars.number("bibtex_use") == 0.0 { m.con.put("Reason: I am configured not to use bibtex/biber\n") }
+        else if !missing.is_empty() { m.con.list("Reason: I am configured only to use bibtex/biber if all .bib files exist,\nbut the following didn't:", distinct(move missing)) }
+    }
+    if !m.summary.is_empty() { m.con.list("Latexmk: Summary of warnings from last run of *latex:", m.summary) }
+    if !m.warnings.is_empty() && !m.vars.flag("silence_logfile_warnings") {
+        m.warn("====Problematic refs and citations with line #s in .tex file:")
+        let most = std.num.max(m.vars.whole("max_logfile_warnings"), 0).to_u64()
+        for i in 0..std.num.min(most, m.warnings.len()) { m.con.warn("  "); m.con.warn(m.warnings[i]); m.con.warn("\n") }
+        if m.warnings.len() > most { m.con.warn(" And ${m.warnings.len() - most} more --- see log file '${m.names.log}'\n") }
+    }
+    if silent { return }
+    if m.failure { m.tell(if m.vars.flag("force_mode") { "Errors, in force_mode: so I tried finishing targets" } else { "Errors, so I did not complete making targets" }); return }
+    let files: Vec<str> = []
+    let missing: Vec<str> = []
+    for name in m.result_names() {
+        let f = "${m.dirs.copy_in}$name"
+        let there = exists(f)
+        if !there && (f.ends_with(".synctex") || f.ends_with(".synctex.gz")) { continue }
+        if !there { missing.push(f.clone()) }
+        files.push(f)
+    }
+    let list = std.text.join(files, ", ")
+    if m.all_runs > 0 || !m.failed_before() { m.tell("All targets ($list) are up-to-date"); return }
+    m.tell("No rules were run because there were errors on a previous run, and no\n  source files have changed, so it is not useful to rerun anything, which\n  would repeat the same errors.  So the targets are as up to date as possible:\n    $list.")
+    if !missing.is_empty() { m.con.put("  Of these, non-existent is/are: ${std.text.join(missing, ", ")}\n") }
+}
+
+/// Whether a rule failed in an earlier run.
+fn Mk.failed_before(m: Mk) -> bool {
+    for name in m.active_rules() {
+        let r = m.at(name)
+        if m.rules[r].result_from != .Before && m.rules[r].result_from != .Stored { continue }
+        if !m.rules[r].message.is_empty() && m.rules[r].result != 200 || m.rules[r].result == 2 { return true }
+    }
+    false
+}
+
+/// Lists the rules that failed; says how many.
+fn Mk.show_errors(mut m: Mk) -> u64 {
+    let errors: Vec<str> = []
+    let warnings: u64 = 0
+    for name in m.active_rules() {
+        let r = m.at(name)
+        let tail = match m.rules[r].result_from { .Before => " in previous round of document compilation.", .Stored => " in previous invocation of latexmk.", .Unknown | .Now => "" }
+        if !m.rules[r].message.is_empty() {
+            if m.rules[r].result == 200 { warnings += 1 } else { errors.push("$name: ${m.rules[r].message}") }
+        }
+        else if m.rules[r].result == 1 { errors.push("$name: failed to create output file$tail") }
+        else if m.rules[r].result == 2 { errors.push("$name: gave an error$tail") }
+    }
+    if warnings > 0 { m.con.list("Collected warning summary (may duplicate other messages):$warnings", []) }
+    if !errors.is_empty() { m.con.list("Collected error summary (may duplicate other messages):", errors) }
+    errors.len()
+}
+
+/// Runs a rule if that is needed.
+fn Mk.make_rule(mut m: Mk, rule: str) needs { World } fails { End } {
+    if m.failure && !m.vars.flag("force_mode") { return }
+    let c = Changes.new()
+    if !m.must_run(rule, mut c, false) {
+        if m.rules[m.at(rule)].vetoed && !m.silent() { m.warn("Veto of running of '$rule' ($$bibtex_use=${m.vars.text("bibtex_use")})") }
+        return
+    }
+    if !m.silent() { m.tell("applying rule '$rule'..."); m.show_changes(c, "Rule '$rule': ", false) }
+    let r = m.at(rule)
+    let dest = m.rules[r].dest.clone()
+    let primary = m.rules[r].kind == .Primary
+    if !dest.is_empty() && !exists(dest) && primary { m.missing_output = dest.clone() }
+    let count = m.passes.get_cloned(rule) ?? 0
+    if count.to_f64() >= m.vars.number("max_repeat") {
+        m.warn("Maximum runs of $rule reached without getting stable files")
+        m.too_many = true
+        m.rules[r].due = ""
+        m.failure = true
+        m.failure_message = "'$rule' needed too many passes"
+        return
+    }
+
+    m.runs += 1
+    m.all_runs += 1
+    m.passes.insert(rule.clone(), count + 1)
+    m.announce("Run number ${count + 1} of rule '$rule'")
+    let old = m.rule.clone()
+    m.rule = rule.clone()
+    let code = m.run_rule()?
+    m.rule = old
+    r = m.at(rule)
+    if m.rules[r].changed { m.found_new = true; code = 0.0 }
+    else if !m.rules[r].dest.is_empty() && !exists(m.rules[r].dest) && !m.failure {
+        if m.rules[r].kind == .Cusdep && !m.rules[r].source.is_empty() && !exists(m.rules[r].source) { m.rules[r].due = "" }
+        else if primary { m.missing_output = m.rules[r].dest.clone() }
+        else if code == -2.0 { m.rules[r].due = "" }
+        else { m.failure = true }
+    }
+    if code != 0.0 && code != -2.0 {
+        m.failure = true
+        m.rules[r].result = 2
+        if m.rules[r].message.is_empty() { m.rules[r].message = "Run of rule '$rule' gave a non-zero error code" }
+    }
+    for k in m.rules[r].after.keys() { m.rules[r].after.insert(k.clone(), m.passes.get_cloned(k) ?? 0) }
+}
+
+/// Runs a viewer or a printer.
+fn Mk.run_apart(mut m: Mk, rule: str) -> f64 needs { World } fails { End } {
+    m.announce("Running one-time rule '$rule'")
+    let old = m.rule.clone()
+    m.rule = rule.clone()
+    let code = m.run_rule()?
+    m.rule = old
+    code
+}
+
+/// Runs the present rule and sees what came out of it. Gives 0 if all went well, -2 if that doesn't matter.
+fn Mk.run_rule(mut m: Mk) -> f64 needs { World } fails { End } {
+    let rule = m.rule.clone()
+    let r = m.at(rule)
+    let latex = m.rules[r].kind == .Primary
+    m.rules[r].run_time = now()
+    m.rules[r].changed = false
+    m.rules[r].result = 0
+    m.rules[r].result_from = .Now
+    m.rules[r].message = ""
+    m.reset_generated(r)
+    m.update_sources(r, false)
+    if latex { let _ = m.hook("before_xlatex")? }
+
+    let began = processing_time()
+    let work = m.rules[r].work.clone()
+    let code: f64 = match work {
+        .IfSource => m.run_if_source()?.to_f64()
+        .MakeViewed => m.run_viewed()?.to_f64()
+        .ToldViewer => m.tell_viewer()?.to_f64()
+        .Bibtex => m.run_inside(m.vars.flag("bibtex_fudge"), true)?.to_f64()
+        .Makeindex => m.run_inside(m.vars.flag("makeindex_fudge"), false)?.to_f64()
+        .Custom { function } => m.run_custom(function)?
+        .Nothing => m.run_command()?
+    }
+    let took = hundredths(processing_time() - began)
+    m.timings.push((rule.clone(), took.clone()))
+    m.all_timings.push((rule.clone(), move took))
+
+    r = m.at(rule)
+    m.rules[r].due = ""
+    if latex {
+        m.settle_files()?
+        let _ = m.hook("after_xlatex")?
+        code = m.see_latex(code)?
+        let _ = m.hook("after_xlatex_analysis")?
+        r = m.at(rule)
+    }
+    else if rule.starts_with("biber") { code = m.after_biber(code) }
+    else if rule.starts_with("bibtex") { code = m.after_bibtex(code) }
+    let dest = m.rules[r].dest.clone()
+    if dest == m.names.pdf_final { if m.hook("after_main_pdf")? { m.warn("======Some hook failed."); code = -1.0 } }
+    m.updated = true
+    if m.rules[r].result == 0 && code != 0.0 && code != -2.0 {
+        m.rules[r].result = 2
+        if m.rules[r].message.is_empty() {
+            let text = "Command for '$rule' gave return code ${number(code)}"
+            if latex { text.push(if m.is_recent(m.names.log) { "\n      Refer to '${m.names.log}' and/or above output for details" } else { "\n     Serious error that appeared not to generate a log file." }) }
+            else if rule.starts_with("makeindex") { text.push("\n      Refer to '${m.dirs.aux_in}${m.names.root}.ilg' for details") }
+            m.rules[r].message = text
+        }
+    }
+    else if !dest.is_empty() && !exists(dest) && code != -2.0 { m.rules[r].result = 1 }
+    code
+}
+
+/// Runs the present rule's own command.
+fn Mk.run_command(mut m: Mk) -> f64 needs { World } fails { End } {
+    let r = m.at(m.rule)
+    let command = m.rules[r].command.clone()
+    if command.is_empty() {
+        m.warn("Either a bug OR a configuration error:\n    No command provided for '${m.rule}'")
+        m.rules[r].result = 2
+        m.rules[r].message = "Bug or configuration error; incorrect command type"
+        return -1.0
+    }
+    let status = m.fill(Filling {})?
+    if status != -1 { return status.to_f64() / 256.0 }
+    m.warn("Could not run the requested command, specified by\n  '$command'")
+    m.rules[r].message = "In attempted run of '${m.rule}', couldn't run the command"
+    -1.0
+}
+
+/// Learns from LaTeX's files; gives what counts as its result after it gave `code`.
+fn Mk.see_latex(mut m: Mk, code: f64) -> f64 needs { World } fails { End } {
+    if code == -1.0 { return code }
+    if exists(m.rules[m.at(m.rule)].dest) { m.missing_output = "" }
+    let (dirs, serious) = m.learn(false, code != 0.0)?
+    let result = code
+    if serious && m.vars.flag("bad_warning_is_error") {
+        m.warn("Serious warnings in .log configured to be errors")
+        if result == 0.0 { result = 1.0 }
+    }
+    if code != 0.0 && dirs == .Made {
+        if !m.silent() { m.con.put("Error in *LaTeX, but needed subdirectories in output directory\n   were missing and successfully created, so try again.\n") }
+        result = 0.0
+    }
+    result
+}

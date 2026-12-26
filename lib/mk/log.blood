@@ -1,0 +1,595 @@
+/// Reads LaTeX's log file: which files were missing, which were read, and what it complains about.
+namespace mk
+
+/// What the log file and the list of files say about a run of LaTeX.
+struct Findings {
+    engine: str = ""
+    distribution: str = ""
+    /// The document wants biber.
+    biber: bool = false
+    bad_warning: bool = false
+    /// Files that the document needs, and how that is known.
+    files: Map<str, u8>
+    bbls: Vec<str> = []
+    indexes: Set<str>
+    /// Files that were written, as the log says and as the list of files says.
+    logged: Set<str>
+    written: Set<str>
+    read: Set<str>
+    /// Files that were read only after they had been written.
+    reread: Set<str>
+    /// The result; nothing if there was none.
+    output: str
+    /// Files that were made from others during the run, and those others.
+    conversions: Map<str, str>
+    new_dirs: Vec<str> = []
+    bad_dirs: Vec<str> = []
+    /// The list of files was read.
+    listed: bool = false
+}
+
+// what is known about a file; a missing one can become `FOUND`
+const MISSING: u8 = 0
+const GRAPHIC: u8 = 1
+const NAMED: u8 = 2
+const USED: u8 = 4
+const FOUND: u8 = 5
+const WRITTEN: u8 = 6
+const CONVERTED: u8 = 7
+const REREAD: u8 = 8
+
+fn Findings.new(output: str) -> Findings {
+    Findings { files: Map.new(), indexes: Set.new(), logged: Set.new(), written: Set.new(), read: Set.new(), reread: Set.new(), output: output.clone(), conversions: Map.new() }
+}
+
+/// A pattern with a piece of text that is in everything that fits it.
+struct Pattern { regex: Regex, piece: Vec<u8>, letters: [u64; 2] }
+
+fn Pattern.new(text: str) -> Option<Pattern> {
+    let r = Regex.parse(text, "") ?? return .None
+    let piece = longest_piece(text)
+    let letters: [u64; 2] = [0, 0]
+    for x in piece { if x < 128 { letters[(x >> 6).to_u64()] = letters[(x >> 6).to_u64()] | 1u64 << (x & 63).to_u64() } }
+    .Some(Pattern { regex: r, piece, letters })
+}
+
+/// `letters` are the ones in `line`.
+fn Pattern.find(p: Pattern, line: [u8], letters: [u64; 2]) -> Option<Match> {
+    if p.letters[0] & ~letters[0] != 0 || p.letters[1] & ~letters[1] != 0 { return .None }
+    if p.piece.len() > 0 && std.bytes.find(line, 0, line.len, p.piece) == line.len { return .None }
+    p.regex.find(line, 0)
+}
+
+fn longest_piece(pattern: [u8]) -> Vec<u8> {
+    let best: Vec<u8> = []
+    let now: Vec<u8> = []
+    let i: u64 = 0
+    while i <= pattern.len {
+        let x = if i < pattern.len { pattern[i] } else { '|' }
+        if x == '|' {
+            if i < pattern.len { return [] }
+            if now.len() > best.len() { best = now.clone() }
+            break
+        }
+        if x == '\\' && i + 1 < pattern.len && !is_word(pattern[i + 1]) { now.push(pattern[i + 1]); i += 2; continue }
+        if !is_one_of(x, "\\^$$.[(*?{+") { now.push(x); i += 1; continue }
+        if (x == '*' || x == '?' || x == '{') && now.len() > 0 { now.truncate(now.len() - 1) }
+        if now.len() > best.len() { best = now.clone() }
+        now.clear()
+        if x == '\\' { i += 2; continue }
+        if x == '{' { while i < pattern.len && pattern[i] != '}' { i += 1 } }
+        if x == '[' {
+            i += 1
+            if i < pattern.len && pattern[i] == '^' { i += 1 }
+            if i < pattern.len && pattern[i] == ']' { i += 1 }
+            while i < pattern.len && pattern[i] != ']' { i += if pattern[i] == '\\' { 2 } else { 1 } }
+        }
+        if x == '(' {
+            let depth: u64 = 0
+            while i < pattern.len {
+                if pattern[i] == '\\' { i += 2; continue }
+                if pattern[i] == '(' { depth += 1 }
+                if pattern[i] == ')' { depth -= 1; if depth == 0 { break } }
+                i += 1
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+/// The way through a log file.
+struct LogReader {
+    lines: u64 = 0
+    /// Before the line that begins with `**`, right behind it, later.
+    stage: u8 = 0
+    document: str = ""
+    /// Directories that LaTeX may have been started in.
+    dirs: Vec<str> = []
+    /// The package that is telling about a conversion of a file, and which.
+    package: str = ""
+    converted: str = ""
+    result: str = ""
+    conversions: std.OrderedMap<str, str>
+    missing: Vec<Pattern>
+    serious: Vec<Pattern>
+    warnings: Vec<Pattern>
+    natbib: Regex
+    output: Regex
+    /// Names that were tried as files, and what they are called from here if they exist.
+    tried: Map<str, Option<str>>
+    quiet: bool
+    bad: bool = false
+    /// Numbers of unknown references, labels with several places, and so on.
+    references: u64 = 0
+    labels: u64 = 0
+    characters: u64 = 0
+    citations: u64 = 0
+}
+
+const LOG_WARNINGS: [str; 5] = [
+    r"^LaTeX Warning: ((?:Hyper reference|Reference) `([^']+)' on page .+ undefined on input line .*)\.",
+    r"^pdfTeX warning \(dest\): (name\{([^\}]+)\} has been referenced but does not exist, replaced by a fixed one)",
+    r"^warning  (\(pdf backend\): unreferenced destination with name '([^']+)')",
+    r"^LaTeX Warning: (Label `([^']+)' multiply defined.*)\.",
+    r"^LaTeX Warning: (Citation [`|']([^']+)' on page .* undefined on input line .*)\.",
+]
+
+fn patterns(all: Vec<str>) -> Vec<Pattern> { [p for text in all if Pattern.new(text) is .Some(p)] }
+
+/// The first line, which tells the engine and the distribution.
+fn Mk.log_header(mut m: Mk, bytes: [u8], mut f: Findings) {
+    let name = m.names.log.clone()
+    let end = std.bytes.find_byte(bytes, 0, bytes.len, '\n')
+    let line = bytes[..end]
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    let comma = std.bytes.find_byte(line, 0, line.len, ',')
+    let open = std.bytes.find_byte(line, comma, line.len, '(')
+    let close = std.bytes.find_byte(line, open, line.len, ')')
+    if bytes.len == 0 { return }
+    if line.starts_with("This is ") && comma > 8 && comma + 1 < line.len && line[comma + 1] == ' ' && close < line.len && close > open + 1 {
+        f.engine = std.text.from_utf8_lossy(line[8..comma])
+        f.distribution = std.text.from_utf8_lossy(line[open + 1..close])
+    } else { m.warn("First line of .log file '$name' is not in standard format.") }
+}
+
+/// Reads all lines. LaTeX breaks long ones; where one may have been broken, each way to put the parts together is tried.
+fn Mk.read_log(mut m: Mk, bytes: [u8], mut f: Findings) needs { World } {
+    let name = m.names.log.clone()
+    let silent = m.silent()
+    if !silent { m.tell("Examining '$name'") }
+    let r = LogReader {
+        missing: patterns(m.vars.list("file_not_found")), serious: patterns(m.vars.list("bad_warnings")), warnings: patterns([w.clone() for w in LOG_WARNINGS]),
+        natbib: Regex.parse(r"^Package natbib Warning: (Citation[^\x01]*undefined on input line .*)\.", "") ?? return, output: Regex.parse(r"^Output written on\s+(.*)\s+\(\d+\s+page", "") ?? return,
+        conversions: std.OrderedMap.new(), tried: Map.new(), quiet: silent || m.vars.flag("silence_logfile_warnings")
+    }
+    m.warnings.clear()
+    let engine = cased(f.engine, false, false)
+    let characters = engine.contains("xetex")
+    let lua = engine.contains("lua") && engine[engine.find("lua") ?? 0..].contains("tex")
+    let wrap = m.vars.whole("log_wrap").to_u64()
+    if f.distribution.contains("TeX") && f.distribution.contains("Live") && std.sys.Env.var("max_print_line") is .Some(v) { if is_true(v) { wrap = std.num.max(number_in(v).to_i64(), 0).to_u64() } }
+    let most = 1 + if wrap == 0 { 1 } else { m.vars.whole("max_log_construct").to_u64() / wrap }
+    let clean = m.vars.flag("conv_hathat")
+
+    let held: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let first = true
+    while at < bytes.len && !r.bad {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        let to = if end > at && end < bytes.len && bytes[end - 1] == '\r' { end - 1 } else { end }
+        let n = to - at
+        if characters && n >= wrap { n = 0; for x in bytes[at..to] { if x & 0xc0 != 0x80 { n += 1 } } }
+        let broken = !first && (n == wrap || lua && n + 2 >= wrap && n <= wrap + 1)
+        if broken || held.len() > 0 { held.push((at, to)) }
+        else { m.log_line(mut r, mut f, bytes[at..to], clean) }
+        if !broken && held.len() > 0 { m.log_joined(mut r, mut f, bytes, held, most, clean); held.clear() }
+        first = false
+        at = end + 1
+    }
+    if held.len() > 0 { m.log_joined(mut r, mut f, bytes, held, most, clean) }
+    if r.bad { return }
+    m.log_line(mut r, mut f, "", clean)
+    m.log_files(mut f, r.conversions)
+
+    m.summary.clear()
+    if r.references > 0 { m.summary.push("Latex failed to resolve ${r.references} reference(s)") }
+    if r.labels > 0 { m.summary.push("Latex found ${r.labels} multiply defined reference(s)") }
+    if r.characters > 0 { m.summary.push("=====Latex reported missing or unavailable character(s).\n=====See log file for details.") }
+    if r.citations > 0 { m.summary.push("Latex failed to resolve ${r.citations} citation(s)") }
+}
+
+fn Mk.log_joined(mut m: Mk, mut r: LogReader, mut f: Findings, bytes: [u8], held: Vec<(u64, u64)>, most: u64, clean: bool) needs { World } {
+    let line: Vec<u8> = []
+    for i in 0..held.len() {
+        line.clear()
+        for j in i..std.num.min(held.len(), i + most + 1) {
+            if r.bad { return }
+            line.push_bytes(bytes[held[j].0..held[j].1])
+            m.log_line(mut r, mut f, line, clean)
+        }
+    }
+}
+
+/// `^^e4` means the byte with that number.
+fn without_hats(line: [u8]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    let i: u64 = 0
+    while i < line.len {
+        if line[i] == '^' && i + 3 < line.len && line[i + 1] == '^' && is_hex(line[i + 2]) && is_hex(line[i + 3]) { all.push(hex_value(line[i + 2]) * 16 + hex_value(line[i + 3])); i += 4 }
+        else { all.push(line[i]); i += 1 }
+    }
+    all
+}
+
+fn is_hex(x: u8) -> bool { x >= '0' && x <= '9' || x >= 'a' && x <= 'f' || x >= 'A' && x <= 'F' }
+
+fn has(line: [u8], text: [u8]) -> bool { std.bytes.find(line, 0, line.len, text) < line.len }
+
+/// A line with what comes before and behind it.
+fn Mk.warn_line(mut m: Mk, before: str, line: [u8], behind: str) { m.con.warn(before); m.con.warn(line); m.con.warn(behind) }
+
+fn Mk.log_line(mut m: Mk, mut r: LogReader, mut f: Findings, given: [u8], clean: bool) needs { World } {
+    // most lines have nothing of interest, which the letters in them tell
+    let letters: [u64; 4] = [0, 0, 0, 0]
+    for x in given { letters[(x >> 6).to_u64()] = letters[(x >> 6).to_u64()] | 1u64 << (x & 63).to_u64() }
+    if clean && letters[1] & 1u64 << 30 != 0 && has(given, "^^") {
+        let better = without_hats(given)
+        if better.len() < given.len { m.log_line(mut r, mut f, better, false); return }
+    }
+    let line = given
+    let known: [u64; 2] = [letters[0], letters[1]]
+    r.lines += 1
+    if r.lines == 1 {
+        if line.starts_with("This is ") { return }
+        let name = m.names.log.clone()
+        m.warn_line("Latexmk: Error on first line of '$name'.\n  This is apparently not a TeX log file.    The first line is:\n", line, "\n")
+        m.failure = true
+        m.failure_message = "Log file '$name' appears to have wrong format."
+        r.bad = true
+        return
+    }
+    if r.stage == 0 && line.starts_with("**") {
+        r.stage = 1
+        r.document = std.text.from_utf8_lossy(line[2..])
+        if exists("${r.document}.tex") { r.document.push(".tex") }
+        return
+    }
+    if r.stage == 1 { r.stage = 2; if exists(r.document) { r.see_start(line) } }
+
+    if !r.package.is_empty() {
+        let n = r.package.len()
+        if line.len > n + 1 && line[0] == '(' && line[1..].starts_with(std.bytes.of_str(r.package)) && line[n + 1] == ')' {
+            let i = n + 2
+            while i < line.len && is_blank(line[i]) { i += 1 }
+            if i > n + 2 && line[i..].starts_with("Output file: <") {
+                let to = std.bytes.find_byte(line, i, line.len, '>')
+                if to < line.len && to > i + 14 { r.result = m.plain(unquoted(std.text.from_utf8_lossy(line[i + 14..to]))) }
+            }
+            return
+        }
+        r.conversions.insert(r.converted.clone(), r.result.clone())
+        r.package = ""
+        r.converted = ""
+        r.result = ""
+    }
+    if line.len == 0 { return }
+
+    if letters[1] & 1u64 << 18 != 0 && has(line, "Rerun to get") && !r.quiet { m.tell("References changed.") }
+    let taken = m.log_message(mut r, mut f, line, known)
+    if taken { return }
+    for p in r.missing {
+        if p.find(line, known) is .Some(found) { m.log_missing(r, mut f, unquoted(found.group(line, 1) ?? ""), line); return }
+    }
+    if line.starts_with("Package ") && has(line, " Warning: The required recorder file (.fls) was not found") { f.files.insert(m.names.fls.clone(), MISSING) }
+    for p in r.serious {
+        if p.find(line, known) is .Some(_) {
+            f.bad_warning = true
+            if !m.silent() { m.warn_line("Latexmk: Important warning:\n  ", line, "\n") }
+        }
+    }
+    if line.starts_with("File: ") {
+        let end = std.bytes.find(line, 0, line.len, " Graphic file (type ")
+        if !f.listed && end < line.len && end > 6 { f.files.insert(m.plain(unquoted(std.text.from_utf8_lossy(line[6..end]))), GRAPHIC) }
+        return
+    }
+    if line.starts_with("Package: ") || line.starts_with("! LaTeX Error: ") { return }
+    if letters[0] & 1u64 << 39 != 0 && has(line, " I can't write on file `") { m.log_unwritten(mut f, line) }
+    if f.listed && !m.vars.flag("analyze_input_log_always") { return }
+    if letters[0] & (1u64 << 40 | 1u64 << 60) != 0 { m.log_names(mut r, mut f, line) }
+}
+
+/// The document's name behind a parenthesis tells the directory that LaTeX was started in.
+fn LogReader.see_start(mut r: LogReader, line: [u8]) {
+    if line.len < 2 || line[0] != '(' { return }
+    let d: [u8] = r.document
+    if line[1] == '"' {
+        let end = std.bytes.find_byte(line, 2, line.len, '"')
+        let from = if end >= d.len + 3 { end - d.len } else { return }
+        if end < line.len && line[from..end] == d && (line[from - 1] == '/' || line[from - 1] == '\\') { r.dirs = [std.text.from_utf8_lossy(line[2..from - 1])] }
+        return
+    }
+    let i = line.len
+    while i > d.len + 1 {
+        i -= 1
+        if (line[i - d.len] == '/' || line[i - d.len] == '\\') && line[i - d.len + 1..i + 1] == d { r.dirs = [std.text.from_utf8_lossy(line[1..i - d.len])]; return }
+    }
+}
+
+/// Sees to the lines with fixed beginnings. Says whether nothing else can be in this one.
+fn Mk.log_message(mut m: Mk, mut r: LogReader, mut f: Findings, line: [u8], known: [u64; 2]) -> bool needs { World } {
+    let x = line[0]
+    if x == 'L' && line.starts_with("LaTeX Warning: ") || x == 'p' && line.starts_with("pdfTeX warning (dest)") || x == 'w' && line.starts_with("warning  (") {
+        for i in 0..r.warnings.len() {
+            let Option.Some(found) = r.warnings[i].find(line, known) else { continue }
+            let (from, to) = found.spans[1]
+            m.warnings.push(copied(line[from..to]))
+            if i < 3 { r.references += 1 } else if i == 3 { r.labels += 1 } else { r.citations += 1 }
+            return false
+        }
+        return false
+    }
+    if x == 'P' && line.starts_with("Package ") {
+        if line.starts_with("Package biblatex Warning: Please ") && has(line, " Biber ") { f.biber = true; return false }
+        if line.starts_with("Package natbib Warning: Citation") {
+            if r.natbib.find(line, 0) is .Some(found) { m.warnings.push(copied(line[found.spans[1].0..found.spans[1].1])); r.citations += 1; return false }
+        }
+        let empty: [u8] = "Package hyperref Warning: Suppressing link with empty target on input line "
+        if line.starts_with(empty) && line.len > empty.len + 1 && line[empty.len] >= '0' && line[empty.len] <= '9' { m.warnings.push(copied(line)); return false }
+        let end = std.bytes.find_byte(line, 8, line.len, ' ')
+        if end > 8 && line[end..].starts_with(" Info: Source file: <") {
+            let to = std.bytes.find_byte(line, end, line.len, '>')
+            if to < line.len && to > end + 21 {
+                r.package = m.plain(unquoted(std.text.from_utf8_lossy(line[8..end])))
+                r.converted = m.plain(unquoted(std.text.from_utf8_lossy(line[end + 21..to])))
+                return true
+            }
+        }
+    }
+    if x == 'M' && line.starts_with("Missing character: There is no ") || x == '!' && (line.starts_with("! Package inputenc Error: Unicode character ") || line.starts_with("! Bad character code ") || line.starts_with("! LaTeX Error: Unicode character ")) {
+        m.warnings.push(copied(line))
+        r.characters += 1
+        return false
+    }
+    if (x | 0x20) == 'w' && line.len > 8 && std.bytes.eq_ignore_ascii_case(line, 0, 8, "warning ") {
+        let colon = std.bytes.find_byte(line, 8, line.len, ':')
+        let what: str = ": ignoring duplicate destination with the name '"
+        if colon + what.len() < line.len && std.bytes.eq_ignore_ascii_case(line, colon, colon + what.len(), what) && std.bytes.find_byte(line, colon + what.len(), line.len, '\'') < line.len { m.warnings.push(copied(line)); return false }
+    }
+    if x == 'D' && line.starts_with("Document Class: ") || x == '(' && line.starts_with("(Font)") || x == 'O' && line.starts_with("Overfull ") || x == 'U' && line.starts_with("Underfull ") || x == '*' && line.starts_with(r"*** (cannot \read from terminal in nonstop modes)") { return true }
+    if x == 'o' && line.starts_with("or enter new name. (Default extension: ") && std.bytes.find_byte(line, 39, line.len, ')') < line.len { return true }
+    if x == 'N' && line.starts_with("No pages of output.") { f.output = ""; m.tell("Log file says no output from latex"); return true }
+    if x == 'O' && line.starts_with("Output written on") {
+        if r.output.find(line, 0) is .Some(found) {
+            f.output = m.plain(unquoted(found.group(line, 1) ?? ""))
+            if !m.silent() { m.tell("Log file says output to '${f.output}'") }
+            return true
+        }
+    }
+    if x == '\\' && line.starts_with("\\openout") { return m.log_opened(mut f, line) }
+    let writing: [u8] = "Writing index file "
+    let i = if known[1] & 1u64 << 23 != 0 { std.bytes.find(line, 0, line.len, writing) } else { line.len }
+    if i < line.len {
+        let end = line.len
+        let form = i == 0 || line[..i] == std.bytes.of_str("index.sty> ")
+        if !form && line.starts_with("Package ") && line[..i].ends_with(" Info: ") {
+            end = std.bytes.find(line, i + writing.len, line.len, " on input line")
+            form = end < line.len
+            let last = end
+            while last < line.len { end = last; last = std.bytes.find(line, last + 1, line.len, " on input line") }
+        }
+        if !form {
+            m.warn_line("Latexmk: A message suggests an index file may have been written\n  but it is not of a form I understand. This is probably innocuous.\n  The message is\n  '", line, "'\n")
+            return true
+        }
+        while end > i + writing.len && is_blank(line[end - 1]) { end -= 1 }
+        let _ = f.indexes.insert(m.plain_in(m.dirs.aux_in, std.text.from_utf8_lossy(line[i + writing.len..end])))
+        return true
+    }
+    false
+}
+
+/// `\openout3 = `file.aux'.`
+fn Mk.log_opened(m: Mk, mut f: Findings, line: [u8]) -> bool {
+    let i: u64 = 8
+    while i < line.len && line[i] >= '0' && line[i] <= '9' { i += 1 }
+    if i == 8 { return false }
+    while i < line.len && is_blank(line[i]) { i += 1 }
+    if i == line.len || line[i] != '=' { return false }
+    i += 1
+    while i < line.len && is_blank(line[i]) { i += 1 }
+    let name = line[i..]
+    if name.len > 3 && name.ends_with("'.") {
+        let end = name.len - 2
+        let from = std.bytes.find_byte(name, 0, end, '`') + 1
+        // a second one makes the name begin there
+        while from <= end { let more = std.bytes.find_byte(name, from, end, '`'); if more == end { break }; from = more + 1 }
+        if from < end && std.bytes.find_byte(name, from, end, '\'') == end {
+            name = name[from..end]
+            if name.len > 2 && name[0] == '"' && name[name.len - 1] == '"' { name = name[1..name.len - 1] }
+        }
+    }
+    for x in name { if x == '`' || x == '\'' || x == '"' { return true } }
+    let _ = f.logged.insert(m.plain_in(m.dirs.aux_in, std.text.from_utf8_lossy(name)))
+    true
+}
+
+fn Mk.log_missing(mut m: Mk, r: LogReader, mut f: Findings, file: str, line: [u8]) needs { World } {
+    if file.ends_with(".bbl") {
+        let bbl = m.plain_in(m.dirs.aux_in, file)
+        m.warn_line("Latexmk: Missing bbl file '$bbl' in following:\n ", line, "\n")
+        f.files.insert(bbl.clone(), MISSING)
+        f.bbls.push(bbl)
+        return
+    }
+    if !m.silent() { m.warn_line("Latexmk: Missing input file '$file' message in .log file:\n  ", line, "\n") }
+    f.files.insert(m.plain(file, r.dirs), MISSING)
+    if m.dirs.aux != "." && is_true(m.dirs.aux) { f.files.insert(m.plain_in(m.dirs.aux_in, file), MISSING) }
+}
+
+/// A file in a subdirectory of the auxiliary directory couldn't be written; the subdirectory may have to be made.
+fn Mk.log_unwritten(mut m: Mk, mut f: Findings, line: [u8]) needs { World } {
+    let text: [u8] = " I can't write on file `"
+    let i = std.bytes.find(line, 0, line.len, text)
+    let from = i + text.len
+    let end = std.bytes.find_byte(line, from, line.len, '\'')
+    if end == from || end + 1 >= line.len { return }
+    for x in line[end + 2..] { if !is_blank(x) { return } }
+    if !(i == 1 && line[0] == '!') {
+        let k = i
+        if k < 3 || line[k - 1] != ':' { return }
+        k -= 1
+        while k > 0 && line[k - 1] >= '0' && line[k - 1] <= '9' { k -= 1 }
+        if k == i - 1 || k < 2 || line[k - 1] != ':' { return }
+    }
+    let (file, dir, _) = parse_path(std.text.from_utf8_lossy(line[from..end]), false)
+    let full = "${m.dirs.aux_in}$dir"
+    m.warn("There were problems writing to '$file' in directory '$dir'.")
+    let safe = !dir.starts_with("/") && !file.starts_with(".")
+    for d in dir.split("/") { if d.len() > 1 && d.starts_with(".") { safe = false } }
+    if !safe {
+        m.con.warn("      !! This is not a safe file or directory to write to.\n")
+        f.bad_dirs.push(dir)
+        return
+    }
+    m.con.warn("         Presumably '$dir' should be a subdirectory of the aux dir,\n         i.e., the actual target directory is '$full'.\n")
+    let allowed = m.vars.whole("allow_subdir_creation")
+    if is_dir(full) { m.con.warn("         This is a strange error since the directory exists.\n"); f.bad_dirs.push(dir) }
+    else if exists(full) || is_link(without_slashes(full)) { m.con.warn("      !! Although '$full' exists, it is not a directory.\n      !! You need to correct this.\n"); f.bad_dirs.push(dir) }
+    else if allowed == 2 || file.ends_with(".aux") && allowed != 0 { m.con.warn("    I'll try to make the subdirectory later.\n"); f.new_dirs.push(full) }
+    else { m.con.warn(" !! However, I'm not configured to make it, so you'll have to make it yourself.\n"); f.bad_dirs.push(dir) }
+}
+
+/// Finds names of files in a line, which are behind `(` or between `<` and `>`.
+fn Mk.log_names(mut m: Mk, mut r: LogReader, mut f: Findings, line: [u8]) needs { World } {
+    let found: Vec<(u64, u64)> = []
+    let i = std.bytes.find_byte(line, 0, line.len, '<')
+    while i + 1 < line.len {
+        let to = std.bytes.find_byte2(line, i + 1, line.len, '>', '{')
+        if to > i + 1 {
+            let name = std.text.from_utf8_lossy(line[i + 1..to])
+            if (r.tried.contains(name) || is_file(name)) { found.push((i + 1, to)) }
+            i = std.bytes.find_byte(line, std.num.min(to + 1, line.len), line.len, '<')
+        } else { i = std.bytes.find_byte(line, i + 1, line.len, '<') }
+    }
+    let at = std.bytes.find_byte(line, 0, line.len, '(')
+    while at < line.len {
+        let from = at + 1
+        let to = line.len
+        let next = line.len
+        let quoted = false
+        if from < line.len && line[from] == '"' {
+            to = std.bytes.find_byte(line, from + 1, line.len, '"')
+            // a name that goes on in another line; nothing of this one counts
+            if to == line.len || to == from + 1 { return }
+            from += 1
+            next = to + 1
+            quoted = true
+        } else { let e = name_end(line, from); to = e.0; next = e.1 }
+        at = std.bytes.find_byte(line, next, line.len, '(')
+        while to > from && is_blank(line[to - 1]) { to -= 1 }
+        let name = line[from..to]
+        let blank = to
+        let odd = for k in from..to {
+            let x = line[k]
+            if x == '"' || x == '\'' || x == '`' || x == 0 { break true }
+            if blank == to && is_blank(x) { blank = k }
+        } else { false }
+        if odd { continue }
+        if !quoted && blank < to {
+            let k = from
+            while is_blank(line[k]) { k += 1 }
+            let end = k
+            while end < to && !is_blank(line[end]) { end += 1 }
+            if end < to { found.push((k, end)) }
+        }
+        if name.len == 0 || name[0] == '\\' || name.len == 2 && name[0] == '[' && name[1] == ']' { continue }
+        found.push((from, to))
+        if name[name.len - 1] == ']' {
+            let open = name.len
+            while open > 0 && name[open - 1] != '[' { open -= 1 }
+            if open > 1 && open + 1 < name.len && std.bytes.find_byte(name, open, name.len, ']') == name.len - 1 && exists(std.text.from_utf8_lossy(name[..open - 1])) { found.push((from, from + open - 1)); found.push((from + open, to - 1)) }
+        }
+    }
+    for s in found {
+        let raw = line[s.0..s.1]
+        if r.tried.lookup_bytes(raw) is .Some(known) {
+            if known is .Some(name) { m.log_used(mut f, name) }
+            continue
+        }
+        let text = std.text.from_utf8_lossy(raw)
+        let odd = false
+        for x in raw { if x == '"' || x == '\'' || x == '`' || x == 0 { odd = true } }
+        let name = m.plain(text, r.dirs)
+        let there: Option<str> = .None
+        if !odd { if node(name) is .Some(n) { if !n.dir { there = .Some(name.clone()) } } }
+        r.tried.insert(move text, there.clone())
+        if there is .Some(n) { m.log_used(mut f, n) }
+    }
+}
+
+fn Mk.log_used(mut m: Mk, mut f: Findings, name: str) {
+    f.files.insert(name.clone(), NAMED)
+    if !name.ends_with(".bbl") { return }
+    if !m.silent() { m.tell("Found input bbl file '$name'") }
+    f.bbls.push(name.clone())
+}
+
+/// Where a name without quotes ends, and where to look for the next one.
+fn name_end(line: [u8], from: u64) -> (u64, u64) {
+    let stop = from
+    while stop < line.len && line[stop] != '(' && line[stop] != '^' && line[stop] != ')' {
+        // a blank before a bracket ends it
+        if is_blank(line[stop]) {
+            let k = stop
+            while k < line.len && is_blank(line[k]) { k += 1 }
+            if k < line.len && (line[k] == '[' || line[k] == '{' || line[k] == '<') { return (stop, k + 1) }
+        }
+        stop += 1
+    }
+    if stop < line.len && line[stop] == '(' && stop > from && is_blank(line[stop - 1]) { return (stop, stop) }
+    if stop < line.len && line[stop] == ')' { return (stop, stop + 1) }
+    (line.len, line.len)
+}
+
+/// Looks which of the files are there.
+fn Mk.log_files(mut m: Mk, mut f: Findings, conversions: std.OrderedMap<str, str>) needs { World } {
+    f.files.insert(m.names.tex.clone(), USED)
+    f.files.insert(m.names.aux.clone(), USED)
+    let search: Vec<str> = []
+    for name in sorted(f.files.keys()) {
+        let code = f.files.get_cloned(name) ?? MISSING
+        if node(name) is .Some(n) {
+            if n.dir { let _ = f.files.remove(name) }
+            else { f.files.insert(name.clone(), if f.logged.contains(name) { WRITTEN } else if code == MISSING { FOUND } else { USED }) }
+        } else if code == MISSING {
+            let (base, tail) = cut_name(name)
+            if tail.is_empty() && exists("$base.tex") { f.files.insert("$base.tex", USED) }
+        } else {
+            if code == GRAPHIC { search.push(name.clone()) }
+            if code != USED { let _ = f.files.remove(name) }
+        }
+    }
+    if !search.is_empty() { for found in m.find_files(search) { f.files.insert(found.clone(), USED) } }
+    for (from, to) in sorted_pairs(conversions) {
+        let source = from.clone()
+        let made = to.clone()
+        if !exists(source) { let l = m.find_files([source.clone()]); if l.len() > 0 { source = l[0].clone() } }
+        if !exists(made) { let l = m.find_files([made.clone()]); if l.len() > 0 { made = l[0].clone() } }
+        if (source.is_empty() || exists(source)) && exists(made) {
+            f.conversions.insert(made.clone(), source.clone())
+            f.files.insert(made.clone(), CONVERTED)
+            if !source.is_empty() { f.files.insert(source.clone(), USED) }
+        } else if !m.silent() {
+            m.con.put("Logfile claimed conversion from '$source' to '$made'.  But:\n")
+            if !exists(made) { m.con.put("   Output file does not exist\n") }
+            if !source.is_empty() && !exists(source) { m.con.put("   Input file does not exist\n") }
+        }
+    }
+}
+
+fn sorted_pairs(all: std.OrderedMap<str, str>) -> Vec<(str, str)> {
+    let list = all.entries()
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    list
+}
