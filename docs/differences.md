@@ -108,6 +108,9 @@ Every program ran 300 command lines made by mixing the options of its tests. Wha
 - `pktest -c X` and `dt2dv -so -so` go on reading beyond an argument; `pstops` prints memory in its complaint about a page specification;
   `t1unmac --raw` tries to seek to position -2 in a file that is too short; `prepmx` now and then complains about the number of voices, but not each time.
 - `dvispc -x` without an output file says "Write -1 byte" when the output is a pipe.
+- `xdvipsk` names its output file before it complains that no page was asked for; with `-E` it doesn't list the characters that a composite font lacks; `-v` leaves no
+  empty log; `-H` (turbo) goes on without a figure file that is missing.
+- `omfonts -ovp2ovf` with the same name for both outputs: the original mixes them, here the metrics win.
 - `dvipdfmx -S -v` asks for the passwords before it names the font maps, and `hishrink -d` has no lines of flex's own trace.
 
 ## Japanese TeXs (`ptex`, `eptex`, `uptex`, `euptex`, `platex`, `uplatex`)
