@@ -135,3 +135,23 @@ def cases():
         yield 'tree-%d expand' % i, files, ['--expand-path=' + path], {}
         yield 'tree-%d TEXINPUTS' % i, files, names, {'TEXINPUTS': path}
         yield 'tree-%d subdir' % i, files, ['-all', '-subdir=' + r.choice(['a', 'b', 'c/a', 'pk']), '-path=' + path] + names, {}
+    for i in range(80):
+        files = tree(r)
+        ends = '\r\n' if r.random() < .15 else '\n'
+        lines = ['% ls-R -- filename database for kpathsea; do not change this line.']
+        for d in sorted({f.rsplit('/', 1)[0] for f in files}):
+            lines += ['', '.' + d[1:] + ('/' if d == 't' and r.random() < .5 else '') + ':']
+            lines += sorted(f.rsplit('/', 1)[1] for f in files if f.rsplit('/', 1)[0] == d)
+        for _ in range(r.choice([0, 0, 1, 3, 8])):
+            k = r.randrange(len(lines))
+            lines[k:k + r.randrange(2)] = [r.choice(['', '.', '..', './a:', './b:', '.:', '..:', './:', '../a:', '/etc:', '/nowhere:', 'a:', ':', 'f.tex', 'g.tex', 'h.tex:', './f.tex', 'f.tex ', 'x', './.hid:', './a/.hid/b:', './c/'])]
+        files['t/ls-R'] = ends.join(lines) + r.choice(['', ends])
+        if r.random() < .3:
+            files['t/aliases'] = r.choice(['f.tex no.tex\ng.tex other.tex\n', '% note\nm.bib f.tex\nh.tex f.tex x\n'])
+        names = ['none-such'] + [r.choice(['f.tex', 'g.tex', 'h.tex', 'm.bib', 'none', 'a/f.tex', 'no.tex', 'other.tex', 'hosts', '.', 'x']) for _ in range(r.randrange(2, 24))]
+        path = r.choice(['!!t//', '!!t//', 't//', '!!t/a//:!!t//', '!!t//b//:t/c', '!!t', '!!t/a', '!!t//a', '.:!!t//pk//:!!t//', '!!t//:/etc'])
+        for flags in ([], ['-all'], ['-must-exist'], ['-debug=32'], ['-debug=2']):
+            if '-debug' in str(flags):
+                path = path.split(':')[0]
+            yield 'database-%d %s' % (i, ' '.join(flags)), files, flags + ['-path=' + path] + names, {'TEXMFDBS': 't'}
+            yield 'database-%d TEXINPUTS %s' % (i, ' '.join(flags)), files, flags + names, {'TEXMFDBS': 't', 'TEXINPUTS': path}

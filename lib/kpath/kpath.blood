@@ -24,6 +24,8 @@ pub struct Kpse {
     cnf: Map<str, str>
     indexes: Vec<Index>
     aliases: Vec<(str, str)>
+    /// Whether there is a file `aliases`.
+    aliased: bool = false
     paths: Vec<Path>
     /// The `texmf.cnf` files that were read.
     pub cnf_files: Vec<str> = []
@@ -51,6 +53,7 @@ pub struct Kpse {
     configured: bool = false
     /// Set once `ls-R` and `aliases` have been loaded.
     db_loaded: bool = false
+    /// Set after the second search, when the original asks for `TEXMFLOG` and so reads the settings and databases.
     log_checked: bool = false
     /// Files opened so far, which gives their traces a handle.
     opened: u64 = 0
@@ -319,27 +322,35 @@ fn Kpse.read_databases(mut k: Kpse) needs { std.sys.Fs, std.sys.Env, std.sys.Std
             k.say(DEBUG_HASH, "db:init(): using db file %.\n", file)
         }
     }
-    let eager = (k.debug & DEBUG_HASH) != 0
     for file in files {
         if file.is_empty() { continue }
         let .Some(text) = k.read_traced(file, "r") else { continue }
-        let x = Index.build(file[..file.len() - 4].clone(), move text, eager)
-        if !x.usable {
+        let x = Index.build(file[..file.len() - 4].clone(), move text)
+        let usable = x.usable()
+        if !usable {
             warn("kpathsea: $file: No usable entries in ls-R")
             warn("kpathsea: See the manual for how to generate ls-R")
-        } else {
-            k.indexes.push(move x)
-            if k.debug & DEBUG_HASH != 0 { k.trace_database(file, k.indexes[k.indexes.len() - 1]) }
         }
+        if k.debug & DEBUG_HASH != 0 {
+            let all = x.place("//")
+            x.table(all)
+            k.trace_database(file, x)
+        }
+        if usable { k.indexes.push(move x) }
     }
     for file in unique(k.search_path(path, "aliases", true, true)) {
         let .Some(text) = k.read_traced(file, "r") else { continue }
         let before = k.aliases.len()
         for line in std.text.from_utf8_lossy(text).lines() {
             if line.starts_with("%") || line.starts_with("#") { continue }
-            let words = words(line)
-            if words.len() > 1 { k.aliases.push((words[1].clone(), words[0].clone())) }
+            // the file, and all that follows it is the alias
+            let text = std.text.trim_start(line)
+            let end: u64 = 0
+            while end < text.len() && !std.bytes.is_space(text.byte(end)) { end += 1 }
+            let alias = std.text.trim_start(text[end..])
+            if !alias.is_empty() { k.aliases.push((alias.clone(), text[..end].clone())) }
         }
+        k.aliased = true
         if k.debug & DEBUG_HASH != 0 {
             let n = k.aliases.len()
             k.say(DEBUG_HASH, "%: % aliases.\n", file, "${n - before}")
@@ -614,6 +625,7 @@ fn Kpse.casefold(mut k: Kpse, path: str) -> Option<str> needs { std.sys.Fs, std.
     let dir = parent(path)
     let want = if std.bytes.rfind_byte(path, '/') is .Some(i) { ascii_lower(path[i + 1..]) } else { ascii_lower(path) }
     let hit: Option<str> = .None
+    let passed: Vec<str> = []
     let changed_opt: Option<std.time.Timestamp> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.modified) } catch { _ => .None }
     if changed_opt is .Some(changed) {
         let known = if k.listings.get_view(dir) is .Some(l) { l.changed == changed } else { false }
@@ -634,13 +646,15 @@ fn Kpse.casefold(mut k: Kpse, path: str) -> Option<str> needs { std.sys.Fs, std.
                 for i in 0..list.len() {
                     let at = "$dir/${list[i]}"
                     if readable(at) { hit = .Some(move at); break }
+                    passed.push(move at)
                 }
             }
         }
     }
     if k.debug & DEBUG_SEARCH != 0 {
         let from = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
-        k.say(DEBUG_SEARCH, "   casefold_readable_file(%) in % => %\n", path[from..], dir, hit.clone() ?? "(nil)")
+        let notes: Vec<str> = ["{casefolded candidate $p not readable, continuing}" for p in passed]
+        k.say(DEBUG_SEARCH, "   casefold_readable_file(%) in % => %%\n", path[from..], dir, std.text.join(notes, ""), hit.clone() ?? "(nil)")
     }
     hit
 }
@@ -746,12 +760,13 @@ fn Kpse.search(mut k: Kpse, path: str, names: Vec<str>, insist: bool, all: bool,
     if !one { found = unique(found) }
     if !k.configured { k.configured = true; return found }
     if k.debug & DEBUG_SEARCH != 0 {
-        k.say(DEBUG_SEARCH, if one { "returning from search(%) =>%\n" } else { "returning from generic search([%]) =>%\n" }, asked ?? shown, spaced(found))
+        k.say(DEBUG_SEARCH, if one { "returning from search(%) =>" } else { "returning from generic search([%]) =>" }, asked ?? shown)
     }
-    if k.debug & DEBUG_VARS != 0 && !k.log_checked {
+    if !k.log_checked {
         k.log_checked = true
-        let _ = k.value("TEXMFLOG")
+        if k.debug != 0 { let _ = k.value("TEXMFLOG") }
     }
+    if k.debug & DEBUG_SEARCH != 0 { std.sys.Stdio.eprintln(spaced(found)) }
     found
 }
 
@@ -779,13 +794,14 @@ fn Kpse.gather(mut k: Kpse, path: str, names: Vec<str>, shown: str, one: bool, i
         let listed = false
         let before = found.len()
         if k.configured {
-            if !k.db_loaded && (!disk || elt != "." || (std.sys.Env.var("TEXMFDBS") is .Some(_))) {
+            if !k.db_loaded && (k.config is .Read || (k.log_checked && k.config is .Unread)) && (!disk || elt != "." || (std.sys.Env.var("TEXMFDBS") is .Some(_))) {
                 k.ensure_databases()
             }
-            for x in k.indexes { if elt.starts_with(x.root) { listed = true } }
-        }
-        if listed {
-            for n in relative { k.look_up(n, elt, all, mut found); if !all && found.len() > before { return found } }
+            for n in relative {
+                listed = k.look_up(n, elt, one, all, mut found)
+                if !all && found.len() > before { return found }
+                if !listed { break }
+            }
         }
         if !disk || elt.is_empty() || (listed && !(insist && found.len() == before)) { continue }
         let at = k.element_dirs(elt)
@@ -812,19 +828,26 @@ fn Kpse.gather(mut k: Kpse, path: str, names: Vec<str>, shown: str, one: bool, i
     found
 }
 
-/// Database hits for `name` under `elt` that exist on disk.
+/// Adds the database's hits for `name` under `elt` that exist on disk, and tells whether any database covers the element: with
+/// the directory in `name` if only `one` name is searched, as in the original.
 @inline(never)
-fn Kpse.look_up(mut k: Kpse, name: str, elt: str, all: bool, mut found: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
+fn Kpse.look_up(mut k: Kpse, name: str, elt: str, one: bool, all: bool, mut found: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
     let base = name
     let place = elt.clone()
     if std.bytes.rfind_byte(name, '/') is .Some(i) {
         if i > 0 { base = name[i + 1..]; place = "$elt/${name[..i]}" }
     }
+    let covered = false
+    for x in k.indexes { if (if one { place } else { elt }).starts_with(x.root) { covered = true } }
+    if !covered { return false }
     let tries: Vec<str> = [base.clone()]
     for a in k.aliases { if a.0 == base { tries.push(a.1.clone()) } }
     let traced = k.debug & (DEBUG_SEARCH | DEBUG_HASH) != 0
-    if traced && !k.aliases.is_empty() { k.trace_lookup(base, [t.clone() for t in tries[1..]]) }
+    if traced && k.aliased { k.trace_lookup(base, [t.clone() for t in tries[1..]]) }
+    let before = found.len()
     for t in tries {
+        // each alias forgets what was found under the one before
+        if one { found.truncate(before) }
         let hits: Vec<str> = []
         let xi: u64 = 0
         while xi < k.indexes.len() {
@@ -840,14 +863,18 @@ fn Kpse.look_up(mut k: Kpse, name: str, elt: str, all: bool, mut found: Vec<str>
                 k.say(DEBUG_SEARCH, "db:match(%,%) = %\n", h, place, yes(fits))
                 if !fits { continue }
             }
-            if readable(h) { found.push(h.clone()); if !all { return } }
+            let at = h.clone()
+            let there = readable(at)
+            for a in tries[1..] { if !there { at = "${h[..h.len() - t.len()]}$a"; there = readable(at) } }
+            if there { found.push(move at); if !all { return true } }
         }
     }
+    true
 }
 
 /// Files called `name` along `path`: all of them, or the first.
 pub fn Kpse.search_path(mut k: Kpse, path: str, name: str, insist: bool, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Darwin } {
-    k.search(path, [k.expand(name)], insist, all, .Some(name.clone()))
+    k.search(path, [k.expand(name)], insist || all, all, .Some(name.clone()))
 }
 
 /// The directories on disk that `path` names, without the marks that limit a search.
