@@ -93,6 +93,8 @@ RUNS = {'engine': [
       (('supre', 3, 'cmbx12'), ('ljfour', 1, 'cmti9'), ('ljfour', 2, 'cmssdc10'), ('supre', 2, 'cmfib8'), ('cx', 1, 'cmcsc10'), ('proof', 1, 'cmsy7'))],
     ('mpost', ['-interaction=batchmode', 'figures']),
     ('mpost', ['-interaction=batchmode', '-s', 'outputformat="svg"', 'figures']),
+    ('mpost', ['-interaction=batchmode', '-s', 'outputformat="png"', '-s', 'outputformatoptions="format=rgba antialias=good"', 'figures']),
+    ('mpost', ['-interaction=batchmode', '-s', 'outputformat="png"', '-s', 'outputformatoptions="format=gray antialias=fast"', 'figures']),
     ('mpost', ['-interaction=batchmode', '-numbersystem=double', 'figures']),
     ('mpost', ['-interaction=batchmode', 'connections']),
     ('mpost', ['-interaction=batchmode', 'garrigues']),
