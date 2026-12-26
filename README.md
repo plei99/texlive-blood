@@ -32,7 +32,8 @@ export PATH=$PWD/texlive-release/bin/new:$PWD/texlive-release/bin/universal-darw
 latexmk -pdf document.tex
 ```
 
-The programs find the macros and fonts of the installation in whose `bin` they are.
+The programs find the macros and fonts of the installation in whose `bin` they are. `formats.sh` puts a `texmf.cnf` next to them, which
+`kpsewhich -all` and `.fls` files then name as well; take it away before running the comparisons below.
 
 ## Test and measure
 
