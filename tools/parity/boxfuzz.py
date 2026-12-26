@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # boxfuzz.py N SEED: random box operations in e-TeX, DVI and log compared with the release
 import random,sys,subprocess,re,os
-B='/Users/patrick/Documents/texlive-blood/'; E=B+'build/sp/en/'; W='some words of text to set in lines of a paragraph with difficult hyphenation and office fluff AVAWA'.split()
+B=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))+'/'; E=B+'build/sp/en/'; W='some words of text to set in lines of a paragraph with difficult hyphenation and office fluff AVAWA'.split()
 def doc(r,rtl):
     o=['\\catcode`@=11 \\tolerance=9999 \\hbadness=10000 \\vbadness=10000 \\hfuzz=\\maxdimen \\vfuzz=\\maxdimen \\showboxdepth=9 \\showboxbreadth=60 \\tracingonline=0 \\scrollmode']
     if rtl: o.append('\\TeXXeTstate=1 ')
