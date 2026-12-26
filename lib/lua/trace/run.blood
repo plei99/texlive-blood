@@ -23,12 +23,17 @@ const W_LEVEL: u32 = 9
 const W_CLOSURE: u32 = 10
 /// The table that a request is about.
 const W_ABOUT: u32 = 11
+/// Where the lists of frames and registers end.
+const W_FRAMES_END: u32 = 12
+const W_STACK_END: u32 = 13
 const W_REGISTERS: u32 = 16
 const W_ARGS: u32 = 80
 const W_SPILL: u32 = 144
 const SPILLS: u64 = 256
 const WORD_COUNT: u64 = 400
 const CLOSURE_SIZE: u64 = 36
+
+const FEW_FRAMES: u64 = 64
 
 /// How many bytes of machine code there may be.
 const CODE_ROOM: u64 = 2097152
@@ -52,6 +57,8 @@ struct Compiled {
     sides: u32 = 0
     /// Registers that it uses, counted from the first of its function.
     height: u32 = 0
+    /// Whether it needs room for more frames.
+    deep: bool = false
     /// Whether the collector has marked what it uses.
     seen: bool = false
     t: Trace = Trace { }
@@ -244,6 +251,11 @@ fn State.go_into(mut l: State, at: u64) -> u32 needs { C } {
 fn State.run_trace(mut l: State, id: u32, call: (mut State, u32, Call) -> u64) -> () needs { C } fails { Raise } {
     let level = l.frames.len() - 1
     let f = l.frames[level]
+    if f.base.to_u64() + l.tracer.traces[id.to_u64()].height.to_u64() + 1000 > STACK_LIMIT {
+        // the machine sees when the stack is full
+        l.frames[level].pc = f.pc + 1
+        return
+    }
     let tracer_depth = l.tracer.depth
     if l.tracer.words.len() <= tracer_depth { l.tracer.words.push(Vec.filled(WORD_COUNT, 0u64)) }
     l.tracer.depth += 1
@@ -253,9 +265,13 @@ fn State.run_trace(mut l: State, id: u32, call: (mut State, u32, Call) -> u64) -
     w[W_CLOSURE.to_u64()] = f.closure.to_u64()
     let at = l.tracer.traces[id.to_u64()].at
     loop {
+        if l.tracer.traces[id.to_u64()].deep { l.make_frames(l.tracer.words[tracer_depth][W_LEVEL.to_u64()] + 1) }
+        l.tracer.words[tracer_depth][W_FRAMES_END.to_u64()] = l.frames.len()
+        l.tracer.words[tracer_depth][W_STACK_END.to_u64()] = std.num.min(l.stack.len() - 256, STACK_LIMIT)
         let e = l.go_into(at)
         let way = l.tracer.ways[e.to_u64()]
-        if way.ask == 0 {
+        if way.ask == FOR_ROOM { l.tracer.traces[id.to_u64()].deep = true }
+        if way.ask == 0 || way.ask == FOR_ROOM {
             l.tracer.depth = tracer_depth
             l.leave_by(tracer_depth, e, way)
             return
@@ -263,6 +279,14 @@ fn State.run_trace(mut l: State, id: u32, call: (mut State, u32, Call) -> u64) -
         at = l.answer(e, way, call) catch { Raise { } => { l.tracer.depth = tracer_depth; fail Raise { } } }
         if at == 0 { l.tracer.depth = tracer_depth; return }
     }
+}
+
+/// Room for calls that a trace makes: frames without a meaning, up to a few more than `n`. Most of them are dropped when it is left.
+fn State.make_frames(mut l: State, n: u64) {
+    if l.frames.len() >= n + FEW_FRAMES / 2 { return }
+    let f = l.frames[0]
+    while l.frames.len() < n + FEW_FRAMES { l.frames.push(f) }
+    l.need(l.frames[n - 1].top.to_u64() + FEW_FRAMES * 30)
 }
 
 /// The value at a place, of a type.
@@ -374,8 +398,8 @@ fn State.mark_traces(mut l: State) -> bool {
     found
 }
 
-/// The object that a constant stands for; there may be more in the upper half of a string's.
-fn Step.object(s: Step) -> Value { if s.ty > V_CELL { .Nil } else { value_of(s.ty, s.low.to_u64() & 0xFFFFFFFF) } }
+/// The object that a constant stands for, if any; there may be more in the upper half of a string's.
+fn Step.object(s: Step) -> Value { if s.ty > V_CELL || s.low & 0xFFFFFFFF == NONE.to_i64() { .Nil } else { value_of(s.ty, s.low.to_u64() & 0xFFFFFFFF) } }
 
 fn Ready.has(r: Ready, pc: u32) -> bool { pc >= r.entry && pc - r.entry < r.length }
 
@@ -436,6 +460,7 @@ fn State.finish_trace(mut l: State, move done: Trace, move made: Compiled) -> bo
     match t.ending {
         END_LOOP => m.end_loop(t)
         END_LINK => {
+            if t.calls_of != 0 { m.push_frames(t, t.calls_of) }
             let to = if t.link == id { at } else { l.tracer.traces[t.link.to_u64()].at }
             m.put(0x14000000 | jump_field(at + m.out.len() * 4, to))
         }
@@ -453,7 +478,7 @@ fn State.finish_trace(mut l: State, move done: Trace, move made: Compiled) -> bo
         let b = m.branches[i]
         let e = first + i.to_u32()
         let here = m.out.len()
-        if b.ask != 0 {
+        if b.ask != 0 && b.ask != FOR_ROOM {
             // two of them for one request; the first has the place to go on
             let j = b.at.to_u64()
             let again = i > 0 && m.branches[i - 1].ask != 0 && m.branches[i - 1].at == b.at
@@ -468,7 +493,7 @@ fn State.finish_trace(mut l: State, move done: Trace, move made: Compiled) -> bo
         let j = b.at.to_u64()
         let by = (here - j).to_u32()
         m.out[j] |= if m.out[j] >> 26 == 5 { by } else { by << 5 }
-        ways.push(Way { trace: id, shot: b.shot, first: l.tracer.places.len().to_u32() + b.first, at: at + j * 4, stub: at + here * 4 })
+        ways.push(Way { trace: id, shot: b.shot, first: l.tracer.places.len().to_u32() + b.first, at: at + j * 4, stub: at + here * 4, hits: if b.ask != 0 { NEVER_HOT } else { 0 }, ask: b.ask })
         m.put(0x52800000 | (e & 0xFFFF) << 5 | X_PASS)
         if e >> 16 != 0 { m.put(0x72A00000 | (e >> 16) << 5 | X_PASS) }
         m.put(0x14000000 | jump_field(at + m.out.len() * 4, l.tracer.leave))
