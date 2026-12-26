@@ -1,0 +1,470 @@
+/// Token lists as text: while a list is built, and once it is complete, its tokens follow each other in memory, so
+/// that loops need not go from link to link. They are linked as well, for everyone who does not care.
+///
+/// The words are after the arena, where only `roomy` memory has them: first the spans, each with a complete list,
+/// then the arguments of macros, then the lists that are being built. TeX's own way is taken when there is no room left.
+namespace engine
+
+/// How many words are for arguments and for lists being built, and how many each may be written past its end. For spans there are twice as
+/// many as in the arena, so that all lists have room.
+const ARGS_SIZE: u64 = 1 << 19
+const BUILD_SIZE: u64 = 1 << 19
+const SLACK: u64 = 16
+
+/// What the note on the first token of a list says: which other notes are valid, and if it is `SORTED` what tokens there are, plus the
+/// era. The rest of the note is the number of tokens.
+const COUNTED: u32 = 1
+const SEEN: u32 = 2
+const GROUPED: u32 = 4
+const SCATTERED: u32 = 8
+/// There are names that need a closer look, wide characters or an open brace; the paragraph token; `#`; or parameters.
+const HAS_ODD: u32 = 16
+const HAS_PAR: u32 = 32
+const HAS_HASH: u32 = 64
+const HAS_PARAM: u32 = 128
+const SORTED: u32 = 256
+const FIRST_ERA: u32 = 512
+
+/// Added to where a group ends in the note on its left brace if it `HAS_ODD`, `HAS_PAR` or `HAS_HASH`.
+const ODD_GROUP: u32 = 0x80000000
+/// Beyond all words of memory.
+const NOWHERE: u32 = 0x7FFFFFFF
+
+/// Allocates the memory for a format, with more words than the arena needs unless every node matters. It does for Prote, some primitives
+/// of which show a list that is no longer in use.
+fn Tex.make_memory(mut t: Tex) {
+    t.roomy = !t.exact && !t.prote.on && t.quick_state == TOKEN_LIST && t.mem_end == t.mem_max
+    let spans = 2 * t.mem_max
+    t.mem = Vec.filled(t.memory_size(), Word {})
+    if !t.roomy { return }
+    t.spans_base = t.mem_max + 1
+    t.spans_top = t.spans_base
+    t.spans_end = t.spans_base + spans
+    t.args_base = t.spans_end
+    t.args_top = t.args_base
+    t.args_end = t.args_base + ARGS_SIZE
+    t.build_top = t.args_end + SLACK
+    t.build_end = t.build_top + BUILD_SIZE
+}
+
+fn Tex.memory_size(t: Tex) -> u64 { t.mem_max + 1 + (if t.roomy { 2 * t.mem_max + ARGS_SIZE + BUILD_SIZE + 2 * SLACK } else { 0 }) }
+
+/// Begins to count one-word nodes, once the format is loaded.
+fn Tex.begin_counting(mut t: Tex) {
+    if !t.roomy { return }
+    t.chained = t.mem_end + 1 - t.hi_mem
+    t.high_water = t.chained
+    t.notes_base = t.hi_mem
+    t.notes = Vec.filled(t.spans_end - t.notes_base, Word {})
+}
+
+/// Copies the eight words from `from` to `to`, linked anew.
+@inline(always) @overflow(wrap) fn copy_eight(mut m: [Word], from: u64, to: u64) {
+    let x: [u32; 8] = [0; 8]
+    let s = m[from..from + 8]
+    for i in 0..8 { x[i] = s[i].a }
+    put_eight(mut m[to..to + 8], x, to.to_u32() + 1)
+}
+
+@inline(always) @overflow(wrap) fn put_eight(mut d: [Word], x: [u32; 8], next: u32) { for i in 0..8 { d[i] = Word { a: x[i], b: next + i.to_u32() } } }
+
+/// Copies the `n` tokens from `from` to `to`, linked anew, and up to eight words more.
+@inline(always) @overflow(wrap) fn copy_words(mut m: [Word], from: u64, to: u64, n: u64) {
+    let i: u64 = 0
+    loop {
+        copy_eight(mut m, from + i, to + i)
+        i += 8
+        if i >= n { return }
+    }
+}
+
+/// What the note on a list says of tokens like `token`.
+@inline(always) @overflow(wrap) fn Names.kind_of(n: Names, token: u32) -> u32 {
+    (if token - FROZEN_NAMES.to_u32() < FROZEN_MANY.to_u32() || token - n.outer.to_u32() < n.many.to_u32() || token >= WIDE.to_u32() { HAS_ODD } else { 0 }) | (if token == n.par.to_u32() { HAS_PAR } else { 0 }) | (if token >> 8 == MAC_PARAM.to_u32() { HAS_HASH } else { 0 }) | (if token >> 8 == OUT_PARAM.to_u32() { HAS_PARAM } else { 0 })
+}
+
+@inline(always) fn kinds_of(s: [Word], names: Names) -> u32 {
+    let kinds: u32 = 0
+    for w in s { kinds = kinds | names.kind_of(w.a) }
+    kinds
+}
+
+/// The words of a span and its number, for a list of `n` tokens. Before these come a word for the span itself and one for the
+/// reference count, and after them two for more, as eight tokens are copied at a time. There are spans for 8, 16, … 64 tokens, and then four sizes from each power of two to the next.
+@inline @overflow(wrap) fn span_size(n: u64) -> (u64, u64) {
+    let k = if n == 0 { 1 } else { (n + 7) / 8 }
+    if k <= 8 { return (8 * k + 4, k - 1) }
+    let s = 61 - (k - 1).leading_zeros()
+    let top = (k - 1) >> s
+    (8 * ((top + 1) << s) + 4, 4 * s + top)
+}
+
+/// The words of a span with this number.
+@inline @overflow(wrap) fn size_of_span(k: u64) -> u64 { if k < 8 { 8 * k + 12 } else { (8 * (k % 4 + 5) << (k / 4 - 1)) + 4 } }
+
+/// A new span for `n` tokens; gives the word for the reference count, or 0 if there is no room.
+@inline @overflow(wrap) fn Tex.new_span(mut t: Tex, n: u64) -> u64 {
+    let (size, k) = span_size(n)
+    let p = t.free_spans[k].to_u64()
+    if p != 0 { t.free_spans[k] = t.mem[p].b } else {
+        p = t.spans_top
+        if p + size > t.spans_end { return 0 }
+        t.spans_top = p + size
+    }
+    t.mem[p] = Word { a: k.to_u32(), b: n.to_u32() + 1 }
+    p + 1
+}
+
+/// Frees the span of the list `p`.
+@inline @overflow(wrap) fn Tex.free_span(mut t: Tex, p: u64) {
+    let w = t.mem[p - 1]
+    t.apart -= w.b.to_u64()
+    t.mem[p - 1].b = t.free_spans[w.a.to_u64()]
+    t.free_spans[w.a.to_u64()] = (p - 1).to_u32()
+}
+
+/// Adds the token `x` to the list being built that ends at `p`.
+@inline @overflow(wrap) fn Tex.add_token(mut t: Tex, p: u64, x: u64) -> u64 needs { Io } {
+    let q = t.build_top
+    if q == t.build_end { return t.append_token(p, x) }
+    t.mem[p].b = q.to_u32()
+    t.mem[q] = Word { a: x.to_u32(), b: 0 }
+    t.build_top = q + 1
+    t.apart += 1
+    t.note_use(0)
+    q
+}
+
+/// Whether the list linked from `head` that ends at `last` is what was built from `start` on.
+@inline fn Tex.is_built(t: Tex, head: u64, last: u64, start: u64) -> bool { t.roomy && last + 1 == t.build_top && t.link(head) == start }
+
+/// Moves the tokens built from `start` on to the words from `to` on.
+@inline @overflow(wrap) fn Tex.move_built(mut t: Tex, start: u64, to: u64) {
+    let n = t.build_top - start
+    copy_words(mut t.mem, start, to, n)
+    t.mem[to + n - 1].b = 0
+    t.build_top = start
+}
+
+/// Completes the list linked from `head` that was built from `start` on and ends at `last`; `guarded` tells that it is a
+/// protected macro. Gives where the list is now, its reference count first.
+@overflow(wrap) fn Tex.finish_list(mut t: Tex, head: u64, last: u64, start: u64, guarded: bool) -> u64 needs { Io } {
+    if last == head || t.is_built(head, last, start) {
+        let n = t.build_top - start
+        let more: u64 = if guarded { 1 } else { 0 }
+        let p = if t.roomy { t.new_span(n + more) } else { 0 }
+        if p != 0 {
+            t.free_avail(head)
+            t.apart += 1 + more
+            t.note_use(0)
+            t.mem[p] = Word { a: 0, b: (p + 1).to_u32() }
+            if guarded { t.mem[p + 1] = Word { a: PROTECTED_TOKEN.to_u32(), b: (p + 2).to_u32() } }
+            if n != 0 { t.move_built(start, p + 1 + more) } else { t.mem[p + more].b = 0 }
+            t.notes[p + 1 - t.notes_base] = Word { a: t.era | COUNTED, b: (n + more).to_u32() }
+            return p
+        }
+    }
+    if t.roomy { t.link_built(head, start) }
+    if guarded {
+        let q = t.get_avail()
+        t.mem[q] = Word { a: PROTECTED_TOKEN.to_u32(), b: t.mem[head].b }
+        t.set_link(head, q)
+    }
+    head
+}
+
+/// Puts what the list linked from `head` has in the words from `start` on in nodes instead. Gives the last one.
+@overflow(wrap) fn Tex.link_built(mut t: Tex, head: u64, start: u64) -> u64 needs { Io } {
+    let p = head
+    let q = t.link(head)
+    while q != 0 {
+        let w = t.mem[q]
+        if q >= t.spans_base {
+            t.apart -= 1
+            q = t.get_avail()
+            t.set_link(p, q)
+            t.mem[q].a = w.a
+        }
+        p = q
+        q = w.b.to_u64()
+    }
+    t.set_link(p, 0)
+    t.build_top = start
+    p
+}
+
+/// Forgets the list linked from `head` that was built from `start` on and ends at `last`.
+@inline @overflow(wrap) fn Tex.drop_built(mut t: Tex, head: u64, last: u64, start: u64) needs { Io } {
+    if t.is_built(head, last, start) { t.apart -= t.build_top - start; t.build_top = start; return }
+    if t.roomy { t.link_built(head, start) }
+    t.flush_list(t.link(head))
+}
+
+/// Starts reading the list linked from `temp_head` that was built from `start` on and ends at `last`.
+@overflow(wrap) fn Tex.read_built(mut t: Tex, last: u64, start: u64) needs { Io } {
+    if t.is_built(t.temp_head, last, start) {
+        let n = t.build_top - start
+        let p = t.new_span(n)
+        if p != 0 {
+            t.move_built(start, p + 1)
+            t.mem[p - 1].b = n.to_u32()
+            t.begin_token_list(p + 1, INSERTED)
+            t.input.args = p.to_u32()
+            return
+        }
+    }
+    if t.roomy { t.link_built(t.temp_head, start) }
+    t.begin_token_list(t.link(t.temp_head), INSERTED)
+}
+
+/// Starts reading the tokens of the list `p`, without its reference count, which nothing else has.
+fn Tex.read_list(mut t: Tex, p: u64, kind: u64) needs { Io } {
+    t.begin_token_list(t.link(p), kind)
+    if p < t.spans_base { t.free_avail(p); return }
+    t.apart -= 1
+    t.mem[p - 1].b -= 1
+    t.input.args = p.to_u32()
+}
+
+/// Puts the tokens of the list `p` in nodes, for those who change it. Gives the list and its last node.
+@overflow(wrap) fn Tex.in_nodes(mut t: Tex, p: u64) -> (u64, u64) needs { Io } {
+    if p < t.spans_base { let last = p; while t.link(last) != 0 { last = t.link(last) }; return (p, last) }
+    t.apart -= t.mem[p - 1].b.to_u64()
+    t.mem[p - 1].b = 0
+    let head = t.get_avail()
+    t.set_info(head, t.info(p))
+    let last = head
+    let q = t.link(p)
+    while q != 0 { last = t.append_token(last, t.info(q)); q = t.link(q) }
+    t.free_span(p)
+    (head, last)
+}
+
+/// Makes the notes invalid, as another token ends paragraphs or another name is `\outer`.
+fn Tex.forget_notes(mut t: Tex) {
+    t.era += FIRST_ERA
+    for k in 0..t.params.len() { t.params[k].odd = true }
+}
+
+/// What is noted about the list that starts with `first`.
+@inline @overflow(wrap) fn Tex.note_on(t: Tex, first: u64) -> u32 {
+    let note = t.notes[first - t.notes_base].a
+    if note / FIRST_ERA == t.era / FIRST_ERA { note } else { 0 }
+}
+
+/// Whether the tokens of the list that starts with `first` follow each other; how many there are is noted then.
+@inline @overflow(wrap) fn Tex.is_run(mut t: Tex, first: u64) -> bool {
+    if first < t.notes_base { return false }
+    let note = t.note_on(first)
+    note & COUNTED != 0 || note & SCATTERED == 0 && t.survey(first)
+}
+
+@inline(never) @overflow(wrap) fn Tex.survey(mut t: Tex, first: u64) -> bool {
+    let p = first
+    while t.link(p) == p + 1 { p += 1 }
+    let whole = t.link(p) == 0
+    t.notes[first - t.notes_base] = Word { a: t.era | (if whole { COUNTED } else { SCATTERED }), b: (p + 1 - first).to_u32() }
+    whole
+}
+
+/// What tokens the list that starts with `first` has, which is a run.
+@inline @overflow(wrap) fn Tex.kinds_in(mut t: Tex, first: u64) -> u32 {
+    let note = t.notes[first - t.notes_base].a
+    if note & SORTED != 0 { note } else { t.sort_kinds(first) }
+}
+
+@inline(never) @overflow(wrap) fn Tex.sort_kinds(mut t: Tex, first: u64) -> u32 {
+    let k = first - t.notes_base
+    let note = t.notes[k]
+    let kinds = note.a | SORTED | kinds_of(t.mem[first..first + note.b.to_u64()], t.watched_names(true))
+    t.notes[k].a = kinds
+    kinds
+}
+
+/// Whether the notes on the braces and parameters in the text that starts with `first` can be used. They are made when a text
+/// proves to have arguments for the second time.
+@inline @overflow(wrap) fn Tex.has_groups(mut t: Tex, first: u64) -> bool { first >= t.notes_base && (t.note_on(first) & GROUPED != 0 || t.find_groups(first)) }
+
+@inline(never) @overflow(wrap) fn Tex.find_groups(mut t: Tex, first: u64) -> bool {
+    let k = first - t.notes_base
+    if !t.is_run(first) { return false }
+    if t.notes[k].a & SEEN == 0 { t.notes[k].a = t.notes[k].a | SEEN; return false }
+    let n = t.notes[k].b.to_u64()
+    let names = t.watched_names(true)
+    note_groups(t.mem[first..first + n], mut t.notes[k..k + n], first, names)
+    t.notes[k].a = t.notes[k].a | GROUPED
+    true
+}
+
+/// Notes for each left brace of a text that starts at `first` where its right brace is, or 0, and for these and each parameter where the next parameter is.
+@inline(never) @overflow(wrap) fn note_groups(s: [Word], mut notes: [Word], first: u64, names: Names) {
+    let (next, odd) = (NOWHERE, NOWHERE)
+    // the innermost right brace the left one of which is to come, and in its note the one around it; 0 for none
+    let open: u64 = 0
+    let i = s.len
+    while i > 1 {
+        i -= 1
+        let token = s[i].a
+        let at = (first + i).to_u32()
+        let kind = token >> 8
+        if kind == RIGHT_BRACE.to_u32() { notes[i] = Word { a: open.to_u32(), b: 0 }; open = i }
+        else if kind == LEFT_BRACE.to_u32() {
+            let close = 0u32
+            if open != 0 {
+                close = (first + open).to_u32()
+                open = notes[open].a.to_u64()
+                if odd < close { close = close | ODD_GROUP }
+            }
+            notes[i] = Word { a: close, b: next }
+        } else if kind == OUT_PARAM.to_u32() { notes[i] = Word { a: 0, b: next }; next = at }
+        else if names.kind_of(token) != 0 { odd = at }
+    }
+}
+
+/// Copies a group from after its left brace, the note of which is `note`, to the words from `to` up to `end`, with the text of `params`
+/// in place of parameters. Gives where the copy ends, or 0 if a closer look is needed. The notes start at `base`.
+@inline(always) @overflow(wrap) fn copy_group(mut m: [Word], notes: [Word], base: u64, params: [Argument], args: u64, from: u64, note: Word, start: u64, end: u64) -> u64 {
+    let close = note.a.to_u64()
+    if close == 0 || close >= ODD_GROUP.to_u64() { return 0 }
+    let (q, next, to) = (from, note.b.to_u64(), start)
+    loop {
+        let stop = if next < close { next } else { close }
+        if to + (stop - q) > end { return 0 }
+        copy_words(mut m, q, to, stop - q)
+        to += stop - q
+        if next >= close { return to }
+        let k = m[next].a.to_u64() - FIRST_PARAM
+        if k >= params.len { return 0 }
+        let a = params[k]
+        if a.first != 0 {
+            let n = (a.last - a.first).to_u64() + 1
+            if a.first.to_u64() < args || a.odd || to + n > end { return 0 }
+            copy_words(mut m, a.first.to_u64(), to, n)
+            to += n
+        }
+        q = next + 1
+        next = notes[next - base].b.to_u64()
+    }
+}
+
+/// What copying to a list that is being built stops at, other than the right brace that ends it: names that need a closer look, or those
+/// that can be expanded.
+@derive(Copy, Eq) enum Stops { Odd, Expandable }
+
+/// Copies tokens from what is being read to the list being built that ends at `last`, `depth` braces deep, up to one that `stops` tells
+/// of, or `#` if `hashes` matter. The next token must be wanted, as lists that are used up are left.
+@inline(never) @overflow(wrap) fn Tex.copy_text(mut t: Tex, mut last: u64, mut depth: u64, stops: Stops, hashes: bool) needs { Io } {
+    if !t.roomy {
+        t.copy_plain(mut last, mut depth, Plain { most: if stops == .Expandable { MAX_COMMAND } else { OUTER_CALL - 1 }, special: if hashes { MAC_PARAM } else { EMPTY } })
+        return
+    }
+    while t.input.state == TOKEN_LIST {
+        if t.input.loc == 0 { if t.input.index == PARAMETER { t.pop_input() } else { t.end_token_list() }; continue }
+        let start = t.build_top
+        let end = std.num.min(t.build_end, start + t.nodes_left())
+        if start >= end || !names_are_plain(t.align_state - depth.to_i32()) { return }
+        let own = t.own_params()
+        if stops == .Odd && t.input.index == MACRO {
+            let to = t.copy_known(own, depth, hashes, end)
+            if to != 0 { last = t.join_copy(last, to); if t.input.loc == 0 { continue }; return }
+        }
+        let from = Gathering { loc: t.input.loc, to: start, depth }
+        let names = Names { par: NO_TOKEN, ..t.watched_names(true) }
+        let r = match stops {
+            .Odd => gather(mut t.mem, t.eqtb, t.params[own..], names, .Odd, hashes, NO_TOKEN, t.args_base, end, from)
+            .Expandable => gather(mut t.mem, t.eqtb, t.params[own..], names, .Expandable, hashes, NO_TOKEN, t.args_base, end, from)
+        }
+        t.align_state = t.align_state + r.depth.to_i32() - depth.to_i32()
+        depth = r.depth
+        last = t.join_copy(last, r.to)
+        t.keep_place(r.loc, r.back, r.param)
+        if t.input.loc != 0 { return }
+    }
+}
+
+/// Copies the rest of a macro to the free words up to `end` if it has just begun, or of a group in it, with the help of notes. Gives where the
+/// copy ends, or 0.
+@inline @overflow(wrap) fn Tex.copy_known(mut t: Tex, own: u64, depth: u64, hashes: bool, end: u64) -> u64 {
+    let first = t.link(t.input.start)
+    if !t.is_run(first) { return 0 }
+    let (loc, start) = (t.input.loc, t.build_top)
+    let before = t.info(loc - 1)
+    if before == END_MATCH_TOKEN {
+        // a whole macro has as many left braces as right ones
+        let to = start + first + t.notes[first - t.notes_base].b.to_u64() - loc
+        if to > end || t.kinds_in(first) & (HAS_ODD | HAS_PARAM | (if hashes { HAS_HASH } else { 0 })) != 0 { return 0 }
+        copy_words(mut t.mem, loc, start, to - start)
+        t.input.loc = 0
+        return to
+    }
+    if before >> 8 != LEFT_BRACE || depth != 1 || !t.has_groups(first) { return 0 }
+    let group = t.notes[loc - 1 - t.notes_base]
+    let to = copy_group(mut t.mem, t.notes, t.notes_base, t.params[own..], t.args_base, loc, group, start, end)
+    if to != 0 { t.input.loc = group.a.to_u64() }
+    to
+}
+
+/// Adds the tokens copied to the free words up to `to` to the list being built that ends at `last`. Gives its new end.
+@inline @overflow(wrap) fn Tex.join_copy(mut t: Tex, last: u64, to: u64) -> u64 {
+    let start = t.build_top
+    if to == start { return last }
+    t.set_link(last, start)
+    t.set_link(to - 1, 0)
+    t.build_top = to
+    t.apart += to - start
+    t.note_use(0)
+    to - 1
+}
+
+/// Adds the tokens of the list from `first` on to the one being built that ends at `last`. Gives its new end.
+@overflow(wrap) fn Tex.put_list(mut t: Tex, last: u64, first: u64) -> u64 needs { Io } {
+    if first == 0 { return last }
+    if t.is_run(first) {
+        let n = t.notes[first - t.notes_base].b.to_u64()
+        let to = t.build_top + n
+        if to <= t.build_end && n <= t.nodes_left() { copy_words(mut t.mem, first, t.build_top, n); return t.join_copy(last, to) }
+    }
+    let (p, q) = (last, first)
+    while q != 0 { p = t.add_token(p, t.info(q)); q = t.link(q) }
+    p
+}
+
+/// Gives the tokens of each macro and token register nodes that follow each other, and links the free ones in order, for a format. No one
+/// can tell, as there are as many as before.
+@overflow(wrap) fn Tex.tidy_lists(mut t: Tex) {
+    let base = t.hi_mem
+    let ours: Vec<bool> = Vec.filled(t.mem_end + 1 - base, false)
+    let heads: Vec<u32> = []
+    let ends: Vec<u32> = []
+    let tokens: Vec<u32> = []
+    for k in 0..t.eqtb.len() {
+        let kind = t.eq_type(k)
+        if kind < CALL || kind >= END_TEMPLATE || t.equiv(k) < base { continue }
+        let p = t.link(t.equiv(k))
+        if p == 0 || ours[p - base] { continue }
+        heads.push(t.equiv(k).to_u32())
+        while p != 0 { ours[p - base] = true; tokens.push(t.mem[p].a); p = t.link(p) }
+        ends.push(tokens.len().to_u32())
+    }
+    t.join_free()
+    let p = t.avail
+    while p != 0 { ours[p - base] = true; p = t.link(p) }
+    t.avail = 0
+    let (list, at, last) = (0u64, 0u64, 0u64)
+    for k in 0..ours.len() {
+        if !ours[k] { continue }
+        let q = base + k
+        if at < tokens.len() {
+            if last == 0 { last = heads[list].to_u64() }
+            t.set_link(last, q)
+            t.mem[q] = Word { a: tokens[at], b: 0 }
+            last = q
+            at += 1
+            if at == ends[list].to_u64() { list += 1; last = 0 }
+        } else {
+            if last == 0 { t.avail = q } else { t.set_link(last, q) }
+            t.mem[q] = Word {}
+            last = q
+        }
+    }
+}

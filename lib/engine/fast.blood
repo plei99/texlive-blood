@@ -937,21 +937,52 @@ fn Tex.note_pairs(mut t: Tex, f: u64) {
 
 /// Which tokens can be copied without a closer look: those of commands up to `most`, except the tokens
 /// `stop` and `par`, the characters and names of command `special`, and names at all unless `names`.
-@derive(Copy) struct Plain { most: u64 = LONG_CALL, stop: u64 = 0, par: u64 = 0, special: u64 = EMPTY, names: bool = true }
+@derive(Copy) struct Plain { most: u64 = LONG_CALL, stop: u64 = NO_TOKEN, par: u64 = NO_TOKEN, special: u64 = EMPTY, names: bool = true }
 
-/// How far copying tokens has come: the next to read, the last written, the free ones, and the braces that
+/// No token has this number.
+const NO_TOKEN: u64 = 0xFFFFFFFF
+/// All tokens below are braces, `$`, tab marks, `#`, and `#1` and the like; 0 is not a token, but found at the end of a list.
+const FIRST_PLAIN: u64 = (MAC_PARAM + 1) << 8
+const FIRST_PARAM: u64 = OUT_PARAM << 8 | 1
+/// Added to where copying goes on after the text of a parameter.
+const INSIDE: u64 = 1 << 32
+
+/// How far copying tokens to nodes has come: the next to read, the last written, the free ones, and the braces that
 /// are open.
-@derive(Copy) struct Copying { loc: u64, tail: u64, avail: u64, count: i64 = 0, depth: u64 }
+@derive(Copy) struct Copying {
+    loc: u64 = 0, tail: u64 = 0, avail: u64 = 0, depth: u64 = 0
+    /// Within the text of a parameter: where to go on after it, plus `INSIDE`, and where the text starts.
+    back: u64 = 0, param: u64 = 0
+}
+
+/// Goes on with the text that `params` has for the parameter `token`; false if this can't be done here. `next` comes after it.
+@inline(always) @overflow(wrap) fn Copying.enter(mut c: Copying, params: [Argument], token: u64, next: u64) -> bool {
+    let k = token - FIRST_PARAM
+    if k >= params.len || c.back != 0 { return false }
+    c.loc = next
+    let p = params[k].first.to_u64()
+    if p != 0 { c.back = next + INSIDE; c.param = p; c.loc = p }
+    true
+}
+
+/// At the end of a list: goes on after the parameter; false if this was not the text of one.
+@inline(always) @overflow(wrap) fn Copying.leave(mut c: Copying) -> bool {
+    if c.back == 0 || c.loc != 0 { return false }
+    c.loc = c.back - INSIDE
+    c.back = 0
+    true
+}
 
 /// Copies tokens from one list after another as long as they are `plain` and the group does not end.
 /// Outside of braces, that is at depth 0, any brace ends it. Each token is judged by arithmetic, since
 /// the braces of short arguments are hard to predict.
-@overflow(wrap) fn copy_tokens(mut m: [Word], codes: [Word], plain: Plain, from: Copying) -> Copying {
+@overflow(wrap) fn copy_tokens(mut m: [Word], codes: [Word], params: [Argument], plain: Plain, from: Copying) -> Copying {
     let r = from
     // bit c: whether category c is plain; 6 stands for all higher commands
     let low: u64 = if r.depth == 0 { 0b1000000 } else { 0b1001110 }
     let depth = if r.depth == 0 { 1 } else { r.depth }
-    while r.loc != 0 && r.avail != 0 {
+    while r.avail != 0 {
+        if r.loc == 0 { if r.leave() { continue }; break }
         let w = m[r.loc]
         let token = w.a.to_u64()
         let named = token >= CS_FLAG
@@ -959,74 +990,248 @@ fn Tex.note_pairs(mut t: Tex, f: u64) {
         // a wide character has no entry, but its category in the token; braces among them take the slow way
         let cmd = if at < codes.len { (codes[at].a & 0xFFFF).to_u64() } else if token < 3 * WIDE { 0 } else { token >> 27 }
         let next = depth + (if token >> 8 == LEFT_BRACE { 1 } else { 0 }) - (if token >> 8 == RIGHT_BRACE { 1 } else { 0 })
-        if low >> (if cmd < 6 { cmd } else { 6 }) & 1 == 0 || cmd > plain.most || cmd == plain.special || token == plain.stop || token == plain.par || next == 0 || named && !plain.names && at < codes.len { break }
+        if low >> (if cmd < 6 { cmd } else { 6 }) & 1 == 0 || cmd > plain.most || cmd == plain.special || token == plain.stop || token == plain.par || next == 0 || named && !plain.names && at < codes.len {
+            if r.enter(params, token, w.b.to_u64()) { continue }
+            break
+        }
         depth = next
         // the free nodes are linked already, in the order they are used
         let p = r.avail
         m[p].a = w.a
         r.avail = m[p].b.to_u64()
         r.tail = p
-        r.count += 1
         r.loc = w.b.to_u64()
     }
-    if r.count != 0 { m[from.tail].b = from.avail.to_u32(); m[r.tail].b = 0 }
+    if r.tail != from.tail { m[from.tail].b = from.avail.to_u32(); m[r.tail].b = 0 }
     if r.depth != 0 { r.depth = depth }
     r
 }
 
-/// Like `copy_tokens` within braces, for when no name can end the copy but `par` and TeX's own: then what the
-/// names mean need not be looked up.
-@overflow(wrap) fn copy_names(mut m: [Word], par: u64, from: Copying) -> Copying {
+/// The first token of a frozen name that needs a closer look, and how many there are.
+const FROZEN_NAMES: u64 = CS_FLAG + FROZEN_END_TEMPLATE
+const FROZEN_MANY: u64 = FROZEN_PRIMITIVE - FROZEN_END_TEMPLATE + 1
+
+/// Which names need a closer look: `par`, which ends an argument unless the macro is `long`, and `many` from `outer` on, among which are
+/// those that were ever `\outer`. The frozen ones do too. In the list being read all such are among `width` from `low` on.
+@derive(Copy) struct Names { par: u64, long: bool, outer: u64, many: u64, low: u64, width: u64 }
+
+@inline(always) @overflow(wrap) fn Names.suspects(n: Names, token: u64) -> bool { token - FROZEN_NAMES < FROZEN_MANY || token - n.outer < n.many }
+@inline(always) @overflow(wrap) fn is_outer(codes: [Word], token: u64) -> bool { (codes[token - CS_FLAG].a & 0xFFFF).to_u64() >= OUTER_CALL }
+
+/// How far gathering tokens in the words from `to` on has come: the next to read and the braces that are open.
+@derive(Copy) struct Gathering {
+    loc: u64 = 0, to: u64 = 0, depth: u64 = 0
+    /// Within the text of a parameter: where to go on after it, plus `INSIDE`, and where the text starts.
+    back: u64 = 0, param: u64 = 0
+    /// The copies of the last left brace met outside of braces, and of its right brace.
+    open: u64 = 0, close: u64 = 0
+    /// Whether there are tokens that make an argument `odd`.
+    odd: bool = false
+}
+
+/// At the end of a list: goes on after the parameter; false if this was not the text of one.
+@inline(always) @overflow(wrap) fn Gathering.leave(mut g: Gathering) -> bool {
+    if g.back == 0 || g.loc != 0 { return false }
+    g.loc = g.back - INSIDE
+    g.back = 0
+    true
+}
+
+/// Goes on with the text that `params` has for the parameter `token`; false if this can't be done here. `next` comes after it.
+@inline(always) @overflow(wrap) fn Gathering.enter(mut g: Gathering, params: [Argument], token: u64, next: u64) -> bool {
+    let k = token - FIRST_PARAM
+    if k >= params.len || g.back != 0 { return false }
+    g.loc = next
+    let p = params[k].first.to_u64()
+    if p != 0 { g.back = next + INSIDE; g.param = p; g.loc = p }
+    true
+}
+
+/// Gathers tokens as long as nothing but braces, `last`, and what `stops` tells of can end that, and `#` if `hashes` matter. Within braces
+/// it goes on up to the one that closes the first of them. Outside of braces it goes on up to `last` or a right brace, and through
+/// groups. The words are free up to `end`; the text of arguments starts at `args`.
+@inline(always) @overflow(wrap) fn gather(mut m: [Word], codes: [Word], params: [Argument], names: Names, stops: Stops, hashes: bool, last: u64, args: u64, end: u64, from: Gathering) -> Gathering {
     let r = from
-    while r.loc != 0 && r.avail != 0 {
+    let delimited = r.depth == 0
+    let stop = if delimited { last } else { NO_TOKEN }
+    loop {
+        let next = r.loc + 1
         let w = m[r.loc]
         let token = w.a.to_u64()
-        let kind = token >> 8
-        let next = r.depth + (if kind == LEFT_BRACE { 1 } else { 0 }) - (if kind == RIGHT_BRACE { 1 } else { 0 })
-        // the last test is for wide characters that may be braces or end a cell
-        if next == 0 || kind == TAB_MARK || kind == CAR_RET || token == par || token - (CS_FLAG + FROZEN_END_TEMPLATE) <= FROZEN_PRIMITIVE - FROZEN_END_TEMPLATE || token >= WIDE && token < 6 * WIDE { break }
-        r.depth = next
-        let p = r.avail
-        m[p].a = w.a
-        r.avail = m[p].b.to_u64()
-        r.tail = p
-        r.count += 1
-        r.loc = w.b.to_u64()
+        if token - FIRST_PLAIN >= WIDE - FIRST_PLAIN || token == stop || (if stops == .Odd { token == names.par || token - names.low < names.width } else { token >= CS_FLAG && (codes[token - CS_FLAG].a & 0xFFFF).to_u64() > MAX_COMMAND }) {
+            if token == stop { break }
+            if token < FIRST_PLAIN {
+                let kind = token >> 8
+                if kind == LEFT_BRACE {
+                    if r.to == end { break }
+                    if r.depth == 0 { r.open = r.to; stop = NO_TOKEN }
+                    r.depth += 1
+                } else if kind == RIGHT_BRACE {
+                    if r.to == end || r.depth == 0 { break }
+                    if r.depth == 1 {
+                        if !delimited { break }
+                        stop = last
+                        r.close = r.to
+                    }
+                    r.depth -= 1
+                } else if kind == 0 { if r.leave() { continue }; break }
+                else if kind == OUT_PARAM {
+                    let k = token - FIRST_PARAM
+                    if stops == .Odd && r.depth != 0 && k < params.len {
+                        // the whole text at once, as it has as many right braces as left ones
+                        let a = params[k]
+                        let n = (a.last - a.first).to_u64() + 1
+                        if a.first == 0 { r.loc = w.b.to_u64(); continue }
+                        if a.first.to_u64() >= args && !a.odd && n <= end - r.to { copy_words(mut m, a.first.to_u64(), r.to, n); r.to += n; r.loc = w.b.to_u64(); continue }
+                    }
+                    if r.enter(params, token, w.b.to_u64()) { continue }
+                    break
+                } else if kind == MAC_PARAM { if hashes { break }; r.odd = true }
+            } else if token >= WIDE { if token < 6 * WIDE { break }; r.odd = true }
+            else if stops != .Odd { break }
+            else if token == names.par { if !names.long { break }; r.odd = true }
+            else if names.suspects(token) { if is_outer(codes, token) { break }; r.odd = true }
+        }
+        if r.to == end { break }
+        m[r.to] = Word { a: w.a, b: (r.to + 1).to_u32() }
+        r.to += 1
+        r.loc = if w.b.to_u64() == next { next } else { w.b.to_u64() }
     }
-    if r.count != 0 { m[from.tail].b = from.avail.to_u32(); m[r.tail].b = 0 }
     r
 }
 
-/// Whether no name within braces can end what is being read: no macro is `\outer`, and the balance of braces in
-/// a table's cell, `outside` of these ones, does not let `\cr` or `\span` end the cell.
-@inline fn Tex.names_are_plain(t: Tex, outside: i32) -> bool { !t.has_outer && (outside >= 0 || outside < -500000) }
+/// `gather` for the arguments of macros, on its own so that it has all registers.
+@inline(never) @overflow(wrap) fn gather_text(mut m: [Word], codes: [Word], params: [Argument], names: Names, last: u64, args: u64, end: u64, from: Gathering) -> Gathering {
+    gather(mut m, codes, params, names, .Odd, false, last, args, end, from)
+}
 
-/// Copies plain tokens from the list being read to the one that ends at `tail`; gives how many.
-@inline @overflow(wrap) fn Tex.copy_plain(mut t: Tex, mut tail: u64, mut depth: u64, plain: Plain) -> i64 {
-    if t.input.state != t.quick_state || t.input.loc == 0 { return 0 }
-    let from = Copying { loc: t.input.loc, tail, avail: t.avail, depth }
-    let r = if depth != 0 && plain.most == LONG_CALL && plain.special == EMPTY && plain.stop == 0 && plain.names && t.names_are_plain(t.align_state - depth.to_i32()) { copy_names(mut t.mem, plain.par, from) } else { copy_tokens(mut t.mem, t.eqtb, plain, from) }
-    t.input.loc = r.loc
-    t.avail = r.avail
+/// A macro's arguments, as far as they are matched: the next part of its parameter text, the next token to read, the first free word, the
+/// number of arguments, how many tokens these have, and how many TeX would have had at most.
+@derive(Copy) struct Matching { at: u64, loc: u64 = 0, to: u64, count: u64 = 0, held: u64 = 0, peak: u64 = 0, done: bool = false }
+
+/// Completes an argument that has the words from `first` up to `to`, after which there may be a brace that it lost.
+@inline(always) @overflow(wrap) fn Matching.complete(mut g: Matching, mut m: [Word], mut args: [Argument; 9], first: u64, to: u64, odd: bool) {
+    args[g.count] = if to == first { Argument {} } else { m[to - 1].b = 0; Argument { first: first.to_u32(), last: (to - 1).to_u32(), odd } }
+    g.held += to - first
+    g.to = to
+    g.count += 1
+}
+
+/// Whether `token` can be compared to one of a parameter text: no brace, nothing wide, and no `\outer` name.
+@inline(always) @overflow(wrap) fn is_plain_text(codes: [Word], names: Names, token: u64) -> bool { token >= RIGHT_BRACE_LIMIT && token < WIDE && !(names.suspects(token) && is_outer(codes, token)) }
+
+/// Takes whole arguments from a list, and stops before one that is not whole there or needs a closer look. The notes, which start at
+/// `base`, can be used if there are `groups`. `tabs` tells that a tab mark outside of braces ends a table's cell. The text of all arguments is in the words from `text_base` on; those from
+/// `from.to` up to `end` are free.
+@inline(always) @overflow(wrap) fn take_arguments(mut m: [Word], codes: [Word], notes: [Word], base: u64, groups: bool, params: [Argument], names: Names, tabs: bool, text_base: u64, end: u64, mut args: [Argument; 9], from: Matching) -> Matching {
+    let r = from
+    loop {
+        let w = m[r.at]
+        let part = w.a.to_u64()
+        let x = m[r.loc]
+        let token = x.a.to_u64()
+        if part - MATCH_TOKEN >= END_MATCH_TOKEN - MATCH_TOKEN {
+            if part == END_MATCH_TOKEN || token != part || !is_plain_text(codes, names, token) { return r }
+            r.loc = x.b.to_u64()
+            r.at = w.b.to_u64()
+            continue
+        }
+        let next = w.b.to_u64()
+        let delimiter = m[next].a.to_u64()
+        let (first, to, odd) = (r.to, r.to, false)
+        if delimiter - MATCH_TOKEN > END_MATCH_TOKEN - MATCH_TOKEN {
+            if tabs || !is_plain_text(codes, names, delimiter) { return r }
+            let g = gather_text(mut m, codes, params, names, delimiter, text_base, end, Gathering { loc: r.loc, to })
+            let loc = g.loc
+            if g.depth != 0 || g.back != 0 { return r }
+            loop {
+                let y = m[loc]
+                let z = m[next]
+                if z.a.to_u64() - MATCH_TOKEN <= END_MATCH_TOKEN - MATCH_TOKEN { break }
+                if y.a != z.a || !is_plain_text(codes, names, z.a.to_u64()) { return r }
+                loc = y.b.to_u64()
+                next = z.b.to_u64()
+            }
+            r.loc = loc
+            to = g.to
+            odd = g.odd
+            // a single group loses its braces
+            if to != first && g.open == first && g.close == to - 1 { first += 1; to -= 1; r.peak = r.held + (to - first) + 2 }
+        } else if token >> 8 == LEFT_BRACE {
+            let note = if groups { notes[r.loc - base] } else { Word {} }
+            to = copy_group(mut m, notes, base, params, text_base, r.loc + 1, note, first, end)
+            if to != 0 { r.loc = m[note.a.to_u64()].b.to_u64() } else {
+                let g = gather_text(mut m, codes, params, names, NO_TOKEN, text_base, end, Gathering { loc: x.b.to_u64(), to: first, depth: 1 })
+                let y = m[g.loc]
+                if g.back != 0 || y.a.to_u64() >> 8 != RIGHT_BRACE { return r }
+                to = g.to
+                odd = g.odd
+                r.loc = y.b.to_u64()
+            }
+            r.peak = r.held + (to - first) + 2
+        } else {
+            if token == SPACE_TOKEN { r.loc = x.b.to_u64(); continue }
+            if token < FIRST_PLAIN && token >> 8 != MATH_SHIFT || token >= WIDE || to == end || token == names.par && !names.long || names.suspects(token) && is_outer(codes, token) { return r }
+            if tabs && token >= CS_FLAG { let cmd = (codes[token - CS_FLAG].a & 0xFFFF).to_u64(); if cmd == TAB_MARK || cmd == CAR_RET { return r } }
+            m[to].a = x.a
+            to += 1
+            odd = names.kind_of(x.a) != 0
+            r.loc = x.b.to_u64()
+        }
+        r.complete(mut m, mut args, first, to, odd)
+        r.at = next
+    }
+}
+
+/// Whether no name within braces can end what is being read but `\par` and an `\outer` one: the balance of braces in
+/// a table's cell, `outside` of these ones, does not let `\cr` or `\span` end the cell.
+@inline fn names_are_plain(outside: i32) -> bool { outside >= 0 || outside < -500000 }
+
+/// The arguments of the macro being read, for loops that go through what `#1` stands for without a new level of input. There
+/// are none if such a level would be the deepest so far, which has to be noted.
+@inline(always) fn Tex.own_params(t: Tex) -> u64 { if t.input.index == MACRO && t.input_ptr <= t.max_in_stack { t.input.limit } else { t.params.len() } }
+
+/// The names to watch for in the list being read. Texts of macros and arguments have no frozen ones that matter.
+@inline(always) fn Tex.watched_names(t: Tex, long: bool) -> Names {
+    let own = t.input.index == MACRO || t.input.index == PARAMETER
+    Names { par: t.par_token, long, outer: t.outer_from, many: t.outer_many, low: if own { t.outer_from } else { t.suspects_from }, width: if own { t.outer_many } else { t.suspects_many } }
+}
+
+/// Takes the place to read from a loop that went through the text of parameters too.
+@inline fn Tex.keep_place(mut t: Tex, loc: u64, back: u64, param: u64) needs { Io } {
+    t.input.loc = loc
+    if back == 0 { return }
+    t.input.loc = back - INSIDE
+    if loc == 0 { return }
+    t.push_input()
+    t.input.start = param
+    t.input.index = PARAMETER
+    t.input.loc = loc
+}
+
+/// Copies plain tokens from the list being read to the one that ends at `tail`, in nodes.
+@inline(never) @overflow(wrap) fn Tex.copy_plain(mut t: Tex, mut tail: u64, mut depth: u64, plain: Plain) needs { Io } {
+    if t.input.state != t.quick_state || t.input.loc == 0 { return }
+    let own = t.own_params()
+    let r = copy_tokens(mut t.mem, t.eqtb, t.params[own..], plain, Copying { loc: t.input.loc, tail, avail: t.avail, depth })
     t.align_state = t.align_state + r.depth.to_i32() - depth.to_i32()
     tail = r.tail
     depth = r.depth
-    r.count
+    t.avail = r.avail
+    t.keep_place(r.loc, r.back, r.param)
 }
 
 /// Result of scanning a braced argument directly from an input line.
-@derive(Copy) struct LineArg { ok: bool = false, loc: u64 = 0, avail: u64 = 0, first: u32 = 0, last: u32 = 0, count: u32 = 0 }
+@derive(Copy) struct LineArg { ok: bool = false, loc: u64 = 0, to: u64 = 0 }
 
 /// Scans a braced argument `{...}` directly from `line` (starting right after `{`), writing tokens into
-/// the pre-linked free list starting at `avail0`. On failure leaves free-list links intact so no rollback is needed.
-@overflow(wrap) fn scan_line_braced(mut m: [Word], codes: [Word], line: [u8], loc0: u64, avail0: u64, par: u64) -> LineArg {
+/// the words from `start` up to `end`.
+@overflow(wrap) fn scan_line_braced(mut m: [Word], codes: [Word], line: [u8], loc0: u64, start: u64, end: u64, par: u64) -> LineArg {
     let cats = codes[CAT_CODE_BASE..CAT_CODE_BASE + 256]
     let loc = loc0
-    let avail = avail0
+    let to = start
     let state = MID_LINE
     let depth: u64 = 1
-    let tail: u64 = 0
-    let count: u32 = 0
     while loc < line.len {
         let c = line[loc].to_u64()
         let cat = cats[c].b.to_u64()
@@ -1044,10 +1249,7 @@ fn Tex.note_pairs(mut t: Tex, f: u64) {
             depth -= 1
             state = MID_LINE
             loc += 1
-            if depth == 0 {
-                if count != 0 { m[tail].b = 0 }
-                return LineArg { ok: true, loc, avail, first: if count == 0 { 0 } else { avail0.to_u32() }, last: tail.to_u32(), count }
-            }
+            if depth == 0 { return LineArg { ok: true, loc, to } }
             tok = RIGHT_BRACE_TOKEN | c
         } else if cat == LEFT_BRACE {
             depth += 1
@@ -1075,43 +1277,49 @@ fn Tex.note_pairs(mut t: Tex, f: u64) {
             state = MID_LINE
             loc += 1
         } else { return LineArg {} }
-        if avail == 0 { return LineArg {} }
-        let p = avail
-        avail = m[p].b.to_u64()
-        m[p].a = tok.to_u32()
-        tail = p
-        count += 1
+        if to == end { return LineArg {} }
+        m[to] = Word { a: tok.to_u32(), b: (to + 1).to_u32() }
+        to += 1
     }
     LineArg {}
 }
 
+/// Makes the single `token` the next argument.
+@inline @overflow(wrap) fn Tex.take_argument(mut t: Tex, mut g: Matching, token: u64) {
+    let odd = t.watched_names(true).kind_of(token.to_u32()) != 0
+    t.mem[g.to].a = token.to_u32()
+    g.complete(mut t.mem, mut t.given, g.to, g.to + 1, odd)
+}
+
 /// Takes an undelimited macro argument directly from the current input line, if it is plain and on this line.
-@overflow(wrap) fn Tex.quick_line_argument(mut t: Tex) -> Option<Argument> {
-    if t.input.limit >= t.buffer.len() || t.input.loc > t.input.limit || t.avail == 0 { return .None }
+@overflow(wrap) fn Tex.quick_line_argument(mut t: Tex, mut g: Matching) -> bool {
+    let from = g.to
+    let room = std.num.min(t.args_end, from + t.nodes_left())
+    if t.input.limit >= t.buffer.len() || t.input.loc > t.input.limit || from == room { return false }
     let end = t.input.limit + 1
     let loc = t.input.loc
     while loc < end && t.cat_code(t.buffer[loc].to_u64()) == SPACER { loc += 1 }
-    if loc >= end { return .None }
+    if loc >= end { return false }
     let c = t.buffer[loc].to_u64()
     let cat = t.cat_code(c)
-    let par = if t.long_state == LONG_CALL { 0 } else { t.par_token }
+    let par = if t.long_state == LONG_CALL { NO_TOKEN } else { t.par_token }
     if cat == LEFT_BRACE {
-        let r = scan_line_braced(mut t.mem, t.eqtb, t.buffer[..end], loc + 1, t.avail, par)
-        if !r.ok { return .None }
+        let r = scan_line_braced(mut t.mem, t.eqtb, t.buffer[..end], loc + 1, from, room, par)
+        if !r.ok { return false }
         t.input.loc = r.loc
         t.input.state = MID_LINE
-        t.avail = r.avail
-        return .Some(Argument { first: r.first, last: r.last, count: r.count })
+        let odd = kinds_of(t.mem[from..r.to], t.watched_names(true)) != 0
+        g.complete(mut t.mem, mut t.given, from, r.to, odd)
+        g.peak = g.held + 2
+        return true
     }
     if cat == LETTER || cat == OTHER_CHAR || cat == MATH_SHIFT || cat == MAC_PARAM || cat == SUB_MARK {
         let tok = cat << 8 | c
-        if tok == par { return .None }
-        let p = t.avail
-        t.avail = t.mem[p].b.to_u64()
-        t.mem[p] = Word { a: tok.to_u32(), b: 0 }
+        if tok == par { return false }
         t.input.loc = loc + 1
         t.input.state = MID_LINE
-        return .Some(Argument { first: p.to_u32(), last: p.to_u32(), count: 1 })
+        t.take_argument(mut g, tok)
+        return true
     }
     if cat == 0 && loc + 1 < end {
         let c1 = t.buffer[loc + 1].to_u64()
@@ -1121,56 +1329,14 @@ fn Tex.note_pairs(mut t: Tex, f: u64) {
             let cmd = t.eq_type(cs)
             let tok = CS_FLAG + cs
             if cmd < OUTER_CALL && (cmd < TAB_MARK || cmd > CAR_RET) && tok != par {
-                let p = t.avail
-                t.avail = t.mem[p].b.to_u64()
-                t.mem[p] = Word { a: tok.to_u32(), b: 0 }
                 t.input.loc = loc + 2
                 t.input.state = if cat1 == SPACER { SKIP_BLANKS } else { MID_LINE }
-                return .Some(Argument { first: p.to_u32(), last: p.to_u32(), count: 1 })
+                t.take_argument(mut g, tok)
+                return true
             }
         }
     }
-    .None
-}
-
-/// Takes a macro's argument that has no delimiter from the token list or line being read, if all of it is there
-/// and nothing about it is special.
-@inline @overflow(wrap) fn Tex.quick_argument(mut t: Tex) -> Option<Argument> {
-    if t.exact { return .None }
-    if t.input.state != t.quick_state {
-        if (t.input.state == MID_LINE || t.input.state == SKIP_BLANKS) && !t.jp && !t.wide && !t.hi.on && !t.al && !t.prof.follows { return t.quick_line_argument() }
-        return .None
-    }
-    let loc = t.input.loc
-    while loc != 0 && t.mem[loc].a.to_u64() == SPACE_TOKEN { loc = t.mem[loc].b.to_u64() }
-    if loc == 0 || t.avail == 0 { return .None }
-    let first = t.mem[loc]
-    let token = first.a.to_u64()
-    let par = if t.long_state == LONG_CALL { 0 } else { t.par_token }
-    if token >> 8 == LEFT_BRACE {
-        t.mem[t.temp_head].b = 0
-        let from = Copying { loc: first.b.to_u64(), tail: t.temp_head, avail: t.avail, depth: 1 }
-        let r = if t.names_are_plain(t.align_state) { copy_names(mut t.mem, par, from) } else { copy_tokens(mut t.mem, t.eqtb, Plain { par }, from) }
-        let all = r.depth == 1 && r.loc != 0 && t.mem[r.loc].a.to_u64() >> 8 == RIGHT_BRACE
-        let head = t.mem[t.temp_head].b
-        if !all {
-            // the slow way starts over
-            if r.count != 0 { t.mem[r.tail].b = r.avail.to_u32(); t.avail = head.to_u64() }
-            return .None
-        }
-        t.input.loc = t.mem[r.loc].b.to_u64()
-        t.avail = r.avail
-        return .Some(Argument { first: head, last: if r.count == 0 { 0 } else { r.tail.to_u32() }, count: r.count.to_u32() })
-    }
-    if token == par { return .None }
-    let at = if token >= CS_FLAG { token - CS_FLAG } else { CATEGORIES + (token >> 8) }
-    let cmd = if at < t.eqtb.len() { (t.eqtb[at].a & 0xFFFF).to_u64() } else { token >> 27 }
-    if cmd <= CAR_RET || cmd >= OUTER_CALL { return .None }
-    let p = t.avail
-    t.avail = t.mem[p].b.to_u64()
-    t.mem[p] = Word { a: first.a, b: 0 }
-    t.input.loc = first.b.to_u64()
-    .Some(Argument { first: p.to_u32(), last: p.to_u32(), count: 1 })
+    false
 }
 
 /// Skips tokens from `from` on until the `\else`, `\or` or `\fi` that belongs to depth 0, or one that needs
@@ -1198,15 +1364,17 @@ fn Tex.note_pairs(mut t: Tex, f: u64) {
     (p, depth, align)
 }
 
-/// Writes the characters of a token list to `out`; gives how many, and whether there was room for all.
-@overflow(wrap) fn spell(m: [Word], from: u64, mut out: [u8]) -> (u64, bool) {
-    let (p, n) = (from, 0u64)
-    while p != 0 {
-        if n >= out.len { return (n, false) }
-        let w = m[p]
-        out[n] = w.a.to_u8()
-        n += 1
-        p = w.b.to_u64()
+/// Writes the characters from `from` on to `out` as long as they are bytes up to `most`; `to` is how many then.
+@overflow(wrap) fn spell_run(m: [Word], params: [Argument], most: u32, mut out: [u8], from: u64) -> Gathering {
+    let r = Gathering { loc: from }
+    loop {
+        let w = m[r.loc]
+        if w.a - FIRST_PLAIN.to_u32() >= CS_FLAG.to_u32() - FIRST_PLAIN.to_u32() || (w.a & 255) > most || r.to >= out.len {
+            if w.a == 0 && r.leave() || w.a.to_u64() >> 8 == OUT_PARAM && r.enter(params, w.a.to_u64(), w.b.to_u64()) { continue }
+            return r
+        }
+        out[r.to] = w.a.to_u8()
+        r.to += 1
+        r.loc = w.b.to_u64()
     }
-    (n, true)
 }
