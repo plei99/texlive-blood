@@ -4,7 +4,8 @@
 usage: sweep.py [--bin DIR] [-n RUNS] [-c CASES] [-w WORST] [PROGRAM...]
 
 Most cases are small, so this shows start-up and short runs; bench.py has the large inputs. For each program: the sum over the
-cases for both sides, the ratio, and the ratio in the case that costs the release most. With -w also the
+cases for both sides, the ratio, the ratio without what an empty process costs (- if there is little else), and the ratio in
+the case that costs the release most. With -w also the
 cases with the lowest ratios, among those that take more than twice what an empty process does.
 """
 import argparse, importlib, json, os, re, subprocess, sys, tempfile
@@ -15,6 +16,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tools/parity'))
 from run import launch
 
 EMPTY = 4.3e6
+BARE = 3.8e6  # an empty C program
 
 
 def cycles(bin_dir, program, files, args, env, more={}):
@@ -80,7 +82,9 @@ def main():
         for p, side, got in pool.map(one, names):
             if not got: print('%-14s %s' % (p, side), flush=True); continue
             a, b, top = sum(x[0] for x in got), sum(x[1] for x in got), max(got)
-            print('%-14s %-7s %3d cases %8.1f %8.1f Mc  %6.2f  top %6.2f  %.1f Mc %s' % (p, side, len(got), a / 1e6, b / 1e6, a / b, top[0] / top[1], top[0] / 1e6, top[2][:40]), flush=True)
+            own, ours = a - len(got) * BARE, max(b - len(got) * BARE, 1)
+            work = '%6.2f' % (own / ours) if own > len(got) * 1e6 else '     -'
+            print('%-14s %-7s %3d cases %8.1f %8.1f Mc  %6.2f  work %s  top %6.2f  %.1f Mc %s' % (p, side, len(got), a / 1e6, b / 1e6, a / b, work, top[0] / top[1], top[0] / 1e6, top[2][:40]), flush=True)
             for a, b, name in sorted((x for x in got if max(x[:2]) > EMPTY * 2), key=lambda x: x[0] / x[1])[:o.w]:
                 print('    %6.2f %8.1f %8.1f Mc  %s' % (a / b, a / 1e6, b / 1e6, name), flush=True)
 
