@@ -107,7 +107,7 @@ class Gen:
             self.put(self.pick('%s.%s = %s' % (o, self.pick('x', 'y', 'z', 'w'), self.num()), '%s:set(%s)' % (o, self.num()), '%s = %s + %s' % (o, o, self.r.choice(self.objs))))
         elif r < .5:
             v = self.name('t')
-            self.put('local %s = {%s}' % (v, ', '.join(self.pick(self.num(2), self.num(2), 'x = ' + self.num(2)) for _ in range(self.r.randint(0, 5))))); self.tabs.append(v)
+            self.put('local %s = {%s}' % (v, ', '.join([self.num(2) for _ in range(self.r.randint(0, 4))] + self.pick([], ['x = ' + self.num(2)])))); self.tabs.append(v)
         elif r < .53:
             v = self.name('o'); self.put('local %s = new(%s, %s)' % (v, self.num(1), self.num(1))); self.objs.append(v)
         elif r < .65:
