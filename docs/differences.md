@@ -61,7 +61,7 @@ these groups.
 | `histretch` | On truncated `.hnt` files, `hget_section` does not check section bounds against the mapped file size, reading zero-padded mmap bytes past EOF (or crashing with `SIGBUS`). |
 | `hishrink` | On truncated BMP/PNG image headers, `GET_IMG_BUF` accepts short non-zero `fread` reads and uses stale bytes from `static img_buf[54]`. |
 | `pdftosrc` | Uses our PDF parser instead of `libxpdf`, so damaged PDFs report `Invalid PDF file` without `libxpdf` warnings or xref-table reconstruction. |
-| `synctex` | Silently skips malformed records instead of printing `! SyncTeX Error : Bad ... record.` / `Ignored record` warnings, and omits `gzread` zlib error text. |
+| `synctex` | On heavily damaged `.synctex.gz` files, `Ignored record <%.20s...>` can be cut shorter in the original when its 32 KB `SYNCTEX_BUFFER_SIZE` read buffer ends mid-record. |
 | `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end; damaged OpenType/`.dfont` files and damaged JPEG/TIFF images use our SFNT/image decoders' error behavior rather than FreeType's or FreeImage's. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. After a `\pdfsetmatrix` without `\pdfsave`, the place of a destination depends on sizes that were never set; ours is the current point under the matrix. |
 

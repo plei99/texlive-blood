@@ -142,3 +142,17 @@ def cases():
            ['edit', '-o', '15:200:300:bigdoc.pdf'], {})
     yield ('edit_bigdoc_p30', {'bigdoc.synctex.gz': bigdoc_gz},
            ['edit', '-o', '30:200:400:bigdoc.pdf'], {})
+    # 8. Damaged synctex regressions (preamble, record errors + Ignored fallthrough, negative void hbox width, gz CRC)
+    yield ('damaged_bad_preamble', {'doc.synctex': b'NotSyncTeX\n'},
+           ['view', '-i', '1:0:doc.tex', '-o', 'doc.pdf'], {})
+    bad_rec = (
+        b'SyncTeX Version:1\nInput:1:doc.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\n'
+        b'Content:\n{1\n(1,BAD:10,20:30,40,50\nx1,2:10,20\nh1,3:10,20:-5,10,0\n)\n}\n'
+        b'Postamble:\nCount:3\nPost scriptum:\nMagnification:1000\n'
+    )
+    yield ('damaged_bad_hbox_and_neg_width', {'doc.synctex': bad_rec},
+           ['view', '-i', '3:0:doc.tex', '-o', 'doc.pdf'], {})
+    bad_gz_crc = bytearray(doc_gz)
+    bad_gz_crc[-5] ^= 0xFF
+    yield ('damaged_gz_crc', {'doc.synctex.gz': bytes(bad_gz_crc)},
+           ['view', '-i', '7:0:doc.tex', '-o', 'doc.pdf'], {})
