@@ -132,3 +132,20 @@ def cases():
     yield 'solfa', {'sf.mtx': 'Style: Solo\nMeter: 4/4\n\nd4 r m f | s l t d |\n'}, ['-f', 'sf'], {}
     yield 'features', {'ft.mtx': FEATURES_MTX}, ['ft'], {}
     yield 'err-bad-opt', {'mozart.mtx': mozart}, ['-Z', 'mozart'], {}
+    # an error ends the run at once
+    solo = b'Style: Solo\nMeter: 4/4\n\n'
+    yield 'stop', {'a.mtx': solo + b'c4 d ) e |\n\nc4 d ( |\n'}, ['a'], {}
+    yield 'stop-in-preamble', {'a.mtx': b'Style: Nix\nMeter: 4/0\n\nc4\n'}, ['a'], {}
+    yield 'ignore-errors', {'a.mtx': solo + b'c4 d ) e f |\nx: c2 |\n'}, ['-i', 'a'], {}
+    # bytes that are not UTF-8, a NUL, CR and lines of more than 255 bytes
+    yield 'bytes', {'a.mtx': b'Title: \xe9t\xe9 \xff\nStyle: Solo\nMeter: 4/4\n\n1: c4"\xe9 d e\xe9 f |\nU: \xe9\xe8 #\xfc%\xe4 ~ p |\n'}, ['a'], {}
+    yield 'bytes-near', {'a.mtx': solo + b'c4\xe9 "\xfc d ) |\n'}, ['a'], {}
+    yield 'cr', {'a.mtx': b'Style: Solo\r\nMeter: 4/4\r\n\nc4 d e f |\r\n'}, ['a'], {}
+    yield 'nul', {'a.mtx': b'Style: Solo\nMeter: 4/4\n\nc4 d e\0 f |\nr1 |\n'}, ['a'], {}
+    yield 'long-line', {'a.mtx': solo + b'c4 ' * 120 + b'|\n'}, ['a'], {}
+    # numbers of 16 bits, and a division by 0
+    yield 'numbers', {'a.mtx': b'Style: Solo\nMeter: 4/4\nSharps: 99999\nSystems: 99999999999999999999\nPages: -40000\n\nc4 d e f |\n'}, ['a'], {}
+    yield 'denominator', {'a.mtx': b'Style: Solo\nMeter: 4/128\n\nc4 d e f |\n'}, ['a'], {}
+    yield 'pickup-round', {'a.mtx': b'Style: Solo\nMeter: 1/1\n\nc6 | c0 |\n'}, ['a'], {}
+    yield 'range', {'a.mtx': b'Style: Duet\nMeter: 4/4\nRange: V1=4c-6c Vc=2c-5c\n\nc4 d e f |\nc4 d e f |\n'}, ['a'], {}
+    yield 'halve-shortest', {'a.mtx': solo + b'c6.d e |\n'}, ['a'], {}
