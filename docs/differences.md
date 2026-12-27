@@ -293,7 +293,7 @@ What it writes is what a run from the start would have written, as `tools/parity
 - the log's statistics: strings, memory, stack, words of font info, and the size and numbers of objects of the PDF file.
 - the PDF file of pdfTeX after a change: objects and fonts may have other numbers and names and lie in another order, and `<image.png, id=N>` in the log shows such a number.
   A first run writes the same bytes as without `TEX_INSTANT`.
-- DVI and XDV files: moves may be written in a shorter or longer form, and fonts may have other numbers.
+- DVI and XDV files: moves may be written in a shorter or longer form, a push and pop with nothing between them may be left out, and fonts may have other numbers.
 - `.synctex.gz` is compressed in pieces: other bytes, the same text.
 - `.fls` may name the files of fonts in another order, and some that only removed text needed.
 - `\pdfelapsedtime`, `\pdfuniformdeviate` and the like go on from where they were in the last run.

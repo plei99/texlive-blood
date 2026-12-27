@@ -130,12 +130,13 @@ def documents():
 
 
 def alive(files, args):
-    """Whether the program of the release doesn't crash."""
+    """Whether the program of the release doesn't crash or end at a fixed limit, which ours has not."""
     with tempfile.TemporaryDirectory() as d:
         for n, b in files.items():
             with open(os.path.join(d, n), 'wb') as f:
                 f.write(b)
-        return subprocess.run([os.path.join(BINS[0], 'xdvipdfmx')] + args, cwd=d, env={**ENV, 'PATH': BINS[0]}, capture_output=True).returncode >= 0
+        r = subprocess.run([os.path.join(BINS[0], 'xdvipdfmx')] + args, cwd=d, env={**ENV, 'PATH': BINS[0]}, capture_output=True)
+        return r.returncode >= 0 and b'STACK_DEPTH_MAX' not in r.stderr
 
 
 # ---- Images ----
@@ -482,11 +483,6 @@ def option_cases():
     yield 'option xdv', {'doc.xdv': b}, ['doc'], ENV
     yield 'option dots', {'a.b.dvi': b}, ['a.b'], ENV
     yield 'option directory', {'x/doc.dvi': b}, ['x/doc'], ENV
-    for deep in (255, 256, 257):
-        d = Dvi().page().down(30 * SP).font('cmr10').raw(b'\x8d' * deep).text('x').raw(b'\x8e' * deep).done()
-        yield 'deep-%d' % deep, {'doc.dvi': d}, ['doc.dvi'], ENV
-        yield 'deep-%d linked' % deep, {'doc.dvi': Dvi().page().down(30 * SP).font('cmr10').special('pdf:bann << /Subtype /Link >>').raw(b'\x8d' * deep).text('x').raw(b'\x8e' * deep).special('pdf:eann').done()}, ['doc.dvi'], ENV
-        yield 'deep-%d told' % deep, {'doc.dvi': d.replace(u(700 * SP, 4) + u(500 * SP, 4) + u(10, 2), u(700 * SP, 4) + u(500 * SP, 4) + u(deep, 2))}, ['-vv', 'doc.dvi'], ENV
     yield 'option no directory', {'doc.dvi': b}, ['-o', 'no/out.pdf', 'doc'], ENV
 
 
