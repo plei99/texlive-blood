@@ -186,6 +186,7 @@ There is no release binary; the reference is a native build. HINT files are equa
 | File names with characters beyond ASCII | Don't work after `\input` or `\font`. |
 | Formats with active characters beyond U+007F | Lose them, as reading adds up positions that are not relative. |
 | More than 128 different lists of parameters or 256 different sizes | Leaves out parameters that the file refers to, so that no viewer can open it. |
+| Languages with more than 255 kinds of hyphenation values, such as German | Keeps eight bits of their numbers and hyphenates wrongly; ours does the same. But where such a value reaches back beyond the start of the pattern, it writes before the array. |
 | A parameter list that hashes to 0 | Is taken for an empty place in the table and written again. |
 
 `hitex` cannot make a format of the LaTeX of TeX Live 2026, the original neither, so there `hilatex` was not compared.
