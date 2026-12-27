@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""names.py OUT.json IN.json...: one list of the documents that fetch.py found, each with a short name; copies of others are left out."""
-import json, re, sys
+"""names.py OUT.json IN.json...: one list of the documents that fetch.py found, each with a short name; copies of others
+are left out, and what fixes.json tells is put in the place of what was found in a repository."""
+import json, os, re, sys
 docs, met = {}, {}
+fixes = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixes.json')))
 for f in sys.argv[2:]:
     for v in json.load(open(f)).values():
-        for x in v if isinstance(v, list) else []: docs.setdefault((x['repo'], x['main']), x)
+        for i, x in enumerate(v if isinstance(v, list) else []):
+            if x['repo'] not in fixes: docs.setdefault((x['repo'], x['main']), x)
+            elif i == 0:
+                for k, y in enumerate(fixes[x['repo']]): docs[x['repo'], y['main']] = dict(x, kb=x['kb'] + k, **y)
 out, names = [], set()
 for (repo, main), x in sorted(docs.items(), key=lambda y: (-y[1]['stars'], y[0])):
     key = (x['kb'], x['files'])

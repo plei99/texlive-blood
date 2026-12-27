@@ -27,6 +27,13 @@ def profile(w, var):
             '(deny file-read-data (subpath "%s"))(allow file-read-data (subpath "%s"))(deny file-read-data (subpath "%s/build/thesis"))') % (w, var, os.environ['HOME'], ROOT, ROOT)
 
 
+def chinese():
+    """The Chinese fonts that most of these documents ask for are no longer in TeX Live: others under their names."""
+    d, fonts = ROOT + '/build/corpus/inputs', LIVE + '/texmf-dist/fonts/truetype/public/arphic-ttf/'
+    os.makedirs(d, exist_ok=True)
+    for f in ('Song-Regular', 'Song-Bold', 'Hei-Regular', 'Hei-Bold', 'Fang-Regular', 'Kai-Regular'): shutil.copy(fonts + ('gkai00mp.ttf' if f[0] == 'K' else 'gbsn00lp.ttf'), '%s/Fandol%s.otf' % (d, f))
+
+
 class Document:
     def __init__(self, d):
         self.d, self.name = d, d['name']
@@ -41,6 +48,7 @@ class Document:
         subprocess.run(['cp', '-Rcp', os.path.join(WHERE, self.d['repo'].replace('/', '__')), self.doc], check=True)
         for f, t in self.d.get('write', {}).items():
             with open(os.path.join(self.doc, f), 'w') as o: o.write(t)
+        for f, t in self.d.get('copy', {}).items(): shutil.copy(os.path.join(ROOT, t), os.path.join(self.doc, f))
         for top, _, files in os.walk(self.here):        # what an earlier run of its author left would be taken for ours
             for f in files:
                 if os.path.splitext(f)[0] == self.job and f.endswith(('.aux', '.bbl', '.log', '.toc', '.lof', '.lot', '.out', '.blg', '.bcf', '.fls', '.fdb_latexmk', '.run.xml', '.synctex.gz', '.pdf', '.idx', '.ind', '.ilg')) and not (f.endswith('.bbl') and not self.d.get('bib', True)):
@@ -51,7 +59,7 @@ class Document:
         var, tmp = os.path.join(ROOT, 'build/corpus/var-' + which), os.path.join(self.w, 'tmp')
         os.makedirs(var, exist_ok=True); os.makedirs(tmp, exist_ok=True)
         env = {'PATH': '%s/bin/%s:%s/bin/%s:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin' % (LIVE, which, LIVE, OFFICIAL), 'HOME': self.w, 'TMPDIR': tmp, 'LANG': 'en_US.UTF-8', 'SOURCE_DATE_EPOCH': EPOCH, 'FORCE_SOURCE_DATE': '1',
-               'TEXMFVAR': var, 'TEXMFHOME': self.w + '/none', 'TEXMFCONFIG': self.w + '/none', 'XDG_CACHE_HOME': self.w + '/cache', 'max_print_line': '1000', 'TEXINPUTS': '.:%s:%s/tools/corpus/inputs:' % (self.doc, ROOT), 'BIBINPUTS': '.:%s:' % self.doc}
+               'TEXMFVAR': var, 'TEXMFHOME': self.w + '/none', 'TEXMFCONFIG': self.w + '/none', 'XDG_CACHE_HOME': self.w + '/cache', 'max_print_line': '1000', 'TEXINPUTS': '.:%s:%s/tools/corpus/inputs:' % (self.doc, ROOT), 'OPENTYPEFONTS': '.:%s/build/corpus/inputs:' % ROOT, 'BIBINPUTS': '.:%s:' % self.doc}
         if not instant: env['TEX_INSTANT'] = ''
         if which == OFFICIAL: env.pop('TEX_INSTANT', None)
         flag = {'pdflatex': '-pdf', 'xelatex': '-xelatex', 'lualatex': '-lualatex'}[engine]
@@ -88,27 +96,31 @@ def programs(out): return re.findall(r"^Running '([\w-]+)", out, re.M)
 
 
 def tidy(name, data):
-    data = normal(name, data)
+    data = normal(name, data).replace(b'/var-' + OFFICIAL.encode(), b'/var').replace(b'/var-' + OURS.encode(), b'/var')
     if name.endswith('.log'):
         data = re.sub(rb'(?m)^This is .*$|^restricted .write18 enabled\.$', b'', data)
         data = re.sub(rb'(?m)^\s*\d+ (of|for|strings|words|hyphenation|multiletter|named|PDF|compressed).*$', b'', data)
     if name.endswith(('.blg', '.ilg')):
         data = re.sub(rb'\[\d+\] ', b'[] ', data)
-        data = re.sub(rb'(?m)^.*(biber-[\w.]+|cache|TMPDIR|bblcache|=== .* ===).*$', b'', data)
+        data = re.sub(rb'(?m)^.*(biber-[\w.]+|cache|TMPDIR|bblcache|=== .* ===|Overriding locale).*$', b'', data)
     return data
 
 
 def compare(x, y, exact=True):
     """The files that differ, each with a word about how."""
-    out = []
-    for n in sorted(set(x) | set(y)):
+    out, same = [], set()
+    for n in sorted(set(x) | set(y), key=lambda n: (not n.endswith('.pdf'), n)):
         if n not in x or n not in y: out.append(n + ': only ' + ('the first' if n in x else 'the second')); continue
         if x[n] == y[n]: continue
         if n.endswith('.pdf'):
             d = samepdf.differs(x[n], y[n])
             if d: out.append(n + ': ' + d[:300])
-            elif exact: out.append(n + ': other numbers of objects')
+            else:
+                same.add(n[:-4])
+                if exact: out.append(n + ': other numbers of objects')
             continue
+        # moves may be written in another way: what is made of them counts
+        if n.endswith('.xdv') and not exact and (n[:-4] in same or x.get(n[:-3] + 'pdf') is not None and x.get(n[:-3] + 'pdf') == y.get(n[:-3] + 'pdf')): continue
         a, b = tidy(n, x[n]).split(b'\n'), tidy(n, y[n]).split(b'\n')
         if a == b: continue
         i = next((i for i, (p, q) in enumerate(zip(a, b)) if p != q), min(len(a), len(b)))
@@ -251,7 +263,7 @@ def main():
     want = [d for d in docs if (any(n in d['name'] for n in o.names) if o.names else True) and (o.again or o.names or d['name'] not in done)]
     act = {'survey': survey, 'check': check, 'time': timing}[o.what]
     print(len(want), 'documents', flush=True)
-    os.makedirs(WORK, exist_ok=True)
+    os.makedirs(WORK, exist_ok=True); chinese()
     with concurrent.futures.ThreadPoolExecutor(1 if o.what == 'time' else o.j) as pool:
         jobs = {pool.submit(act, Document(d), o): d['name'] for d in want}
         for i, j in enumerate(concurrent.futures.as_completed(jobs)):
