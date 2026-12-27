@@ -304,7 +304,7 @@ def main():
     want = [d for d in docs if (any(n in d['name'] for n in o.names) if o.names else True) and (o.again or o.names or d['name'] not in done)]
     if o.what == 'memory': globals()['WORK'] = ROOT + '/build/corpus/memory.noindex'
     act = {'survey': survey, 'check': check, 'time': timing, 'memory': memory}[o.what]
-    print(len(want), 'documents', flush=True)
+    print(len(want), 'documents, ours is', OURS, flush=True)
     os.makedirs(WORK, exist_ok=True); chinese()
     with concurrent.futures.ProcessPoolExecutor(1 if o.what == 'time' else o.j) as pool:
         jobs = {pool.submit(act, Document(d), o): d['name'] for d in want}
