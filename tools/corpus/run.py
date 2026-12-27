@@ -5,6 +5,7 @@ run.py survey [-j N] [NAME...]      the official programs alone: which documents
 run.py check [-j N] [-e EDITS] ...  ours against the official ones, file by file; then EDITS changes, after each of which what our
                                     latexmk makes of the last run is compared with what it makes without one
 run.py time [NAME...]               how long both take, one document at a time: anew, with nothing to do, after changes
+run.py memory [-j N] [NAME...]      one run of pdfTeX or XeTeX by both: how much of TeX's memory each has in use after every page
 
 The documents are by others, so they run in a sandbox: no network, no fonts that macOS would load and ask about, no writing but to a folder of their own, nothing to read in the
 home folder but this repository, no latexmkrc. They are copied to build/corpus/work.noindex, which Spotlight leaves alone, always to the same path, as some files name it.
@@ -59,8 +60,8 @@ class Document:
                 if os.path.splitext(f)[0] == self.job and f.endswith(('.aux', '.bbl', '.log', '.toc', '.lof', '.lot', '.out', '.blg', '.bcf', '.fls', '.fdb_latexmk', '.run.xml', '.synctex.gz', '.pdf', '.idx', '.ind', '.ilg')) and not (f.endswith('.bbl') and not self.d.get('bib', True)):
                     os.remove(os.path.join(top, f))
 
-    def run(self, which, engine, *more, instant=False, timeout=900):
-        """latexmk with the programs in `which`: seconds, status, output."""
+    def run(self, which, engine, *more, instant=False, timeout=900, command=None):
+        """latexmk, or another command, with the programs in `which`: seconds, status, output."""
         var, tmp = ROOT + VAR[which], os.path.join(self.w, 'tmp')
         os.makedirs(var, exist_ok=True); os.makedirs(tmp, exist_ok=True)
         env = {'PATH': '%s/bin/%s:%s/bin/%s:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin' % (LIVE, which, LIVE, OFFICIAL), 'HOME': self.w, 'TMPDIR': tmp, 'LANG': 'en_US.UTF-8', 'SOURCE_DATE_EPOCH': EPOCH, 'FORCE_SOURCE_DATE': '1',
@@ -69,7 +70,7 @@ class Document:
         if 'TEX_INSTANT_WHY' in os.environ: env['TEX_INSTANT_WHY'] = '1'
         if which == OFFICIAL: env.pop('TEX_INSTANT', None)
         flag = {'pdflatex': '-pdf', 'xelatex': '-xelatex', 'lualatex': '-lualatex'}[engine]
-        a = ['/usr/bin/sandbox-exec', '-p', profile(self.w, var), 'latexmk', '-norc', '-f', '-interaction=nonstopmode', '-synctex=1', flag, *more, os.path.basename(self.d['main'])]
+        a = ['/usr/bin/sandbox-exec', '-p', profile(self.w, var)] + (command or ['latexmk', '-norc', '-f', '-interaction=nonstopmode', '-synctex=1', flag, *more, os.path.basename(self.d['main'])])
         out = os.path.join(self.w, 'terminal')
         with open(out, 'wb') as o:
             t = time.time()
@@ -270,9 +271,28 @@ def timing(doc, o):
     return res
 
 
+def memory(doc, o):
+    """What `\\tracingstats=2` tells: ours may be off by a few words, but not by more with every page."""
+    e, used = doc.d['engine'], []
+    if e == 'lualatex': return {'bad': []}
+    for which in (OFFICIAL, OURS):
+        shutil.rmtree(doc.w, True); doc.fresh()
+        doc.run(which, e, command=[e, *(['-no-pdf'] if e == 'xelatex' else []), '-interaction=nonstopmode', '\\tracingstats=2 \\input ' + doc.job], timeout=o.timeout)
+        log = open(os.path.join(doc.here, doc.job + '.log'), 'rb').read()
+        used.append([tuple(map(int, m)) for m in re.findall(rb'after: (-?\d+)&(-?\d+); still untouched: (\d+)', log.replace(b'\n', b''))])
+    if not o.keep: shutil.rmtree(doc.w, True)
+    (a, b), out = used, {'pages': len(used[0]), 'bad': []}
+    if len(a) != len(b): out['bad'].append(['pages', [str(len(a)), str(len(b))]])
+    if a and b:
+        x, y = a[min(len(a), len(b)) - 1], b[min(len(a), len(b)) - 1]
+        out['more'] = [y[0] - x[0], y[1] - x[1], x[2] - y[2]]
+        if abs(out['more'][0] - b[0][0] + a[0][0]) > 300 or abs(out['more'][1] - b[0][1] + a[0][1]) > 300 or out['more'][2] > 50000: out['bad'].append(['more', [' '.join(map(str, out['more']))]])
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('what', choices=['survey', 'check', 'time']); p.add_argument('names', nargs='*')
+    p.add_argument('what', choices=['survey', 'check', 'time', 'memory']); p.add_argument('names', nargs='*')
     p.add_argument('-j', type=int, default=6); p.add_argument('-e', '--edits', type=int, default=9); p.add_argument('--seed', type=int, default=1)
     p.add_argument('--keep', action='store_true'); p.add_argument('--again', action='store_true', help='also what has a result already'); p.add_argument('--timeout', type=int, default=900)
     p.add_argument('--list', default=ROOT + '/tools/corpus/documents.json', help='what fetch.py wrote; by default the documents of at least 60 pages that were found, at the commits they had'); p.add_argument('-o'); p.add_argument('--least', type=int, default=0, help='pages')
@@ -281,7 +301,8 @@ def main():
     path = o.o or '%s/build/corpus/%s.json' % (ROOT, o.what)
     done = json.load(open(path)) if os.path.exists(path) else {}
     want = [d for d in docs if (any(n in d['name'] for n in o.names) if o.names else True) and (o.again or o.names or d['name'] not in done)]
-    act = {'survey': survey, 'check': check, 'time': timing}[o.what]
+    if o.what == 'memory': globals()['WORK'] = ROOT + '/build/corpus/memory.noindex'
+    act = {'survey': survey, 'check': check, 'time': timing, 'memory': memory}[o.what]
     print(len(want), 'documents', flush=True)
     os.makedirs(WORK, exist_ok=True); chinese()
     with concurrent.futures.ProcessPoolExecutor(1 if o.what == 'time' else o.j) as pool:
