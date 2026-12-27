@@ -275,7 +275,7 @@ def main():
     p.add_argument('what', choices=['survey', 'check', 'time']); p.add_argument('names', nargs='*')
     p.add_argument('-j', type=int, default=6); p.add_argument('-e', '--edits', type=int, default=9); p.add_argument('--seed', type=int, default=1)
     p.add_argument('--keep', action='store_true'); p.add_argument('--again', action='store_true', help='also what has a result already'); p.add_argument('--timeout', type=int, default=900)
-    p.add_argument('--list', default=ROOT + '/build/corpus/list.json'); p.add_argument('-o'); p.add_argument('--least', type=int, default=0, help='pages')
+    p.add_argument('--list', default=ROOT + '/tools/corpus/documents.json', help='what fetch.py wrote; by default the documents of at least 60 pages that were found, at the commits they had'); p.add_argument('-o'); p.add_argument('--least', type=int, default=0, help='pages')
     o = p.parse_args()
     docs = [d for d in json.load(open(o.list)) if d.get('pages', 1) >= o.least]
     path = o.o or '%s/build/corpus/%s.json' % (ROOT, o.what)
