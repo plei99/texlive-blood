@@ -1,5 +1,5 @@
 """Made-up files for biber.py: configurations with every option, and random source maps, templates, inheritance and data, the same in every run."""
-import random, re
+import unicodedata, random, re
 from xml.sax.saxutils import quoteattr, escape
 
 FLAGS = '''clrmacros collate convert_control debug dieondatamodel dieonwarning fastsort fixinits nodieonerror nolog nostdmacros onlylog output_align output_all_macrodefs output_legacy_dates
@@ -304,6 +304,14 @@ def made(Case, suite, seed=''):
         control = re.sub(rb'(?s)(<bcf:bibdata section="0">).*?(</bcf:bibdata>)', rb'\1<bcf:datasource type="file" datatype="biblatexml" glob="false">data_bibertool.bltxml</bcf:datasource>\2', control)
         control = re.sub(rb'(?s)(<bcf:section number="0">).*?(</bcf:section>)', lambda m: m[1] + b''.join(b'<bcf:citekey order="%d" intorder="1">k%d</bcf:citekey>' % (k + 1, k) for k in range(12)) + m[2], control)
         yield Case('made bltxml %d' % i, ['doc'], files={'doc.bcf': control}, first=first)
+
+    # initials after each dash, and with each diacritic before a letter
+    marks = {prop: [chr(c) for c in range(0x80, 0x11000) if unicodedata.category(chr(c)) in kinds] for prop, kinds in (('dashes', ('Pd', 'Sm', 'Pc')), ('diacritics', ('Mn', 'Lm', 'Sk')))}
+    for name, chars in marks.items():
+        text = ''.join('@book{k%d, author={Doe, Jane%sBess and Roe, %sAnn}, title={x}}\n' % (i, c, c) for i, c in enumerate(chars))
+        control = re.sub(rb'(?s)(<bcf:bibdata section="0">).*?(</bcf:bibdata>)', rb'\1<bcf:datasource type="file" datatype="bibtex" glob="false">data.bib</bcf:datasource>\2', suite['names.bcf'])
+        control = re.sub(rb'(?s)(<bcf:section number="0">).*?(</bcf:section>)', lambda m: m[1] + b''.join(b'<bcf:citekey order="%d" intorder="1">k%d</bcf:citekey>' % (k + 1, k) for k in range(len(chars))) + m[2], control)
+        yield Case('made names %s' % name, ['doc'], files={'doc.bcf': control, 'data.bib': text.encode()})
 
     for name, text in ENTRYLESS.items():
         yield Case('made syntax %s: tool' % name, ['--tool', 'data.bib'], files={'data.bib': text.encode()})
