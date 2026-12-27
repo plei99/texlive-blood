@@ -82,7 +82,7 @@ these groups.
 | `hishrink` | On truncated BMP/PNG image headers, `GET_IMG_BUF` accepts short non-zero `fread` reads and uses stale bytes from `static img_buf[54]`. |
 | `synctex` | On heavily damaged `.synctex.gz` files, `Ignored record <%.20s...>` can be cut shorter in the original when its 32 KB `SYNCTEX_BUFFER_SIZE` read buffer ends mid-record. |
 | `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end; damaged OpenType/`.dfont` files and damaged JPEG/TIFF images use our SFNT/image decoders' error behavior rather than FreeType's or FreeImage's. |
-| `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. Under a `\pdfsetmatrix`, as in turned tables and figures, the place of a destination depends on sizes that were never set, often 4096 pt off; ours is the current point under the matrix. |
+| `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. Under a `\pdfsetmatrix`, as in turned tables and figures, the place of a destination depends on sizes that were never set, often 4096 pt off; ours is the current point under the matrix. A line that font expansion would change by less than a thousandth keeps in its glue setting what was in memory before, so SyncTeX may tell of its spaces as kerns; the PDF file is the same. |
 
 ## Damaged files
 
