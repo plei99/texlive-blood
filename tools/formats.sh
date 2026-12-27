@@ -3,7 +3,8 @@
 # The programs find them by a texmf.cnf in their own directory; the formats of the official programs stay as they are.
 # (fmtutil does not do: it runs the official programs.)
 # usage: formats.sh [DIR [FORMAT...]]   DIR is one in texlive-release/bin, `new` if none is given; all of fmtutil.cnf if no format is named
-cd "$(dirname "$0")/.." || exit; rel=$PWD/texlive-release; dir=$rel/bin/${1:-new}; shift
+# TEXLIVE=... names another installation, with a folder DIR of its own in bin
+cd "$(dirname "$0")/.." || exit; rel=${TEXLIVE:-$PWD/texlive-release}; dir=$rel/bin/${1:-new}; shift
 cat > "$dir/texmf.cnf" <<'C'
 % read before that of the installation: formats that were made by the programs here
 TEXFORMATS = $TEXMFDOTDIR;$SELFAUTOLOC/formats{/$engine,};$TEXMF/web2c{/$engine,}
