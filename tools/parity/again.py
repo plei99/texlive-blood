@@ -41,6 +41,8 @@ MORE = {
     'half': r'\newread\halfin\newwrite\halfout\newcommand{\half}[1]{\immediate\openout\halfout=half.txt \immediate\write\halfout{#1}\immediate\write\halfout{second #1}\immediate\write\halfout{}\immediate\closeout\halfout\openin\halfin=half.txt \read\halfin to\halfline\halfline\par}',
     # one stream for a file after another, each open for long, as mfpic does it
     'streams': r'\newwrite\picout\newcount\picnumber\newcommand{\newpics}{\global\advance\picnumber1 \immediate\openout\picout=pics\the\picnumber.mp \immediate\write\picout{first}}\AtBeginDocument{\newpics}\newcommand{\pic}[1]{\immediate\write\picout{#1}\immediate\write\picout{page \thepage: #1 #1}Drawn.\par}',
+    # images that give the page they are on a group, or share the one it has
+    'groups': r'\usepackage{graphicx}\newcommand{\clear}[1]{\begin{figure}[htbp]\includegraphics[width=30pt]{#1}\end{figure}}',
     # files are read within a macro of the document's own, whose name is one of the last
     'late': r'\newcommand{\readlate}[1]{\ifnum1=1 \input{#1}\else\input{nothing}\fi\relax\par}',
     'macros': r'\def\one{first}\def\two{second}\def\three{third}\let\four=x\count200=1 \count201=1 \toks200={}', 'plain macros': r'\protected\def\one{word}\edef\two{\one}\let\three=\two\def\four{}\count200=5 \count201=7 \toks200={x}'}
@@ -64,12 +66,23 @@ def paragraph(r):
     return out + '\n'
 
 
-def image(r):
-    """A PNG file."""
+def grouped(r):
+    """A PDF file whose page has a group."""
+    parts = [b'<</Type/Catalog/Pages 2 0 R>>', b'<</Type/Pages/Kids[3 0 R]/Count 1>>',
+             b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 60 60]/Resources<<>>/Contents 4 0 R/Group' + r.choice([b'<</Type/Group/S/Transparency/I true/CS/DeviceRGB>>', b'<</S/Transparency/CS/DeviceGray>>', b' 5 0 R']) + b'>>']
+    draw = b'0 0 %d %d re f' % (r.randrange(1, 60), r.randrange(1, 60))
+    parts += [b'<</Length %d>>stream\n%s\nendstream' % (len(draw), draw), b'<</S/Transparency/K true>>']
+    out, at = b'%PDF-1.4\n', []
+    for i, x in enumerate(parts): at.append(len(out)); out += b'%d 0 obj\n%s\nendobj\n' % (i + 1, x)
+    return out + b'xref\n0 6\n0000000000 65535 f \n' + b''.join(b'%010d 00000 n \n' % x for x in at) + b'trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n' % len(out)
+
+
+def image(r, clear=False):
+    """A PNG file, whose colours have opacity if it is `clear`."""
     w, h = r.randrange(5, 60), r.randrange(5, 60)
-    rows = b''.join(b'\0' + bytes(r.randrange(256) for _ in range(3 * w)) for _ in range(h))
+    rows = b''.join(b'\0' + bytes(r.randrange(256) for _ in range((4 if clear else 3) * w)) for _ in range(h))
     part = lambda k, d: struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d))
-    return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + part(b'IDAT', zlib.compress(rows)) + part(b'IEND', b'')
+    return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6 if clear else 2, 0, 0, 0)) + part(b'IDAT', zlib.compress(rows)) + part(b'IEND', b'')
 
 
 def picture(r):
@@ -111,6 +124,7 @@ def rare(r, labels, has):
     if k == 'eps': return '\\begin{figure}\\includegraphics[width=%dpt]{fig%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(4), sentence(r))
     if k == 'marginpar': return sentence(r) + '\\marginpar{%s}\n' % r.choice(WORDS)
     if k == 'image': return '\\begin{figure}\\includegraphics[width=%dpt]{image%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(3), sentence(r))
+    if k == 'groups': return '\\clear{%s%d}\n' % (r.choice(['clear', 'group']), r.randrange(3))
     if k in ('macros', 'plain macros'): return macros(r)
     if k == 'verbatim': return '\\begin{verbatim}\n%s\n  \\x{}%%$\n\\end{verbatim}\n' % sentence(r)
     return paragraph(r)
@@ -141,6 +155,8 @@ def document(r, engine):
     if 'twocolumn' in has: main = main.replace('[11pt]', '[11pt,twocolumn]')
     if 'image' in has:
         for i in range(3): files['image%d.png' % i] = image(r)
+    if 'groups' in has:
+        for i in range(3): files['clear%d.png' % i], files['group%d.pdf' % i] = image(r, True), grouped(r)
     if 'eps' in has:
         for i in range(4): files['fig%d.eps' % i] = picture(r)
     for c in range(5):
@@ -242,7 +258,7 @@ def main():
     p.add_argument('-n', type=int, default=20)
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--keep', action='store_true')
-    p.add_argument('--stop', action='store_true', help='stop at the first difference; what was kept before that run is in cache-before, the files are in files-before')
+    p.add_argument('--stop', action='store_true', help='stop at the first difference; what was kept before that run is in cache-before, what is there is the document before it, and why holds the reasons for what it did')
     o = p.parse_args()
     formats = os.path.join(ROOT, 'build/again/formats', o.bin)
     new = os.path.join(BIN, o.bin)
@@ -274,7 +290,7 @@ def main():
     out = os.path.join(a, sub)
     for d in (a, b): os.makedirs(os.path.join(d, sub), exist_ok=True)
 
-    def written(d): return {n: open(os.path.join(d, sub, n), 'rb').read() for n in sorted(os.listdir(os.path.join(d, sub))) if not n.endswith(('.tex', '.png', '.eps', '.ilg')) and n != 'out'}
+    def written(d): return {n: open(os.path.join(d, sub, n), 'rb').read() for n in sorted(os.listdir(os.path.join(d, sub))) if not n.endswith(('.tex', '.png', '.eps', '.ilg')) and not n.startswith('group') and n != 'out'}
 
     def run(d, before, more):
         for n, t in written(d).items():
@@ -282,7 +298,7 @@ def main():
         for n, t in before.items():
             if not os.path.exists(os.path.join(d, sub, n)): open(os.path.join(d, sub, n), 'wb').write(t)
         t = time.time()
-        q = subprocess.run(command, cwd=d, env=dict(env, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        q = subprocess.run(command, cwd=d, env=dict(env, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(os.path.join(top, 'why'), 'w') if 'TEX_INSTANT_WHY' in more else subprocess.STDOUT, timeout=120)
         t = time.time() - t
         now = written(d)
         now['terminal'], now['status'] = q.stdout, b'%d' % q.returncode
@@ -291,7 +307,7 @@ def main():
     bad, before, times = 0, {}, []
     for step in range(o.n + 1):
         what = edit(r, a, labels, has, undo) if step else 'the first run'
-        sources = {n: open(os.path.join(a, n), 'rb').read() for n in os.listdir(a) if n.endswith(('.tex', '.png', '.eps'))}
+        sources = {n: open(os.path.join(a, n), 'rb').read() for n in os.listdir(a) if n.endswith(('.tex', '.png', '.eps')) or n.startswith('group')}
         for n in sources:
             z = os.stat(os.path.join(a, n))
             if not os.path.exists(os.path.join(b, n)) or os.stat(os.path.join(b, n)).st_mtime_ns != z.st_mtime_ns: shutil.copy2(os.path.join(a, n), b)
@@ -302,7 +318,7 @@ def main():
                 old = os.path.join(top, 'cache-before')
                 shutil.rmtree(old, ignore_errors=True)
                 if os.path.isdir(cache): subprocess.run(['cp', '-Rc', cache, old], check=True)
-            y, ty = run(a, before, {'TEX_INSTANT': cache, 'TEX_INSTANT_STRIDE': stride})
+            y, ty = run(a, before, {'TEX_INSTANT': cache, 'TEX_INSTANT_STRIDE': stride, **({'TEX_INSTANT_WHY': '1'} if o.stop else {})})
             wrong = [n for n in sorted(set(x) | set(y)) if x.get(n) != y.get(n) and (n not in x or n not in y or normal(n, x[n]) != normal(n, y[n]))]
             tell = ''
             if 'doc.pdf' in wrong and 'doc.pdf' in x and 'doc.pdf' in y:
