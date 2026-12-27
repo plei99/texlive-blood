@@ -10,6 +10,8 @@ these groups.
 - Fixed limits of the C programs are not copied where they only end the program (`ps2pk` runs out of memory on
   `qtmbi.pfb`). A document that needs more than
   the release's 5,000,000 words of memory may go through.
+- With e-TeX's extensions, "Memory usage before" of `\tracingstats=2` may be 4 higher for each stretched or shrunk space of the page: the original frees its glue while it writes the page.
+- "multiletter control sequences out of 15000+N" does not raise N if `hash_extra` is set lower than what the format needs.
 - LuaJIT's nested calls end with "stack overflow" at other depths: 6500 for metamethods and `pcall`, 3000 for functions that C code
   calls, such as `tex.runtoks`, `table.sort` or an ffi callback (LuaJIT: 5000 to 13,000).
 - METAFONT's `%CAPSULE1234` has the address of a value in it; the number may be another one.
@@ -82,6 +84,8 @@ these groups.
 | `hishrink` | On truncated BMP/PNG image headers, `GET_IMG_BUF` accepts short non-zero `fread` reads and uses stale bytes from `static img_buf[54]`. |
 | `synctex` | On heavily damaged `.synctex.gz` files, `Ignored record <%.20s...>` can be cut shorter in the original when its 32 KB `SYNCTEX_BUFFER_SIZE` read buffer ends mid-record. |
 | `xdvipsk` | Indexes a hash table entry as an array when it embeds a bitmap font under a rare encoding, and reads past its end; damaged OpenType/`.dfont` files and damaged JPEG/TIFF images use our SFNT/image decoders' error behavior rather than FreeType's or FreeImage's. |
+| `tex`, `etex`, `pdftex` with `-enc` | If a sequence for `\endlinechar` or one that a longer one begins with leaves a character behind, it is looked up before the start of the table of commands; ours takes it for `\relax`, as the original mostly does. `\mubyte` before there is a log writes to a file that is not open. |
+| `xetex` | A `max_strings` below what INITEX needs crashes it. |
 | `pdftex` | Links left open at the end of a page, `\pdfsnapycomp` in a copied node, links in leaders over shared boxes; a fixed-width link broken across lines aborts. Under a `\pdfsetmatrix`, as in turned tables and figures, the place of a destination depends on sizes that were never set, often 4096 pt off; ours is the current point under the matrix. A line that font expansion would change by less than a thousandth keeps in its glue setting what was in memory before, so SyncTeX may tell of its spaces as kerns; the PDF file is the same. |
 
 ## Damaged files
@@ -182,6 +186,7 @@ There is no release binary; the reference is a native build. HINT files are equa
 | File names with characters beyond ASCII | Don't work after `\input` or `\font`. |
 | Formats with active characters beyond U+007F | Lose them, as reading adds up positions that are not relative. |
 | More than 128 different lists of parameters or 256 different sizes | Leaves out parameters that the file refers to, so that no viewer can open it. |
+| Languages with more than 255 kinds of hyphenation values, such as German | Keeps eight bits of their numbers and hyphenates wrongly; ours does the same. But where such a value reaches back beyond the start of the pattern, it writes before the array. |
 | A parameter list that hashes to 0 | Is taken for an empty place in the table and written again. |
 
 `hitex` cannot make a format of the LaTeX of TeX Live 2026, the original neither, so there `hilatex` was not compared.

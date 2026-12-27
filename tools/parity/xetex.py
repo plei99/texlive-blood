@@ -15,7 +15,7 @@ sys.path.insert(0, HERE)
 import tex as texcases
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
-BIN = os.path.join(ROOT, 'texlive-release/bin')
+BIN = os.path.realpath(os.path.join(ROOT, 'texlive-release/bin'))  # as the programs see their own place
 RELEASE = os.path.join(BIN, 'universal-darwin')
 WEB2C = os.path.join(ROOT, 'vendor/texlive-20260301-source/texk/web2c')
 FORMATS = os.path.join(tempfile.gettempdir(), 'xetex-formats')

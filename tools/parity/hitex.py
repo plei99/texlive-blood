@@ -178,6 +178,24 @@ def random_doc(seed):
     return '\\hbadness=9999 \\vbadness=9999 ' + ''.join(block(2) + '\n\n' for _ in range(5)) + '\\bye\n'
 
 
+def patterns_doc(seed):
+    """Random patterns, in most cases with more than 255 kinds of output in a language, of which HiTeX keeps 8 bits."""
+    r = random.Random(seed)
+    letters = 'etaoinshrdlu'
+    word = lambda a, b: ''.join(r.choice(letters) for _ in range(r.randint(a, b)))
+    out = '\\input plain \\savinghyphcodes=%d \\lccode`\\`=`\\` \\lccode`q=%d \\lccode`L=`t \\lccode"3B1="3B1 ' % (seed % 3 != 0, r.choice([0, 97, 256 + 97]))
+    for lang in 1, 2:
+        found = {}
+        for _ in range(r.choice([0, 30, 3000])):
+            w = r.choice(['', '', '.']) + word(1, 6) + r.choice(['', '', '.', '`'])
+            found[w] = ''.join(r.choice(['', '', str(r.randint(1, 9))]) + c for c in w)
+        out += '\\language=%d \\patterns{%s}\n' % (lang, '\n'.join(found.values()))
+    out += '\\lccode`u=0 \\lefthyphenmin=1 \\righthyphenmin=2 \\hbadness=10000 '
+    for lang in 1, 2, 1:
+        out += '\\language=%d\n' % lang + ''.join('\\showhyphens{%s %sq%s %sL%s %s`}\n' % (word(4, 20), word(2, 5), word(2, 5), word(2, 5), word(2, 5), word(3, 8)) for _ in range(20))
+    return out + '\\language=2 \\hsize=100pt \\pretolerance=-1 ' + ' '.join(word(3, 12) for _ in range(200)) + '\\bye\n'
+
+
 def cases(count):
     for c in texprof.cases():
         if c.get('fmt') in ('latex', 'pdflatex') or any('ltx' in a or a == '-pdf' or a.startswith('-prof') for s in c['two_step'] or [] for a in s[1]) if 'two_step' in c else c.get('fmt') in ('latex', 'pdflatex') or '-pdf' in c['args']:
@@ -192,12 +210,14 @@ def cases(count):
             yield {'name': 'hint-%s-%s' % (name, fmt), 'files': dict(files, **{'doc.tex': data}), 'fmt': fmt, 'two_step': [('hitex', ['-no-subset', '-interaction=nonstopmode', '-fmt=' + fmt, 'doc.tex'], b'')]}
     for flags in ('-compress', '-no-empty-page', '-empty-page', '-no-hyphenate-first-word', '-hyphenate-first-word', '-recorder', '-resolution=300', '-help', '-version', '-output-directory=out'):
         yield {'name': 'option' + flags, 'files': {'doc.tex': DOCS['sections'], 'out': None}, 'fmt': 'hitex', 'two_step': [('hitex', ['-no-subset', '-interaction=nonstopmode', flags, 'doc.tex'], b'')]}
+    for seed in range(max(4, count // 5)):
+        yield {'name': 'patterns-%d' % seed, 'files': {'doc.tex': patterns_doc(seed), 'dump.tex': patterns_doc(seed).rsplit('\\language=1', 1)[0] + '\\dump'}, 'fmt': None,
+               'two_step': [('hitex', ['-no-subset', '-ini', '-etex', '-interaction=nonstopmode', f], b'') for f in ('doc.tex', 'dump.tex')]}
     for seed in range(count):
         yield {'name': 'random-%d' % seed, 'files': {'doc.tex': random_doc(seed)}, 'fmt': 'hitex', 'two_step': [('hitex', ['-no-subset', '-interaction=nonstopmode', 'doc.tex'], b'')]}
 
 
 def clean(data):
-    data = re.sub(rb'(?m)^[0-9]+ memory locations dumped; current usage is .*$', b'N memory locations', data)
     data = re.sub(rb'(parameter 2,[0-9]+:)[0-9]+', rb'\1POINTER', data)
     # the original keeps the quotes of a job's name in the names of files
     data = re.sub(rb'(written on )"([^"]*)"', rb'\1\2', data)
