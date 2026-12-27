@@ -318,6 +318,21 @@ def made(Case, suite, seed=''):
         control = re.sub(rb'<bcf:datasource[^>]*>[^<]*<', b'<bcf:datasource type="file" datatype="bibtex" glob="false">data.bib<', suite['general.bcf'])
         yield Case('made syntax %s' % name, ['doc'], files={'doc.bcf': control, 'data.bib': text.encode()})
 
+    # sections that share files, of which some have nothing new for one of them
+    for i in range(40):
+        r = random.Random('sections%s %d' % (seed, i))
+        names, control = ['a', 'b', 'c'], suite['general.bcf']
+        files = {n + '.bib': ''.join('@book{%s, title={%s}, year={2001}}\n' % (k, n + k) for k in r.sample('uvwxyz', r.randrange(1, 3))) for n in names}
+        body = b''
+        for k in range(3):
+            body += b'<bcf:bibdata section="%d">' % k + b''.join(b'<bcf:datasource type="file" datatype="bibtex" glob="false">%s.bib</bcf:datasource>' % n.encode() for n in r.sample(names, r.randrange(1, 4))) + b'</bcf:bibdata>'
+        for k in range(3):
+            keys = ['*'] if not r.randrange(4) else r.sample('uvwxyz', r.randrange(1, 6))
+            body += b'<bcf:section number="%d">' % k + b''.join(b'<bcf:citekey order="%d" intorder="1">%s</bcf:citekey>' % (j + 1, x.encode()) for j, x in enumerate(keys)) + b'</bcf:section>'
+        control = re.sub(rb'(?s)<bcf:bibdata .*?</bcf:section>', lambda m: body, control, count=1)
+        control = re.sub(rb'(?s)<bcf:datalist [^>]*/>', lambda m: b''.join(m[0].replace(b'section="0"', b'section="%d"' % k) for k in range(3)), control)
+        yield Case('made sections %d' % i, ['doc'], files={'doc.bcf': control, **{n: x.encode() for n, x in files.items()}})
+
     # source files by patterns
     globbed = lambda pattern: {'doc.bcf': re.sub(rb'<bcf:datasource[^>]*>[^<]*<', b'<bcf:datasource type="file" datatype="bibtex" glob="true">' + pattern + b'<', suite['general.bcf']), **{n + '.bib': b'@book{%s, title={%s}, year={2001}}\n' % (n[-1:].encode(), n.encode()) for n in ('a', 'b', 'sub/c', 'sub/d', 'x y/e')}}
     for pattern in (b'*.bib', b'[ab].bib', b'{a,b}.bib', b'sub/*.bib', b'*/*.bib', b'?.bib', b'nosuch*.bib', b'a.bib', b'x y/*.bib', b'"x y/"*.bib', b'a.bib b.bib', b'[!a].bib', b'{b,a}.bib', b'~/a.bib'):
