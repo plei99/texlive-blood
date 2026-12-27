@@ -39,6 +39,8 @@ MORE = {
     # a program that removes what it was given, and a file of the run's own that stays open
     'highlight': r'\newcounter{shown}\newwrite\shownfile\newcommand{\shown}[1]{\par\stepcounter{shown}\immediate\openout\shownfile=shown.data \immediate\write\shownfile{#1}\immediate\closeout\shownfile\immediate\write18{latexminted shown.data shown\arabic{shown}.txt}\input{shown\arabic{shown}.txt}\par}',
     'half': r'\newread\halfin\newwrite\halfout\newcommand{\half}[1]{\immediate\openout\halfout=half.txt \immediate\write\halfout{#1}\immediate\write\halfout{second #1}\immediate\write\halfout{}\immediate\closeout\halfout\openin\halfin=half.txt \read\halfin to\halfline\halfline\par}',
+    # one stream for a file after another, each open for long, as mfpic does it
+    'streams': r'\newwrite\picout\newcount\picnumber\newcommand{\newpics}{\global\advance\picnumber1 \immediate\openout\picout=pics\the\picnumber.mp \immediate\write\picout{first}}\AtBeginDocument{\newpics}\newcommand{\pic}[1]{\immediate\write\picout{#1}\immediate\write\picout{page \thepage: #1 #1}Drawn.\par}',
     # files are read within a macro of the document's own, whose name is one of the last
     'late': r'\newcommand{\readlate}[1]{\ifnum1=1 \input{#1}\else\input{nothing}\fi\relax\par}',
     'macros': r'\def\one{first}\def\two{second}\def\three{third}\let\four=x\count200=1 \count201=1 \toks200={}', 'plain macros': r'\protected\def\one{word}\edef\two{\one}\let\three=\two\def\four{}\count200=5 \count201=7 \toks200={x}'}
@@ -105,6 +107,7 @@ def rare(r, labels, has):
     if k == 'things': return sentence(r) + '\\thing{%s}\n' % r.choice(WORDS)
     if k == 'highlight': return '\\shown{%s}\n' % sentence(r).replace('\\', '\\string\\')
     if k == 'half': return '\\half{%s}\n%s\\read\\halfin to\\halfline\\halfline\n' % (r.choice(WORDS), paragraph(r)) if r.randrange(2) else '\\half{%s}\n' % r.choice(WORDS)
+    if k == 'streams': return '\\newpics\n' if not r.randrange(4) else '\\pic{%s}\n' % sentence(r).replace('\\', '\\string\\')
     if k == 'eps': return '\\begin{figure}\\includegraphics[width=%dpt]{fig%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(4), sentence(r))
     if k == 'marginpar': return sentence(r) + '\\marginpar{%s}\n' % r.choice(WORDS)
     if k == 'image': return '\\begin{figure}\\includegraphics[width=%dpt]{image%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(3), sentence(r))
