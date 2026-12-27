@@ -18,6 +18,8 @@ from again import normal
 
 LIVE, WHERE, WORK = ROOT + '/vendor/texlive-full', ROOT + '/vendor/documents', ROOT + '/build/corpus/work.noindex'
 OFFICIAL, OURS = 'universal-darwin', os.environ.get('CORPUS_BIN', 'new')      # folders in bin of the installation
+for d in (OFFICIAL, OURS):
+    if '/' in d or not os.path.exists('%s/bin/%s/pdflatex' % (LIVE, d)): sys.exit('no programs in %s/bin/%s (else the official ones would be compared with themselves)' % (LIVE, d))
 # folders for fonts and caches that programs make, with names of the same length, as lines are broken after so many bytes
 VAR = {OFFICIAL: '/build/corpus/var-universal-darwin', OURS: '/build/corpus/var-our-own-programs'}
 SKIP = re.compile(r'\.(fdb_latexmk|fls|fmt|run\.xml|synctex\(busy\))$|(^|/)\.')
