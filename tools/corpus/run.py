@@ -64,6 +64,7 @@ class Document:
         env = {'PATH': '%s/bin/%s:%s/bin/%s:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin' % (LIVE, which, LIVE, OFFICIAL), 'HOME': self.w, 'TMPDIR': tmp, 'LANG': 'en_US.UTF-8', 'SOURCE_DATE_EPOCH': EPOCH, 'FORCE_SOURCE_DATE': '1',
                'TEXMFVAR': var, 'TEXMFHOME': self.w + '/none', 'TEXMFCONFIG': self.w + '/none', 'XDG_CACHE_HOME': self.w + '/cache', 'max_print_line': '1000', 'TEXINPUTS': '.:%s:%s/tools/corpus/inputs:' % (self.doc, ROOT), 'OPENTYPEFONTS': '.:%s/build/corpus/inputs:' % ROOT, 'BIBINPUTS': '.:%s:' % self.doc}
         if not instant: env['TEX_INSTANT'] = ''
+        if 'TEX_INSTANT_WHY' in os.environ: env['TEX_INSTANT_WHY'] = '1'
         if which == OFFICIAL: env.pop('TEX_INSTANT', None)
         flag = {'pdflatex': '-pdf', 'xelatex': '-xelatex', 'lualatex': '-lualatex'}[engine]
         a = ['/usr/bin/sandbox-exec', '-p', profile(self.w, var), 'latexmk', '-norc', '-f', '-interaction=nonstopmode', '-synctex=1', flag, *more, os.path.basename(self.d['main'])]

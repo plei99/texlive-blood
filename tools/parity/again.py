@@ -32,6 +32,11 @@ HEAD = r'''\documentclass[11pt]{report}
 MORE = {
     'tikz': '\\usepackage{tikz}', 'booktabs': '\\usepackage{booktabs}', 'siunitx': '\\usepackage{siunitx}', 'listings': '\\usepackage{listings}', 'longtable': '\\usepackage{longtable}',
     'caption': '\\usepackage{caption}', 'enumitem': '\\usepackage{enumitem}', 'lmodern': '\\usepackage{lmodern}', 'makeidx': '\\usepackage{makeidx}\\makeindex', 'marginpar': '', 'twocolumn': '', 'image': '', 'verbatim': '',
+    # those run other programs: at the end, at the start, and for pictures
+    'imakeidx': '\\usepackage{makeidx}\\makeindex', 'things': r'\usepackage{makeidx}\newwrite\things\AtBeginDocument{\immediate\write18{makeindex -o doc.tnd doc.tdx}\InputIfFileExists{doc.tnd}{}{}\immediate\openout\things=doc.tdx }\newcommand{\thing}[1]{\write\things{\string\indexentry{#1}{\thepage}}}',
+    'eps': '',
+    # files are read within a macro of the document's own, whose name is one of the last
+    'late': r'\newcommand{\readlate}[1]{\ifnum1=1 \input{#1}\else\input{nothing}\fi\relax\par}',
     'macros': r'\def\one{first}\def\two{second}\def\three{third}\let\four=x\count200=1 \count201=1 \toks200={}', 'plain macros': r'\protected\def\one{word}\edef\two{\one}\let\three=\two\def\four{}\count200=5 \count201=7 \toks200={x}'}
 
 
@@ -61,6 +66,17 @@ def image(r):
     return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + part(b'IDAT', zlib.compress(rows)) + part(b'IEND', b'')
 
 
+def picture(r):
+    """A PDF file, which stands for a PostScript file here."""
+    w, h = r.randrange(20, 200), r.randrange(20, 90)
+    s = b'%d %d %d %d re f' % (r.randrange(9), r.randrange(9), w - 9, h - 9)
+    out, at = b'%PDF-1.5\n', []
+    for i, o in enumerate([b'<</Type/Catalog/Pages 2 0 R>>', b'<</Type/Pages/Kids[3 0 R]/Count 1>>', b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d %d]/Resources<<>>/Contents 4 0 R>>' % (w, h), b'<</Length %d>>stream\n%s\nendstream' % (len(s), s)]):
+        at.append(len(out))
+        out += b'%d 0 obj%s endobj\n' % (i + 1, o)
+    return out + b'xref\n0 5\n0000000000 65535 f \n' + b''.join(b'%010d 00000 n \n' % x for x in at) + b'trailer<</Size 5/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n' % len(out)
+
+
 def macros(r):
     """Definitions, for good or only in a group, and what comes of them."""
     a, b = r.choice(['one', 'two', 'three', 'four']), r.choice(['one', 'two', 'three', 'four'])
@@ -81,7 +97,9 @@ def rare(r, labels, has):
     if k == 'listings': return '\\begin{lstlisting}[language=C]\nint f(int x) { return x + %d; } // %s\n\\end{lstlisting}\n' % (r.randrange(99), r.choice(WORDS))
     if k == 'longtable': return '\\begin{longtable}{lr}\n%s\\end{longtable}\n' % ''.join('%s & %d \\\\\n' % (r.choice(WORDS), r.randrange(999)) for _ in range(r.randrange(5, 60)))
     if k == 'enumitem': return '\\begin{enumerate}[label=(\\alph*)]\n\\item %s\n\\item %s\n\\end{enumerate}\n' % (sentence(r), sentence(r))
-    if k == 'makeidx': return sentence(r) + '\\index{%s}\n' % r.choice(WORDS)
+    if k in ('makeidx', 'imakeidx'): return sentence(r) + '\\index{%s}\n' % r.choice(WORDS)
+    if k == 'things': return sentence(r) + '\\thing{%s}\n' % r.choice(WORDS)
+    if k == 'eps': return '\\begin{figure}\\includegraphics[width=%dpt]{fig%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(4), sentence(r))
     if k == 'marginpar': return sentence(r) + '\\marginpar{%s}\n' % r.choice(WORDS)
     if k == 'image': return '\\begin{figure}\\includegraphics[width=%dpt]{image%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(3), sentence(r))
     if k in ('macros', 'plain macros'): return macros(r)
@@ -107,12 +125,15 @@ def something(r, labels, has=()):
     return paragraph(r)
 
 
-def document(r):
-    has = [k for k in MORE if not r.randrange(3)]
+def document(r, engine):
+    has = [k for k in MORE if not r.randrange(3) and not (k == 'eps' and engine == 'xelatex')]
+    if 'imakeidx' in has and 'makeidx' in has: has.remove('makeidx')
     files, labels, main = {}, [], HEAD.replace('%% settings', ''.join(MORE[k] + '\n' for k in has if MORE[k]) + '%% settings')
     if 'twocolumn' in has: main = main.replace('[11pt]', '[11pt,twocolumn]')
     if 'image' in has:
         for i in range(3): files['image%d.png' % i] = image(r)
+    if 'eps' in has:
+        for i in range(4): files['fig%d.eps' % i] = picture(r)
     for c in range(5):
         t = '\\chapter{%s}\\label{ch%d}\n' % (sentence(r)[:-1].replace('$', ''), c)
         labels.append('ch%d' % c)
@@ -121,8 +142,9 @@ def document(r):
             t += '\\section{%s}\\label{%s}\n' % (' '.join(r.choice(WORDS) for _ in range(4)), labels[-1])
             t += '\n'.join(something(r, labels, has) for _ in range(r.randrange(8, 20)))
         files['part%d.tex' % c] = t
-        main += '\\%s{part%d}\n' % (('include', 'input')[c % 2], c)
-    main += '\\begin{thebibliography}{99}\n' + ''.join('\\bibitem{b%d} %s\n' % (i, sentence(r)) for i in range(12)) + '\\end{thebibliography}\n\\end{document}\n'
+        main += '\\%s{part%d}\n' % (('include', 'readlate' if 'late' in has else 'input')[c % 2], c)
+    main += '\\begin{thebibliography}{99}\n' + ''.join('\\bibitem{b%d} %s\n' % (i, sentence(r)) for i in range(12)) + '\\end{thebibliography}\n' + ('\\makeatletter\\clearpage\\immediate\\closeout\\@indexfile\\immediate\\write18{makeindex doc.idx}\\makeatother\n' if 'imakeidx' in has else '') + ('\\printindex\n' if {'makeidx', 'imakeidx'} & set(has) else '') + '\\end{document}\n'
+    if has[:1] == ['booktabs']: main = main.replace('makeindex doc.idx', 'makeindex out/doc.idx').replace('-o doc.tnd doc.tdx', '-o out/doc.tnd out/doc.tdx')
     files['doc.tex'] = main
     return files, labels, has
 
@@ -133,13 +155,17 @@ def edit(r, where, labels, has, undo):
         name, was, _ = undo.pop()
         open(os.path.join(where, name), 'wb').write(was)
         return 'undone in ' + name
-    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image macro macro'.split())
+    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image macro macro eps'.split())
     if kind == 'macro' and not {'macros', 'plain macros'} & set(has): kind = 'word'
-    if kind == 'image' and 'image' not in has: kind = 'word'
+    if kind in ('image', 'eps') and kind not in has: kind = 'word'
     if kind == 'image':
         name = 'image%d.png' % r.randrange(3)
         open(os.path.join(where, name), 'wb').write(image(r))
         return 'image in ' + name
+    if kind == 'eps':
+        name = 'fig%d.eps' % r.randrange(4)
+        open(os.path.join(where, name), 'wb').write(picture(r))
+        return 'picture in ' + name
     name = 'doc.tex' if kind in ('setting', 'package') else 'part%d.tex' % r.randrange(5)
     path = os.path.join(where, name)
     was = open(path, 'rb').read()
@@ -166,7 +192,7 @@ def edit(r, where, labels, has, undo):
         lines[i], lines[j] = lines[j], lines[i]
     elif kind == 'package':
         i = lines.index('%% settings')
-        lines[i:i] = [r.choice([MORE[k] for k in MORE if MORE[k] and MORE[k] not in lines] or ['%'])]
+        lines[i:i] = [r.choice([MORE[k] for k in MORE if MORE[k] and MORE[k] not in lines and not (k in ('makeidx', 'imakeidx') and {'makeidx', 'imakeidx'} & set(has))] or ['%'])]
     else:
         i = lines.index('%% settings') + 1
         lines[i:i] = [r.choice(['% nothing', '\\widowpenalty=%d' % r.randrange(9999), '\\newcommand{\\new%s}{x}' % ''.join(r.choice('abcdefgh') for _ in range(8))])]
@@ -176,15 +202,18 @@ def edit(r, where, labels, has, undo):
 
 def normal(name, data):
     if name.endswith('.log') or name == 'terminal':
+        # what is not run again tells nothing
+        data = re.sub(rb'This is makeindex.*?Transcript written in \S+\n', b'', data, flags=re.S)
         data = re.sub(rb'(?m)^ \d+ (strings? out|string characters out|words of|PDF objects|compressed objects|named dest|words of extra|multiletter|hyphenation).*$', b'', data)
         data = re.sub(rb'(?m)^ \d+i,\d+n.*$', b'', data)
         data = re.sub(rb'id=\s*\d+', b'id=N', data)
+        data = re.sub(rb'(?m)^(\(epstopdf\) +date: ).*$', rb'\1', data)
         # luaotfload goes through its tables in a random order, and how much memory that takes depends on it
         data = re.sub(rb'(fonts using )\d+( bytes)', rb'\1N\2', data)
         data = re.sub(rb'(pages?, )\d+( bytes)?', rb'\1N', data)
     if name.endswith('.synctex.gz'):
         # forms go by the numbers of their objects, which counts in the numbers of bytes too
-        data = gzip.decompress(data)
+        data = re.sub(rb'(?m)^(Input:\d+:.*/again-\w+/)e/', rb'\1d/', gzip.decompress(data))
         return re.sub(rb'(?m)^([<f!])\d+', rb'\1N', data) if re.search(rb'(?m)^f\d', data) else data
     if name.endswith('.gz'): return gzip.decompress(data)
     return data
@@ -212,39 +241,49 @@ def main():
     env['TEXFORMATS'] = formats + ':'
     r = random.Random(o.seed)
     top = tempfile.mkdtemp(prefix='again-', dir=os.path.join(ROOT, 'build'))
-    a, cache = os.path.join(top, 'd'), os.path.join(top, 'cache')
-    os.makedirs(a)
-    files, labels, has = document(r)
+    # the one that goes on from the last run has a directory of its own, where nothing else touches the files
+    a, b, cache, own = os.path.join(top, 'd'), os.path.join(top, 'e'), os.path.join(top, 'cache'), os.path.join(top, 'bin')
+    for d in (a, b, own): os.makedirs(d)
+    with open(os.path.join(own, 'repstopdf'), 'w') as f: f.write('#!/bin/sh\ncp "$2" "${1#--outfile=}"\n')
+    os.chmod(os.path.join(own, 'repstopdf'), 0o755)
+    env['PATH'] = own + ':' + env['PATH']
+    files, labels, has = document(r, o.engine)
     undo = []
     for n, t in files.items(): open(os.path.join(a, n), 'wb').write(t if isinstance(t, bytes) else t.encode())
     command = [o.engine] + (['-no-pdf'] if o.engine == 'xelatex' else []) + ['-interaction=nonstopmode', '-synctex=1'] + (['-output-directory=out'] if has[:1] == ['booktabs'] else []) + ['doc']
-    out = os.path.join(a, 'out') if '-output-directory=out' in command else a
-    os.makedirs(out, exist_ok=True)
+    sub = 'out' if '-output-directory=out' in command else '.'
+    out = os.path.join(a, sub)
+    for d in (a, b): os.makedirs(os.path.join(d, sub), exist_ok=True)
 
-    def written(): return {n: open(os.path.join(out, n), 'rb').read() for n in sorted(os.listdir(out)) if not n.endswith(('.tex', '.png')) and n != 'out'}
+    def written(d): return {n: open(os.path.join(d, sub, n), 'rb').read() for n in sorted(os.listdir(os.path.join(d, sub))) if not n.endswith(('.tex', '.png', '.eps', '.ilg')) and n != 'out'}
 
-    def run(before, more):
-        for n in written(): os.remove(os.path.join(out, n))
-        for n, d in before.items(): open(os.path.join(out, n), 'wb').write(d)
+    def run(d, before, more):
+        for n, t in written(d).items():
+            if before.get(n) != t: os.remove(os.path.join(d, sub, n))
+        for n, t in before.items():
+            if not os.path.exists(os.path.join(d, sub, n)): open(os.path.join(d, sub, n), 'wb').write(t)
         t = time.time()
-        q = subprocess.run(command, cwd=a, env=dict(env, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        q = subprocess.run(command, cwd=d, env=dict(env, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
         t = time.time() - t
-        now = written()
+        now = written(d)
         now['terminal'], now['status'] = q.stdout, b'%d' % q.returncode
         return now, t
 
     bad, before, times = 0, {}, []
     for step in range(o.n + 1):
         what = edit(r, a, labels, has, undo) if step else 'the first run'
-        sources = {n: open(os.path.join(a, n), 'rb').read() for n in os.listdir(a) if n.endswith(('.tex', '.png'))}
+        sources = {n: open(os.path.join(a, n), 'rb').read() for n in os.listdir(a) if n.endswith(('.tex', '.png', '.eps'))}
+        for n in sources:
+            z = os.stat(os.path.join(a, n))
+            if not os.path.exists(os.path.join(b, n)) or os.stat(os.path.join(b, n)).st_mtime_ns != z.st_mtime_ns: shutil.copy2(os.path.join(a, n), b)
         for pass_ in range(5):
             stride = str(r.choice([2, 5, 20, 40]) * 1000000)
-            x, tx = run(before, {})
+            x, tx = run(b, before, {})
             if o.stop:
                 old = os.path.join(top, 'cache-before')
                 shutil.rmtree(old, ignore_errors=True)
                 if os.path.isdir(cache): subprocess.run(['cp', '-Rc', cache, old], check=True)
-            y, ty = run(before, {'TEX_INSTANT': cache, 'TEX_INSTANT_STRIDE': stride})
+            y, ty = run(a, before, {'TEX_INSTANT': cache, 'TEX_INSTANT_STRIDE': stride})
             wrong = [n for n in sorted(set(x) | set(y)) if x.get(n) != y.get(n) and (n not in x or n not in y or normal(n, x[n]) != normal(n, y[n]))]
             tell = ''
             if 'doc.pdf' in wrong and 'doc.pdf' in x and 'doc.pdf' in y:
@@ -268,7 +307,7 @@ def main():
                         if n in z: open(os.path.join(top, '%d-%d-%s-%s' % (step, pass_, side, n)), 'wb').write(z[n])
             if wrong and o.stop:
                 shutil.rmtree(a)
-                os.makedirs(out)
+                os.makedirs(out, exist_ok=True)
                 for n, t in sources.items(): open(os.path.join(a, n), 'wb').write(t)
                 for n, d in before.items(): open(os.path.join(out, n), 'wb').write(d)
                 sys.exit('stopped; stride %s; %s' % (stride, top))
@@ -277,7 +316,7 @@ def main():
             if same: break
     times.sort()
     middle = times[len(times) // 2] if times else (0, 0)
-    print('%s%s, seed %d: %d edits, %d runs differ; %.0f ms after an edit, %.0f ms anew' % (o.engine, ' to a directory' if out != a else '', o.seed, o.n, bad, 1000 * middle[0], 1000 * middle[1]))
+    print('%s%s, seed %d: %d edits, %d runs differ; %.0f ms after an edit, %.0f ms anew' % (o.engine, ' to a directory' if sub == 'out' else '', o.seed, o.n, bad, 1000 * middle[0], 1000 * middle[1]))
     if bad or o.keep: print('kept in', top)
     else: shutil.rmtree(top)
     return bad != 0
