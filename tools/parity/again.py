@@ -180,6 +180,10 @@ def normal(name, data):
         data = re.sub(rb'(?m)^ \d+i,\d+n.*$', b'', data)
         data = re.sub(rb'id=\s*\d+', b'id=N', data)
         data = re.sub(rb'(pages?, )\d+( bytes)?', rb'\1N', data)
+    if name.endswith('.synctex.gz'):
+        # forms go by the numbers of their objects, which counts in the numbers of bytes too
+        data = gzip.decompress(data)
+        return re.sub(rb'(?m)^([<f!])\d+', rb'\1N', data) if re.search(rb'(?m)^f\d', data) else data
     if name.endswith('.gz'): return gzip.decompress(data)
     return data
 

@@ -166,6 +166,9 @@ def differs(a, b):
         elif isinstance(v, list):
             if len(v) != len(w): return f'{path}: {len(v)} and {len(w)} items'
             for i in range(len(v)): todo.append((f'{path[-300:]}[{i}]', v[i], w[i]))
+        elif isinstance(v, bytes) and isinstance(w, bytes) and path.endswith('/Name') and FONT.fullmatch(v) and FONT.fullmatch(w):
+            # the name of a bitmap font
+            if names[0].setdefault(v, w) != w or names[1].setdefault(w, v) != v: return f'{path}: {v} and {w}'
         elif v != w: return f'{path}: {str(v)[:200]} and {str(w)[:200]}'
     return None
 
