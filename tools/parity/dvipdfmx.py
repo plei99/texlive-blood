@@ -482,6 +482,11 @@ def option_cases():
     yield 'option xdv', {'doc.xdv': b}, ['doc'], ENV
     yield 'option dots', {'a.b.dvi': b}, ['a.b'], ENV
     yield 'option directory', {'x/doc.dvi': b}, ['x/doc'], ENV
+    for deep in (255, 256, 257):
+        d = Dvi().page().down(30 * SP).font('cmr10').raw(b'\x8d' * deep).text('x').raw(b'\x8e' * deep).done()
+        yield 'deep-%d' % deep, {'doc.dvi': d}, ['doc.dvi'], ENV
+        yield 'deep-%d linked' % deep, {'doc.dvi': Dvi().page().down(30 * SP).font('cmr10').special('pdf:bann << /Subtype /Link >>').raw(b'\x8d' * deep).text('x').raw(b'\x8e' * deep).special('pdf:eann').done()}, ['doc.dvi'], ENV
+        yield 'deep-%d told' % deep, {'doc.dvi': d.replace(u(700 * SP, 4) + u(500 * SP, 4) + u(10, 2), u(700 * SP, 4) + u(500 * SP, 4) + u(deep, 2))}, ['-vv', 'doc.dvi'], ENV
     yield 'option no directory', {'doc.dvi': b}, ['-o', 'no/out.pdf', 'doc'], ENV
 
 
@@ -516,6 +521,14 @@ def font_cases():
         for rights in (0, 2, 4, 8, 0x100, 0x200):
             for args in ('', '-vv', '-E', '-E -vv'):
                 yield 'rights-%s-%d %s' % (n, rights, args), {'doc.xdv': glyphs('./' + f, 0), f: with_rights(read(fonts[n]), rights)}, args.split() + ['doc.xdv'], ENV
+    # one glyph alone, some of which have a text only as a ligature
+    for n, some in (('fontawesome5/FontAwesome5Brands-Regular-400.otf', range(90, 106)), ('lm/lmroman10-regular.otf', range(560, 580))):
+        for g in some:
+            d = Dvi(kind=7).page().down(30 * SP)
+            define = native_font(dist + 'opentype/public/' + n)
+            d.raw(define + b'\xac' + show_glyphs([g]))
+            d.fonts['native'] = 1, define
+            yield 'alone-%s-%d' % (n[:2], g), {'doc.xdv': d.done()}, ['doc.xdv'], ENV
     yield 'font-missing', {'doc.xdv': glyphs('/nosuch.otf')}, ['doc.xdv'], ENV
     names = [n for n, _ in dvips.map_fonts()]
     for i, (n, chars) in enumerate(dvips.map_fonts()):

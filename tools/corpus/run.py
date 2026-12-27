@@ -105,6 +105,7 @@ def tidy(name, data):
         data = re.sub(rb'(?m)^\s*\d+ (of|for|strings|string|words|hyphenation|multiletter|named|PDF|compressed).*$', b'', data)
     if name.endswith(('.blg', '.ilg')):
         data = re.sub(rb'\[\d+\] ', b'[] ', data)
+        data = re.sub(rb' at /\S+/Biber/[\w/]+\.pm line \d+\.$', b'', data, flags=re.M)     # where the Perl code stood
         data = re.sub(rb'(?m)^.*(biber-[\w.]+|cache|TMPDIR|bblcache|=== .* ===|Overriding locale).*$', b'', data)
     return data
 
