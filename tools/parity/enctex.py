@@ -5,7 +5,7 @@
 differ, "words of memory out of" and "still untouched". The random documents use few different bytes, so that their sequences begin alike, end
 early and run into the ends of lines.
 """
-import argparse, difflib, os, random, re, subprocess, sys, tempfile
+import argparse, difflib, os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from run import launch
 
@@ -177,14 +177,80 @@ def all_cases(count, first):
         yield 'random-%d' % seed, prog, {'doc.tex': PRE + FONT + rand(seed) + end}, [((['-etex'] if seed % 2 and prog != 'tex' else []) + run, b'')]
 
 
-def go(bin_dir, prog, files, runs):
+CZECH = 'Příliš žluťoučký kůň úpěl ďábelské ódy. Vánoční šňůra, čtvrťák – „uvozovky“ a ještě něco: Škoda, že účet není zaplacen; přesto řeřicha roste.'
+SLOVAK = 'Kŕdeľ šťastných ďatľov učí pri ústí Váhu mĺkveho koňa obhrýzať kôru a žrať čerstvé mäso.'
+POLISH = 'Zażółć gęślą jaźń. Pchnąć w tę łódź jeża lub ośm skrzyń fig – źdźbło trawy, ŻÓŁĆ i ĆMA; ,,cudzysłów\'\' oraz ~w tekście.'
+OPMAC = r'''\input opmac
+\chyph \hyperlinks\Blue\Blue \outlines2 \insertoutline{Obsah} \typosize[11/13]
+\tit Zkušební příspěvek
+
+\sec Obsah
+\maketoc
+\chap Úvodní část
+\sec[uvod] Žluťoučký kůň
+%s\fnote{Poznámka pod čarou: šňůra.} Viz stranu~\pgref[uvod] a~sekci~\ref[uvod].
+\begitems \style n
+* první položka \ii příklad,čaj
+* druhá: \url{http://example.org/~q_x}
+\enditems
+\begtt
+\def\příkaz#1{žluťoučký $x_1$ #1}
+\endtt
+\secc Tabulka a vzorec
+\table{|l|c|r|}{\crl á & č & ř \cr \crli Žluť & 1 & 2 \crl}
+$$ \sum_{i=1}^n i = {n(n+1)\over2} \eqmark $$
+%s
+\label[konec]\wlabel{x} \cite[kniha]
+\sec Rejstřík
+\begmulti 2 \makeindex \endmulti
+\sec Literatura
+\bib[kniha] {\it Olšák P.} TeXbook naruby.
+\message{Hotovo: žluťoučký kůň \undefinedčř}
+\bye
+'''
+
+
+def installed_cases():
+    """Documents for the formats that a whole installation makes with -enc."""
+    long = lambda *t: '\n\n'.join(' '.join(random.Random(k).sample((' '.join(t)).split(), len(' '.join(t).split()))) for k in range(60))
+    sources = '\\immediate\\openout3=out \\immediate\\write3{%s \\alpha\\par}\\write3{%s}\\message{%s}\\showbox0 \\undefined%s \\catcode`\\~=12 ~α €漢 '
+    for prog in ('csplain', 'pdfcsplain'):
+        yield prog + '-text', prog, {'doc.tex': '\\chyph ' + long(CZECH, SLOVAK) + '\n\\bye\n'}, 1
+        yield prog + '-trace', prog, {'doc.tex': '\\shyph \\tracingall\\tracingstats=1 \\nonstopmode ' + CZECH + '\n\n' + sources % (CZECH, SLOVAK, CZECH, 'řek') + '\\bye\n'}, 1
+        yield prog + '-opmac', prog, {'doc.tex': OPMAC % (CZECH, long(CZECH))}, 3
+        yield prog + '-fonts', prog, {'doc.tex': '\\input lmfonts \\chyph ' + CZECH + ' {\\bf ' + CZECH + '} {\\it ' + SLOVAK + '}\\par \\input cavantga ' + CZECH + '\\input t1code \\input ctimes \\rm ' + CZECH + ' ñ ß æ œ × ± § \\bye\n'}, 1
+    yield 'utf8mex-text', 'utf8mex', {'doc.tex': long(POLISH) + '\n\\bye\n'}, 1
+    yield 'utf8mex-trace', 'utf8mex', {'doc.tex': '\\tracingall\\tracingstats=1 \\nonstopmode ' + POLISH + '\n\n' + sources % (POLISH, POLISH, POLISH, 'ół') + '\\bye\n'}, 1
+    yield 'utf8mex-prefix', 'utf8mex', {'doc.tex': '\\prefixing /za/z/o/l/c /ge/sl/a\\nonprefixing \\MeX\\ \\def\\łódź{łódka}\\łódź \\show\\łódź $a\\leq b\\over c$ {\\bf ' + POLISH + '}\\bye\n'}, 1
+
+
+def check_installed(root, bins, o):
+    """Makes the formats with both programs and compares what they say, then the documents."""
+    ini = {'csplain': ['-etex', '-enc', 'csplain-utf8.ini'], 'pdfcsplain': ['-etex', '-enc', 'csplain-utf8.ini'], 'utf8mex': ['-enc', '*utf8mex.ini']}
+    bad = count = 0
+    with tempfile.TemporaryDirectory() as top:
+        for d in bins:
+            os.makedirs(top + d)
+        for f, args in ini.items():
+            files = [go(d, 'pdftex', {}, [(['-ini', '-interaction=nonstopmode', '-jobname=' + f, '-progname=' + f] + args, b'')], keep=top + d) for d in bins]
+            count += 1
+            bad += show_differences(f + ' format', *files, o)
+        for name, f, files, times in installed_cases():
+            if o.k in name:
+                count += 1
+                bad += show_differences(name, *(go(d, 'pdftex', files, [(['-fmt=' + f, '-interaction=nonstopmode', 'doc.tex'], b'')] * times, formats=top + d) for d in bins), o)
+    print('%d formats and documents of %s, %d differ' % (count, root, bad))
+    return bad
+
+
+def go(bin_dir, prog, files, runs, keep=None, formats=''):
     with tempfile.TemporaryDirectory() as top:
         d = os.path.realpath(top)
         for name, data in files.items():
             with open(os.path.join(d, name), 'wb') as f:
                 f.write(data.encode())
         e = {k: v for k, v in os.environ.items() if not k.startswith('TEX')}
-        e.update(ENV, PATH=RELEASE + ':/usr/bin:/bin')
+        e.update(ENV, PATH=RELEASE + ':/usr/bin:/bin', TEXFORMATS='.:' + formats)
         got = {}
         for k, (args, typed) in enumerate(runs):
             try:
@@ -197,8 +263,22 @@ def go(bin_dir, prog, files, runs):
                 if n not in files and not n.endswith('.fmt'):
                     with open(os.path.join(d, n), 'rb') as f:
                         got['%s %d' % (n, k)] = f.read()
+        for n in os.listdir(d) if keep else []:
+            if n.endswith('.fmt'):
+                shutil.copy(os.path.join(d, n), keep)
         got = {k: v.replace(d.encode(), b'WORK').replace(bin_dir.encode(), b'BIN') for k, v in got.items()}
         return {k: re.sub(rb'(?m)^ \d+ (words of memory out of)|(still untouched: )\d+', rb' N \1\2', v) for k, v in got.items()}
+
+
+def show_differences(name, a, b, o):
+    wrong = [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+    if wrong:
+        print('DIFFERS %s: %s' % (name, ', '.join(wrong)))
+    for k in wrong:
+        x, y = (r.get(k, b'(no file)').decode('latin-1').split('\n') for r in (a, b))
+        lines = list(difflib.unified_diff(x, y, 'release ' + k, 'blood ' + k, n=1, lineterm=''))
+        print('\n'.join('    ' + s[:200] for s in (lines if o.v else lines[:14])))
+    return bool(wrong)
 
 
 def main():
@@ -208,21 +288,19 @@ def main():
     ap.add_argument('--bin', default='new', help='the directory in texlive-release/bin to test')
     ap.add_argument('--random', type=int, default=300, help='how many random documents')
     ap.add_argument('--first', type=int, default=1, help='the seed of the first')
+    ap.add_argument('--texlive', help='a whole installation, with DIR in its bin too: test csplain, pdfcsplain and utf8mex instead')
     o = ap.parse_args()
+    if o.texlive:
+        return check_installed(o.texlive, [os.path.realpath(os.path.join(o.texlive, 'bin', d)) for d in ('universal-darwin', o.bin)], o) > 0
     bins = [RELEASE, os.path.join(BIN, o.bin)]
     todo = [c for c in all_cases(o.random, o.first) if o.k in c[0]]
-    bad = 0
+
+    def both(c):
+        got = [go(d, *c[1:]) for d in bins]
+        # `tex` writes the time of day, and a minute may have ended in between
+        return got if got[0] == got[1] else [go(d, *c[1:]) for d in bins]
     with ThreadPoolExecutor(5) as pool:
-        for c, (a, b) in zip(todo, pool.map(lambda c: [go(d, *c[1:]) for d in bins], todo)):
-            wrong = [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
-            if not wrong:
-                continue
-            bad += 1
-            print('DIFFERS %s: %s' % (c[0], ', '.join(wrong)))
-            for k in wrong:
-                x, y = (r.get(k, b'(no file)').decode('latin-1').split('\n') for r in (a, b))
-                lines = list(difflib.unified_diff(x, y, 'release ' + k, 'blood ' + k, n=1, lineterm=''))
-                print('\n'.join('    ' + s[:200] for s in (lines if o.v else lines[:14])))
+        bad = sum(show_differences(c[0], a, b, o) for c, (a, b) in zip(todo, pool.map(both, todo)))
     print('%d cases, %d differ' % (len(todo), bad))
     return bad > 0
 

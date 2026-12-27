@@ -27,7 +27,7 @@ want=" $* "
 grep -v '^#' "$rel/texmf-dist/web2c/fmtutil.cnf" | {
     set -f          # the names of files begin with *
     while read -r f e rest; do
-        if [ -z "$e" ] || [ ! -e "$dir/$e" ] || [ "$want" != "  " ] && [ "${want#* "$f" }" = "$want" ]; then continue; fi
+        if [ -z "$e" ] || [ ! -e "$dir/$e" ] || { [ "$want" != "  " ] && [ "${want#* "$f" }" = "$want" ]; }; then continue; fi
         # shellcheck disable=SC2086
         make_one "$f" "$e" $rest &
     done
