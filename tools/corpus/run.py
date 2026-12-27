@@ -6,7 +6,7 @@ run.py check [-j N] [-e EDITS] ...  ours against the official ones, file by file
                                     latexmk makes of the last run is compared with what it makes without one
 run.py time [NAME...]               how long both take, one document at a time: anew, with nothing to do, after changes
 
-The documents are by others, so they run in a sandbox: no network, no writing but to a folder of their own, nothing to read in the
+The documents are by others, so they run in a sandbox: no network, no fonts that macOS would load and ask about, no writing but to a folder of their own, nothing to read in the
 home folder but this repository, no latexmkrc. They are copied to build/corpus/work, always to the same path, as some files name it.
 """
 import argparse, concurrent.futures, json, os, random, re, shutil, signal, subprocess, sys, time
@@ -23,7 +23,7 @@ EPOCH = '1790000000'
 
 
 def profile(w, var):
-    return ('(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath "%s")(subpath "%s")(subpath "/dev"))'
+    return ('(version 1)(allow default)(deny network*)(deny mach-lookup (global-name "com.apple.FontRegistry.FontRegistryUIAgent"))(deny file-write*)(allow file-write* (subpath "%s")(subpath "%s")(subpath "/dev"))'
             '(deny file-read-data (subpath "%s"))(allow file-read-data (subpath "%s"))(deny file-read-data (subpath "%s/build/thesis"))') % (w, var, os.environ['HOME'], ROOT, ROOT)
 
 
@@ -39,6 +39,8 @@ class Document:
         shutil.rmtree(self.doc, True)
         os.makedirs(self.w, exist_ok=True)
         subprocess.run(['cp', '-Rcp', os.path.join(WHERE, self.d['repo'].replace('/', '__')), self.doc], check=True)
+        for f, t in self.d.get('write', {}).items():
+            with open(os.path.join(self.doc, f), 'w') as o: o.write(t)
         for top, _, files in os.walk(self.here):        # what an earlier run of its author left would be taken for ours
             for f in files:
                 if os.path.splitext(f)[0] == self.job and f.endswith(('.aux', '.bbl', '.log', '.toc', '.lof', '.lot', '.out', '.blg', '.bcf', '.fls', '.fdb_latexmk', '.run.xml', '.synctex.gz', '.pdf', '.idx', '.ind', '.ilg')) and not (f.endswith('.bbl') and not self.d.get('bib', True)):
@@ -49,7 +51,7 @@ class Document:
         var, tmp = os.path.join(ROOT, 'build/corpus/var-' + which), os.path.join(self.w, 'tmp')
         os.makedirs(var, exist_ok=True); os.makedirs(tmp, exist_ok=True)
         env = {'PATH': '%s/bin/%s:%s/bin/%s:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin' % (LIVE, which, LIVE, OFFICIAL), 'HOME': self.w, 'TMPDIR': tmp, 'LANG': 'en_US.UTF-8', 'SOURCE_DATE_EPOCH': EPOCH, 'FORCE_SOURCE_DATE': '1',
-               'TEXMFVAR': var, 'TEXMFHOME': self.w + '/none', 'TEXMFCONFIG': self.w + '/none', 'XDG_CACHE_HOME': self.w + '/cache', 'max_print_line': '1000'}
+               'TEXMFVAR': var, 'TEXMFHOME': self.w + '/none', 'TEXMFCONFIG': self.w + '/none', 'XDG_CACHE_HOME': self.w + '/cache', 'max_print_line': '1000', 'TEXINPUTS': '.:%s:%s/tools/corpus/inputs:' % (self.doc, ROOT), 'BIBINPUTS': '.:%s:' % self.doc}
         if not instant: env['TEX_INSTANT'] = ''
         if which == OFFICIAL: env.pop('TEX_INSTANT', None)
         flag = {'pdflatex': '-pdf', 'xelatex': '-xelatex', 'lualatex': '-lualatex'}[engine]
@@ -122,7 +124,7 @@ def survey(doc, o):
         pages, errors, first = doc.pages()
         r = {'engine': e, 'pages': pages, 'errors': errors, 'first': first[:200], 'status': status, 'seconds': round(t, 2), 'programs': programs(out)}
         if best is None or r['pages'] > 1.2 * best['pages']: best = r
-        if pages > 30 and errors < 30 or status == 'timeout' or not re.search(r'fontspec|XeTeX|LuaTeX|xelatex|lualatex|Unicode character|pdf[lL]a[tT]e[xX]|font .* not loadable|Emergency stop|undefined', first + out[-4000:]): break
+        if pages > 30 and errors < 30 or pages >= 80 or status == 'timeout' or not re.search(r'fontspec|XeTeX|LuaTeX|xelatex|lualatex|Unicode character|pdf[lL]a[tT]e[xX]|font .* not loadable|Emergency stop|undefined', first + out[-4000:]): break
     if not o.keep: shutil.rmtree(doc.w, True)
     return best
 
