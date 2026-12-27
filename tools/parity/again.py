@@ -179,6 +179,8 @@ def normal(name, data):
         data = re.sub(rb'(?m)^ \d+ (strings? out|string characters out|words of|PDF objects|compressed objects|named dest|words of extra|multiletter|hyphenation).*$', b'', data)
         data = re.sub(rb'(?m)^ \d+i,\d+n.*$', b'', data)
         data = re.sub(rb'id=\s*\d+', b'id=N', data)
+        # luaotfload goes through its tables in a random order, and how much memory that takes depends on it
+        data = re.sub(rb'(fonts using )\d+( bytes)', rb'\1N\2', data)
         data = re.sub(rb'(pages?, )\d+( bytes)?', rb'\1N', data)
     if name.endswith('.synctex.gz'):
         # forms go by the numbers of their objects, which counts in the numbers of bytes too

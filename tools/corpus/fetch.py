@@ -52,6 +52,24 @@ def engine(main, files, known):
     return 'pdflatex'
 
 
+def again(name, commit):
+    """The folder of a repository as it was at a commit; cloned if it isn't there."""
+    d = os.path.join(WHERE, name.replace('/', '__'))
+    if os.path.isdir(d): return d
+    new = '%s.%d' % (d, os.getpid())
+    git = lambda *a: subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.symlinks=false', '-C', new, *a], env=ENV, check=True, capture_output=True, timeout=900)
+    os.makedirs(new)
+    try:
+        git('init', '-q')
+        git('fetch', '-q', '--depth', '1', 'https://github.com/%s.git' % name, commit)
+        git('checkout', '-q', 'FETCH_HEAD')
+        shutil.rmtree(new + '/.git')
+        if not os.path.isdir(d): os.rename(new, d)
+    finally: shutil.rmtree(new, True)
+    open(d + '.commit', 'w').write(commit)
+    return d
+
+
 def look(name, info, least, most=2):
     d = os.path.join(WHERE, name.replace('/', '__'))
     if not os.path.isdir(d):
@@ -101,4 +119,4 @@ def main():
                 print('%d of %d, %d documents' % (i + 1, len(want), sum(len(v) for v in done.values() if isinstance(v, list))), flush=True)
 
 
-main()
+if __name__ == '__main__': main()

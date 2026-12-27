@@ -35,6 +35,7 @@ class Pdf:
                 while d[i] in SPACE: i += 1
                 if d[i:i + 2] == b'>>': return out, i + 2
                 k, i = self.value(d, i)
+                if not isinstance(k, bytes): continue       # a document can write anything into /Info
                 out[k], i = self.value(d, i)
         if c == b'[':
             out, i = [], i + 1

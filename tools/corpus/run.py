@@ -12,8 +12,8 @@ home folder but this repository, no latexmkrc. They are copied to build/corpus/w
 import argparse, concurrent.futures, json, os, random, re, shutil, signal, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(ROOT, 'tools/parity'))
-import samepdf
+sys.path[:0] = [os.path.join(ROOT, 'tools/parity'), os.path.join(ROOT, 'tools/corpus')]
+import fetch, samepdf
 from again import normal
 
 LIVE, WHERE, WORK = ROOT + '/vendor/texlive-full', ROOT + '/vendor/documents', ROOT + '/build/corpus/work.noindex'
@@ -48,7 +48,7 @@ class Document:
         shutil.rmtree(self.doc, True)
         shutil.rmtree(self.w + '/.config', True)
         os.makedirs(self.w, exist_ok=True)
-        subprocess.run(['cp', '-Rcp', os.path.join(WHERE, self.d['repo'].replace('/', '__')), self.doc], check=True)
+        subprocess.run(['cp', '-Rcp', fetch.again(self.d['repo'], self.d['commit']), self.doc], check=True)
         for f, t in self.d.get('write', {}).items():
             with open(os.path.join(self.doc, f), 'w') as o: o.write(t)
         for f, t in self.d.get('copy', {}).items(): shutil.copy(os.path.join(ROOT, t), os.path.join(self.doc, f))

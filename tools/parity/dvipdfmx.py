@@ -487,6 +487,14 @@ def option_cases():
 
 # ---- Fonts ----
 
+def with_rights(b, rights):
+    """An OpenType font that allows only this kind of embedding."""
+    for k in range(int.from_bytes(b[4:6], 'big')):
+        if b[12 + 16 * k:16 + 16 * k] == b'OS/2':
+            at = int.from_bytes(b[20 + 16 * k:24 + 16 * k], 'big') + 8
+            return b[:at] + u(rights, 2) + b[at + 2:]
+
+
 def font_cases():
     dist = os.path.join(ROOT, 'texlive-release/texmf-dist/fonts/')
     fonts = {'otf': dist + 'opentype/public/lm/lmroman10-regular.otf', 'heros': dist + 'opentype/public/tex-gyre/texgyreheros-bold.otf', 'arial': SYSTEM + 'Supplemental/Arial.ttf',
@@ -503,6 +511,11 @@ def font_cases():
         if n == 'songti':
             for i in (1, 3, 20):
                 yield 'font-%s-index%d' % (n, i), {'doc.xdv': glyphs(p, 1, index=i)}, ['doc.xdv'], ENV
+    for n in ('arial', 'otf'):
+        f = 'f.' + os.path.splitext(fonts[n])[1][1:]
+        for rights in (0, 2, 4, 8, 0x100, 0x200):
+            for args in ('', '-vv', '-E', '-E -vv'):
+                yield 'rights-%s-%d %s' % (n, rights, args), {'doc.xdv': glyphs('./' + f, 0), f: with_rights(read(fonts[n]), rights)}, args.split() + ['doc.xdv'], ENV
     yield 'font-missing', {'doc.xdv': glyphs('/nosuch.otf')}, ['doc.xdv'], ENV
     names = [n for n, _ in dvips.map_fonts()]
     for i, (n, chars) in enumerate(dvips.map_fonts()):

@@ -43,6 +43,8 @@ NAMES = {
     'biber': [],
     'collate_test': ['collate_cmd'],
 }
+# Names that are hard links: `latexminted` follows links, and trusts only a program that is called `kpsewhich` itself.
+OWN_FILES = {'kpsewhich'}
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 PACKAGE['collate_test'] = 'collate_cmd'
 # the same program as LuaTeX, with another Lua
@@ -192,7 +194,10 @@ def install(out, where, names):
         p = os.path.join(d, n)
         if os.path.lexists(p):
             os.remove(p)
-        os.symlink(base, p)
+        if n in OWN_FILES:
+            os.link(os.path.join(d, base), p)
+        else:
+            os.symlink(base, p)
     return d
 
 
