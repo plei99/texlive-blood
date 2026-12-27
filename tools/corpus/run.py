@@ -278,7 +278,7 @@ def memory(doc, o):
     if e == 'lualatex': return {'bad': []}
     for which in (OFFICIAL, OURS):
         shutil.rmtree(doc.w, True); doc.fresh()
-        doc.run(which, e, command=[e, *(['-no-pdf'] if e == 'xelatex' else []), '-interaction=nonstopmode', '\\tracingstats=2 \\input ' + doc.job], timeout=o.timeout)
+        doc.run(which, e, command=[e, *(['-no-pdf'] if e == 'xelatex' else []), '-interaction=nonstopmode', '\\tracingstats=2 \\input{%s}' % doc.job], timeout=o.timeout)
         log = open(os.path.join(doc.here, doc.job + '.log'), 'rb').read()
         used.append([tuple(map(int, m)) for m in re.findall(rb'after: (-?\d+)&(-?\d+); still untouched: (\d+)', log.replace(b'\n', b''))])
     if not o.keep: shutil.rmtree(doc.w, True)
