@@ -43,6 +43,7 @@ tools/check.sh                                       # upstream's tests on the p
 tools/parity/run.py bibtex                           # thousands of runs next to the release, byte by byte
 tools/bench/bench.py                                 # speed and output against the official binaries
 tools/bench/profile.py CASE BINARY                   # where the time goes; needs symbols
+tools/corpus/run.py check                            # long documents from GitHub, see below; needs a full TeX Live in vendor/texlive-full
 ```
 
 `bench.py` expects an official TeX Live 2026 installation in `texlive-release/`.
@@ -105,27 +106,57 @@ own `latexmk` and `biber`:
 
 `biber` alone takes 8 ms for this document's bibliography, the release 1.1 s.
 
+## Long documents
+
+`tools/corpus` finds long LaTeX documents on GitHub, builds them with the release and with the programs here, and compares all files that come out, PDF files object by
+object. [documents.json](tools/corpus/documents.json) lists 1,558 theses, books and lecture notes of at least 60 pages, 447,000 pages in all; half of them have more than
+198 pages, the longest has 10,830. Then each is changed in nine places, a word here and a section there, and what `latexmk` makes of its last run is compared with a run from the start.
+
+| | documents | the same | time of a whole build, median |
+|---|---|---|---|
+| pdfLaTeX | 1,097 | 1,091 | 0.34 of the release's |
+| XeLaTeX | 398 | 370 | 0.42 |
+| LuaLaTeX | 63 | 59 | 0.61 |
+
+In the 38 others the difference comes from the release: it runs out of TeX's memory at another place, meets a fixed limit, reads memory that was never set, or puts times and numbers of
+processes into its files
+([docs/differences.md](docs/differences.md)). Of the 12,169 changes, half took less than these times, with several documents being built at once:
+
+| | a word | a sentence | a formula | a reference | a paragraph | a label | a citation | a section |
+|---|---|---|---|---|---|---|---|---|
+| from the last run | 0.4 s | 0.5 s | 0.5 s | 0.6 s | 1.1 s | 1.1 s | 1.6 s | 3.1 s |
+| from the start | 3.4 s | 3.8 s | 3.4 s | 3.4 s | 4.6 s | 6.2 s | 6.2 s | 6.4 s |
+
+```sh
+tools/corpus/search.py                               # repositories with much TeX; needs `gh`
+tools/corpus/fetch.py                                # clones them and picks the long documents
+tools/corpus/names.py OUT.json FOUND.json...         # one list of them
+tools/corpus/run.py survey|check|time|memory         # which compile; comparisons; times one by one; use of TeX's memory
+```
+
+The `book.tex` of the Stacks project is made by its own scripts and expected as `build/corpus/prepared/stacks-book.tex`. The documents are other people's: they are fetched, not kept here, and built in a sandbox without network.
+
 ## Size
 
 Apple silicon part of each binary, without symbols. Programs that the release lacks are compared with a native build.
 
 | Binary | Holds | Originals | Here | Part |
 |---|---|---|---|---|
-| `texttools` | bibtexu, upmendex, checkers, MusiXTeX tools, gregorio, TeX4ht | 52.61 MB | 4.93 MB | 9% |
-| `engine` | TeX, e-TeX, pdfTeX, XeTeX, HiTeX, Aleph, the Japanese TeXs, texprof | 35.14 MB | 5.48 MB | 16% |
+| `texttools` | bibtexu, upmendex, checkers, MusiXTeX tools, gregorio, TeX4ht | 52.61 MB | 4.96 MB | 9% |
+| `engine` | TeX, e-TeX, pdfTeX, XeTeX, HiTeX, Aleph, the Japanese TeXs, texprof | 35.14 MB | 6.14 MB | 17% |
 | `luajit` | mflua, mfluajit, xdvipsk | 9.97 MB | 3.91 MB | 39% |
-| `fonttools` | LCDF Typetools, t1utils | 5.95 MB | 2.52 MB | 42% |
-| `dvipic` | dvipng, dvisvgm | 4.62 MB | 2.12 MB | 46% |
-| `dvitools` | DVI and PostScript tools | 2.99 MB | 1.39 MB | 47% |
-| `tl` | BibTeX, makeindex, dvips, HINT, SyncTeX, font and kpathsea tools | 7.75 MB | 3.61 MB | 47% |
-| `metafont` | METAFONT, MetaPost and its Japanese versions, xdvipdfmx | 9.21 MB | 4.54 MB | 49% |
-| `luatex` | LuaTeX, LuaHBTeX | 14.88 MB | 7.40 MB | 50% |
-| `luajittex` | LuajitTeX, LuajitHBTeX | 14.90 MB | 7.75 MB | 52% |
-| `webtools` | WEB, CWEB and Omega font tools, patgen | 2.82 MB | 1.41 MB | 50% |
-| `biber` | biber; the original brings Perl and its modules | 44.29 MB | 3.26 MB | 7% |
-| all | | 205.1 MB | 48.3 MB | 24% |
+| `fonttools` | LCDF Typetools, t1utils | 5.95 MB | 2.55 MB | 43% |
+| `dvipic` | dvipng, dvisvgm | 4.62 MB | 2.16 MB | 47% |
+| `dvitools` | DVI and PostScript tools | 2.99 MB | 1.43 MB | 48% |
+| `tl` | BibTeX, makeindex, dvips, HINT, SyncTeX, font and kpathsea tools | 7.75 MB | 3.64 MB | 47% |
+| `metafont` | METAFONT, MetaPost and its Japanese versions, xdvipdfmx | 9.21 MB | 4.57 MB | 50% |
+| `luatex` | LuaTeX, LuaHBTeX | 14.88 MB | 7.35 MB | 49% |
+| `luajittex` | LuajitTeX, LuajitHBTeX | 14.90 MB | 7.72 MB | 52% |
+| `webtools` | WEB, CWEB and Omega font tools, patgen | 2.82 MB | 1.44 MB | 51% |
+| `biber` | biber; the original brings Perl and its modules | 44.29 MB | 3.23 MB | 7% |
+| all | | 205.1 MB | 49.1 MB | 24% |
 
-`latexmk` is 1.18 MB, where the original is a script of 0.63 MB for the system's Perl.
+`latexmk` is 1.20 MB, where the original is a script of 0.63 MB for the system's Perl.
 `mflua-nowin` and `mfluajit-nowin` count as originals of their own here, as `mf-nowin` does; counted once with `mflua` and `mfluajit`, `luajit` is at 59%.
 The native `bibtexu`, `upmendex` and XeTeX each carry a copy of ICU and its data; the programs here use the system's, but for the rules and lists of words by which
 XeTeX breaks lines ([lib/lines](lib/lines)), as those of macOS are others.
