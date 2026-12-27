@@ -328,6 +328,14 @@ def made(Case, suite, seed=''):
         control = re.sub(rb'(?s)(<bcf:section number="0">).*?(</bcf:section>)', rb'\1<bcf:citekey order="1" intorder="1">*</bcf:citekey>\2', control)
         yield Case('made ranges %d' % i, ['doc'], files={'doc.bcf': control, 'data.bib': text.encode()})
 
+    # properties of characters: by script a character may be of several, by category of one
+    marks = ''.join(map(chr, [*range(0x300, 0x36f, 3), 0x2bc, 0x485, 0x64b, 0x660, 0x951, 0x964, 0x1cd0, 0x1df8, 0x202f, 0x3001, 0x3030, 0x30fc, 0xa66f, 0x10100]))
+    names = 'Latin Latn Greek Cyrillic Cyrl Armenian Hebrew Arabic Syriac Devanagari Bengali Thai Georgian Hangul Ethiopic Mongolian Hiragana Katakana Han Hani Bopomofo Common Inherited Zinh Qaai Glagolitic Coptic Qaac Gothic Old_Italic Nko'.split()
+    words = 'a\u00e9 \u03b1\u03ac \u0431\u0439 \u0561 \u05d0 \u0628 \u0710 \u0915 \u0995 \u0e01 \u10d0 \uac00 \u1200 \u1820 \u3042 \u30a2 \u4e00 \u3105 1.- \u2c00 \u2c80 \U00010330 \U00010300 \u07ca ' + ' '.join('x' + c for c in marks)
+    for i, form in enumerate(('\\p{%s}', '\\p{sc=%s}', '\\p{Script_Extensions=%s}', '\\P{Is_%s}')):
+        steps = ''.join('<map map_overwrite="1"><map_step map_field_source="entrykey" map_match="^k%d$" map_final="1"/><map_step map_field_source="note" map_match="%s" map_replace="_"/></map>' % (j, form % n) for j, n in enumerate(names))
+        yield Case('made properties %d' % i, ['doc'], files={'doc.bcf': control, 'biber.conf': config('<sourcemap><maps datatype="bibtex">%s</maps></sourcemap>' % steps), 'data.bib': ''.join('@book{k%d, author={A}, title={x}, note={%s}}\n' % (j, words) for j in range(len(names))).encode()})
+
     # sections that share files, of which some have nothing new for one of them
     for i in range(40):
         r = random.Random('sections%s %d' % (seed, i))
