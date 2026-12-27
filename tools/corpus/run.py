@@ -125,7 +125,9 @@ def compare(x, y, exact=True):
             continue
         # moves may be written in another way: what is made of them counts
         if n.endswith('.xdv') and not exact and (n[:-4] in same or x.get(n[:-3] + 'pdf') is not None and x.get(n[:-3] + 'pdf') == y.get(n[:-3] + 'pdf')): continue
-        a, b = tidy(n, x[n]).split(b'\n'), tidy(n, y[n]).split(b'\n')
+        a, b = tidy(n, x[n]), tidy(n, y[n])
+        if not exact and n.endswith('.aux'): a, b = (re.sub(rb'\b\d+ 0 R\b', b'0 0 R', z) for z in (a, b))      # packages note objects of the PDF file there
+        a, b = a.split(b'\n'), b.split(b'\n')
         if a == b: continue
         i = next((i for i, (p, q) in enumerate(zip(a, b)) if p != q), min(len(a), len(b)))
         out.append('%s: line %d: %r and %r' % (n, i + 1, a[i:i + 1][:1] and a[i][:150], b[i:i + 1][:1] and b[i][:150]))

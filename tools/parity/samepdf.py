@@ -70,7 +70,10 @@ class Pdf:
         i += 2 if self.d[i:i + 2] == b'\r\n' else 1
         n = dic[b'/Length']
         n = int((self.object(n)[0] if isinstance(n, Ref) else n)[1])
-        if self.d[i + n:i + n + 11].lstrip()[:9] != b'endstream': raise ValueError(f'a stream of {n} bytes at {i} does not end there')
+        if self.d[i + n:i + n + 11].lstrip()[:9] != b'endstream':
+            # pdfTeX copies streams of damaged files with the length that they claim
+            n = self.d.find(b'endstream', i) - i
+            if n < 0: raise ValueError(f'a stream at {i} does not end')
         return self.d[i:i + n]
 
     def table(self, at):
