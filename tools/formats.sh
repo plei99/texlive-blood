@@ -15,13 +15,13 @@ unset TEXFORMATS MFBASES TEXINPUTS
 work=$(mktemp -d "$dir/formats.XXXXXX") || exit
 make_one() {        # format, engine, file of hyphenation patterns, arguments
     f=$1 e=$2; shift 3
-    d=$work/$f; mkdir "$d" && cd "$d" || return
+    d=$work/$e-$f; mkdir "$d" && cd "$d" || return
     if "$dir/$e" -ini -jobname="$f" -progname="$f" "$@" < /dev/null > out 2>&1; then
         [ "$e" = mf-nowin ] && e=metafont
         mkdir -p "$dir/formats/$e" && mv "$f".fmt "$f".base "$dir/formats/$e/" 2>/dev/null
-        [ -e "$dir/formats/$e/$f.fmt" ] || [ -e "$dir/formats/$e/$f.base" ] && { echo "$f"; return; }
+        [ -e "$dir/formats/$e/$f.fmt" ] || [ -e "$dir/formats/$e/$f.base" ] && { echo "$e/$f"; return; }
     fi
-    echo "$f: failed, with this at the end:"; tail -5 out
+    echo "$e/$f: failed, with this at the end:"; tail -5 out
 }
 want=" $* "
 grep -v '^#' "$rel/texmf-dist/web2c/fmtutil.cnf" | {
