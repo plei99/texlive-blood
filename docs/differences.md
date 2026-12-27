@@ -299,6 +299,7 @@ What it writes is what a run from the start would have written, as `tools/parity
 - `.fls` may name the files of fonts in another order, and some that only removed text needed.
 - what `makeindex`, `repstopdf`, `latexminted` and other programs that TeX runs say, on the terminal and in transcripts of their own, where they need not run again:
   either TeX goes on from after them, or what they convert is as it was.
+- what the reader of included PDF files complains about on the terminal, for pages that are not typeset again.
 - `\pdfelapsedtime`, `\pdfuniformdeviate` and the like go on from where they were in the last run.
 
 It begins anew when the format, the engine, `texmf.cnf`, the command line or the date is another, and after a run that was cut short; and from no later than the first
