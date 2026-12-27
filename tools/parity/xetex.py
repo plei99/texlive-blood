@@ -81,6 +81,14 @@ def cases():
                      ['-output-driver=xdvipdfmx -vv -q -E'], ['-output-driver=cat >/dev/null; false'], ['-8bit'], ['-output-comment=mine'], ['-etex'], ['-file-line-error']):
             for no_pdf in ([], ['-no-pdf']):
                 yield '%s-option%s%s' % (start, ' '.join(args), ''.join(no_pdf)), dict(files, **{name + '.tex': docs[name], 'out': None}), ['-fmt=' + fmt, '-interaction=nonstopmode'] + args + no_pdf + [name + '.tex'], {}, b''
+    # the box of each glyph; \XeTeXglyphbounds has points
+    # curves of some fonts have places between whole units
+    public, full = (os.path.join(ROOT, t, 'texmf-dist/fonts/opentype/public') for t in ('texlive-release', 'vendor/texlive-full'))
+    boxes = [os.path.join(public, 'lm', x) for x in sorted(os.listdir(os.path.join(public, 'lm')))[::9]] + [os.path.join(public, x) for x in ('lm-math/latinmodern-math.otf', 'tex-gyre/texgyretermes-italic.otf', 'fontawesome5/FontAwesome5Free-Solid-900.otf')]
+    if os.path.isdir(os.path.join(full, 'libertine')): boxes += [os.path.join(full, 'libertine', x) for x in sorted(os.listdir(os.path.join(full, 'libertine')))]
+    for f in boxes:
+        text = r'\font\f="[f.otf]" at 1000pt \f \count1=0 \loop\ifnum\count1<\XeTeXcountglyphs\f \immediate\write-1{\the\count1: \the\XeTeXglyphbounds1 \count1, \the\XeTeXglyphbounds2 \count1, \the\XeTeXglyphbounds3 \count1, \the\XeTeXglyphbounds4 \count1}\advance\count1 by 1 \repeat\bye'
+        yield 'bounds-%s' % os.path.basename(f), {'b.tex': text, 'f.otf': read(f)}, ['-fmt=xetex', '-interaction=nonstopmode', '-no-pdf', 'b.tex'], {}, b''
     for c in texcases.full_cases():
         if c.get('two_step') or c['prog'] == 'pdftex':
             continue

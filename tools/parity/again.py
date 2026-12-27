@@ -204,6 +204,7 @@ def normal(name, data):
     if name.endswith('.log') or name == 'terminal':
         # what is not run again tells nothing
         data = re.sub(rb'This is makeindex.*?Transcript written in \S+\n', b'', data, flags=re.S)
+        data = re.sub(rb'Input index file \S+ not found\.\nUsage: .*\nsystem returned with code \d+\n', b'', data)
         data = re.sub(rb'(?m)^ \d+ (strings? out|string characters out|words of|PDF objects|compressed objects|named dest|words of extra|multiletter|hyphenation).*$', b'', data)
         data = re.sub(rb'(?m)^ \d+i,\d+n.*$', b'', data)
         data = re.sub(rb'id=\s*\d+', b'id=N', data)
