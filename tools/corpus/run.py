@@ -7,7 +7,7 @@ run.py check [-j N] [-e EDITS] ...  ours against the official ones, file by file
 run.py time [NAME...]               how long both take, one document at a time: anew, with nothing to do, after changes
 
 The documents are by others, so they run in a sandbox: no network, no fonts that macOS would load and ask about, no writing but to a folder of their own, nothing to read in the
-home folder but this repository, no latexmkrc. They are copied to build/corpus/work, always to the same path, as some files name it.
+home folder but this repository, no latexmkrc. They are copied to build/corpus/work.noindex, which Spotlight leaves alone, always to the same path, as some files name it.
 """
 import argparse, concurrent.futures, json, os, random, re, shutil, signal, subprocess, sys, time
 
@@ -16,8 +16,8 @@ sys.path.insert(0, os.path.join(ROOT, 'tools/parity'))
 import samepdf
 from again import normal
 
-LIVE, WHERE, WORK = ROOT + '/vendor/texlive-full', ROOT + '/vendor/documents', ROOT + '/build/corpus/work'
-OFFICIAL, OURS = 'universal-darwin', 'new'
+LIVE, WHERE, WORK = ROOT + '/vendor/texlive-full', ROOT + '/vendor/documents', ROOT + '/build/corpus/work.noindex'
+OFFICIAL, OURS = 'universal-darwin', os.environ.get('CORPUS_BIN', 'new')      # folders in bin of the installation
 # folders for fonts and caches that programs make, with names of the same length, as lines are broken after so many bytes
 VAR = {OFFICIAL: '/build/corpus/var-universal-darwin', OURS: '/build/corpus/var-our-own-programs'}
 SKIP = re.compile(r'\.(fdb_latexmk|fls|fmt|run\.xml|synctex\(busy\))$|(^|/)\.')
@@ -46,6 +46,7 @@ class Document:
 
     def fresh(self):
         shutil.rmtree(self.doc, True)
+        shutil.rmtree(self.w + '/.config', True)
         os.makedirs(self.w, exist_ok=True)
         subprocess.run(['cp', '-Rcp', os.path.join(WHERE, self.d['repo'].replace('/', '__')), self.doc], check=True)
         for f, t in self.d.get('write', {}).items():
