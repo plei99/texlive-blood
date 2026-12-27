@@ -112,7 +112,7 @@ class Pdf:
             m = re.compile(rb'\s*(\d+) \d+ obj').match(self.d, e[1])
             if not m or int(m.group(1)) != n: raise ValueError(f'object {n} is not at {e[1]}: {self.d[e[1]:e[1] + 30]!r}')
             v, i = self.value(self.d, m.end())
-            r = (v, self.stream(v, i) if isinstance(v, dict) and self.d[i:i + 10].lstrip()[:6] == b'stream' else None)
+            r = (v, self.stream(v, i) if isinstance(v, dict) and self.d[i:i + 20].lstrip()[:6] == b'stream' else None)
         else:
             if e[1] not in self.packs:
                 dic, s = self.object(e[1])
@@ -134,6 +134,19 @@ def same_text(s, t, names):
     s, t = FONT.split(s), FONT.split(t)
     if s[::2] != t[::2]: return False
     return all(names[0].setdefault(k, l) == l and names[1].setdefault(l, k) == k for k, l in zip(s[1::2], t[1::2]))
+
+
+def same_rows(dic, s, t):
+    """Whether two pictures are the same but for the bits after the end of each row, which xdvipdfmx takes from memory."""
+    n = lambda k: int(dic[k][1]) if isinstance(dic.get(k), tuple) else 0
+    wide, bits = n(b'/Width') * n(b'/BitsPerComponent'), n(b'/BitsPerComponent')
+    if dic.get(b'/Subtype') != b'/Image' or not 0 < bits < 8 or not wide % 8 or b'/DecodeParms' in dic: return False
+    if dic.get(b'/ColorSpace') != b'/DeviceGray' and not (isinstance(dic.get(b'/ColorSpace'), list) and dic[b'/ColorSpace'][0] == b'/Indexed'): return False
+    try: s, t = zlib.decompress(s), zlib.decompress(t)
+    except zlib.error: return False
+    row, last = (wide + 7) // 8, 255 << (-wide % 8) & 255
+    if len(s) != len(t) or len(s) != row * n(b'/Height'): return False
+    return all(s[i:i + row - 1] == t[i:i + row - 1] and s[i + row - 1] & last == t[i + row - 1] & last for i in range(0, len(s), row))
 
 
 def differs(a, b, moved=False):
@@ -161,7 +174,7 @@ def differs(a, b, moved=False):
             try: (p, s), (q, t) = x.object(v), y.object(w)
             except Exception as e: return f'{path}: {e}'
             if s != t:
-                if s is None or t is None or not same_text(s, t, names): return f'{path} ({v} and {w}): other streams'
+                if s is None or t is None or not (same_text(s, t, names) or same_rows(p, s, t)): return f'{path} ({v} and {w}): other streams'
                 p, q = {k: e for k, e in p.items() if k != b'/Length'}, {k: e for k, e in q.items() if k != b'/Length'}
             todo.append((f'{path}({v}/{w})', p, q))
         elif type(v) is not type(w): return f'{path}: {str(v)[:200]} and {str(w)[:200]}'

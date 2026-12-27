@@ -161,7 +161,7 @@ def edit(r, where, labels, has, undo):
         name, was, _ = undo.pop()
         open(os.path.join(where, name), 'wb').write(was)
         return 'undone in ' + name
-    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image macro macro eps size size'.split())
+    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image macro macro eps size size ends'.split())
     if kind == 'macro' and not {'macros', 'plain macros'} & set(has): kind = 'word'
     if kind in ('image', 'eps') and kind not in has: kind = 'word'
     if kind == 'image':
@@ -172,10 +172,10 @@ def edit(r, where, labels, has, undo):
         name = 'fig%d.eps' % r.randrange(4)
         open(os.path.join(where, name), 'wb').write(picture(r))
         return 'picture in ' + name
-    name = 'doc.tex' if kind in ('setting', 'package') else 'part%d.tex' % r.randrange(5)
+    name = 'doc.tex' if kind in ('setting', 'package', 'ends') else 'part%d.tex' % r.randrange(5)
     path = os.path.join(where, name)
     was = open(path, 'rb').read()
-    undo.append((name, was, kind in ('fatal', 'open')))
+    undo.append((name, was, kind in ('fatal', 'open', 'ends')))
     lines = was.decode().split('\n')
     plain = [i for i, l in enumerate(lines) if re.match(r'[A-Z][a-z]* [^\\]*\.$', l)]
     i = r.choice(plain) if plain else len(lines) - 1
@@ -195,6 +195,10 @@ def edit(r, where, labels, has, undo):
     elif kind == 'error': lines[i] += ' \\undefinedthing'
     elif kind == 'fatal': lines[i] += r.choice([' \\input{no-such-file}', ' \\csname end\\endcsname', ' \\setbox0=\\vbox{\\openin1=x \\read-1 to\\x}'])
     elif kind == 'open': lines[i] += r.choice([' {', ' \\begin{itemize}', ' $x', ' \\emph{', ' }', ' \\fi', ' \\iffalse'])
+    elif kind == 'ends':
+        # without the end of the document or of its last line
+        i = next(k for k, l in enumerate(lines) if '\\end{document}' in l)
+        lines[i:] = r.choice([['\\end{document}'], ['That is all.'], ['That is all.', '']])
     elif kind == 'move':
         j = r.choice(plain) if plain else 0
         lines[i], lines[j] = lines[j], lines[i]

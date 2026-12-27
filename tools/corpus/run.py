@@ -128,6 +128,7 @@ def compare(x, y, exact=True, src=None):
     for n in sorted(set(x) | set(y), key=lambda n: (not n.endswith('.pdf'), n)):
         if n not in x or n not in y: out.append(n + ': only ' + ('the first' if n in x else 'the second')); continue
         if x[n] == y[n]: continue
+        if not exact and n.endswith('missfont.log'): continue        # every run adds to it, and there are fewer
         if n.endswith('.pdf'):
             # the original computes places in what \pdfsetmatrix turned from sizes that were never set
             d = samepdf.differs(x[n], y[n], exact)

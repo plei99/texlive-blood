@@ -445,6 +445,10 @@ postscriptbox{10pt}{20pt}{image.pdf}
 em:message hello|em:line 1,2|
 pdf:put @ << >>|pdf:object @ 5|pdf:object @a << /A @ /B 1 >>|pdf:object @b [ @ 1 ]
 pdf:object @a << /A 1|pdf:object @b [ 1 2|pdf:object @c (abc|pdf:object @d <41|pdf:object @e /|pdf:object @f 1 0 R|pdf:object @g +-1|pdf:object @h 1e5|pdf:object @i .
+pdf:object @a << /Length 5 >> stream\nabcde\nendstream|pdf:object @b << /X @a /Length 16 >> stream\naaaaaaaaaaaaaaaa endstream|pdf:obj @c << /Length 16 /Y 2 >>stream aaaaaaaaaaaaaaaaendstream more|pdf:put @a << /Z @b >>
+pdf:object @a << /Filter /ASCIIHexDecode /Length 24 /N [1 @thispage] >>  stream\n414243444546474849505152endstream|pdf:object @b << /Length 11 >> stream\n01234567890\nendstream|pdf:put @b << /S @a >>|pdf:put @a << /T @b >>|pdf:close @a
+pdf:object @a << /Length 9 >> stream\nabcde\nendstream|pdf:object @b << >> stream\nabcde\nendstream|pdf:object @c << /Length -1 >> stream\nabcde\nendstream|pdf:object @d << /Length 99 >> stream\nabcde\nendstream|pdf:object @e << /Length 5 >> stream\nabcdendstream
+pdf:object @n 5|pdf:object @a << /Length @n >> stream\nabcde\nendstream|pdf:object @b << /Length 0 >> stream\nendstream|pdf:object @c << /Length 0 >>streamendstream|pdf:object @d << /Length 1 >>stream|pdf:object @e << /Length 5.7 >> stream\nabcde\r\nendstream|pdf:put @thispage << /A @a /B @b /C @c /D @d /E @e >>
 pdf:docinfo << /Title (\xe9\xff\x80) >>|pdf:dest (\xe9) [@thispage /Fit]|pdf:nosuch\xe9 x"""
 
 # The same for files of XeTeX.
