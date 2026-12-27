@@ -186,7 +186,8 @@ def differs(a, b, moved=False):
             if len(v) != len(w): return f'{path}: {len(v)} and {len(w)} items'
             for i in range(len(v)): todo.append((f'{path[-300:]}[{i}]', v[i], w[i]))
         elif isinstance(v, bytes) and isinstance(w, bytes) and path.endswith('/Name') and FONT.fullmatch(v) and FONT.fullmatch(w):
-            # the name of a bitmap font
+            # the name of a bitmap font, or in an included file its own name, which says nothing about ours
+            if v == w and '/XObject/' in path: continue
             if names[0].setdefault(v, w) != w or names[1].setdefault(w, v) != v: return f'{path}: {v} and {w}'
         elif moved and re.search(r'/D\[[2-5]\]$', path): continue
         elif v != w: return f'{path}: {str(v)[:200]} and {str(w)[:200]}'

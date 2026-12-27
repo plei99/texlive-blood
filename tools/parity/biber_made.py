@@ -318,6 +318,16 @@ def made(Case, suite, seed=''):
         control = re.sub(rb'<bcf:datasource[^>]*>[^<]*<', b'<bcf:datasource type="file" datatype="bibtex" glob="false">data.bib<', suite['general.bcf'])
         yield Case('made syntax %s' % name, ['doc'], files={'doc.bcf': control, 'data.bib': text.encode()})
 
+    # page ranges with dashes, blanks and braces in odd places
+    for i in range(6):
+        r = random.Random('ranges%s %d' % (seed, i))
+        some = [''.join(r.choice(['1', '0', 'A', 'x.4', ' ', ' ', '  ', '-', '-', '--', '\u2013', '\u2014', '~', '{', '}', ',', ';', 'LP'][:18 if i % 2 else 13]) for _ in range(r.randrange(1, 9))) for _ in range(150)]
+        some = [x for x in some if x.count('{') == x.count('}') and not re.search(r'^[^{]*}', x)]
+        text = ''.join('@article{k%d, author={A}, title={x}, pages={%s}}\n' % (j, x) for j, x in enumerate(some))
+        control = re.sub(rb'<bcf:datasource[^>]*>[^<]*<', b'<bcf:datasource type="file" datatype="bibtex" glob="false">data.bib<', suite['general.bcf'])
+        control = re.sub(rb'(?s)(<bcf:section number="0">).*?(</bcf:section>)', rb'\1<bcf:citekey order="1" intorder="1">*</bcf:citekey>\2', control)
+        yield Case('made ranges %d' % i, ['doc'], files={'doc.bcf': control, 'data.bib': text.encode()})
+
     # sections that share files, of which some have nothing new for one of them
     for i in range(40):
         r = random.Random('sections%s %d' % (seed, i))

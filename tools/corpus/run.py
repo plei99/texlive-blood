@@ -109,6 +109,7 @@ def programs(out): return re.findall(r"^Running '([\w-]+)", out, re.M)
 
 
 def tidy(name, data):
+    if data == b'removed': return data
     data = normal(name, data).replace(VAR[OFFICIAL].encode(), VAR[OURS].encode())
     if name.endswith('.log'):
         data = re.sub(rb'(?m)^This is .*$|^restricted .write18 enabled\.$', b'', data)
@@ -136,7 +137,7 @@ def compare(x, y, exact=True, src=None):
             if d: out.append(n + ': ' + d[:300])
             else:
                 same.add(n[:-4])
-                if exact and samepdf.differs(x[n], y[n]) is None: out.append(n + ': other numbers of objects')
+                if exact and samepdf.differs(x[n], y[n]) is None: out.append(n + ': other numbers of objects, or other bits after the rows of a picture')
             continue
         # moves may be written in another way: what is made of them counts
         if n.endswith('.xdv') and not exact and (n[:-4] in same or (src or n[:-3] + 'pdf' in x) and x.get(n[:-3] + 'pdf') == y.get(n[:-3] + 'pdf')): continue
@@ -286,7 +287,7 @@ def memory(doc, o):
     if a and b:
         x, y = a[min(len(a), len(b)) - 1], b[min(len(a), len(b)) - 1]
         out['more'] = [y[0] - x[0], y[1] - x[1], x[2] - y[2]]
-        if abs(out['more'][0] - b[0][0] + a[0][0]) > 300 or abs(out['more'][1] - b[0][1] + a[0][1]) > 300 or out['more'][2] > 50000: out['bad'].append(['more', [' '.join(map(str, out['more']))]])
+        if out['more'][0] > 300 or out['more'][1] > 300 or out['more'][2] > 50000: out['bad'].append(['more', [' '.join(map(str, out['more']))]])
     return out
 
 
