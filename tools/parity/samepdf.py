@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whether two PDF files are the same but for the numbers and places of their objects, and the numbers in names of fonts.
+"""Whether two PDF files are the same but for the numbers and places of their objects, and the numbers in names of fonts and of what pgf makes.
 
 samepdf.py A B: tells the first difference, met on the way from the trailer. As a module: `differs(a, b)` gives it, or None.
 """
@@ -8,7 +8,8 @@ import re, sys, zlib
 SPACE = b' \t\r\n\0\f'
 WORD = re.compile(rb'[^\s\0()<>\[\]{}/%]+')
 NAME = re.compile(rb'/[^\s\0()<>\[\]{}/%]*')
-FONT = re.compile(rb'(/F\d+)(?!\d)')
+FONT = re.compile(rb'(/(?:F|pgfsmask|pgfpat)\d+)(?!\d)')
+PGF = re.compile(rb'/pgf(?:smask|pat)\d+')      # these have the number of an object in their names
 REF = re.compile(rb'(\d+)[ \r\n]+(\d+)[ \r\n]+R(?![A-Za-z0-9])')
 
 
@@ -160,7 +161,7 @@ def differs(a, b, moved=False):
                 p, q = {k: e for k, e in p.items() if k != b'/Length'}, {k: e for k, e in q.items() if k != b'/Length'}
             todo.append((f'{path}({v}/{w})', p, q))
         elif type(v) is not type(w): return f'{path}: {str(v)[:200]} and {str(w)[:200]}'
-        elif isinstance(v, dict) and path.endswith('/Font') and v and all(FONT.fullmatch(k) for k in v) and not ('/XObject/Im' in path and list(v) == list(w)): fonts.append((path, v, w))
+        elif isinstance(v, dict) and path.endswith('/Font') and v and all(FONT.fullmatch(k) for k in v) and not ('/XObject/Im' in path and list(v) == list(w)) or isinstance(v, dict) and any(PGF.fullmatch(k) for k in v): fonts.append((path, v, w))
         elif isinstance(v, dict):
             if list(v) != list(w): return f'{path}: {list(v)} and {list(w)}'
             for k in v: todo.append((path[-300:] + k.decode('latin1'), v[k], w[k]))
