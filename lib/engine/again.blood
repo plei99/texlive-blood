@@ -99,7 +99,9 @@ fn Store.bytes(s: Store) -> [u8] { s.map.view_of() }
 /// A file TeX wrote.
 @derive(Default, keep.Keep) struct Written { path: str = "", @keep.Keep(skip: true) data: Vec<u8> = [], start: u64 = 0, len: u64 = 0
     /// How much of it came before what is here.
-    from: u64 = 0 }
+    from: u64 = 0
+    /// Whether a program that ran later removed it.
+    gone: bool = false }
 
 /// Where a file that is being written belongs.
 const CLOSED: u64 = 0
@@ -107,6 +109,7 @@ const TO_LOG: u64 = 1
 const TO_DVI: u64 = 2
 const TO_PDF: u64 = 3
 const TO_SYNCTEX: u64 = 4
+const GONE: u64 = 5
 const TO_STREAM: u64 = 8
 
 /// A file that was being read, by its number among those looked for, and how far.
@@ -249,6 +252,8 @@ struct Again {
     since: u64 = 0
     /// Whether other programs were run, whose work can't be had again: there are no more points.
     sealed: bool = false
+    /// Whether it was said why there is no point here.
+    told: bool = false
     /// Whether some were run whose work can.
     helped: bool = false
     /// The text for SyncTeX, once it is done.
@@ -412,11 +417,13 @@ fn Tex.keep_point(mut t: Tex) needs { Io } {
     keep.Renew.save(t, mut rest)
     keep.Keep.keep(t.sources, mut rest)
     keep.Keep.keep(t.read_files, mut rest)
+    let own: Vec<Vec<u8>> = [f.text.clone() for f in t.read_files if f.mine]
+    keep.Keep.keep(own, mut rest)
     if t.xetex { let faces: Vec<(str, u32)> = [(f.path.clone(), f.index) for f in t.xe.faces]; keep.Keep.keep(faces, mut rest) }
     a.keep_table(13, rest.view_of(), 0, mut out)
 
     // how long the files are, and where they go on
-    let files = [(w.data.len(), CLOSED) for w in a.j.written]
+    let files = a.j.closed()
     t.tell_all(mut files)
     let chars = t.pdf.chars_used()
     let reading = t.all_reading()
@@ -450,8 +457,11 @@ fn Tex.keep_point(mut t: Tex) needs { Io } {
 /// Makes `history` that of the whole run again.
 fn Tex.sum_up(mut t: Tex) { for p in t.again.j.points { t.history = std.num.max(t.history, p.history) } }
 
+/// How long the files were when they were closed.
+fn Journal.closed(j: Journal) -> Vec<(u64, u64)> { [(w.data.len(), if w.gone { GONE } else { CLOSED }) for w in j.written] }
+
 /// Tells for a point how long the file is, if it is kept, and that it goes on as `place`.
-fn Sink.tell(s: Sink, mut files: Vec<(u64, u64)>, place: u64) { if s.number != 0 { files[s.number - 1] = (s.gone + s.sent.len() + s.waiting.len(), if s.fd is .Some(_) { place } else { CLOSED }) } }
+fn Sink.tell(s: Sink, mut files: Vec<(u64, u64)>, place: u64) { if s.number != 0 { files[s.number - 1] = (s.gone + s.sent.len() + s.waiting.len(), if s.fd is .Some(_) { place } else { files[s.number - 1].1 }) } }
 
 /// What tells files of a document apart, and places in them.
 fn file_number(path: str) -> u32 { hash_of(std.bytes.of_str(path)) }
@@ -462,14 +472,18 @@ fn Tex.may_keep_point(mut t: Tex) needs { Io } {
     if t.scanner_status != NORMAL || t.input.name <= 19 { return }
     if t.again.lost && t.again.task is .Some(_) { t.tell("a box was not what it should be: line ${t.line}, ${[n for n in 0u64..256 if t.box_marks[n] & BOX_READ != 0 && t.box_marks[n] & BOX_WRONG != 0]}"); host.leave(1) }
     if t.again.resumed { t.again.resumed = false; return }
-    // a pipe to the driver, converters of ICU, and what came from the terminal can't be had again
-    if t.again.sealed || t.dvi.sink.reader != 0 || t.typed is .Some(_) { return }
-    for k in 1..t.in_open + 1 { if t.sources[k].coding.converter != 0 { return } }
-    for k in 0..16 { if t.read_open[k] != READ_CLOSED && t.read_files[k].coding.converter != 0 { return } }
-    if t.again.old.len() != 0 && t.come_to_old() { return }
-    // nor does a file that this run wrote keep the text that it has now
-    for k in 1..t.in_open + 1 { if !t.can_have_again(t.sources[k]) { return } }
-    for k in 0..16 { if t.read_open[k] != READ_CLOSED && !t.can_have_again(t.read_files[k]) { return } }
+    if t.again.sealed { return }
+    let r = t.hindered()
+    if r is .None && t.again.old.len() != 0 && t.come_to_old() { return }
+    if r is .None { r = t.reads_own() }
+    if r is .Some(r) {
+        if !t.again.told && std.sys.Clock.now() > t.again.due {
+            t.again.told = true
+            t.tell("no point in line ${t.line}: $r")
+        }
+        return
+    }
+    t.again.told = false
     let s = t.sources[t.input.index]
     let must = false
     if t.input.index == 1 { let l: [u8] = s.text[s.at..]; must = std.bytes.starts_with(l, "\\begin{document}") || std.bytes.starts_with(l, "\\end{document}") }
@@ -484,7 +498,22 @@ fn Tex.may_keep_point(mut t: Tex) needs { Io } {
     t.keep_point()
 }
 
-/// Whether a later run can have the text of a file that is being read.
+/// What keeps a later run from having all that is now open again: pipes, converters of ICU, and what came from the terminal.
+fn Tex.hindered(t: Tex) -> Option<str> {
+    if t.dvi.sink.reader != 0 { return .Some("a pipe to the driver") }
+    if t.typed is .Some(_) { return .Some("text from the terminal") }
+    for k in 1..t.in_open + 1 { if t.sources[k].coding.converter != 0 { return .Some("a converter") } }
+    for k in 0..16 { if t.read_open[k] != READ_CLOSED && t.read_files[k].coding.converter != 0 { return .Some("a converter") } }
+    .None
+}
+
+/// Nor does a file that this run wrote keep the text that it has now. A point has that of a stream itself: packages leave them open.
+fn Tex.reads_own(t: Tex) -> Option<str> {
+    for k in 1..t.in_open + 1 { if !t.can_have_again(t.sources[k]) { return .Some("file $k of those open is its own") } }
+    for k in 0..16 { if t.read_files[k].mine && (t.read_files[k].seen == 0 || t.read_files[k].text.len() > 1000000) { return .Some("\\read$k has a file of its own") } }
+    .None
+}
+
 /// Where the files are that are being read.
 fn Tex.all_reading(t: Tex) -> Vec<Reading> {
     let out: Vec<Reading> = []
@@ -496,6 +525,7 @@ fn Tex.all_reading(t: Tex) -> Vec<Reading> {
 /// Something was read from the file that was number `n` of those looked for, counted from 1, and now it is closed.
 @inline fn Tex.note_file_read(mut t: Tex, n: u64) { if n != 0 && n <= t.kpse.seen.len() { t.kpse.seen[n - 1].read = true } }
 
+/// Whether a later run can have the text of a file that is being read.
 fn Tex.can_have_again(t: Tex, s: Source) -> bool { s.seen != 0 && !t.kpse.seen[s.seen - 1].own }
 
 /// Whether this run can be saved, and where.
@@ -802,6 +832,9 @@ fn Tex.load_state(mut t: Tex, a: Again, tables: [Table]) needs { Io } {
     t.recorder.lines = move lines
     t.sources = keep.Keep.again(rest, mut at)
     t.read_files = keep.Keep.again(rest, mut at)
+    let own: Vec<Vec<u8>> = keep.Keep.again(rest, mut at)
+    let n: u64 = 0
+    for f in mut t.read_files { if f.mine { f.text = own[n].clone(); n += 1 } }
     t.mem = Vec.filled(t.memory_size(), Word {})
     if t.roomy {
         for k in [12u64, 15] { a.fill(tables[k], mut t.mem.slice_mut(tables[k].first, tables[k].first + tables[k].len)) }
@@ -848,6 +881,11 @@ fn Tex.load_point(mut t: Tex, move old: Journal, k: u64) -> bool needs { Io } {
         let w = old.written[i].clone()
         let (len, place) = p.files[i]
         if why() { std.sys.Stdio.eprintln("  ${w.path}: $len of ${w.len}, $place") }
+        if place == GONE {
+            a.j.written.push(Written { path: w.path.clone(), data: if part { [] } else { all[w.start..w.start + len].to_vec() }, from: if part { len } else { 0 }, gone: true })
+            t.kpse.writes(w.path)
+            continue
+        }
         let s = Sink {}
         if !s.create(if part { NO_FILE } else { w.path }) { (move s).end(); continue }
         if place == TO_PDF { len = t.pdf.file.starts[p.parts] }

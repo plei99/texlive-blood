@@ -6,7 +6,7 @@ and ignores the one number that may differ, "words of memory out of". The docume
 xetex-latex.txt, each after a line `%%% NAME`; those of pdftex-latex.txt and the cases of tex.py run too.
 Fonts of macOS are used, so both programs must run on the same machine.
 """
-import argparse, difflib, gzip, os, re, struct, subprocess, sys, tempfile
+import random, argparse, difflib, gzip, os, re, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from run import launch
 
@@ -89,12 +89,49 @@ def cases():
     for f in boxes:
         text = r'\font\f="[f.otf]" at 1000pt \f \count1=0 \loop\ifnum\count1<\XeTeXcountglyphs\f \immediate\write-1{\the\count1: \the\XeTeXglyphbounds1 \count1, \the\XeTeXglyphbounds2 \count1, \the\XeTeXglyphbounds3 \count1, \the\XeTeXglyphbounds4 \count1}\advance\count1 by 1 \repeat\bye'
         yield 'bounds-%s' % os.path.basename(f), {'b.tex': text, 'f.otf': read(f)}, ['-fmt=xetex', '-interaction=nonstopmode', '-no-pdf', 'b.tex'], {}, b''
+    yield from line_cases()
     for c in texcases.full_cases():
         if c.get('two_step') or c['prog'] == 'pdftex':
             continue
         args = [a for a in c['args'] if not a.startswith(('-fmt', '-progname', '&'))]
         fmt = [] if '-ini' in args else ['-fmt=xelatex' if c.get('fmt') == 'latex' else '-fmt=xetex']
         yield 'tex-' + c['name'], c['files'], fmt + ['-no-pdf'] + args, c.get('env', {}), c.get('stdin', b'')
+
+
+def line_cases():
+    """Where lines may end by the rules of a locale: words of the lists of ICU, letters that make no words, and other text among them."""
+    sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    import ucd
+    scripts = {'thai': ('th', 0xE00, [range(0xE01, 0xE3B), range(0xE40, 0xE5C)]), 'lao': ('lo', 0xE80, [range(0xE81, 0xEE0)]),
+               'khmer': ('km', 0x1780, [range(0x1780, 0x17FA)]), 'burmese': ('my', 0x1000, [range(0x1000, 0x10A0), range(0xA9E0, 0xA9FF), range(0xAA60, 0xAA80)])}
+    others = [range(0x21, 0x7F), range(0xA0, 0x180), range(0x2010, 0x2060), range(0x20A0, 0x20C0), range(0x3000, 0x3100), range(0x4E00, 0x4F00), range(0xAC00, 0xAD00),
+              range(0xFF01, 0xFF70), range(0x5D0, 0x5EB), range(0x620, 0x650), range(0x900, 0x980), range(0x1A20, 0x1A60), range(0x1F300, 0x1F700), range(0x200B, 0x200E)]
+    locales = ['en', 'de_DE', 'zh', 'zh_TW', 'ja', 'ja_JP', 'ko', 'en@lb=strict', 'en@lb=normal', 'en@lb=loose', 'zh@lb=strict', 'zh@lb=normal', 'zh@lb=loose', 'ja@lb=strict',
+               'ja@lb=normal', 'ja@lb=loose', 'ko@lb=loose', 'xx', 'zh-Hans', 'JA', 'ja@LB=loose', 'fr@lb=mild', 'jpn', 'zh@collation=pinyin;lb=loose', 'th_TH@calendar=buddhist', 'C', 'zh_Hant_HK_POSIX']
+    def case(name, locale, lines):
+        text = '\\catcode`\\{=12 \\catcode`\\}=12 \\catcode`\\#=12 \\catcode`\\%=12 \\catcode`\\&=12 \\catcode`\\~=12 \\catcode`\\^=12 \\catcode`\\_=12 \\catcode`\\$=12 \\catcode`\\<=1 \\catcode`\\>=2 '
+        text += '\\tracinglostchars=0 \\showboxbreadth=1000000 \\showboxdepth=9 \\hbadness=10000 \\hsize=16000pt \\parindent=0pt \\parfillskip=0pt plus 1fil \\font\\f="[lmroman10-regular.otf]" \\f \\XeTeXlinebreaklocale "%s" \\XeTeXlinebreakpenalty=7\n' % locale
+        text += ''.join('\\setbox0=\\vbox<%s>\\showbox0\n' % re.sub(r'[\\<> ]', '', l) for l in lines) + '\\end\n'
+        return 'lines-' + name, {'l.tex': text}, ['-fmt=xetex', '-interaction=batchmode', '-no-pdf', 'l.tex'], {}, b''
+    def pick(r, ranges, n): return ''.join(chr(r.choice(r.choice(ranges))) for _ in range(n))
+    for script, (locale, first, letters) in scripts.items():
+        words = [''.join(chr(first + c) for c in w) for w in ucd.words_of(script) if max(w) < 0xFD]
+        for seed in range(12):
+            r, lines = random.Random(script + str(seed)), []
+            for _ in range(150):
+                line = ''
+                for _ in range(r.randrange(1, 14)):
+                    k = r.random()
+                    if k < .8: line += r.choice(words)
+                    elif k < .9: line += pick(r, letters, r.randrange(1, 6))
+                    elif k < .93: line += r.choice(words)[:r.randrange(1, 4)]
+                    elif k < .96 and script == 'thai': line += r.choice('\u0e2f\u0e46') * r.randrange(1, 3)
+                    else: line += pick(r, others, r.randrange(1, 4))
+                lines.append(line)
+            yield case('%s-%d' % (script, seed), r.choice([locale, locale, r.choice(locales)]), lines)
+    for n, locale in enumerate(locales):
+        r = random.Random(locale)
+        yield case('locale-%s' % locale, locale, [pick(r, [r.choice(others) for _ in range(3)], r.randrange(1, 40)) for _ in range(200)])
 
 
 def run(bin_dir, files, args, env, typed, times):

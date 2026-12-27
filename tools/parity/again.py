@@ -35,6 +35,9 @@ MORE = {
     # those run other programs: at the end, at the start, and for pictures
     'imakeidx': '\\usepackage{makeidx}\\makeindex', 'things': r'\usepackage{makeidx}\newwrite\things\AtBeginDocument{\immediate\write18{makeindex -o doc.tnd doc.tdx}\InputIfFileExists{doc.tnd}{}{}\immediate\openout\things=doc.tdx }\newcommand{\thing}[1]{\write\things{\string\indexentry{#1}{\thepage}}}',
     'eps': '',
+    # a program that removes what it was given, and a file of the run's own that stays open
+    'highlight': r'\newcounter{shown}\newwrite\shownfile\newcommand{\shown}[1]{\par\stepcounter{shown}\immediate\openout\shownfile=shown.data \immediate\write\shownfile{#1}\immediate\closeout\shownfile\immediate\write18{latexminted shown.data shown\arabic{shown}.txt}\input{shown\arabic{shown}.txt}\par}',
+    'half': r'\newread\halfin\newwrite\halfout\newcommand{\half}[1]{\immediate\openout\halfout=half.txt \immediate\write\halfout{#1}\immediate\write\halfout{second #1}\immediate\write\halfout{}\immediate\closeout\halfout\openin\halfin=half.txt \read\halfin to\halfline\halfline\par}',
     # files are read within a macro of the document's own, whose name is one of the last
     'late': r'\newcommand{\readlate}[1]{\ifnum1=1 \input{#1}\else\input{nothing}\fi\relax\par}',
     'macros': r'\def\one{first}\def\two{second}\def\three{third}\let\four=x\count200=1 \count201=1 \toks200={}', 'plain macros': r'\protected\def\one{word}\edef\two{\one}\let\three=\two\def\four{}\count200=5 \count201=7 \toks200={x}'}
@@ -99,6 +102,8 @@ def rare(r, labels, has):
     if k == 'enumitem': return '\\begin{enumerate}[label=(\\alph*)]\n\\item %s\n\\item %s\n\\end{enumerate}\n' % (sentence(r), sentence(r))
     if k in ('makeidx', 'imakeidx'): return sentence(r) + '\\index{%s}\n' % r.choice(WORDS)
     if k == 'things': return sentence(r) + '\\thing{%s}\n' % r.choice(WORDS)
+    if k == 'highlight': return '\\shown{%s}\n' % sentence(r).replace('\\', '\\string\\')
+    if k == 'half': return '\\half{%s}\n%s\\read\\halfin to\\halfline\\halfline\n' % (r.choice(WORDS), paragraph(r)) if r.randrange(2) else '\\half{%s}\n' % r.choice(WORDS)
     if k == 'eps': return '\\begin{figure}\\includegraphics[width=%dpt]{fig%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(4), sentence(r))
     if k == 'marginpar': return sentence(r) + '\\marginpar{%s}\n' % r.choice(WORDS)
     if k == 'image': return '\\begin{figure}\\includegraphics[width=%dpt]{image%d}\\caption{%s}\\end{figure}\n' % (r.randrange(20, 200), r.randrange(3), sentence(r))
@@ -144,7 +149,7 @@ def document(r, engine):
         files['part%d.tex' % c] = t
         main += '\\%s{part%d}\n' % (('include', 'readlate' if 'late' in has else 'input')[c % 2], c)
     main += '\\begin{thebibliography}{99}\n' + ''.join('\\bibitem{b%d} %s\n' % (i, sentence(r)) for i in range(12)) + '\\end{thebibliography}\n' + ('\\makeatletter\\clearpage\\immediate\\closeout\\@indexfile\\immediate\\write18{makeindex doc.idx}\\makeatother\n' if 'imakeidx' in has else '') + ('\\printindex\n' if {'makeidx', 'imakeidx'} & set(has) else '') + '\\end{document}\n'
-    if has[:1] == ['booktabs']: main = main.replace('makeindex doc.idx', 'makeindex out/doc.idx').replace('-o doc.tnd doc.tdx', '-o out/doc.tnd out/doc.tdx')
+    if has[:1] == ['booktabs']: main = main.replace('makeindex doc.idx', 'makeindex out/doc.idx').replace('-o doc.tnd doc.tdx', '-o out/doc.tnd out/doc.tdx').replace('latexminted shown.data shown', 'latexminted out/shown.data out/shown')
     files['doc.tex'] = main
     return files, labels, has
 
@@ -247,6 +252,9 @@ def main():
     for d in (a, b, own): os.makedirs(d)
     with open(os.path.join(own, 'repstopdf'), 'w') as f: f.write('#!/bin/sh\ncp "$2" "${1#--outfile=}"\n')
     os.chmod(os.path.join(own, 'repstopdf'), 0o755)
+    with open(os.path.join(own, 'latexminted'), 'w') as f: f.write('#!/bin/sh\n(cat "$1"; echo "Shown.") > "$2"; rm "$1"\n')
+    os.chmod(os.path.join(own, 'latexminted'), 0o755)
+    env['shell_escape_commands'] = 'repstopdf,makeindex,kpsewhich,latexminted'
     env['PATH'] = own + ':' + env['PATH']
     files, labels, has = document(r, o.engine)
     undo = []

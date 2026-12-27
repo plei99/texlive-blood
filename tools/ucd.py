@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Writes the tables of lib/ucd and lib/shape from the Unicode data in the ICU and HarfBuzz sources of vendor/.
+"""Writes the tables of lib/ucd, lib/shape and lib/lines from the Unicode data in the ICU and HarfBuzz sources of vendor/.
 
 usage: tools/ucd.py
 
 lib/ucd/tables.blood gets character properties, case, decomposition and composition as three-stage tables, and
 ICU's compiled line and grapheme break rules. lib/shape/tables.blood gets what the OpenType shapers want to know of
-characters, the syllable machines and the language tags of HarfBuzz.
+characters, the syllable machines and the language tags of HarfBuzz. lib/lines/lists.blood gets ICU's lists of words, and
+lib/lines/NOTICE.txt what their authors want to be told with them.
 """
-import os, re, struct, sys
+import os, re, struct, sys, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIBS = os.path.join(ROOT, 'vendor/texlive-20260301-source/libs')
@@ -362,6 +363,82 @@ def make_breaks(o):
     o.text.append('const BREAK_CLASSES: u64 = %d\n' % len(classes))
 
 
+# ---- the lists of words
+
+def words_of(name):
+    """All words of a dictionary of ICU, a BytesTrie; each letter as its distance from the first of the script."""
+    d = icu_data()['brkitr/%sdict.dict' % name]
+    d = d[struct.unpack_from('<H', d, 0)[0]:]
+    t, out = d[struct.unpack_from('<I', d, 0)[0]:], []
+
+    def number(p, lead, starts):
+        """The number at p, whose first byte is `lead`, and where it ends; `starts` are the least first bytes of 1, 2, 3... bytes."""
+        size = max(i for i, s in enumerate(starts) if lead >= s)
+        return (lead - starts[size] << 8 * size) + int.from_bytes(t[p + 1:p + 1 + size], 'big'), p + 1 + size
+
+    def value(p):
+        return (t[p] & 1,) + number(p, t[p] >> 1, (0x10, 0x51, 0x6C, 0x7E, 0x7F))
+
+    def jump(p):
+        v, p = number(p, t[p], (0, 0xC0, 0xF0, 0xFE, 0xFF))
+        return p, p + v
+
+    def node(p, w):
+        l = t[p]
+        if l >= 0x20:
+            final, _, p = value(p)
+            out.append(w)
+            if not final:
+                node(p, w)
+        elif l >= 0x10:
+            n = l - 0xF
+            node(p + 1 + n, w + t[p + 1:p + 1 + n])
+        else:
+            if l == 0:
+                p += 1
+                l = t[p]
+            branch(p + 1, l + 1, w)
+
+    def branch(p, n, w):
+        while n > 5:
+            p, less = jump(p + 1)
+            branch(less, n >> 1, w)
+            n -= n >> 1
+        for _ in range(n - 1):
+            letter = t[p:p + 1]
+            final, v, p = value(p + 1)
+            if final:
+                out.append(w + letter)
+            else:
+                node(p + v, w + letter)
+        node(p + 1, w + t[p:p + 1])
+
+    node(0, b'')
+    return sorted(out)
+
+
+def make_words(o):
+    for name in 'thai lao khmer burmese'.split():
+        words = words_of(name)
+        shared, letters, last = bytearray(), bytearray(), b''
+        for w in words:
+            k = 0
+            while w[:k + 1] == last[:k + 1]:
+                k += 1
+            shared.append(k)
+            letters += w[k:] + b'\xfc'
+            last = w
+        data = zlib.compress(struct.pack('<I', len(words)) + shared + letters, 9)
+        print('  %s: %d words, %d bytes' % (name, len(words), len(data)))
+        o.array(name.upper() + '_WORDS', data)
+    notice = read(os.path.join(ICU, '../LICENSE'))
+    parts = re.split(r'\n-{70}\n', notice)
+    wanted = [parts[0]] + [p for p in parts if re.search(r'^(Lao|Burmese) Word Break', p.strip())]
+    assert len(wanted) == 3
+    with open(os.path.join(ROOT, 'lib/lines/NOTICE.txt'), 'w', encoding='utf-8') as f:
+        f.write('The rules for lines and the lists of words here are from ICU 78, and come with these notices.\n\n' + ('\n' + '-' * 70 + '\n').join(wanted) + '\n')
+
+
 # ---- what the shapers of HarfBuzz know
 
 TAG = r"HB_TAG\s*\('(.)','(.)','(.)','(.)'\)"
@@ -662,3 +739,6 @@ if __name__ == '__main__':
     make_apple(out)
     make_shapers(out)
     out.save('lib/shape/tables.blood')
+    out = Out('lines', 'The lists of words of ICU, for scripts without spaces between words: see NOTICE.txt.')
+    make_words(out)
+    out.save('lib/lines/lists.blood')
