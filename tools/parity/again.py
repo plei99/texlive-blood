@@ -32,6 +32,7 @@ HEAD = r'''\documentclass[11pt]{report}
 MORE = {
     'tikz': '\\usepackage{tikz}', 'booktabs': '\\usepackage{booktabs}', 'siunitx': '\\usepackage{siunitx}', 'listings': '\\usepackage{listings}', 'longtable': '\\usepackage{longtable}',
     'caption': '\\usepackage{caption}', 'enumitem': '\\usepackage{enumitem}', 'lmodern': '\\usepackage{lmodern}', 'makeidx': '\\usepackage{makeidx}\\makeindex', 'marginpar': '', 'twocolumn': '', 'image': '', 'verbatim': '',
+    'raw': r'\ifdefined\pdfcompresslevel\pdfcompresslevel=0 \fi',
     # those run other programs: at the end, at the start, and for pictures
     'imakeidx': '\\usepackage{makeidx}\\makeindex', 'things': r'\usepackage{makeidx}\newwrite\things\AtBeginDocument{\immediate\write18{makeindex -o doc.tnd doc.tdx}\InputIfFileExists{doc.tnd}{}{}\immediate\openout\things=doc.tdx }\newcommand{\thing}[1]{\write\things{\string\indexentry{#1}{\thepage}}}',
     'eps': '',

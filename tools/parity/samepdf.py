@@ -130,7 +130,7 @@ class Pdf:
 def same_text(s, t, names):
     """Whether two streams are the same but for the names of fonts, which `names` maps, both ways."""
     try: s, t = zlib.decompress(s), zlib.decompress(t)
-    except zlib.error: return False
+    except zlib.error: pass         # not compressed
     s, t = FONT.split(s), FONT.split(t)
     if s[::2] != t[::2]: return False
     return all(names[0].setdefault(k, l) == l and names[1].setdefault(l, k) == k for k, l in zip(s[1::2], t[1::2]))
