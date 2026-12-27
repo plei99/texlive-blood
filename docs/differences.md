@@ -152,6 +152,7 @@ These differ:
 | Hyphenation of characters beyond U+FFFF | Counts each twice. |
 | An accented letter set from a font of size 0 | Never ends. |
 | `\XeTeXisdefaultselector` of a Graphite font without a language | Crashes. |
+| `\XeTeXlinebreaklocale "ja@lw=phrase"` | Breaks lines between phrases, by a list of words of 2 MB. Here it is as `"ja"`. |
 | `-output-driver` with a command that ends early | Is killed by the next write to it (signal 13), depending on timing, and leaves an empty log; here the run ends and tells the driver's return code. |
 | Some damaged Graphite fonts | Crashes. |
 | Damaged fonts | FreeType and HarfBuzz look at other tables than ours do, so some fonts are refused by one and not by the other, or show other glyphs. |
@@ -296,9 +297,12 @@ What it writes is what a run from the start would have written, as `tools/parity
 - DVI and XDV files: moves may be written in a shorter or longer form, a push and pop with nothing between them may be left out, and fonts may have other numbers.
 - `.synctex.gz` is compressed in pieces: other bytes, the same text.
 - `.fls` may name the files of fonts in another order, and some that only removed text needed.
+- what `makeindex`, `repstopdf`, `latexminted` and other programs that TeX runs say, on the terminal and in transcripts of their own, where they need not run again:
+  either TeX goes on from after them, or what they convert is as it was.
 - `\pdfelapsedtime`, `\pdfuniformdeviate` and the like go on from where they were in the last run.
 
-It begins anew when the format, the engine, `texmf.cnf`, the command line or the date is another, and after a run that was cut short; and from no later than the first `\input|` of a document that reads from pipes.
+It begins anew when the format, the engine, `texmf.cnf`, the command line or the date is another, and after a run that was cut short; and from no later than the first
+command that is not one of `makeindex`, `mendex`, `upmendex`, `repstopdf`, `epstopdf`, `extractbb`, `latexminted`, `gregorio` and `kpsewhich --var-value`, as what else a command does is not known.
 
 ## latexmk
 

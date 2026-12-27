@@ -301,8 +301,7 @@ def code_point_trie(t):
     return out
 
 
-RULES = ['line', 'line_cj', 'line_normal', 'line_normal_cj', 'line_loose', 'line_loose_cj',
-         'line_phrase_cj', 'line_normal_phrase_cj', 'line_loose_phrase_cj', 'char']
+RULES = ['line', 'line_cj', 'line_normal', 'line_normal_cj', 'line_loose', 'line_loose_cj', 'char']
 
 
 def make_breaks(o):

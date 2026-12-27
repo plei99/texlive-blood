@@ -127,7 +127,8 @@ Apple silicon part of each binary, without symbols. Programs that the release la
 
 `latexmk` is 1.18 MB, where the original is a script of 0.63 MB for the system's Perl.
 `mflua-nowin` and `mfluajit-nowin` count as originals of their own here, as `mf-nowin` does; counted once with `mflua` and `mfluajit`, `luajit` is at 59%.
-The native `bibtexu`, `upmendex` and XeTeX each carry a copy of ICU and its data; the programs here use the system's.
+The native `bibtexu`, `upmendex` and XeTeX each carry a copy of ICU and its data; the programs here use the system's, but for the rules and lists of words by which
+XeTeX breaks lines ([lib/lines](lib/lines)), as those of macOS are others.
 
 ## Not here
 
