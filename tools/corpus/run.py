@@ -18,6 +18,8 @@ from again import normal
 
 LIVE, WHERE, WORK = ROOT + '/vendor/texlive-full', ROOT + '/vendor/documents', ROOT + '/build/corpus/work'
 OFFICIAL, OURS = 'universal-darwin', 'new'
+# folders for fonts and caches that programs make, with names of the same length, as lines are broken after so many bytes
+VAR = {OFFICIAL: '/build/corpus/var-universal-darwin', OURS: '/build/corpus/var-our-own-programs'}
 SKIP = re.compile(r'\.(fdb_latexmk|fls|fmt|run\.xml|synctex\(busy\))$|(^|/)\.')
 EPOCH = '1790000000'
 
@@ -56,7 +58,7 @@ class Document:
 
     def run(self, which, engine, *more, instant=False, timeout=900):
         """latexmk with the programs in `which`: seconds, status, output."""
-        var, tmp = os.path.join(ROOT, 'build/corpus/var-' + which), os.path.join(self.w, 'tmp')
+        var, tmp = ROOT + VAR[which], os.path.join(self.w, 'tmp')
         os.makedirs(var, exist_ok=True); os.makedirs(tmp, exist_ok=True)
         env = {'PATH': '%s/bin/%s:%s/bin/%s:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin' % (LIVE, which, LIVE, OFFICIAL), 'HOME': self.w, 'TMPDIR': tmp, 'LANG': 'en_US.UTF-8', 'SOURCE_DATE_EPOCH': EPOCH, 'FORCE_SOURCE_DATE': '1',
                'TEXMFVAR': var, 'TEXMFHOME': self.w + '/none', 'TEXMFCONFIG': self.w + '/none', 'XDG_CACHE_HOME': self.w + '/cache', 'max_print_line': '1000', 'TEXINPUTS': '.:%s:%s/tools/corpus/inputs:' % (self.doc, ROOT), 'OPENTYPEFONTS': '.:%s/build/corpus/inputs:' % ROOT, 'BIBINPUTS': '.:%s:' % self.doc}
@@ -96,10 +98,10 @@ def programs(out): return re.findall(r"^Running '([\w-]+)", out, re.M)
 
 
 def tidy(name, data):
-    data = normal(name, data).replace(b'/var-' + OFFICIAL.encode(), b'/var').replace(b'/var-' + OURS.encode(), b'/var')
+    data = normal(name, data).replace(VAR[OFFICIAL].encode(), VAR[OURS].encode())
     if name.endswith('.log'):
         data = re.sub(rb'(?m)^This is .*$|^restricted .write18 enabled\.$', b'', data)
-        data = re.sub(rb'(?m)^\s*\d+ (of|for|strings|words|hyphenation|multiletter|named|PDF|compressed).*$', b'', data)
+        data = re.sub(rb'(?m)^\s*\d+ (of|for|strings|string|words|hyphenation|multiletter|named|PDF|compressed).*$', b'', data)
     if name.endswith(('.blg', '.ilg')):
         data = re.sub(rb'\[\d+\] ', b'[] ', data)
         data = re.sub(rb'(?m)^.*(biber-[\w.]+|cache|TMPDIR|bblcache|=== .* ===|Overriding locale).*$', b'', data)
@@ -113,11 +115,12 @@ def compare(x, y, exact=True):
         if n not in x or n not in y: out.append(n + ': only ' + ('the first' if n in x else 'the second')); continue
         if x[n] == y[n]: continue
         if n.endswith('.pdf'):
-            d = samepdf.differs(x[n], y[n])
+            # the original computes places in what \pdfsetmatrix turned from sizes that were never set
+            d = samepdf.differs(x[n], y[n], exact)
             if d: out.append(n + ': ' + d[:300])
             else:
                 same.add(n[:-4])
-                if exact: out.append(n + ': other numbers of objects')
+                if exact and samepdf.differs(x[n], y[n]) is None: out.append(n + ': other numbers of objects')
             continue
         # moves may be written in another way: what is made of them counts
         if n.endswith('.xdv') and not exact and (n[:-4] in same or x.get(n[:-3] + 'pdf') is not None and x.get(n[:-3] + 'pdf') == y.get(n[:-3] + 'pdf')): continue

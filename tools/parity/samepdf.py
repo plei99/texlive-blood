@@ -131,7 +131,8 @@ def same_text(s, t, names):
     return all(names[0].setdefault(k, l) == l and names[1].setdefault(l, k) == k for k, l in zip(s[1::2], t[1::2]))
 
 
-def differs(a, b):
+def differs(a, b, moved=False):
+    """The first difference. `moved`: the places of destinations may be others."""
     try: x, y = Pdf(a), Pdf(b)
     except Exception as e: return f'cannot be read: {e!r}'
     keep = lambda t: {k: v for k, v in t.items() if k in (b'/Root', b'/Info', b'/ID')}
@@ -159,7 +160,7 @@ def differs(a, b):
                 p, q = {k: e for k, e in p.items() if k != b'/Length'}, {k: e for k, e in q.items() if k != b'/Length'}
             todo.append((f'{path}({v}/{w})', p, q))
         elif type(v) is not type(w): return f'{path}: {str(v)[:200]} and {str(w)[:200]}'
-        elif isinstance(v, dict) and path.endswith('/Font') and v and all(FONT.fullmatch(k) for k in v): fonts.append((path, v, w))
+        elif isinstance(v, dict) and path.endswith('/Font') and v and all(FONT.fullmatch(k) for k in v) and not ('/XObject/Im' in path and list(v) == list(w)): fonts.append((path, v, w))
         elif isinstance(v, dict):
             if list(v) != list(w): return f'{path}: {list(v)} and {list(w)}'
             for k in v: todo.append((path[-300:] + k.decode('latin1'), v[k], w[k]))
@@ -169,6 +170,7 @@ def differs(a, b):
         elif isinstance(v, bytes) and isinstance(w, bytes) and path.endswith('/Name') and FONT.fullmatch(v) and FONT.fullmatch(w):
             # the name of a bitmap font
             if names[0].setdefault(v, w) != w or names[1].setdefault(w, v) != v: return f'{path}: {v} and {w}'
+        elif moved and re.search(r'/D\[[2-5]\]$', path): continue
         elif v != w: return f'{path}: {str(v)[:200]} and {str(w)[:200]}'
     return None
 
