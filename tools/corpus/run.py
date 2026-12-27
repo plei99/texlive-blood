@@ -87,7 +87,7 @@ class Document:
 
     def written(self, src=None):
         """What the runs made or changed: name -> bytes."""
-        out, src = {}, src or os.path.join(WHERE, self.d['repo'].replace('/', '__'))
+        out, last, src = {}, src, src or os.path.join(WHERE, self.d['repo'].replace('/', '__'))
         for top, dirs, files in os.walk(self.doc):
             for f in files:
                 p = os.path.join(top, f); r = os.path.relpath(p, self.doc)
@@ -95,6 +95,12 @@ class Document:
                 s = os.path.join(src, r)
                 if os.path.exists(s) and os.path.getsize(s) == os.path.getsize(p) and os.path.getmtime(s) == os.path.getmtime(p): continue
                 out[r] = open(p, 'rb').read()
+                # what another program would only have written once more may be left as it is
+                if last and os.path.exists(s) and out[r] == open(s, 'rb').read(): del out[r]
+        for top, dirs, files in os.walk(last) if last else ():
+            for f in files:
+                r = os.path.relpath(os.path.join(top, f), last)
+                if not SKIP.search(r) and not os.path.lexists(os.path.join(self.doc, r)): out[r] = b'removed'
         return out
 
 
@@ -274,7 +280,7 @@ def main():
     act = {'survey': survey, 'check': check, 'time': timing}[o.what]
     print(len(want), 'documents', flush=True)
     os.makedirs(WORK, exist_ok=True); chinese()
-    with concurrent.futures.ThreadPoolExecutor(1 if o.what == 'time' else o.j) as pool:
+    with concurrent.futures.ProcessPoolExecutor(1 if o.what == 'time' else o.j) as pool:
         jobs = {pool.submit(act, Document(d), o): d['name'] for d in want}
         for i, j in enumerate(concurrent.futures.as_completed(jobs)):
             n = jobs[j]
