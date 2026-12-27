@@ -119,9 +119,12 @@ def tidy(name, data):
     return data
 
 
-def compare(x, y, exact=True):
-    """The files that differ, each with a word about how."""
+def compare(x, y, exact=True, src=None):
+    """The files that differ, each with a word about how; a file that only one of them changed is compared with what it was in `src`."""
     out, same = [], set()
+    for a, b in ((x, y), (y, x)) if src else ():
+        for n in set(a) - set(b):
+            if os.path.isfile(os.path.join(src, n)): b[n] = open(os.path.join(src, n), 'rb').read()
     for n in sorted(set(x) | set(y), key=lambda n: (not n.endswith('.pdf'), n)):
         if n not in x or n not in y: out.append(n + ': only ' + ('the first' if n in x else 'the second')); continue
         if x[n] == y[n]: continue
@@ -134,7 +137,7 @@ def compare(x, y, exact=True):
                 if exact and samepdf.differs(x[n], y[n]) is None: out.append(n + ': other numbers of objects')
             continue
         # moves may be written in another way: what is made of them counts
-        if n.endswith('.xdv') and not exact and (n[:-4] in same or x.get(n[:-3] + 'pdf') is not None and x.get(n[:-3] + 'pdf') == y.get(n[:-3] + 'pdf')): continue
+        if n.endswith('.xdv') and not exact and (n[:-4] in same or (src or n[:-3] + 'pdf' in x) and x.get(n[:-3] + 'pdf') == y.get(n[:-3] + 'pdf')): continue
         a, b = tidy(n, x[n]), tidy(n, y[n])
         if not exact and n.endswith('.aux'): a, b = (re.sub(rb'\b\d+ 0 R\b', b'0 0 R', z) for z in (a, b))      # packages note objects of the PDF file there
         a, b = a.split(b'\n'), b.split(b'\n')
@@ -212,8 +215,8 @@ def keep(doc, tag, x, y, bad):
 def check(doc, o):
     res, e = {'bad': []}, doc.d['engine']
     shutil.rmtree(doc.w, True)
-    def note(what, x, y, exact=True, more=()):
-        bad = list(more) + compare(x, y, exact)
+    def note(what, x, y, exact=True, more=(), src=None):
+        bad = list(more) + compare(x, y, exact, src)
         if bad: keep(doc, what.split()[0], x, y, bad); res['bad'].append([what, bad[:12]])
     def total(which, instant):
         doc.fresh(); t, s, out = doc.run(which, e, instant=instant); return doc.written(), t, s, out
@@ -243,7 +246,7 @@ def check(doc, o):
         u, v, out2 = doc.run(OURS, e)
         x = doc.written(src)
         res.setdefault('edits', []).append([k, where, round(t, 3), round(u, 3)])
-        note('edit-%d %s %s' % (i, k, where), x, y, False, way(v, s, [], []))
+        note('edit-%d %s %s' % (i, k, where), x, y, False, way(v, s, [], []), src)
         shutil.rmtree(doc.doc); os.rename(done, doc.doc)
     shutil.rmtree(src, True); shutil.rmtree(doc.w + '/cache', True)
     if not res['bad'] and not o.keep: shutil.rmtree(doc.w, True)

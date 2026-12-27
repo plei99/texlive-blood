@@ -161,7 +161,7 @@ def edit(r, where, labels, has, undo):
         name, was, _ = undo.pop()
         open(os.path.join(where, name), 'wb').write(was)
         return 'undone in ' + name
-    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image macro macro eps'.split())
+    kind = r.choice('word word cut paragraph section label ref cite lines something something remove error setting move fatal open package image macro macro eps size size'.split())
     if kind == 'macro' and not {'macros', 'plain macros'} & set(has): kind = 'word'
     if kind in ('image', 'eps') and kind not in has: kind = 'word'
     if kind == 'image':
@@ -189,6 +189,8 @@ def edit(r, where, labels, has, undo):
     elif kind == 'lines': lines[i] = lines[i].replace(' ', '\n' * r.randrange(1, 2) , 1)
     elif kind == 'macro': lines[i:i] = [macros(r)]
     elif kind == 'something': lines[i:i] = ['', something(r, labels, has)]
+    # sizes of fonts that share a file, whichever comes first
+    elif kind == 'size': lines[i] += ' {\\fontsize{%s}{25}\\selectfont %s{%s} $x+\\alpha$\\par}' % (r.choice(['10', '10.95', '14.4', '17.28', '20.74', '24.88']), r.choice(['\\textbf', '\\textsf', '\\textsc', '\\texttt', '']), r.choice(WORDS))
     elif kind == 'remove': del lines[i]
     elif kind == 'error': lines[i] += ' \\undefinedthing'
     elif kind == 'fatal': lines[i] += r.choice([' \\input{no-such-file}', ' \\csname end\\endcsname', ' \\setbox0=\\vbox{\\openin1=x \\read-1 to\\x}'])
