@@ -165,3 +165,9 @@ XeTeX breaks lines ([lib/lines](lib/lines)), as those of macOS are others.
 
 - `xdvi`, `pdfopen` and `pdfclose` need X11, and `asy` needs OpenGL: not built.
 - `xindy` and `luametatex` are not in the TeX Live source tree: not built.
+
+## Licence
+
+[GNU General Public License, version 3 only](LICENSE), except for `ctangle`, `cweave`, `ctwill`, `tie`, `ctie`, `makeindex`, `tex4ht`, `t4ht`, `vlna` and `ps2pk`, which keep the terms of
+their originals. Which files that are, what holds for passing on built programs, and what isn't settled is in [docs/licences.md](docs/licences.md); whose work this comes from is in
+[licences](licences).
