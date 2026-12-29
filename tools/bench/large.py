@@ -172,9 +172,9 @@ def main():
     for f, make in WRITTEN.items():
         if not os.path.exists(os.path.join(IN, f)):
             with open(os.path.join(IN, f), 'wb') as h: h.write(make())
-    new = os.path.join(sweep.ROOT, 'texlive-release/bin', o.bin)
     for prog, files, args in CASES:
         if o.programs and prog not in o.programs: continue
+        new = sweep.ours(os.path.join(sweep.ROOT, 'texlive-release/bin', o.bin), prog)
         if not os.path.exists(os.path.join(new, prog)): print('%-12s not in bin/%s' % (prog, o.bin)); continue
         given = {f: open(os.path.join(IN, f), 'rb').read() for f in files}
         own = {k: v for k, v in env.items() if k.startswith(('TEX', 'SOURCE'))}

@@ -7,10 +7,12 @@ cd "$(dirname "$0")/.."; T=$PWD/vendor/build-check; export LC_ALL=C BIN=${BIN:-t
 rm -rf "$T"; cp -Rc vendor/build-ref "$T"
 install() { python3 - "$T" "$1" <<'P'
 import filecmp, json, os, shutil, sys
+sys.path.insert(0, 'tools/parity')
+from run import RENAMED
 tree, mode = sys.argv[1:]
 progs = json.load(open('tools/programs.json')); n = bad = 0
 for name, rel in progs.items():
-    src, dst, ref = os.path.join(os.environ['BIN'], name), os.path.join(tree, rel), os.path.join('vendor/build-ref', rel)
+    src, dst, ref = os.path.join(os.environ['BIN'], RENAMED.get(name, name)), os.path.join(tree, rel), os.path.join('vendor/build-ref', rel)
     if not os.path.exists(src):
         continue
     if mode == 'install':

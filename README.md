@@ -1,11 +1,13 @@
-# TeX Live 2026 in Blood
+# Bram Stroker
+
+*TeX Live, risen in Blood.*
 
 The compiled programs of [TeX Live](https://tug.org/texlive/) 2026, rewritten from C, C++ and WEB
 in [Blood](https://blood-lang.org/). The TeX, LaTeX and Lua files of a TeX Live installation are
 used as they are.
 
 All 156 programs that the source builds without X11 and OpenGL are here, written by hand: typed structures, owned data
-and slices, services and tasks. The libraries are in `lib/`, the programs in `cmd/`. A few binaries hold many programs each and
+and slices, services and tasks. `vlna` is called `suture` here. The libraries are in `lib/`, the programs in `cmd/`. A few binaries hold many programs each and
 choose one by the name they are called by. What they do differently from the originals is listed in
 [docs/differences.md](docs/differences.md).
 
@@ -154,14 +156,14 @@ Apple silicon part of each binary, without symbols. Programs that the release la
 | `luatex` | LuaTeX, LuaHBTeX | 14.88 MB | 7.35 MB | 49% |
 | `luajittex` | LuajitTeX, LuajitHBTeX | 14.90 MB | 7.72 MB | 52% |
 | `webtools` | WEB and Omega font tools, patgen | 2.03 MB | 1.18 MB | 58% |
-| `cwebtools` | CWEB, ctwill, tie, ctie | 0.79 MB | 0.62 MB | 78% |
+| `plexus` | CWEB, ctwill, tie, ctie | 0.79 MB | 0.62 MB | 78% |
 | `tex4ht` | tex4ht, t4ht | 0.36 MB | 0.75 MB | 205% |
 | `ps2pk` | ps2pk | 0.21 MB | 0.45 MB | 216% |
-| `vlna` | vlna | 0.05 MB | 0.18 MB | 357% |
+| `suture` | `vlna`, under a [name of its own](docs/licences.md#passing-on-built-programs) | 0.05 MB | 0.20 MB | 389% |
 | `biber` | biber; the original brings Perl and its modules | 44.29 MB | 3.23 MB | 7% |
 | all | | 205.1 MB | 50.7 MB | 25% |
 
-`cwebtools`, `indextools`, `tex4ht`, `ps2pk` and `vlna` would take 1.6 MB less as parts of other binaries, but can't be in one with programs under the GPL: see [docs/licences.md](docs/licences.md).
+`plexus`, `indextools`, `tex4ht`, `ps2pk` and `suture` would take 1.6 MB less as parts of other binaries, but can't be in one with programs under the GPL: see [docs/licences.md](docs/licences.md).
 
 `latexmk` is 1.20 MB, where the original is a script of 0.63 MB for the system's Perl.
 `mflua-nowin` and `mfluajit-nowin` count as originals of their own here, as `mf-nowin` does; counted once with `mflua` and `mfluajit`, `luajit` is at 59%.
@@ -175,6 +177,6 @@ XeTeX breaks lines ([lib/lines](lib/lines)), as those of macOS are others.
 
 ## Licence
 
-[GNU General Public License, version 3 only](LICENSE), except for the binaries `cwebtools`, `indextools`, `tex4ht`, `vlna` and `ps2pk`, which keep the terms of
+[GNU General Public License, version 3 only](LICENSE), except for the binaries `plexus`, `indextools`, `tex4ht`, `suture` and `ps2pk`, which keep the terms of
 their originals. Which files that are, what holds for passing on built programs, and what isn't settled is in [docs/licences.md](docs/licences.md); whose work this comes from is in
 [licences](licences).

@@ -14,6 +14,22 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BINS = [os.path.join(ROOT, 'texlive-release/bin', d) for d in ('universal-darwin', 'new')]
 sys.path.insert(0, HERE)
+# programs that have another name here: see docs/licences.md
+RENAMED = {'vlna': 'suture'}
+
+
+def ours(bin_dir, program):
+    """The directory that has our program under its original's name: called by that, it says the same."""
+    if program not in RENAMED:
+        return bin_dir
+    d = os.path.join(ROOT, 'build/old-names', os.path.basename(bin_dir))
+    os.makedirs(d, exist_ok=True)
+    link, to = os.path.join(d, program), os.path.join(bin_dir, RENAMED[program])
+    if not os.path.islink(link) or os.readlink(link) != to:
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(to, link)
+    return d
 
 
 def launch(args, timeout, most=64 << 20, input=None, **more):
@@ -110,7 +126,7 @@ def main():
     ap.add_argument('-v', action='store_true', help='show whole differences')
     ap.add_argument('--bin', default='new', help='the directory in texlive-release/bin to test')
     o = ap.parse_args()
-    BINS[1] = os.path.join(ROOT, 'texlive-release/bin', o.bin)
+    BINS[1] = ours(os.path.join(ROOT, 'texlive-release/bin', o.bin), o.program)
     cases = [c for c in importlib.import_module(o.program).cases() if o.k in c[0]]
 
     # the release's ttf2pk for arm64 leaves glyphs blank, `%' and `&' among them; the same source built here doesn't

@@ -41,9 +41,9 @@ NAMES = {
     'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev texlua texluac'.split(),
     # these are not under the GPL, and so not in a binary with programs that are: see docs/licences.md
     'indextools': 'makeindex mendex upmendex'.split(),
-    'cwebtools': 'ctangle ctie ctwill ctwill-refsort ctwill-twinx cweave tie'.split(),
+    'plexus': 'ctangle ctie ctwill ctwill-refsort ctwill-twinx cweave tie'.split(),
     'tex4ht': ['t4ht'],     # the binary itself is a program too
-    'vlna': [],
+    'suture': [],
     'ps2pk': [],
     'latexmk': [],
     'biber': [],
@@ -63,7 +63,7 @@ JIT = {'luajit', 'luajittex'}
 # those that speak no other
 ONLY_JIT = {'luajittex'}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'texttools': '2', 'indextools': '2', 'vlna': '2', 'fonttools': '2', 'biber': '2'}
+LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'texttools': '2', 'indextools': '2', 'suture': '2', 'fonttools': '2', 'biber': '2'}
 # program, arguments; with a third element the run is kept and goes on from the last one like it, after a word more in that line
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),

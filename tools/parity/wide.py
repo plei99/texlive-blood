@@ -7,6 +7,8 @@ crash are counted apart, the first differences of each program are named."""
 import concurrent.futures as cf, os, random, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, 'tools/parity'))
+from run import ours
 BIN = os.path.join(ROOT, 'texlive-release/bin')
 # program: (kind of input, argument lists; F is the input, O an output file)
 RUNS = {
@@ -185,7 +187,7 @@ def main(argv):
             work = [(f, a) for f in files for a in forms]
             def pair(x):
                 for _ in range(4):      # some write the time into their output
-                    o, m = one(tool(p), x[1], x[0]), one(os.path.join(BIN, 'new', p), x[1], x[0])
+                    o, m = one(tool(p), x[1], x[0]), one(os.path.join(ours(os.path.join(BIN, 'new'), p), p), x[1], x[0])
                     if o == m or o[0] == 'timeout' or o[0] < 0:
                         break
                 return o, m

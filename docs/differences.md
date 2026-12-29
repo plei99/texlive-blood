@@ -286,7 +286,7 @@ With `TEX_INSTANT=DIR` in the environment, TeX, e-TeX, pdfTeX and XeTeX keep in 
 same command in the same directory starts from the last point before the first change, typesets what is different, and takes the rest from the last run as
 soon as it comes to the same state again; several processes share what is left. Without the variable nothing is kept and all is as described elsewhere.
 
-Our `latexmk` sets it to `texlive-blood` in `$XDG_CACHE_HOME` or `~/Library/Caches`, which only you can read. A document takes a few hundred megabytes there.
+Our `latexmk` sets it to `bram-stroker` in `$XDG_CACHE_HOME` or `~/Library/Caches`, which only you can read. A document takes a few hundred megabytes there.
 After each run `latexmk` removes what was not used for 30 days, and the oldest until 3 GB are left. An empty `TEX_INSTANT` turns all of this off, and the folder may be removed at any time.
 
 What it writes is what a run from the start would have written, as `tools/parity/again.py` checks with random changes to random documents, but for:

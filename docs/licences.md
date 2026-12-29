@@ -16,10 +16,10 @@ There is no warranty.
 
 | Binary | Programs | Files | Terms |
 |---|---|---|---|
-| `cwebtools` | `ctangle`, `cweave`, `ctwill`, `ctwill-refsort`, `ctwill-twinx`, `tie`, `ctie` | `lib/cweb`, `cmd/cwebtools_cmd` | [their own](../licences/cweb.txt), which a modified version has to keep |
+| `plexus` | `ctangle`, `cweave`, `ctwill`, `ctwill-refsort`, `ctwill-twinx`, `tie`, `ctie` | `lib/plexus`, `cmd/plexus_cmd` | [their own](../licences/plexus.txt), which a modified version has to keep |
 | `indextools` | `makeindex`, `mendex`, `upmendex` | `lib/index`, `lib/upindex`, `cmd/indextools_cmd` | [that of `makeindex`](../licences/makeindex.txt), which a modified version has to keep. `mendex` and `upmendex` are under BSD licences, but share its code here |
 | `tex4ht` | `tex4ht`, `t4ht` | `lib/hyper`, `cmd/tex4ht_cmd` | [LaTeX Project Public License 1.3c](../licences/tex4ht.txt) or later |
-| `vlna` | `vlna` | `lib/vlna`, `cmd/vlna_cmd` | [its own](../licences/vlna.txt) |
+| `suture` | `suture`, made from `vlna` | `lib/suture`, `cmd/suture_cmd` | [that of `vlna`](../licences/suture.txt) |
 | `ps2pk` | `ps2pk` | `lib/ps2pk`, `cmd/ps2pk_cmd` | [those of IBM's rasterizer](../licences/ps2pk.txt), which ask for rights for IBM |
 
 These programs use `lib/host`, `lib/icu`, `lib/kanji`, `lib/keep` and `lib/kpath`. As an additional permission under section 7 of
@@ -32,8 +32,9 @@ Each binary is under one set of terms: those of the table for the five in it, th
 `tools/make.py` refuses to build a binary that would have both kinds. Pass a binary on with its terms and the notices in [licences](../licences), and with the source or
 word of where it is.
 
-CWEB and `vlna` also ask that a modified version has another name. The commands keep theirs here, as documents and scripts call them by it; under a name
-of its own, or with the author's consent, is how to pass on `cwebtools` and `vlna`.
+CWEB and `vlna` also ask that a modified version has another name. The version of CWEB here is called Plexus as a whole; `ctangle`, `cweave` and the others in it keep
+the names that documents and scripts call them by. `vlna` is called `suture`, the command too. Whoever has scripts that call `vlna` can make a link of that name to
+`suture`, which then prints what the original does; don't pass that link on.
 
 ## Not settled
 

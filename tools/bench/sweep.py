@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'tools/parity'))
-from run import launch
+from run import launch, ours
 
 EMPTY = 4.3e6
 BARE = 3.8e6  # an empty C program
@@ -76,7 +76,7 @@ def main():
         if not os.path.exists(os.path.join(ROOT, 'tools/parity', p + '.py')): return p, 'no suite', []
         old = os.path.join(d, 'universal-darwin')
         side = 'release' if os.path.exists(os.path.join(old, p)) and p != 'ttf2pk' else 'native'
-        try: return p, side, measure(p, [old if side == 'release' else os.path.join(d, 'ref'), os.path.join(d, o.bin)], o.n, o.c)
+        try: return p, side, measure(p, [old if side == 'release' else os.path.join(d, 'ref'), ours(os.path.join(d, o.bin), p)], o.n, o.c)
         except Exception as e: return p, repr(e)[:60], []
     with ThreadPoolExecutor(o.j) as pool:
         for p, side, got in pool.map(one, names):
