@@ -142,19 +142,26 @@ Apple silicon part of each binary, without symbols. Programs that the release la
 
 | Binary | Holds | Originals | Here | Part |
 |---|---|---|---|---|
-| `texttools` | bibtexu, upmendex, checkers, MusiXTeX tools, gregorio, TeX4ht | 52.61 MB | 4.96 MB | 9% |
+| `indextools` | makeindex, mendex, upmendex | 24.33 MB | 0.98 MB | 4% |
+| `texttools` | bibtexu, checkers, MusiXTeX tools, gregorio | 28.67 MB | 4.68 MB | 16% |
 | `engine` | TeX, e-TeX, pdfTeX, XeTeX, HiTeX, Aleph, the Japanese TeXs, texprof | 35.14 MB | 6.14 MB | 17% |
 | `luajit` | mflua, mfluajit, xdvipsk | 9.97 MB | 3.91 MB | 39% |
 | `fonttools` | LCDF Typetools, t1utils | 5.95 MB | 2.55 MB | 43% |
 | `dvipic` | dvipng, dvisvgm | 4.62 MB | 2.16 MB | 47% |
-| `dvitools` | DVI and PostScript tools | 2.99 MB | 1.43 MB | 48% |
-| `tl` | BibTeX, makeindex, dvips, HINT, SyncTeX, font and kpathsea tools | 7.75 MB | 3.64 MB | 47% |
+| `dvitools` | DVI and PostScript tools | 2.79 MB | 1.29 MB | 46% |
+| `tl` | BibTeX, dvips, HINT, SyncTeX, font and kpathsea tools | 6.95 MB | 2.96 MB | 43% |
 | `metafont` | METAFONT, MetaPost and its Japanese versions, xdvipdfmx | 9.21 MB | 4.57 MB | 50% |
 | `luatex` | LuaTeX, LuaHBTeX | 14.88 MB | 7.35 MB | 49% |
 | `luajittex` | LuajitTeX, LuajitHBTeX | 14.90 MB | 7.72 MB | 52% |
-| `webtools` | WEB, CWEB and Omega font tools, patgen | 2.82 MB | 1.44 MB | 51% |
+| `webtools` | WEB and Omega font tools, patgen | 2.03 MB | 1.18 MB | 58% |
+| `cwebtools` | CWEB, ctwill, tie, ctie | 0.79 MB | 0.62 MB | 78% |
+| `tex4ht` | tex4ht, t4ht | 0.36 MB | 0.75 MB | 205% |
+| `ps2pk` | ps2pk | 0.21 MB | 0.45 MB | 216% |
+| `vlna` | vlna | 0.05 MB | 0.18 MB | 357% |
 | `biber` | biber; the original brings Perl and its modules | 44.29 MB | 3.23 MB | 7% |
-| all | | 205.1 MB | 49.1 MB | 24% |
+| all | | 205.1 MB | 50.7 MB | 25% |
+
+`cwebtools`, `indextools`, `tex4ht`, `ps2pk` and `vlna` would take 1.6 MB less as parts of other binaries, but can't be in one with programs under the GPL: see [docs/licences.md](docs/licences.md).
 
 `latexmk` is 1.20 MB, where the original is a script of 0.63 MB for the system's Perl.
 `mflua-nowin` and `mfluajit-nowin` count as originals of their own here, as `mf-nowin` does; counted once with `mflua` and `mfluajit`, `luajit` is at 59%.
@@ -168,6 +175,6 @@ XeTeX breaks lines ([lib/lines](lib/lines)), as those of macOS are others.
 
 ## Licence
 
-[GNU General Public License, version 3 only](LICENSE), except for `ctangle`, `cweave`, `ctwill`, `tie`, `ctie`, `makeindex`, `tex4ht`, `t4ht`, `vlna` and `ps2pk`, which keep the terms of
+[GNU General Public License, version 3 only](LICENSE), except for the binaries `cwebtools`, `indextools`, `tex4ht`, `vlna` and `ps2pk`, which keep the terms of
 their originals. Which files that are, what holds for passing on built programs, and what isn't settled is in [docs/licences.md](docs/licences.md); whose work this comes from is in
 [licences](licences).

@@ -17,20 +17,20 @@ RELEASE = os.path.join(ROOT, 'texlive-release')
 TRAIN = os.path.join(ROOT, 'tools/pgo')
 SOURCE = ROOT
 NAMES = {
-    'tl': '''kpsewhich kpseaccess kpsestat kpsereadlink bibtex upbibtex pbibtex makeindex mendex tftopl ptftopl uptftopl
+    'tl': '''kpsewhich kpseaccess kpsestat kpsereadlink bibtex upbibtex pbibtex tftopl ptftopl uptftopl
              vftovp pltotf ppltotf uppltotf vptovf tangle weave mft wovp2ovf gftype gftopk gftodvi pktype pktogf dvicopy
-             updvitype pdvitype ptekf makejvf ttf2afm ttfdump t4ht synctex tex4ht dvips afm2tfm
+             updvitype pdvitype ptekf makejvf ttf2afm ttfdump synctex dvips afm2tfm
              hishrink histretch pdftosrc'''.split(),
     'dvitools': '''bbox chkdvifont disdvi dt2dv dv2dt dvi2tty dvibook dviconcat dvidvi dvilj dvilj2p dvilj4 dvilj4l
-                 dvipos dviselect dvispc dvitodvi dvitype epsffit extconv gsftopk pk2bm ps2pk psbook psnup psresize
+                 dvipos dviselect dvispc dvitodvi dvitype epsffit extconv gsftopk pk2bm psbook psnup psresize
                  psselect pstops'''.split(),
     'fonttools': '''cfftot1 mmafm mmpfb otfinfo otftotfm pfb2pfa t1ascii t1asm t1binary t1disasm t1dotlessj t1lint t1mac
                   t1rawafm t1reencode t1testpage t1unmac ttf2pk ttf2tfm ttftotype42'''.split(),
-    'webtools': '''afm2pl ctangle ctie ctwill ctwill-refsort ctwill-twinx cweave mag odvicopy odvitype ofm2opl omfonts
-                 opl2ofm otangle otp2ocp outocp ovf2ovp ovp2ovf patgen pktest pooltype tie twill wofm2opl wopl2ofm
+    'webtools': '''afm2pl mag odvicopy odvitype ofm2opl omfonts
+                 opl2ofm otangle otp2ocp outocp ovf2ovp ovp2ovf patgen pktest pooltype twill wofm2opl wopl2ofm
                  wovf2ovp'''.split(),
     'texttools': '''autosp axohelp bg5conv bibtex8 bibtexu cef5conv cefconv cefsconv chktex detex devnag gregorio hbf2gf lacheck
-                  msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc texprofile upmendex vlna xml2pmx xsqueeze'''.split(),
+                  msxlint pmxab prepmx scor2prt sjisconv squeeze teckit_compile tex2aspc texprofile xml2pmx xsqueeze'''.split(),
     'metafont': '''mf mf-nowin inimf mpost mfplain r-mpost pmpost r-pmpost upmpost r-upmpost dvitomp pdvitomp updvitomp
                    xdvipdfmx dvipdfmx dvipdfm'''.split(),
     'dvipic': 'dvipng dvigif dvisvgm'.split(),
@@ -39,12 +39,21 @@ NAMES = {
                  uplatex-dev texprof xetex xelatex xelatex-dev hitex hinitex hilatex aleph lamed'''.split(),
     'luajittex': 'luajithbtex texluajit texluajitc'.split(),
     'luatex': 'luahbtex dviluatex lualatex lualatex-dev dvilualatex dvilualatex-dev texlua texluac'.split(),
-    'latexmk': [],      # the binary itself is the program
+    # these are not under the GPL, and so not in a binary with programs that are: see docs/licences.md
+    'indextools': 'makeindex mendex upmendex'.split(),
+    'cwebtools': 'ctangle ctie ctwill ctwill-refsort ctwill-twinx cweave tie'.split(),
+    'tex4ht': ['t4ht'],     # the binary itself is a program too
+    'vlna': [],
+    'ps2pk': [],
+    'latexmk': [],
     'biber': [],
     'collate_test': ['collate_cmd'],
 }
 # Names that are hard links: `latexminted` follows links, and trusts only a program that is called `kpsewhich` itself.
 OWN_FILES = {'kpsewhich'}
+# Files that are not under the GPL say so in their first line. Only these libraries may be in one binary with them: see docs/licences.md
+OTHER_TERMS = '// Not under the GPL'
+WITH_OTHER_TERMS = {'host', 'icu', 'kanji', 'keep', 'kpath'}
 PACKAGE = {name: name if name == 'tl' else name + '_cmd' for name in NAMES}
 PACKAGE['collate_test'] = 'collate_cmd'
 # the same program as LuaTeX, with another Lua
@@ -54,7 +63,7 @@ JIT = {'luajit', 'luajittex'}
 # those that speak no other
 ONLY_JIT = {'luajittex'}
 # programs that gain more from speed than from size; the others are built for size
-LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'texttools': '2', 'fonttools': '2', 'biber': '2'}
+LEVEL = {'engine': '2', 'luatex': '2', 'luajittex': '2', 'metafont': '2', 'texttools': '2', 'indextools': '2', 'vlna': '2', 'fonttools': '2', 'biber': '2'}
 # program, arguments; with a third element the run is kept and goes on from the last one like it, after a word more in that line
 RUNS = {'engine': [
     ('tex', ['-ini', '-jobname=plain', 'plain.tex', '\\dump']),
@@ -144,6 +153,22 @@ def suffix(where):
     return '' if where == 'new' else '-' + where
 
 
+def check_terms(name, packages):
+    """A binary has to be under one set of terms."""
+    def other(d):
+        for x in os.listdir(os.path.join(SOURCE, d)):
+            if x.endswith('.blood') and x not in ('.blood', 'package.blood'):
+                with open(os.path.join(SOURCE, d, x)) as f:
+                    yield f.readline().startswith(OTHER_TERMS)
+    marked = {d: set(other(d)) for d in packages}
+    own = {d for d, m in marked.items() if m == {True}}
+    mixed = {d for d, m in marked.items() if m == {True, False}}
+    gpl = {d for d, m in marked.items() if m == {False} and os.path.basename(d) not in WITH_OTHER_TERMS}
+    if mixed or own and gpl:
+        sys.exit('%s: %s would be in one binary with code under the GPL (%s); see docs/licences.md' %
+                 (name, ', '.join(sorted(own | mixed)), ', '.join(sorted(gpl or mixed))))
+
+
 def stage(name, where='new'):
     """A workspace with one program and the libraries it needs, so that nothing else has to be in order."""
     ws = os.path.join(ROOT, 'build/ws', 'make-' + name + suffix(where))
@@ -153,6 +178,7 @@ def stage(name, where='new'):
         want[os.path.basename(d)] = d
         with open(os.path.join(SOURCE, d, 'package.blood')) as f:
             todo += ['lib/' + x for x in re.findall(r'Dep \{ name: "(\w+)"', f.read()) if x not in want]
+    check_terms(name, want.values())
     os.makedirs(ws, exist_ok=True)
     for x in os.listdir(ws):
         if x not in ('.blood', 'workspace.blood'):

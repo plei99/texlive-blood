@@ -14,26 +14,26 @@ There is no warranty.
 
 ## Not under the GPL
 
-| Programs | Files | Terms |
-|---|---|---|
-| `ctangle`, `cweave`, `ctwill`, `ctwill-refsort`, `ctwill-twinx`, `tie`, `ctie` | `lib/cweb`, `cmd/webtools_cmd/cweb_tools.blood` | [their own](../licences/cweb.txt), which a modified version has to keep |
-| `makeindex` | `lib/index`, `cmd/tl/makeindex.blood` | [its own](../licences/makeindex.txt), which a modified version has to keep; the parts from `mendex` are under a BSD licence |
-| `tex4ht`, `t4ht` | `lib/hyper`, `lib/small/t4ht.blood`, `cmd/tl/t4ht.blood` | [LaTeX Project Public License 1.3c](../licences/tex4ht.txt) or later |
-| `vlna` | `lib/lint/vlna.blood`, `cmd/texttools_cmd/vlna.blood` | [its own](../licences/vlna.txt) |
-| `ps2pk` | `lib/dvitools/ps2pk*.blood`, `cmd/dvitools_cmd/ps2pk.blood` | [those of IBM's rasterizer](../licences/ps2pk.txt), which ask for rights for IBM |
+| Binary | Programs | Files | Terms |
+|---|---|---|---|
+| `cwebtools` | `ctangle`, `cweave`, `ctwill`, `ctwill-refsort`, `ctwill-twinx`, `tie`, `ctie` | `lib/cweb`, `cmd/cwebtools_cmd` | [their own](../licences/cweb.txt), which a modified version has to keep |
+| `indextools` | `makeindex`, `mendex`, `upmendex` | `lib/index`, `lib/upindex`, `cmd/indextools_cmd` | [that of `makeindex`](../licences/makeindex.txt), which a modified version has to keep. `mendex` and `upmendex` are under BSD licences, but share its code here |
+| `tex4ht` | `tex4ht`, `t4ht` | `lib/hyper`, `cmd/tex4ht_cmd` | [LaTeX Project Public License 1.3c](../licences/tex4ht.txt) or later |
+| `vlna` | `vlna` | `lib/vlna`, `cmd/vlna_cmd` | [its own](../licences/vlna.txt) |
+| `ps2pk` | `ps2pk` | `lib/ps2pk`, `cmd/ps2pk_cmd` | [those of IBM's rasterizer](../licences/ps2pk.txt), which ask for rights for IBM |
 
-These programs use `lib/host`, `lib/kpath` and `lib/kanji`. As an additional permission under section 7 of
+These programs use `lib/host`, `lib/icu`, `lib/kanji`, `lib/keep` and `lib/kpath`. As an additional permission under section 7 of
 the GPL, what is new in this repository of those libraries may be combined with the programs of the table, and the result be passed on, with
 the terms of the table for its files.
 
 ## Passing on built programs
 
-This repository holds source only. `tools/make.py` puts programs of the table into the same binary as programs under the GPL: `makeindex`, `tex4ht`
-and `t4ht` into `tl`, the CWEB programs into `webtools`, `vlna` into `texttools`, `ps2pk` into `dvitools`. Such binaries are fine for your own use, but
-should not be passed on: build them without the programs of the table, or those as binaries of their own.
+Each binary is under one set of terms: those of the table for the five in it, the GPL for all others. The first line of a file says if it isn't under the GPL, and
+`tools/make.py` refuses to build a binary that would have both kinds. Pass a binary on with its terms and the notices in [licences](../licences), and with the source or
+word of where it is.
 
 CWEB and `vlna` also ask that a modified version has another name. The commands keep theirs here, as documents and scripts call them by it; under a name
-of its own, or with the author's consent, is how to pass them on.
+of its own, or with the author's consent, is how to pass on `cwebtools` and `vlna`.
 
 ## Not settled
 
